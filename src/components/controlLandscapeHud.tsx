@@ -8,8 +8,7 @@ import type {
   ControlRuntimeState,
 } from '../features/control/controlOperations';
 import type { ControlAccentTone, StandbySceneId } from '../features/control/controlPreferences';
-import { ControlHudDashboard } from './ControlHudDashboard';
-import { BodyHeightPanel, FaultListPanel, GestureDeckPanel, JointParametersPanel, JointTemperaturePanel } from './ControlHudPanels';
+import { BodyHeightPanel, FaultListPanel, GestureDeckPanel } from './ControlHudPanels';
 import { normalizeStandbyScene } from './standbyScenes';
 import { StandbyScene3D, type StandbyDriveInput } from './StandbyScene3D';
 import {
@@ -668,6 +667,8 @@ export function controlLandscapeHud({
   const topBarClearance = edgeTop + sp(36);
   const orbSize = effectiveStageW < 590 ? 34 : ultraNarrowStage ? 36 : narrowStage ? 38 : compactStage ? 40 : sp(46);
   const bottomBarClearance = edgeBottom + Math.max(orbSize, sp(38)) + sp(8);
+  const statusOverlayTop = topBarClearance + sp(12);
+  const statusOverlayBottom = bottomBarClearance + sp(6);
 
   const isBlueAccent = accentTone === 'fsdBlue';
   const activeItemBg = isBlueAccent ? FSD_BLUE_BG : GRAPHITE_ACTIVE_BG;
@@ -735,7 +736,7 @@ export function controlLandscapeHud({
       { id: 'platform', label: '高台', disabled: true, selected: false, hint: '暂无可用模式' },
     ];
   const hasVoiceOverlay = Boolean(voiceChatOpen && voiceChatPanel);
-  const anyCenterFloatingPanel = (faultPanelOpen && faults.length > 0) || jointParamsOpen || jointTempOpen || Boolean(recovery);
+  const anyCenterFloatingPanel = (faultPanelOpen && faults.length > 0) || Boolean(recovery);
   const anyFloatingPanel = anyCenterFloatingPanel || bodyHeightPanelOpen;
   const centerModalOpen = Boolean(settingsMenu || statusCardOpen || leftCategory === 'action' || anyFloatingPanel);
   const leftTelemetryVisible = !settingsMenu && !statusCardOpen && leftCategory !== 'action' && !(narrowStage && anyCenterFloatingPanel);
@@ -843,8 +844,6 @@ export function controlLandscapeHud({
     && !voiceChatOpen
     && !faultPanelOpen
     && !bodyHeightPanelOpen
-    && !jointParamsOpen
-    && !jointTempOpen
     && !speedLimitExpanded
     && leftCategory !== 'action';
   const standby3dPaused = Boolean(standbyPaused || (!standby3dInteractive && !bodyHeightPanelOpen));
@@ -1360,36 +1359,6 @@ export function controlLandscapeHud({
               >
                 <Ionicons color={!showMainFront ? activeIconTint : '#D4D4D4'} name="camera-reverse-outline" size={narrowStage ? 13 : sp(14)} />
               </Pressable>
-
-              {!docksExpanded ? (
-                <>
-                  <View style={[styles.dockDivider, { height: sp(16), marginHorizontal: sp(2) }]} />
-                  {ControlHudDashboard({
-                    expanded: false,
-                    inlineCollapsed: true,
-                    compactInline: compactStage,
-                    scale: hudScale,
-                    onToggleExpanded: onToggleDocks,
-                    headlightMode,
-                    frontVideoReceiving: videoReceiving,
-                    rearVideoReceiving,
-                    remainingRangeKm,
-                    batteryPercent,
-                    voltageV,
-                    minTempC: tempSummary.minTempC,
-                    maxTempC: tempSummary.maxTempC,
-                    minTempSeverity: tempSummary.minSeverity,
-                    maxTempSeverity: tempSummary.maxSeverity,
-                    forwardDirection,
-                    jointTempOpen,
-                    jointParamsOpen,
-                    onToggleJointTemp,
-                    onToggleJointParams,
-                    onChargePress,
-                    onReverseDirection,
-                  })}
-                </>
-              ) : null}
             </View>
           </View>
         ) : null}
@@ -1604,39 +1573,6 @@ export function controlLandscapeHud({
           </View>
         ) : null}
 
-        {/* Expanded 1-Row Diagnostics Bar Floating Cleanly Above Bottom 3-Card Dock */}
-        {docksExpanded && !settingsMenu && !statusCardOpen ? (
-          <View
-            pointerEvents={leftCategory !== 'policy' || anyFloatingPanel || hasVoiceOverlay ? 'none' : 'box-none'}
-            style={[styles.dashboardOverlay, (leftCategory !== 'policy' || anyFloatingPanel || hasVoiceOverlay) ? styles.hiddenBehindPopover : null]}
-          >
-            {ControlHudDashboard({
-              expanded: true,
-              scale: hudScale,
-              maxWidth: Math.max(280, effectiveStageW - edgeX * 2),
-              bottomOffset: bottomBarClearance,
-              onToggleExpanded: onToggleDocks,
-              headlightMode,
-              frontVideoReceiving: videoReceiving,
-              rearVideoReceiving,
-              remainingRangeKm,
-              batteryPercent,
-              voltageV,
-              minTempC: tempSummary.minTempC,
-              maxTempC: tempSummary.maxTempC,
-              minTempSeverity: tempSummary.minSeverity,
-              maxTempSeverity: tempSummary.maxSeverity,
-              forwardDirection,
-              jointTempOpen,
-              jointParamsOpen,
-              onToggleJointTemp,
-              onToggleJointParams,
-              onChargePress,
-              onReverseDirection,
-            })}
-          </View>
-        ) : null}
-
         {/* Floating Speed Limit Adjuster Popover (zIndex 9 / elevation 9, bounded strictly below Row 4 speed sign) */}
         {speedLimitExpanded && !settingsMenu && !statusCardOpen && !hasVoiceOverlay && !anyFloatingPanel && leftCategory === 'policy' ? (
           <View
@@ -1772,20 +1708,6 @@ export function controlLandscapeHud({
                 onStop,
                 stopDisabled,
               }) : null}
-              {jointParamsOpen ? JointParametersPanel({
-                selectedLegId,
-                onSelectLeg: onSelectLegId,
-                joints,
-                onClose: onToggleJointParams,
-                accentTone,
-              }) : null}
-              {jointTempOpen ? JointTemperaturePanel({
-                moduleKind: tempModuleKind,
-                onSelectModule: onTempModuleKindChange,
-                joints,
-                onClose: onToggleJointTemp,
-                accentTone,
-              }) : null}
             </ScrollView>
           </View>
         ) : null}
@@ -1892,7 +1814,7 @@ export function controlLandscapeHud({
             />
             <View
               pointerEvents="box-none"
-              style={[styles.statusCardOverlay, { bottom: bottomBarClearance, top: topBarClearance + sp(4) }]}
+              style={[styles.statusCardOverlay, { bottom: statusOverlayBottom, top: statusOverlayTop }]}
               testID="control-status-overlay"
             >
               {statusCardOverlay}
@@ -2475,7 +2397,7 @@ const styles = StyleSheet.create({
   dashboardOverlay: { ...StyleSheet.absoluteFill, elevation: 7, zIndex: 7 },
   hiddenBehindPopover: { opacity: 0 },
   statusBackdrop: { backgroundColor: 'rgba(12, 12, 12, 0.44)', bottom: 0, elevation: 12, left: 0, position: 'absolute', right: 0, top: 0, zIndex: 12 },
-  statusCardOverlay: { alignItems: 'center', elevation: 13, justifyContent: 'center', left: 0, paddingHorizontal: 12, position: 'absolute', right: 0, zIndex: 13 },
+  statusCardOverlay: { alignItems: 'center', elevation: 13, justifyContent: 'center', left: 0, overflow: 'hidden', paddingHorizontal: 12, position: 'absolute', right: 0, zIndex: 13 },
   settingsLayer: { ...StyleSheet.absoluteFill, elevation: 15, zIndex: 15 },
   settingsBackdrop: { backgroundColor: 'rgba(12, 12, 12, 0.44)', bottom: 0, elevation: 1, left: 0, position: 'absolute', right: 0, top: 0, zIndex: 1 },
 

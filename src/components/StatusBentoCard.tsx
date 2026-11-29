@@ -239,10 +239,10 @@ export function StatusBentoCard({
     ? undefined
     : Math.max(168, Math.min(compact ? 216 : 254, Math.round(effectiveWidth * 0.34)));
   const narrowBay = !stacked && (bayWidth ?? 222) < 196;
-  const heroWidth = narrowBay ? 96 : compact ? 116 : 138;
-  const heroHeight = narrowBay ? 120 : compact ? 144 : 172;
-  const haloOuterSize = narrowBay ? 116 : compact ? 138 : 166;
-  const haloInnerSize = narrowBay ? 78 : compact ? 92 : 114;
+  const heroWidth = narrowBay ? 94 : floating ? 102 : compact ? 116 : 138;
+  const heroHeight = narrowBay ? 114 : floating ? 124 : compact ? 144 : 172;
+  const haloOuterSize = narrowBay ? 112 : floating ? 124 : compact ? 138 : 166;
+  const haloInnerSize = narrowBay ? 76 : floating ? 82 : compact ? 92 : 114;
 
   const getLegSummary = (leg: (typeof STATUS_LEGS)[number]) => {
     const temps: number[] = [];
@@ -441,7 +441,7 @@ export function StatusBentoCard({
         <View
           accessible
           accessibilityLabel="四腿位置示意：以机器人自身为准，前方朝上，左侧从上到下为左前腿、左后腿，右侧为右前腿、右后腿。不表示实时姿态或关节位置。"
-          style={styles.bayStage}
+          style={[styles.bayStage, floating && styles.bayStageFloating]}
           testID="joint-status-leg-diagram"
         >
           {activeStudioDiagram ? (
@@ -728,7 +728,7 @@ export function StatusBentoCard({
             ))}
           </View>
 
-          <View style={styles.matrixRows}>
+          <View style={[styles.matrixRows, floating && styles.matrixRowsFloating]}>
             {STATUS_LEGS.map(leg => {
               const legSelected = activeLegId === leg.id;
               return (
@@ -776,6 +776,7 @@ export function StatusBentoCard({
                         }}
                         style={({ pressed }) => [
                           styles.matrixCell,
+                          floating && styles.matrixCellFloating,
                           { backgroundColor: recessedBg, borderColor: hairlineSoftCol },
                           isOffline && { backgroundColor: isDark ? STATUS_NEUTRAL.offlineBg : '#E7EDF2' },
                           hasFault && { backgroundColor: isDark ? STATUS_NEUTRAL.redSoft : '#FDECE9' },
@@ -823,7 +824,7 @@ export function StatusBentoCard({
         </View>
 
         {/* Bottom 6-Column Compact Hairline Strip */}
-        <View style={[styles.bottomStrip, { backgroundColor: cardBg, borderColor: hairlineSoftCol }]} testID="joint-status-body">
+        <View style={[styles.bottomStrip, floating && styles.bottomStripFloating, { backgroundColor: cardBg, borderColor: hairlineSoftCol }]} testID="joint-status-body">
           {kpiItems.map(item => (
             <View key={item.id} style={styles.stripCell}>
               <Text numberOfLines={1} style={[styles.stripLabel, { color: subtleCol }]}>{item.label}</Text>
@@ -852,7 +853,7 @@ export function StatusBentoCard({
       testID="status-bento-card"
     >
       {/* Compact Header (<= 34px) */}
-      <View style={styles.header}>
+      <View style={[styles.header, floating && styles.headerFloating]}>
         <View style={styles.headerLeft}>
           {!floating && !isWorkspace && onBack ? (
             <Pressable
@@ -1011,7 +1012,7 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     overflow: 'hidden',
     paddingHorizontal: 12,
-    paddingVertical: 9,
+    paddingVertical: 7,
     position: 'relative',
   },
   standaloneShell: {
@@ -1035,6 +1036,10 @@ const styles = StyleSheet.create({
     height: 30,
     justifyContent: 'space-between',
     marginBottom: 6,
+  },
+  headerFloating: {
+    height: 26,
+    marginBottom: 4,
   },
   headerLeft: {
     alignItems: 'center',
@@ -1144,6 +1149,9 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     minHeight: 186,
     position: 'relative',
+  },
+  bayStageFloating: {
+    minHeight: 152,
   },
   haloOuter: {
     alignItems: 'center',
@@ -1477,6 +1485,9 @@ const styles = StyleSheet.create({
   matrixRows: {
     gap: 5,
   },
+  matrixRowsFloating: {
+    gap: 4,
+  },
   matrixRow: {
     alignItems: 'center',
     flexDirection: 'row',
@@ -1496,6 +1507,9 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     minWidth: 0,
     paddingHorizontal: 6,
+  },
+  matrixCellFloating: {
+    height: 31,
   },
   matrixCellOffline: {
     alignItems: 'center',
@@ -1552,6 +1566,9 @@ const styles = StyleSheet.create({
     height: 44,
     justifyContent: 'space-between',
     paddingHorizontal: 10,
+  },
+  bottomStripFloating: {
+    height: 38,
   },
   stripCell: {
     flex: 1,

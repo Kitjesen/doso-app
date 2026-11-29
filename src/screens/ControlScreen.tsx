@@ -1329,19 +1329,22 @@ export function ControlScreen({
         voiceChatEstopRef.current?.();
         g20MotionGate.current.reset(); revokeOperationIntent(); resetControls(); interruptInput(); return;
       }
-      if (!context.allowed) return;
       if (intent.action === 'toggleJointParams') {
-        setJointParamsOpen(current => {
-          const next = !current;
-          if (next) {
+        if (!settingsMenuRef.current) {
+          setStatusCardOpen(current => {
+            if (current) return false;
+            if (!context.allowed) return false;
             setLeftCategory('policy');
             setSpeedLimitExpanded(false);
             setBodyHeightPanelOpen(false);
-          }
-          return next;
-        });
+            setFaultPanelOpen(false);
+            voiceChat.setOpen(false);
+            return true;
+          });
+        }
         return;
       }
+      if (!context.allowed) return;
       if (intent.action) { context.runOperation(intent.action, context.generation); return; }
       if (motion.send && intent.send && context.motion && context.productionInput?.ready && context.productionInput.onSticks) {
         const limit = speedLimitRef.current;
@@ -2348,7 +2351,7 @@ export function ControlScreen({
           onRefresh={onReconnect}
           onClose={() => setStatusCardOpen(false)}
           maxWidth={Math.min(720, Math.max(280, effectiveSafeWidth - 16))}
-          maxHeight={Math.max(240, effectiveSafeHeight - 76)}
+          maxHeight={Math.max(220, effectiveSafeHeight - 114)}
         />
       ) : null,
       onOpenWorkspaceSettings: undefined,
@@ -2841,8 +2844,6 @@ export function ControlScreen({
         onReleaseControlForZeroing: controlSession?.leaseActive ? () => controlSession.onRelease() : undefined,
         clearFaultReady: clearFaultReadiness.ready,
         onClearMotorFault: () => runFromSettings('clearMotorFault'),
-        onOpenHudJointParams: () => { closeAllHudSettings(); setLeftCategory('policy'); setBodyHeightPanelOpen(false); setJointParamsOpen(true); },
-        onOpenHudJointTemp: () => { closeAllHudSettings(); setLeftCategory('policy'); setBodyHeightPanelOpen(false); setJointTempOpen(true); },
         bodyHeightActive: Boolean(bodyHeight?.active),
         onOpenHudBodyHeight: () => {
           closeAllHudSettings();

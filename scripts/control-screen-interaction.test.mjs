@@ -2696,20 +2696,15 @@ test('receiving landscape video renders G20 HUD controls and confirms eligible t
   assert.equal(flat(screen.find('control-immersive-sticks').props.style).bottom, stickFrame.bottom);
   const beforeFold = flat(screen.find('control-immersive-sticks').props.style);
 
-  // Collapse dashboard (⑩) and verify collapsed tray then expand again.
-  assert.ok(screen.find('control-hud-dashboard-expanded'));
-  screen.find('control-hud-dashboard-toggle').props.onPress();
-  screen.render();
-  assert.ok(screen.find('control-hud-dashboard-collapsed'));
-  assert.doesNotMatch(screen.copy, /-- KM/);
+  // Redundant bottom-right dashboard chevron & legacy joint popovers are removed (unified inside 设备状态).
+  assert.equal(screen.find('control-hud-dashboard-expanded'), undefined);
+  assert.equal(screen.find('control-hud-dashboard-collapsed'), undefined);
+  assert.equal(screen.find('control-hud-dashboard-toggle'), undefined);
   assert.ok(screen.find('control-hud-stop'));
   assert.ok(screen.find('control-hud-settings'));
   assert.ok(screen.videoStage);
   assert.equal(screen.pair.size, officialSize);
   assert.deepEqual(flat(screen.find('control-immersive-sticks').props.style), beforeFold);
-  screen.find('control-hud-dashboard-toggle').props.onPress();
-  screen.render();
-  assert.ok(screen.find('control-hud-dashboard-expanded'));
 
   screen.render({ video: undefined, videoSurface: undefined, runtimeState: { ...terrainRuntime, speed: { linearMps: 0.4, lateralMps: 0, yawRps: 0, source: 'device' } } });
   selectLeftCategory(screen, 'policy');
@@ -2996,27 +2991,11 @@ test('HUD speed limiter scales manual drive and turn proportionally and L1 toggl
   assert.ok(Math.abs(sent[0][1].y + 0.8) < 1e-6);
   assert.ok(Math.abs(sent[1][1].x - 0.4) < 1e-6);
 
-  // Open joint parameters (㉜) & switch leg tabs (`左前腿` -> `右前腿`).
-  screen.find('control-hud-joint-params-toggle').props.onPress();
-  screen.render();
-  assert.equal(screen.find('control-hud-joint-params-toggle').props.accessibilityState.selected, true);
-  assert.ok(screen.find('control-hud-joint-params-panel'));
-  assert.match(screen.copy, /80°/);
-  assert.match(screen.copy, /3\.01 rad\/s/);
-  screen.find('control-hud-leg-tab-front-right').props.onPress();
-  screen.render();
-  assert.match(screen.copy, /45°/);
-
-  // Open joint temperature (㉙) and verify motor -> driver toggle is truthful.
-  screen.find('control-hud-joint-temp-toggle').props.onPress();
-  screen.render();
-  assert.equal(screen.find('control-hud-joint-temp-toggle').props.accessibilityState.selected, true);
-  assert.ok(screen.find('control-hud-joint-temp-panel'));
-  assert.match(screen.copy, /71°/);
-  assert.match(screen.copy, /88°/);
-  screen.find('control-hud-temp-tab-driver').props.onPress();
-  screen.render();
-  assert.ok(screen.find('control-hud-driver-temp-note'));
+  // Legacy separate joint temp/params popovers are retired in favor of the unified Status Bento card.
+  assert.equal(screen.find('control-hud-joint-params-toggle'), undefined);
+  assert.equal(screen.find('control-hud-joint-temp-toggle'), undefined);
+  assert.equal(screen.find('control-hud-joint-params-panel'), undefined);
+  assert.equal(screen.find('control-hud-joint-temp-panel'), undefined);
 
   // Toggle dual wide-angle camera + PiP swap (㉑, ㉒, ㉘).
   assert.equal(screen.find('control-hud-pip-window'), undefined);
@@ -3030,12 +3009,21 @@ test('HUD speed limiter scales manual drive and turn proportionally and L1 toggl
   screen.render();
   assert.ok(screen.find('control-hud-video-empty'));
 
-  // Physical G20 L1 shortcut (`toggleJointParams`) closes the joint params panel cleanly.
+  // Physical G20 L1 shortcut (`toggleJointParams`) toggles the unified Status Bento card cleanly without top-bar overlap.
   screen.render({ inputSource: 'physical' });
   hardware.sample();
   hardware.sample({ pressed: ['toggleJointParams'] });
   screen.render();
-  assert.equal(screen.find('control-hud-joint-params-panel'), undefined);
+  const statusOverlay = screen.find('control-status-overlay');
+  assert.ok(statusOverlay, 'G20 L1 should open the unified floating Status Bento overlay');
+  const overlayStyle = Object.assign({}, ...[statusOverlay.props.style].flat(Infinity).filter(Boolean));
+  assert.ok(overlayStyle.top >= 44, `floating status overlay must clear top bar cleanly, got top=${overlayStyle.top}`);
+  assert.equal(overlayStyle.overflow, 'hidden');
+  assert.ok(screen.find('status-bento-card'));
+  hardware.sample();
+  hardware.sample({ pressed: ['toggleJointParams'] });
+  screen.render();
+  assert.equal(screen.find('control-status-overlay'), undefined);
   screen.unmount();
 });
 
@@ -4104,7 +4092,8 @@ test('proactive alert banner, physical auto-hide discs, unified openSettingsSign
   assert.match(screen.copy, /四腿电机矩阵/);
   assert.match(screen.copy, /左前/);
   assert.doesNotMatch(screen.copy, /未读取 · 未读取/);
-  assert.doesNotMatch(JSON.stringify(screen.find('control-settings-open-joint-params')), /"L1"/);
+  assert.equal(screen.find('control-settings-open-joint-params'), undefined);
+  assert.equal(screen.find('control-settings-open-joint-temp'), undefined);
 
   // 8. Backgrounding turns off keep-screen-awake cleanly.
   screen.background('background');
@@ -4702,16 +4691,12 @@ test('compact connected HUD folds secondary top-bar signal badges and hides expa
   assert.ok(screen.find('control-hud-settings'));
   assert.ok(screen.find('control-hud-stop'));
 
-  // Opening Voice Wing while expanded diagnostics bar is open hides dashboardOverlay cleanly.
-  assert.ok(screen.find('control-hud-dashboard-expanded'));
+  // Opening Voice Wing keeps bottom-right redundant dashboard retired and yields stick pointerEvents cleanly.
+  assert.equal(screen.find('control-hud-dashboard-expanded'), undefined);
   screen.find('control-hud-voice-toggle').props.onPress();
   screen.render();
   assert.ok(screen.find('control-hud-voice-wing'));
   assert.equal(screen.find('control-immersive-sticks').props.pointerEvents, 'none');
-  const safeChildren = screen.find('control-landscape-safe').props.children.flat(Infinity).filter(n => n && typeof n === 'object');
-  const dashWrapper = safeChildren.find(n => flat(n.props?.style).zIndex === 7 && n.props?.pointerEvents === 'none');
-  assert.ok(dashWrapper, 'expanded diagnostics overlay yields pointerEvents and hides behind voice wing');
-  assert.equal(flat(dashWrapper.props.style).opacity, 0);
   screen.unmount();
 });
 
