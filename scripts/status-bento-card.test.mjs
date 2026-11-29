@@ -185,3 +185,31 @@ test('floating StatusBentoCard supports 4-leg switching, 16-joint detail inspect
   tree = host.render(props);
   assert.equal(findByTestId(tree, 'joint-status-detail-overlay'), null);
 });
+
+test('16-joint matrix shows live temperature and angle in both enabled (statusCode=2) and disabled (statusCode=0) states', () => {
+  const joints = [
+    { id: '3', label: '左前髋', source: 'device', online: true, statusCode: 0, temperatureC: 33.2, positionDeg: 4.3 },
+    { id: '0', label: '右前髋', source: 'device', online: true, statusCode: 2, temperatureC: 36.4, positionDeg: 12.5 },
+    { id: '1', label: '右前大腿', source: 'device', online: false, statusCode: 0, temperatureC: 30.0, positionDeg: 1.0 },
+    { id: '2', label: '右前小腿', source: 'device', online: true, statusCode: 0, fault: 'active', errors: [4], temperatureC: 55.0, positionDeg: 2.0 },
+  ];
+  const host = mountBento({ floating: true, deviceName: 'THUNDER', connectionLabel: '已连接', joints }, { isDark: true });
+  const tree = host.render();
+
+  const disabledCell = findByTestId(tree, 'joint-status-overview-3');
+  const disabledText = collectText(disabledCell).join(' ');
+  assert.match(disabledText, /33°/);
+  assert.match(disabledText, /4\.3°/);
+  assert.doesNotMatch(disabledText, /复位/);
+  assert.match(disabledCell.props.accessibilityLabel, /复位/);
+  assert.equal(findByTestId(disabledCell, 'joint-status-running-3'), null);
+
+  const enabledCell = findByTestId(tree, 'joint-status-overview-0');
+  const enabledText = collectText(enabledCell).join(' ');
+  assert.match(enabledText, /36°/);
+  assert.match(enabledText, /12\.5°/);
+  assert.ok(findByTestId(enabledCell, 'joint-status-running-0'));
+
+  assert.equal(collectText(findByTestId(tree, 'joint-status-overview-1')).join(' '), '离线');
+  assert.equal(collectText(findByTestId(tree, 'joint-status-overview-2')).join(' '), '故障');
+});

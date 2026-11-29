@@ -748,16 +748,19 @@ export function StatusBentoCard({
                     const health = joint ? motorHealthLabel(joint) : '未上报';
                     const hasFault = joint?.source === 'device' && (joint.fault === 'active' || (joint.errors?.length ?? 0) > 0);
                     const isOffline = joint?.source === 'device' && joint.online === false;
+                    const isOnline = joint?.source === 'device' && joint.online === true;
                     const isRunning = health === '运行';
+                    const isReadyStandby = health === '复位';
                     const isSelected = selectedMotor?.id === id;
-                    const rawTemp = joint?.source === 'device' && joint.online === true
+                    const rawTemp = isOnline
                       ? (effectiveModule === 'driver' ? joint.driverTemperatureC : joint.temperatureC)
                       : null;
                     const tempNum = typeof rawTemp === 'number' && Number.isFinite(rawTemp) ? rawTemp : null;
-                    const posNum = joint?.source === 'device' && joint.online === true
+                    const posNum = isOnline
                       && typeof joint.positionDeg === 'number' && Number.isFinite(joint.positionDeg)
                       ? joint.positionDeg
                       : null;
+                    const showLiveReadings = isOnline && !hasFault && (isRunning || isReadyStandby) && (tempNum !== null || posNum !== null);
                     const dotCol = thermalDotColor(tempNum, hasFault, isOffline, isRunning, isDark);
                     const stateColor = hasFault ? faultColor : isOffline ? offlineColor : mutedCol;
 
@@ -786,26 +789,27 @@ export function StatusBentoCard({
                             <View style={[styles.cellDot, { backgroundColor: 'rgba(255, 255, 255, 0.22)' }]} />
                             <Text numberOfLines={1} style={[styles.cellOfflineDash, { color: subtleCol }]}>--</Text>
                           </View>
-                        ) : isRunning ? (
-                          tempNum !== null || posNum !== null ? (
-                            <View style={styles.matrixCellLive}>
-                              <View style={[styles.cellDot, { backgroundColor: dotCol }]} testID={`joint-status-running-${id}`} />
-                              <Text numberOfLines={1} style={[styles.cellTemp, { color: inkCol }]}>
-                                {tempNum !== null ? `${Math.round(tempNum)}°` : '--'}
-                              </Text>
-                              {posNum !== null ? (
-                                <Text numberOfLines={1} style={[styles.cellPos, { color: subtleCol }]}>
-                                  {`${posNum.toFixed(1)}°`}
-                                </Text>
-                              ) : null}
-                            </View>
-                          ) : (
+                        ) : showLiveReadings ? (
+                          <View style={styles.matrixCellLive}>
                             <View
-                              accessible={false}
-                              style={[styles.runningDotOnly, { backgroundColor: isDark ? STATUS_NEUTRAL.emerald : appearance.blueInk }]}
-                              testID={`joint-status-running-${id}`}
+                              style={[styles.cellDot, { backgroundColor: dotCol }]}
+                              testID={isRunning ? `joint-status-running-${id}` : undefined}
                             />
-                          )
+                            <Text numberOfLines={1} style={[styles.cellTemp, { color: inkCol }]}>
+                              {tempNum !== null ? `${Math.round(tempNum)}°` : '--'}
+                            </Text>
+                            {posNum !== null ? (
+                              <Text numberOfLines={1} style={[styles.cellPos, { color: subtleCol }]}>
+                                {`${posNum.toFixed(1)}°`}
+                              </Text>
+                            ) : null}
+                          </View>
+                        ) : isRunning ? (
+                          <View
+                            accessible={false}
+                            style={[styles.runningDotOnly, { backgroundColor: isDark ? STATUS_NEUTRAL.emerald : appearance.blueInk }]}
+                            testID={`joint-status-running-${id}`}
+                          />
                         ) : (
                           <Text numberOfLines={1} style={[styles.cellStateText, { color: stateColor }]}>{health}</Text>
                         )}
