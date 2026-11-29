@@ -430,10 +430,14 @@ function createLanFetchImpl(timeoutMs = 8_000): typeof fetch | undefined {
     const method = (init?.method?.toUpperCase() === 'POST' ? 'POST' : 'GET') as 'GET' | 'POST';
     const bodyStr = typeof init?.body === 'string' ? init.body : null;
     const res = await lanRequest(method, url, bodyStr, timeoutMs);
-    return new Response(res.body, {
-      status: res.status,
-      headers: { 'content-type': 'application/json' },
-    });
+    const bodyText = typeof res?.body === 'string' ? res.body : '';
+    const status = typeof res?.status === 'number' ? res.status : 0;
+    return {
+      ok: status >= 200 && status < 300,
+      status,
+      text: async () => bodyText,
+      json: async () => JSON.parse(bodyText),
+    } as unknown as Response;
   }) as typeof fetch;
 }
 

@@ -5,6 +5,8 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { Text, TextInput } from '../components/AppText';
 import { controlSettingsColors as c } from '../components/ControlReferenceUi';
+import { INSTALLED_APP_VERSION_NAME } from '../features/app-update/appVersion';
+import { checkAndPromptAppUpdate } from '../features/app-update/promptAppUpdate';
 import { WifiDiscoveryPanel } from './WifiDiscoveryPanel';
 import {
   bootstrapRobotOtaService,
@@ -20,16 +22,21 @@ import {
   formatDirectOtaPhaseLabel,
   formatRobotServiceState,
   formatTransferSpeed,
+  getBundleCoveredCategoryKeys,
   getDirectOtaStageIndex,
+  getRequiredAppVersionForReleases,
   getRobotInstalledVersionForRelease,
   inspectRobotServicesOverHotspot,
   isCachedPackageCompatibleWithRobot,
   isCachedPackageExpired,
   isReleaseNewerThanRobot,
+  isReleaseSupportedByApp,
   isRestartingOtaPhase,
   loadCachedFirmwarePackages,
+  partitionCatalogForFirmwareScreen,
   pushCachedFirmwareToRobot,
   readRobotLocalOtaStatus,
+  releaseCategoryKey,
   retryRobotLocalOtaInstall,
   ROBOT_OTA_SERVICE_UNIT,
   shouldDisplayRobotService,
@@ -44,6 +51,7 @@ import {
 } from '../services/directFirmwareOta';
 import {
   canCancelOtaPhase,
+  describeBundleItemLabel,
   describeReleaseTitle,
   formatFirmwareBytes,
   formatFirmwareDate,
@@ -159,20 +167,11 @@ const QUICK_ROBOT_HOSTS = [
   { label: '热点 .1', host: '192.168.66.1' },
 ] as const;
 
-function releaseCategoryKey(release: CloudOtaRelease): string {
-  if (release.artifactType === 'policy_package') {
-    return `policy:${(release.policySlot ?? 'default').trim().toLowerCase()}`;
-  }
-  if (release.artifactType === 'component_release') {
-    return `comp:${(release.component ?? 'default').trim().toLowerCase()}`;
-  }
-  return release.artifactType;
-}
-
 function releasePushOrder(release: Pick<CloudOtaRelease, 'artifactType' | 'component'>): number {
-  if (release.artifactType === 'policy_package') return 0;
-  if (release.artifactType === 'component_release' && release.component !== 'brainstem') return 1;
-  return 2;
+  if (release.artifactType === 'release_bundle') return 0;
+  if (release.artifactType === 'brainstem_release') return 1;
+  if (release.artifactType === 'component_release') return 2;
+  return 3;
 }
 
 type FirmwareGroup = {
@@ -181,8 +180,15 @@ type FirmwareGroup = {
   version: string;
   totalBytes: number;
   publishedAtMs?: number;
+  bundleSummary?: string;
   releases: CloudOtaRelease[];
 };
+
+function formatBundleItemsSummary(release: CloudOtaRelease): string | undefined {
+  if (release.artifactType !== 'release_bundle' || !release.bundleItems?.length) return undefined;
+  const labels = release.bundleItems.map((item) => describeBundleItemLabel(item));
+  return `含 ${labels.join(' · ')}`;
+}
 
 function latestPublishedAt(releases: readonly CloudOtaRelease[]): number | undefined {
   let best = 0;
@@ -195,12 +201,30 @@ function latestPublishedAt(releases: readonly CloudOtaRelease[]): number | undef
 }
 
 function buildFirmwareGroups(releases: CloudOtaRelease[]): FirmwareGroup[] {
+  const bundles = releases.filter((r) => r.artifactType === 'release_bundle');
   const brainstem = releases.find((r) => r.artifactType === 'brainstem_release');
   const policies = releases.filter((r) => r.artifactType === 'policy_package');
   const others = releases.filter(
-    (r) => r.artifactType !== 'brainstem_release' && r.artifactType !== 'policy_package',
+    (r) =>
+      r.artifactType !== 'release_bundle'
+      && r.artifactType !== 'brainstem_release'
+      && r.artifactType !== 'policy_package',
   );
   const groups: FirmwareGroup[] = [];
+  for (const bundle of bundles) {
+    const computedBytes = bundle.artifactSizeBytes > 0
+      ? bundle.artifactSizeBytes
+      : (bundle.bundleItems ?? []).reduce((sum, it) => sum + Math.max(0, it.artifactSizeBytes ?? 0), 0);
+    groups.push({
+      id: bundle.releaseId,
+      title: describeReleaseTitle(bundle),
+      version: bundle.version,
+      totalBytes: computedBytes,
+      publishedAtMs: bundle.publishedAtMs,
+      bundleSummary: formatBundleItemsSummary(bundle),
+      releases: [bundle],
+    });
+  }
   if (brainstem) {
     const members = [brainstem, ...policies];
     groups.push({
@@ -278,6 +302,7 @@ export function FirmwareUpdateScreen({
   const [activeJob, setActiveJob] = useState<RobotLocalOtaJob | null>(null);
   const [jobActionBusy, setJobActionBusy] = useState(false);
   const [safeStateBusy, setSafeStateBusy] = useState(false);
+  const [checkingAppUpdate, setCheckingAppUpdate] = useState(false);
   const [historyExpanded, setHistoryExpanded] = useState(false);
   const hasUserEditedSelectionRef = useRef(false);
 
@@ -343,6 +368,7 @@ export function FirmwareUpdateScreen({
       }
       return status;
     } catch (err) {
+      console.warn('[FirmwareUpdate] refreshRobot failed:', err);
       if (!mountedRef.current) return null;
       setRobotStatus(null);
       setRobotError(formatDirectOtaError(err));
@@ -467,34 +493,7 @@ export function FirmwareUpdateScreen({
     const rawList = cloudLatest
       ? (cloudLatest.availableReleases.length > 0 ? cloudLatest.availableReleases : [cloudLatest.release])
       : Object.values(validCachedPackages).map((pkg) => pkg.release);
-    const seenIds = new Set<string>();
-    const deduped: CloudOtaRelease[] = [];
-    for (const item of rawList) {
-      if (seenIds.has(item.releaseId)) continue;
-      seenIds.add(item.releaseId);
-      deduped.push(item);
-    }
-    const byCategory = new Map<string, CloudOtaRelease>();
-    for (const item of deduped) {
-      const key = releaseCategoryKey(item);
-      const prev = byCategory.get(key);
-      if (!prev || item.sequence > prev.sequence) {
-        byCategory.set(key, item);
-      }
-    }
-    const latestIds = new Set(Array.from(byCategory.values(), (item) => item.releaseId));
-    const latest = Array.from(byCategory.values()).sort((a, b) => b.sequence - a.sequence);
-    const archivedByVersion = new Map<string, CloudOtaRelease>();
-    for (const item of deduped) {
-      if (latestIds.has(item.releaseId)) continue;
-      const versionKey = `${releaseCategoryKey(item)}@${item.version.trim()}`;
-      const prev = archivedByVersion.get(versionKey);
-      if (!prev || item.sequence > prev.sequence) {
-        archivedByVersion.set(versionKey, item);
-      }
-    }
-    const archived = Array.from(archivedByVersion.values()).sort((a, b) => b.sequence - a.sequence);
-    return { selectableReleases: latest, archivedReleases: archived };
+    return partitionCatalogForFirmwareScreen(rawList);
   }, [cloudLatest, validCachedPackages]);
 
   const firmwareGroups = useMemo(
@@ -502,15 +501,26 @@ export function FirmwareUpdateScreen({
     [selectableReleases],
   );
 
+  const hasPrimaryBundle = useMemo(
+    () => firmwareGroups.some((g) => g.releases[0]?.artifactType === 'release_bundle'),
+    [firmwareGroups],
+  );
+
   const archivedGroups: FirmwareGroup[] = useMemo(
-    () => archivedReleases.map((item) => ({
-      id: item.releaseId,
-      title: describeReleaseTitle(item),
-      version: item.version,
-      totalBytes: item.artifactSizeBytes,
-      publishedAtMs: item.publishedAtMs,
-      releases: [item],
-    })),
+    () => archivedReleases.map((item) => {
+      const computedBytes = item.artifactType === 'release_bundle' && item.artifactSizeBytes <= 0
+        ? (item.bundleItems ?? []).reduce((sum, it) => sum + Math.max(0, it.artifactSizeBytes ?? 0), 0)
+        : item.artifactSizeBytes;
+      return {
+        id: item.releaseId,
+        title: describeReleaseTitle(item),
+        version: item.version,
+        totalBytes: computedBytes,
+        publishedAtMs: item.publishedAtMs,
+        bundleSummary: formatBundleItemsSummary(item),
+        releases: [item],
+      };
+    }),
     [archivedReleases],
   );
 
@@ -566,21 +576,38 @@ export function FirmwareUpdateScreen({
     const wasEdited = hasUserEditedSelectionRef.current;
     hasUserEditedSelectionRef.current = true;
     const targetGroup = allSelectableGroups.find((g) => g.id === groupId);
-    const targetCategory = targetGroup?.releases[0] ? releaseCategoryKey(targetGroup.releases[0]) : null;
+    const targetPrimary = targetGroup?.releases[0] ?? null;
+    const targetCategory = targetPrimary ? releaseCategoryKey(targetPrimary) : null;
+    const targetCoveredByBundle = targetPrimary?.artifactType === 'release_bundle'
+      ? getBundleCoveredCategoryKeys(targetPrimary)
+      : null;
+    const targetCategories = new Set(
+      (targetGroup?.releases ?? []).map((r) => releaseCategoryKey(r)),
+    );
     setSelectedGroupIds((prev) => {
       const base = prev.length > 0 || wasEdited ? prev : effectiveSelectedGroupIds;
       const exists = base.includes(groupId);
       if (exists) {
         return base.filter((id) => id !== groupId);
       }
-      // Replace any already-selected group from the same category (e.g. switching between latest & archived).
-      const withoutSameCategory = targetCategory
-        ? base.filter((id) => {
-            const g = allSelectableGroups.find((item) => item.id === id);
-            return !g?.releases[0] || releaseCategoryKey(g.releases[0]) !== targetCategory;
-          })
-        : base;
-      return [...withoutSameCategory, groupId];
+      // Replace same-category selections AND avoid overlapping bundle + individual component pushes.
+      const pruned = base.filter((id) => {
+        const g = allSelectableGroups.find((item) => item.id === id);
+        const rel = g?.releases[0];
+        if (!rel) return true;
+        if (targetCategory && releaseCategoryKey(rel) === targetCategory) return false;
+        if (targetCoveredByBundle && g.releases.some((r) => targetCoveredByBundle.has(releaseCategoryKey(r)))) {
+          return false;
+        }
+        if (rel.artifactType === 'release_bundle') {
+          const existingCovered = getBundleCoveredCategoryKeys(rel);
+          for (const cat of targetCategories) {
+            if (existingCovered.has(cat)) return false;
+          }
+        }
+        return true;
+      });
+      return [...pruned, groupId];
     });
   }, [allSelectableGroups, downloading, effectiveSelectedGroupIds, pushing, serviceInitializing]);
 
@@ -675,10 +702,12 @@ export function FirmwareUpdateScreen({
     const targetHost = overrideHost ?? activeRobotHost;
     if (!targetHost || pkgs.length === 0) return;
     const ordered = [...pkgs].sort(
-      (a, b) => releasePushOrder(a.release) - releasePushOrder(b.release),
+      (a, b) => (releasePushOrder(a.release) - releasePushOrder(b.release)) || (a.release.sequence - b.release.sequence),
     );
     setPushing(true);
     setRobotError(null);
+    let installedCount = 0;
+    let skippedLatestCount = 0;
     try {
       for (let i = 0; i < ordered.length; i += 1) {
         const pkg = ordered[i];
@@ -690,11 +719,29 @@ export function FirmwareUpdateScreen({
         );
         const total = totalCachedPackageBytes(pkg);
         setUploadProgress({ transferredBytes: 0, totalBytes: total });
-        const job = await pushCachedFirmwareToRobot(targetHost, pkg, {
-          onUploadProgress: (progress) => {
-            if (mountedRef.current) setUploadProgress(progress);
-          },
-        });
+        let job: RobotLocalOtaJob;
+        try {
+          job = await pushCachedFirmwareToRobot(targetHost, pkg, {
+            onUploadProgress: (progress) => {
+              if (mountedRef.current) setUploadProgress(progress);
+            },
+          });
+        } catch (itemErr) {
+          const msg = (itemErr instanceof Error ? itemErr.message : String(itemErr ?? '')).toLowerCase();
+          const alreadyInstalledPolicy = pkg.release.artifactType === 'policy_package'
+            && !isCachedPackageExpired(pkg)
+            && (!robotStatus?.profile || isCachedPackageCompatibleWithRobot(pkg, robotStatus.profile))
+            && msg.includes('validate ota manifest');
+          if (
+            ordered.length > 1
+            && (msg.includes('version_not_newer') || msg.includes('release_sequence_not_new') || alreadyInstalledPolicy)
+          ) {
+            skippedLatestCount += 1;
+            continue;
+          }
+          throw itemErr;
+        }
+        installedCount += 1;
         if (!mountedRef.current) return;
         setActiveJob(job);
         if (ordered.length > 1 && i < ordered.length - 1) {
@@ -721,7 +768,17 @@ export function FirmwareUpdateScreen({
           }
         }
       }
+      if (installedCount > 0 && skippedLatestCount > 0 && mountedRef.current) {
+        const refreshed = await readRobotLocalOtaStatus(targetHost).catch(() => null);
+        if (refreshed && mountedRef.current) {
+          setRobotStatus(refreshed);
+        }
+      }
+      if (installedCount === 0 && skippedLatestCount > 0 && mountedRef.current) {
+        setRobotError('机器狗已是最新');
+      }
     } catch (err) {
+      console.warn('[FirmwareUpdate] runPushBatch failed:', err);
       if (!mountedRef.current) return;
       setRobotError(formatDirectOtaError(err));
     } finally {
@@ -731,7 +788,7 @@ export function FirmwareUpdateScreen({
         setPushBatchInfo(null);
       }
     }
-  }, [activeRobotHost]);
+  }, [activeRobotHost, robotStatus?.profile]);
 
   const handleConfirmFirstInitUpgrade = useCallback(async () => {
     const targetHost = activeRobotHost;
@@ -774,7 +831,8 @@ export function FirmwareUpdateScreen({
       if (!mountedRef.current) return;
       if (fresh?.lanDirectOta) {
         const eligible = selectedCachedPackages.filter(
-          (pkg) => isCachedPackageCompatibleWithRobot(pkg, fresh.profile)
+          (pkg) => isReleaseSupportedByApp(pkg.release, INSTALLED_APP_VERSION_NAME)
+            && isCachedPackageCompatibleWithRobot(pkg, fresh.profile)
             && isReleaseNewerThanRobot(pkg.release, fresh.profile),
         );
         if (eligible.length > 0) {
@@ -1055,7 +1113,36 @@ export function FirmwareUpdateScreen({
     ? Math.min(1, Math.max(0, activeJob.downloadedBytes / activeJob.totalBytes))
     : 0;
 
-  const busy = downloading || pushing || serviceInitializing || jobBusy || safeStateBusy;
+  const requiredAppVersion = useMemo(
+    () => getRequiredAppVersionForReleases(selectedItems, INSTALLED_APP_VERSION_NAME),
+    [selectedItems],
+  );
+
+  const handlePromptAppUpgrade = useCallback(async () => {
+    if (checkingAppUpdate) return;
+    setCheckingAppUpdate(true);
+    setCloudError(null);
+    setRobotError(null);
+    try {
+      const info = await checkAndPromptAppUpdate({
+        onDownloadError: () => {
+          if (mountedRef.current) setCloudError('下载 App 更新失败');
+        },
+      });
+      if (!mountedRef.current) return;
+      if (!info?.updateAvailable && requiredAppVersion) {
+        setCloudError(`请先升级 App 至 v${requiredAppVersion}`);
+      }
+    } catch {
+      if (mountedRef.current && requiredAppVersion) {
+        setCloudError(`请先升级 App 至 v${requiredAppVersion}`);
+      }
+    } finally {
+      if (mountedRef.current) setCheckingAppUpdate(false);
+    }
+  }, [checkingAppUpdate, requiredAppVersion]);
+
+  const busy = downloading || pushing || serviceInitializing || jobBusy || safeStateBusy || checkingAppUpdate;
   const refreshBusy = checkingCloud || checkingRobot || busy;
 
   const selectedSummaryLabel = useMemo(() => {
@@ -1082,6 +1169,13 @@ export function FirmwareUpdateScreen({
     }
     if (selectedGroups.length === 0) {
       return { label: '请选择固件', disabled: true, onPress: () => undefined };
+    }
+    if (requiredAppVersion) {
+      return {
+        label: checkingAppUpdate ? '检查 App 更新…' : `先升级 App (v${requiredAppVersion})`,
+        disabled: checkingAppUpdate,
+        onPress: () => { void handlePromptAppUpgrade(); },
+      };
     }
     if (selectedToDownload.length > 0 && cloudLatest) {
       const label = selectedGroups.length > 1
@@ -1110,6 +1204,7 @@ export function FirmwareUpdateScreen({
     };
   }, [
     batchDownloadBytes,
+    checkingAppUpdate,
     checkingCloud,
     cloudLatest,
     downloadBatchInfo,
@@ -1117,7 +1212,9 @@ export function FirmwareUpdateScreen({
     downloading,
     firmwareGroups.length,
     handleDownloadSelected,
+    handlePromptAppUpgrade,
     refreshAll,
+    requiredAppVersion,
     selectedCachedPackages.length,
     selectedGroups.length,
     selectedToDownload.length,
@@ -1143,6 +1240,13 @@ export function FirmwareUpdateScreen({
         label: restartingPhase ? '重启自检中…' : formatDirectOtaPhaseLabel(activeJob?.phase, false),
         disabled: true,
         onPress: () => undefined,
+      };
+    }
+    if (requiredAppVersion) {
+      return {
+        label: checkingAppUpdate ? '检查 App 更新…' : `先升级 App (v${requiredAppVersion})`,
+        disabled: checkingAppUpdate,
+        onPress: () => { void handlePromptAppUpgrade(); },
       };
     }
     if (selectedGroups.length === 0 || selectedToDownload.length > 0 || selectedCachedPackages.length === 0) {
@@ -1197,8 +1301,10 @@ export function FirmwareUpdateScreen({
     activeJob?.phase,
     activeRobotHost,
     anySelectedCompatible,
+    checkingAppUpdate,
     connectDrawerOpen,
     eligibleCachedForRobot,
+    handlePromptAppUpgrade,
     handleSafePrepAndPush,
     initRatio,
     jobBusy,
@@ -1207,6 +1313,7 @@ export function FirmwareUpdateScreen({
     onEnterSafeState,
     pushBatchInfo,
     pushing,
+    requiredAppVersion,
     restartingPhase,
     robotConnected,
     robotStatus?.lanDirectOta,
@@ -1222,7 +1329,10 @@ export function FirmwareUpdateScreen({
     uploadRatio,
   ]);
 
-  const stepOneReady = selectedGroups.length > 0 && selectedToDownload.length === 0 && selectedCachedPackages.length > 0;
+  const stepOneReady = selectedGroups.length > 0
+    && !requiredAppVersion
+    && selectedToDownload.length === 0
+    && selectedCachedPackages.length > 0;
   const offlineReady = stepOneReady && Boolean(sharedBootstrapAgent);
 
   useEffect(() => {
@@ -1308,6 +1418,7 @@ export function FirmwareUpdateScreen({
                   const isCachedGroup = group.releases.every((rel) => Boolean(validCachedPackages[rel.releaseId]));
                   const showCheckbox = allSelectableGroups.length > 1;
                   const installedVer = getRobotInstalledVersionForRelease(group.releases[0], robotProfile);
+                  const rowRequiredApp = getRequiredAppVersionForReleases(group.releases, INSTALLED_APP_VERSION_NAME);
                   const rowAlreadyLatest = Boolean(
                     robotProfile && group.releases.every((rel) => !isReleaseNewerThanRobot(rel, robotProfile)),
                   );
@@ -1328,8 +1439,12 @@ export function FirmwareUpdateScreen({
                         <View style={[st.dot, isCachedGroup ? st.dotLive : st.dotIdle]} />
                         <View style={st.rowMain}>
                           <Text numberOfLines={1} style={st.itemTitle}>{group.title}</Text>
-                          {robotProfile && rowAlreadyLatest ? (
+                          {rowRequiredApp ? (
+                            <Text numberOfLines={1} style={st.versionDiffWarn}>需 App v{rowRequiredApp}</Text>
+                          ) : robotProfile && rowAlreadyLatest ? (
                             <Text numberOfLines={1} style={st.versionDiffLatest}>已是最新</Text>
+                          ) : group.bundleSummary ? (
+                            <Text numberOfLines={1} style={st.versionDiffText}>{group.bundleSummary}</Text>
                           ) : installedVer && installedVer !== group.version ? (
                             <Text numberOfLines={1} style={st.versionDiffText}>
                               v{installedVer} → v{group.version}
@@ -1382,7 +1497,7 @@ export function FirmwareUpdateScreen({
                       <View style={st.historyToggleLeft}>
                         <Ionicons color={c.muted} name="time-outline" size={13} />
                         <Text numberOfLines={1} style={st.historyToggleText}>
-                          历史版本 ({archivedGroups.length})
+                          {hasPrimaryBundle ? `单项与历史 (${archivedGroups.length})` : `历史版本 (${archivedGroups.length})`}
                         </Text>
                       </View>
                       <Ionicons
@@ -1394,6 +1509,7 @@ export function FirmwareUpdateScreen({
                     {historyExpanded ? archivedGroups.map((group) => {
                       const checked = selectedGroupSet.has(group.id);
                       const isCachedGroup = group.releases.every((rel) => Boolean(validCachedPackages[rel.releaseId]));
+                      const rowRequiredApp = getRequiredAppVersionForReleases(group.releases, INSTALLED_APP_VERSION_NAME);
                       return (
                         <Pressable
                           key={group.id}
@@ -1409,7 +1525,14 @@ export function FirmwareUpdateScreen({
                         >
                           <View style={st.colName}>
                             <View style={[st.dot, isCachedGroup ? st.dotLive : st.dotIdle]} />
-                            <Text numberOfLines={1} style={st.itemTitle}>{group.title}</Text>
+                            <View style={st.rowMain}>
+                              <Text numberOfLines={1} style={st.itemTitle}>{group.title}</Text>
+                              {rowRequiredApp ? (
+                                <Text numberOfLines={1} style={st.versionDiffWarn}>需 App v{rowRequiredApp}</Text>
+                              ) : group.bundleSummary ? (
+                                <Text numberOfLines={1} style={st.versionDiffText}>{group.bundleSummary}</Text>
+                              ) : null}
+                            </View>
                           </View>
                           <Text numberOfLines={1} style={[st.versionTag, narrowCols ? st.colVerNarrow : st.colVer]}>
                             v{group.version}
@@ -2471,6 +2594,13 @@ const st = StyleSheet.create({
   versionDiffLatest: {
     color: 'rgba(255, 255, 255, 0.38)',
     fontSize: 10.5,
+    lineHeight: 14,
+  },
+  versionDiffWarn: {
+    color: '#F59E0B',
+    fontSize: 10.5,
+    fontWeight: '600',
+    fontVariant: ['tabular-nums'],
     lineHeight: 14,
   },
   historyToggleRow: {

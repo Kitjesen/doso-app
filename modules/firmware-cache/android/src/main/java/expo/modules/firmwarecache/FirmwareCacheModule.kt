@@ -27,6 +27,8 @@ import java.io.OutputStream
 import java.net.HttpURLConnection
 import java.net.Inet4Address
 import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Proxy
 import java.net.Socket
 import java.net.URL
 import java.security.MessageDigest
@@ -147,36 +149,51 @@ class FirmwareCacheModule : Module() {
       }
       val url = validateLanUploadUrl(urlString)
       val timeout = (timeoutMs?.toInt() ?: 8_000).coerceIn(1_500, 60_000)
-      val conn = openLanConnection(url).apply {
-        requestMethod = cleanMethod
-        connectTimeout = timeout
-        readTimeout = timeout
-        instanceFollowRedirects = false
-        setRequestProperty("Accept", "application/json")
-        if (jsonBody != null) {
-          doOutput = true
-          setRequestProperty("Content-Type", "application/json")
-        }
-      }
       try {
-        if (jsonBody != null) {
-          val bytes = jsonBody.toByteArray(Charsets.UTF_8)
-          conn.setFixedLengthStreamingMode(bytes.size)
-          conn.outputStream.use { it.write(bytes) }
+        if (url.protocol == "http") {
+          executeLanHttpSocketRequest(
+            method = cleanMethod,
+            url = url,
+            bodyBytes = jsonBody?.toByteArray(Charsets.UTF_8),
+            contentType = if (jsonBody != null) "application/json" else null,
+            uploadFile = null,
+            progressKey = null,
+            timeoutMs = timeout,
+            maxResponseBytes = 262_144,
+          )
+        } else {
+          val conn = openLanConnection(url).apply {
+            requestMethod = cleanMethod
+            connectTimeout = timeout
+            readTimeout = timeout
+            instanceFollowRedirects = false
+            setRequestProperty("Accept", "application/json")
+            setRequestProperty("Accept-Encoding", "identity")
+            if (jsonBody != null) {
+              doOutput = true
+              setRequestProperty("Content-Type", "application/json")
+            }
+          }
+          try {
+            if (jsonBody != null) {
+              val bytes = jsonBody.toByteArray(Charsets.UTF_8)
+              conn.setFixedLengthStreamingMode(bytes.size)
+              conn.outputStream.use { it.write(bytes) }
+            }
+            val status = conn.responseCode
+            val stream = if (status in 200..399) conn.inputStream else conn.errorStream
+            val bodyText = readStreamBoundedUtf8(stream, 262_144)
+            mapOf(
+              "status" to status,
+              "body" to bodyText,
+            )
+          } finally {
+            conn.disconnect()
+          }
         }
-        val status = conn.responseCode
-        val stream = if (status in 200..399) conn.inputStream else conn.errorStream
-        val bodyText = stream?.bufferedReader(Charsets.UTF_8)?.use { reader ->
-          val chars = CharArray(131_072)
-          val n = reader.read(chars)
-          if (n > 0) String(chars, 0, n) else ""
-        } ?: ""
-        mapOf(
-          "status" to status,
-          "body" to bodyText,
-        )
-      } finally {
-        conn.disconnect()
+      } catch (e: Throwable) {
+        android.util.Log.e("DosoFirmwareCache", "lanRequest failed ($cleanMethod $url): ${e.message}", e)
+        throw e
       }
     }
 
@@ -322,54 +339,69 @@ class FirmwareCacheModule : Module() {
       val url = validateLanUploadUrl(uploadUrlString)
       val totalBytes = file.length()
 
-      val conn = openLanConnection(url).apply {
-        requestMethod = "PUT"
-        doOutput = true
-        doInput = true
-        connectTimeout = 10_000
-        readTimeout = 60_000
-        instanceFollowRedirects = false
-        setFixedLengthStreamingMode(totalBytes)
-        setRequestProperty("Content-Type", "application/octet-stream")
-        setRequestProperty("Accept", "application/json")
-      }
-
       try {
-        val buffer = ByteArray(CHUNK_BYTES)
-        var sent = 0L
-        var lastEmit = 0L
+        if (url.protocol == "http") {
+          executeLanHttpSocketRequest(
+            method = "PUT",
+            url = url,
+            bodyBytes = null,
+            contentType = "application/octet-stream",
+            uploadFile = file,
+            progressKey = safeKey,
+            timeoutMs = 60_000,
+            maxResponseBytes = 131_072,
+          )
+        } else {
+          val conn = openLanConnection(url).apply {
+            requestMethod = "PUT"
+            doOutput = true
+            doInput = true
+            connectTimeout = 10_000
+            readTimeout = 60_000
+            instanceFollowRedirects = false
+            setFixedLengthStreamingMode(totalBytes)
+            setRequestProperty("Content-Type", "application/octet-stream")
+            setRequestProperty("Accept", "application/json")
+            setRequestProperty("Accept-Encoding", "identity")
+          }
 
-        BufferedInputStream(FileInputStream(file), CHUNK_BYTES).use { input ->
-          BufferedOutputStream(conn.outputStream, CHUNK_BYTES).use { output ->
-            while (true) {
-              val count = input.read(buffer)
-              if (count < 0) break
-              output.write(buffer, 0, count)
-              sent += count.toLong()
-              val now = System.currentTimeMillis()
-              if (now - lastEmit >= PROGRESS_INTERVAL_MS || sent == totalBytes) {
-                lastEmit = now
-                emitProgress(safeKey, "upload", sent, totalBytes)
+          try {
+            val buffer = ByteArray(CHUNK_BYTES)
+            var sent = 0L
+            var lastEmit = 0L
+
+            BufferedInputStream(FileInputStream(file), CHUNK_BYTES).use { input ->
+              BufferedOutputStream(conn.outputStream, CHUNK_BYTES).use { output ->
+                while (true) {
+                  val count = input.read(buffer)
+                  if (count < 0) break
+                  output.write(buffer, 0, count)
+                  sent += count.toLong()
+                  val now = System.currentTimeMillis()
+                  if (now - lastEmit >= PROGRESS_INTERVAL_MS || sent == totalBytes) {
+                    lastEmit = now
+                    emitProgress(safeKey, "upload", sent, totalBytes)
+                  }
+                }
+                output.flush()
               }
             }
-            output.flush()
+
+            val status = conn.responseCode
+            val stream = if (status in 200..399) conn.inputStream else conn.errorStream
+            val bodyText = readStreamBoundedUtf8(stream, 131_072)
+
+            mapOf(
+              "status" to status,
+              "body" to bodyText,
+            )
+          } finally {
+            conn.disconnect()
           }
         }
-
-        val status = conn.responseCode
-        val stream = if (status in 200..399) conn.inputStream else conn.errorStream
-        val bodyText = stream?.bufferedReader(Charsets.UTF_8)?.use { reader ->
-          val chars = CharArray(65_536)
-          val n = reader.read(chars)
-          if (n > 0) String(chars, 0, n) else ""
-        } ?: ""
-
-        mapOf(
-          "status" to status,
-          "body" to bodyText,
-        )
-      } finally {
-        conn.disconnect()
+      } catch (e: Throwable) {
+        android.util.Log.e("DosoFirmwareCache", "uploadFile failed ($safeKey -> $url): ${e.message}", e)
+        throw e
       }
     }
 
@@ -628,13 +660,209 @@ class FirmwareCacheModule : Module() {
       val wifi = findActiveWifiNetwork()
       if (wifi != null) {
         try {
-          return wifi.openConnection(url) as HttpURLConnection
+          return wifi.openConnection(url, Proxy.NO_PROXY) as HttpURLConnection
         } catch (_: Throwable) {
           // Fall back to default socket routing if Wi-Fi binding fails.
         }
       }
     }
-    return url.openConnection() as HttpURLConnection
+    return url.openConnection(Proxy.NO_PROXY) as HttpURLConnection
+  }
+
+  private fun readStreamBoundedUtf8(stream: InputStream?, maxBytes: Int): String {
+    if (stream == null) return ""
+    val out = ByteArrayOutputStream()
+    val buf = ByteArray(8192)
+    var total = 0
+    stream.use { input ->
+      while (total < maxBytes) {
+        val toRead = minOf(buf.size, maxBytes - total)
+        val n = input.read(buf, 0, toRead)
+        if (n < 0) break
+        if (n > 0) {
+          out.write(buf, 0, n)
+          total += n
+        }
+      }
+    }
+    return out.toString(Charsets.UTF_8.name())
+  }
+
+  private fun openLanSocket(host: String, port: Int, connectTimeoutMs: Int, readTimeoutMs: Int): Socket {
+    val cleanHost = host.lowercase()
+    var socket: Socket? = null
+    if (cleanHost != "localhost" && cleanHost != "127.0.0.1" && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+      val wifi = findActiveWifiNetwork()
+      if (wifi != null) {
+        try {
+          val candidate = wifi.socketFactory.createSocket()
+          candidate.connect(InetSocketAddress(host, port), connectTimeoutMs)
+          socket = candidate
+        } catch (_: Throwable) {
+          // Fall back to default routing if Wi-Fi socket binding fails.
+        }
+      }
+    }
+    val resolved = socket ?: Socket().apply {
+      connect(InetSocketAddress(host, port), connectTimeoutMs)
+    }
+    resolved.soTimeout = readTimeoutMs
+    return resolved
+  }
+
+  private fun readHttpHeaderBlock(input: BufferedInputStream, maxHeaderBytes: Int = 32_768): ByteArray {
+    val out = ByteArrayOutputStream()
+    var matchState = 0
+    while (out.size() < maxHeaderBytes) {
+      val b = input.read()
+      if (b < 0) throw IOException("lan_http_eof_in_headers")
+      out.write(b)
+      matchState = when (matchState) {
+        0 -> if (b == '\r'.code) 1 else 0
+        1 -> if (b == '\n'.code) 2 else if (b == '\r'.code) 1 else 0
+        2 -> if (b == '\r'.code) 3 else 0
+        3 -> if (b == '\n'.code) 4 else if (b == '\r'.code) 1 else 0
+        else -> 0
+      }
+      if (matchState == 4) {
+        return out.toByteArray()
+      }
+    }
+    throw IOException("lan_http_headers_too_large")
+  }
+
+  private fun readAsciiLine(input: BufferedInputStream, maxLen: Int = 1024): String {
+    val out = ByteArrayOutputStream()
+    while (out.size() < maxLen) {
+      val b = input.read()
+      if (b < 0) break
+      if (b == '\n'.code) break
+      if (b != '\r'.code) out.write(b)
+    }
+    return out.toString(Charsets.ISO_8859_1.name())
+  }
+
+  private fun readExactBytesBounded(input: InputStream, count: Long, out: ByteArrayOutputStream, maxTotal: Int) {
+    val buf = ByteArray(8192)
+    var remaining = count
+    while (remaining > 0L) {
+      val toRead = minOf(buf.size.toLong(), remaining).toInt()
+      val n = input.read(buf, 0, toRead)
+      if (n < 0) break
+      if (n > 0) {
+        val room = maxTotal - out.size()
+        if (room > 0) {
+          out.write(buf, 0, minOf(n, room))
+        }
+        remaining -= n.toLong()
+      }
+    }
+  }
+
+  private fun executeLanHttpSocketRequest(
+    method: String,
+    url: URL,
+    bodyBytes: ByteArray?,
+    contentType: String?,
+    uploadFile: File?,
+    progressKey: String?,
+    timeoutMs: Int,
+    maxResponseBytes: Int,
+  ): Map<String, Any> {
+    val port = if (url.port > 0) url.port else 80
+    val path = (if (url.path.isNullOrEmpty()) "/" else url.path) + (if (url.query.isNullOrEmpty()) "" else "?${url.query}")
+    val hostHeader = if (url.port > 0) "${url.host}:${url.port}" else url.host
+    val totalLength = uploadFile?.length() ?: bodyBytes?.size?.toLong() ?: 0L
+    val connectTimeout = minOf(timeoutMs, 10_000)
+
+    openLanSocket(url.host, port, connectTimeout, timeoutMs).use { socket ->
+      val outStream = BufferedOutputStream(socket.getOutputStream(), CHUNK_BYTES)
+      val headerBuilder = StringBuilder()
+        .append(method).append(' ').append(path).append(" HTTP/1.1\r\n")
+        .append("Host: ").append(hostHeader).append("\r\n")
+        .append("Accept: application/json\r\n")
+        .append("Accept-Encoding: identity\r\n")
+        .append("Connection: close\r\n")
+      if (contentType != null) {
+        headerBuilder.append("Content-Type: ").append(contentType).append("\r\n")
+      }
+      if (uploadFile != null || bodyBytes != null || method == "POST" || method == "PUT") {
+        headerBuilder.append("Content-Length: ").append(totalLength).append("\r\n")
+      }
+      headerBuilder.append("\r\n")
+      outStream.write(headerBuilder.toString().toByteArray(Charsets.ISO_8859_1))
+
+      if (uploadFile != null) {
+        val buffer = ByteArray(CHUNK_BYTES)
+        var sent = 0L
+        var lastEmit = 0L
+        BufferedInputStream(FileInputStream(uploadFile), CHUNK_BYTES).use { fileIn ->
+          while (true) {
+            val count = fileIn.read(buffer)
+            if (count < 0) break
+            outStream.write(buffer, 0, count)
+            sent += count.toLong()
+            if (progressKey != null) {
+              val now = System.currentTimeMillis()
+              if (now - lastEmit >= PROGRESS_INTERVAL_MS || sent == totalLength) {
+                lastEmit = now
+                emitProgress(progressKey, "upload", sent, totalLength)
+              }
+            }
+          }
+        }
+      } else if (bodyBytes != null && bodyBytes.isNotEmpty()) {
+        outStream.write(bodyBytes)
+      }
+      outStream.flush()
+
+      val inStream = BufferedInputStream(socket.getInputStream(), CHUNK_BYTES)
+      val headerText = String(readHttpHeaderBlock(inStream), Charsets.ISO_8859_1)
+      val headerLines = headerText.split("\r\n").filter { it.isNotEmpty() }
+      val statusParts = (headerLines.firstOrNull() ?: "").split(" ")
+      val statusCode = statusParts.getOrNull(1)?.toIntOrNull()
+        ?: throw IOException("lan_http_invalid_status")
+
+      var contentLength: Long? = null
+      var isChunked = false
+      for (line in headerLines.drop(1)) {
+        val colon = line.indexOf(':')
+        if (colon <= 0) continue
+        val key = line.substring(0, colon).trim().lowercase()
+        val value = line.substring(colon + 1).trim()
+        if (key == "content-length") {
+          contentLength = value.toLongOrNull()
+        } else if (key == "transfer-encoding" && value.lowercase().contains("chunked")) {
+          isChunked = true
+        }
+      }
+
+      val bodyOut = ByteArrayOutputStream()
+      if (isChunked) {
+        while (true) {
+          val sizeLine = readAsciiLine(inStream).substringBefore(';').trim()
+          if (sizeLine.isEmpty()) break
+          val chunkSize = sizeLine.toLongOrNull(16) ?: throw IOException("lan_http_bad_chunk")
+          if (chunkSize == 0L) break
+          readExactBytesBounded(inStream, chunkSize, bodyOut, maxResponseBytes)
+          readAsciiLine(inStream) // trailing CRLF after chunk
+        }
+      } else if (contentLength != null) {
+        readExactBytesBounded(inStream, contentLength, bodyOut, maxResponseBytes)
+      } else {
+        val buf = ByteArray(8192)
+        while (bodyOut.size() < maxResponseBytes) {
+          val n = inStream.read(buf, 0, minOf(buf.size, maxResponseBytes - bodyOut.size()))
+          if (n < 0) break
+          if (n > 0) bodyOut.write(buf, 0, n)
+        }
+      }
+
+      return mapOf(
+        "status" to statusCode,
+        "body" to bodyOut.toString(Charsets.UTF_8.name()),
+      )
+    }
   }
 
   private fun validateCacheKey(raw: String): String {
@@ -800,12 +1028,15 @@ trap 'rm -f "$remoteBin" "$remotePub" "$remoteScript"' EXIT
 ACTUAL_SHA=$(sha256sum "$remoteBin" | awk '{print $1}')
 test "${'$'}{ACTUAL_SHA,,}" = "$expectedSha" || { echo "SHA_MISMATCH:${'$'}ACTUAL_SHA" >&2; exit 1; }
 
-install -d -o root -g root -m 0755 /opt/doso/components/ota/releases/bootstrap /opt/doso/ota/bin /usr/local/lib/doso-ota /etc/doso /etc/tmpfiles.d /etc/systemd/system/doso-ota.service.d /var/lib/doso-ota /ota/staging /opt/doso/releases /opt/doso/components /run/doso
-printf 'd /run/doso 0755 root root -\n' > /etc/tmpfiles.d/doso.conf
+install -d -o root -g root -m 0755 /opt/doso/components/ota/releases/bootstrap /opt/doso/ota/bin /usr/local/lib/doso-ota /etc/doso /etc/tmpfiles.d /etc/systemd/system/doso-ota.service.d /var/lib/doso-ota /ota/staging /opt/doso/releases /opt/doso/components
+install -d -o root -g root -m 0777 /run/doso
+chmod 0777 /run/doso
+printf 'd /run/doso 0777 root root -\n' > /etc/tmpfiles.d/doso.conf
 systemd-tmpfiles --create /etc/tmpfiles.d/doso.conf 2>/dev/null || true
 cat > /etc/systemd/system/doso-ota.service.d/runtime-dir.conf <<'DROPIN'
 [Service]
 RuntimeDirectory=doso
+RuntimeDirectoryMode=0777
 RuntimeDirectoryPreserve=yes
 DROPIN
 if test -f /etc/doso/brainstem.env && grep -Eq '^[[:space:]]*(DOSO_FIRMWARE_VERSION|DOSO_RELEASE_ID|DOSO_GESTURES_DIR)=' /etc/doso/brainstem.env; then
@@ -903,6 +1134,7 @@ Type=simple
 User=root
 Group=root
 RuntimeDirectory=doso
+RuntimeDirectoryMode=0777
 RuntimeDirectoryPreserve=yes
 EnvironmentFile=/etc/doso/ota.env
 ExecStart=/opt/doso/ota/bin/doso-ota serve

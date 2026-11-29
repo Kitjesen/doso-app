@@ -30,6 +30,8 @@ export interface SignedManifestEnvelope {
 
 export interface PublicFirmwareArtifact {
   component?: string;
+  artifactType?: string;
+  policySlot?: string;
   version: string;
   artifactSizeBytes: number;
   artifactSha256: string;
@@ -333,6 +335,12 @@ export function parsePublicFirmwareLatestPayload(raw: unknown): PublicFirmwareLa
       ...(typeof entry.component === 'string' && entry.component.trim()
         ? { component: entry.component.trim() }
         : {}),
+      ...(typeof entry.artifactType === 'string' && entry.artifactType.trim()
+        ? { artifactType: entry.artifactType.trim() }
+        : {}),
+      ...(typeof entry.policySlot === 'string' && entry.policySlot.trim()
+        ? { policySlot: entry.policySlot.trim() }
+        : {}),
       version,
       artifactSizeBytes: size,
       artifactSha256: sha,
@@ -408,13 +416,139 @@ export function compareFirmwareVersions(left: string, right: string): number | n
   return a[3] > b[3] ? 1 : -1;
 }
 
+export function policyBundleComponentKey(slot: string): string {
+  const slug = slot
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  return slug ? `policy-${slug}` : 'policy-default';
+}
+
+export function releaseCategoryKey(
+  release: Pick<CloudOtaRelease, 'artifactType' | 'policySlot' | 'component'>,
+): string {
+  if (release.artifactType === 'policy_package') {
+    return `policy:${(release.policySlot ?? 'default').trim().toLowerCase()}`;
+  }
+  if (release.artifactType === 'component_release') {
+    return `comp:${(release.component ?? 'default').trim().toLowerCase()}`;
+  }
+  return release.artifactType;
+}
+
+export function getBundleCoveredCategoryKeys(
+  bundle: Pick<CloudOtaRelease, 'artifactType' | 'bundleItems'>,
+): Set<string> {
+  const covered = new Set<string>();
+  if (bundle.artifactType !== 'release_bundle' || !Array.isArray(bundle.bundleItems)) {
+    return covered;
+  }
+  for (const item of bundle.bundleItems) {
+    const comp = (item.component ?? '').trim().toLowerCase();
+    if (item.artifactType === 'policy_package' || Boolean(item.policySlot) || comp.startsWith('policy-')) {
+      const slot = (
+        item.policySlot ?? (comp.startsWith('policy-') ? comp.slice('policy-'.length) : 'default')
+      ).trim().toLowerCase();
+      if (slot) covered.add(`policy:${slot}`);
+    } else if (comp === 'brainstem' || item.artifactType === 'brainstem_release') {
+      covered.add('brainstem_release');
+      covered.add('comp:brainstem');
+    } else if (comp) {
+      covered.add(`comp:${comp}`);
+    }
+  }
+  return covered;
+}
+
+export function partitionCatalogForFirmwareScreen(rawList: readonly CloudOtaRelease[]): {
+  selectableReleases: CloudOtaRelease[];
+  archivedReleases: CloudOtaRelease[];
+} {
+  const seenIds = new Set<string>();
+  const deduped: CloudOtaRelease[] = [];
+  for (const item of rawList) {
+    if (seenIds.has(item.releaseId)) continue;
+    seenIds.add(item.releaseId);
+    deduped.push(item);
+  }
+  const byCategory = new Map<string, CloudOtaRelease>();
+  for (const item of deduped) {
+    const key = releaseCategoryKey(item);
+    const prev = byCategory.get(key);
+    if (!prev || item.sequence > prev.sequence) {
+      byCategory.set(key, item);
+    }
+  }
+  const latestBundle = byCategory.get('release_bundle') ?? null;
+  const coveredByBundle = latestBundle ? getBundleCoveredCategoryKeys(latestBundle) : new Set<string>();
+
+  const primaryList: CloudOtaRelease[] = [];
+  if (latestBundle) {
+    primaryList.push(latestBundle);
+  }
+  const remainingLatest = Array.from(byCategory.entries())
+    .filter(([cat]) => cat !== 'release_bundle' && !coveredByBundle.has(cat))
+    .map(([, item]) => item)
+    .sort((a, b) => b.sequence - a.sequence);
+  primaryList.push(...remainingLatest);
+
+  const primaryIds = new Set(primaryList.map((item) => item.releaseId));
+  const archivedByVersion = new Map<string, CloudOtaRelease>();
+  for (const item of deduped) {
+    if (primaryIds.has(item.releaseId)) continue;
+    const versionKey = `${releaseCategoryKey(item)}@${item.version.trim()}`;
+    const prev = archivedByVersion.get(versionKey);
+    if (!prev || item.sequence > prev.sequence) {
+      archivedByVersion.set(versionKey, item);
+    }
+  }
+  const archived = Array.from(archivedByVersion.values()).sort((a, b) => b.sequence - a.sequence);
+  return { selectableReleases: primaryList, archivedReleases: archived };
+}
+
+export function isReleaseSupportedByApp(
+  release: Pick<CloudOtaRelease, 'minAppVersion'>,
+  currentAppVersion: string,
+): boolean {
+  const minVer = release.minAppVersion?.trim();
+  if (!minVer) return true;
+  const cmp = compareFirmwareVersions(currentAppVersion, minVer);
+  return cmp === null ? true : cmp >= 0;
+}
+
+export function getRequiredAppVersionForReleases(
+  releases: readonly Pick<CloudOtaRelease, 'minAppVersion'>[],
+  currentAppVersion: string,
+): string | null {
+  let highestRequired: string | null = null;
+  for (const rel of releases) {
+    const minVer = rel.minAppVersion?.trim();
+    if (!minVer) continue;
+    if (isReleaseSupportedByApp(rel, currentAppVersion)) continue;
+    if (!highestRequired) {
+      highestRequired = minVer;
+      continue;
+    }
+    const cmp = compareFirmwareVersions(minVer, highestRequired);
+    if (cmp !== null && cmp > 0) {
+      highestRequired = minVer;
+    }
+  }
+  return highestRequired;
+}
+
 export function getRobotInstalledVersionForRelease(
-  release: Pick<CloudOtaRelease, 'artifactType' | 'component'>,
+  release: Pick<CloudOtaRelease, 'artifactType' | 'component' | 'policySlot'>,
   profile: Pick<RobotLocalOtaProfile, 'currentVersion' | 'componentVersions'> | null,
 ): string | null {
   if (!profile) return null;
   if (release.artifactType === 'component_release' && release.component) {
     return profile.componentVersions?.[release.component]?.trim() || null;
+  }
+  if (release.artifactType === 'policy_package' && release.policySlot) {
+    const key = policyBundleComponentKey(release.policySlot);
+    return profile.componentVersions?.[key]?.trim() || null;
   }
   if (release.artifactType === 'brainstem_release') {
     return profile.currentVersion?.trim() || null;
@@ -427,12 +561,29 @@ export function isRestartingOtaPhase(phase: string | null | undefined): boolean 
 }
 
 export function isReleaseNewerThanRobot(
-  release: Pick<CloudOtaRelease, 'version' | 'artifactType' | 'component'>,
+  release: Pick<CloudOtaRelease, 'version' | 'artifactType' | 'component' | 'policySlot' | 'bundleItems'>,
   profile: Pick<RobotLocalOtaProfile, 'currentVersion' | 'componentVersions'> | null,
 ): boolean {
   if (!profile) return true;
-  if (release.artifactType === 'policy_package' || release.artifactType === 'release_bundle') {
-    return true;
+  if (release.artifactType === 'release_bundle') {
+    if (!Array.isArray(release.bundleItems) || release.bundleItems.length === 0) {
+      return true;
+    }
+    return release.bundleItems.some((item) => {
+      const comp = (item.component ?? '').trim();
+      const installed = comp === 'brainstem'
+        ? (profile.componentVersions?.brainstem?.trim() || profile.currentVersion?.trim() || null)
+        : (profile.componentVersions?.[comp]?.trim() || null);
+      if (!installed) return true;
+      const cmp = compareFirmwareVersions(item.version, installed);
+      return cmp === null ? item.version !== installed : cmp > 0;
+    });
+  }
+  if (release.artifactType === 'policy_package') {
+    const installed = getRobotInstalledVersionForRelease(release, profile);
+    if (!installed) return true;
+    const cmp = compareFirmwareVersions(release.version, installed);
+    return cmp === null ? release.version !== installed : cmp > 0;
   }
   const installed = getRobotInstalledVersionForRelease(release, profile);
   if (!installed) return true;
@@ -477,6 +628,18 @@ export function formatDirectOtaError(raw: unknown): string {
   if (lower.includes('manifest_expired')) return '固件包已过期，请重新下载';
   if (lower.includes('ota_lan_manifest_not_allowed')) return '该版本不支持直连升级';
   if (lower.includes('version_not_newer') || lower.includes('release_sequence_not_new')) return '机器狗已是最新';
+  if (lower.includes('min_app_version')) return '请先升级 App';
+  if (
+    lower.includes('component_dependency_missing')
+    || lower.includes('component_dependency_too_old')
+    || lower.includes('brainstem_too_old')
+    || lower.includes('bootloader_too_old')
+  ) {
+    return '需先升级主控固件';
+  }
+  if (lower.includes('bundle_item_health_failed') || lower.includes('bundle_item_policy_failed')) {
+    return '安装异常，已自动回滚';
+  }
   if (lower.includes('target_model_mismatch') || lower.includes('target_hardware_mismatch')) return '机型不匹配';
   if (lower.includes('artifact_hash_mismatch') || lower.includes('artifact_size_mismatch')) return '固件包校验失败';
   if (lower.includes('ota_job_already_active') || lower.includes('ota_upload_in_progress')) return '设备正在更新中';

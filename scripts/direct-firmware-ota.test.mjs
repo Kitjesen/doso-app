@@ -12,16 +12,21 @@ import {
   formatDirectOtaError,
   formatDirectOtaPhaseLabel,
   formatRobotServiceState,
+  getBundleCoveredCategoryKeys,
   getDirectOtaStageIndex,
+  getRequiredAppVersionForReleases,
   getRobotInstalledVersionForRelease,
   isCachedPackageCompatibleWithRobot,
   isCachedPackageExpired,
   isPrivateLanOrLoopbackHost,
   isReleaseNewerThanRobot,
+  isReleaseSupportedByApp,
   isRestartingOtaPhase,
   makeArtifactCacheKey,
   makeBootstrapAgentCacheKey,
   parsePublicFirmwareLatestPayload,
+  partitionCatalogForFirmwareScreen,
+  policyBundleComponentKey,
   readRobotLocalOtaStatusWithFetch,
   shouldDisplayRobotService,
   startRobotLocalOtaJobWithFetch,
@@ -29,6 +34,7 @@ import {
   triggerRobotLocalOtaInstallWithFetch,
   validatePublicFirmwareDownloadUrl,
 } from '../src/services/directFirmwareOtaCore.ts';
+import { describeBundleItemLabel } from '../src/services/firmwareOtaCore.ts';
 
 test('LAN host validation allows RFC1918/link-local/loopback and blocks public hosts', () => {
   for (const okHost of ['192.168.66.13', '192.168.66.64', '10.0.0.5', '172.16.1.2', '169.254.1.1', '127.0.0.1', 'localhost']) {
@@ -400,4 +406,151 @@ test('Control settings expose firmware update entry and FirmwareUpdateScreen sta
     'bootstrap sed -E must not use | delimiter with regex alternation',
   );
   assert.ok(ktSrc.includes("sed -i -E 's@^([[:space:]]*(DOSO_FIRMWARE_VERSION|DOSO_RELEASE_ID|DOSO_GESTURES_DIR)=.*)@# [bootstrap-cleared] \\1@'"));
+  assert.doesNotMatch(
+    ktSrc,
+    /val n = reader\.read\(chars\)/,
+    'LAN HTTP response reading must loop until Content-Length/EOF instead of a single read()',
+  );
+  assert.ok(ktSrc.includes('executeLanHttpSocketRequest'));
+  assert.ok(
+    ktSrc.includes('RuntimeDirectoryMode=0777') && ktSrc.includes('d /run/doso 0777 root root -'),
+    '/run/doso must stay writable for non-root doso-brainstem users so boot_id marker updates cleanly',
+  );
+  assert.ok(
+    screenSrc.includes("if (release.artifactType === 'brainstem_release') return 1;")
+      && screenSrc.includes('alreadyInstalledPolicy'),
+    'batch push must install brainstem_release before policy_package and skip already-installed policies on retry',
+  );
+  assert.ok(screenSrc.includes('partitionCatalogForFirmwareScreen'));
+  assert.ok(screenSrc.includes('getRequiredAppVersionForReleases'));
+  assert.ok(screenSrc.includes('checkAndPromptAppUpdate'));
+});
+
+test('ReleaseBundle atomic preference, policy component keys, and minAppVersion compatibility gate work cleanly', () => {
+  assert.equal(policyBundleComponentKey('flat'), 'policy-flat');
+  assert.equal(policyBundleComponentKey('locomotion_v2'), 'policy-locomotion-v2');
+  assert.equal(describeBundleItemLabel({ component: 'brainstem', artifactType: 'brainstem_release' }), '主控');
+  assert.equal(describeBundleItemLabel({ component: 'voice', artifactType: 'component_release' }), '语音');
+  assert.equal(describeBundleItemLabel({ component: 'policy-flat', artifactType: 'policy_package', policySlot: 'flat' }), '平地策略');
+  assert.equal(describeBundleItemLabel({ component: 'policy-stairs', policySlot: 'stairs' }), '爬楼策略');
+
+  const bundleRel = {
+    releaseId: 'bundle-2.0.0-stable',
+    version: '2.0.0',
+    sequence: 50,
+    channel: 'stable',
+    model: 'THUNDER 01',
+    hardwareRevision: 'arm64-universal',
+    artifactSizeBytes: 30_000,
+    artifactSha256: '',
+    artifactType: 'release_bundle',
+    minAppVersion: '0.0.9',
+    bundleItems: [
+      { component: 'brainstem', version: '1.2.0', artifactType: 'brainstem_release', artifactSizeBytes: 15_000 },
+      { component: 'voice', version: '0.3.0', artifactType: 'component_release', artifactSizeBytes: 10_000 },
+      { component: 'policy-flat', version: '1.1.0', artifactType: 'policy_package', policySlot: 'flat', artifactSizeBytes: 5_000 },
+    ],
+  };
+  const covered = getBundleCoveredCategoryKeys(bundleRel);
+  assert.equal(covered.has('brainstem_release'), true);
+  assert.equal(covered.has('comp:voice'), true);
+  assert.equal(covered.has('policy:flat'), true);
+
+  const catalog = [
+    {
+      releaseId: 'bs-1.2.0',
+      version: '1.2.0',
+      sequence: 45,
+      channel: 'stable',
+      model: 'THUNDER 01',
+      hardwareRevision: 'arm64-universal',
+      artifactSizeBytes: 15_000,
+      artifactSha256: 'a'.repeat(64),
+      artifactType: 'brainstem_release',
+    },
+    {
+      releaseId: 'voice-0.3.0',
+      version: '0.3.0',
+      sequence: 46,
+      channel: 'stable',
+      model: 'THUNDER 01',
+      hardwareRevision: 'arm64-universal',
+      artifactSizeBytes: 10_000,
+      artifactSha256: 'b'.repeat(64),
+      artifactType: 'component_release',
+      component: 'voice',
+    },
+    {
+      releaseId: 'pol-flat-1.1.0',
+      version: '1.1.0',
+      sequence: 47,
+      channel: 'stable',
+      model: 'THUNDER 01',
+      hardwareRevision: 'arm64-universal',
+      artifactSizeBytes: 5_000,
+      artifactSha256: 'c'.repeat(64),
+      artifactType: 'policy_package',
+      policySlot: 'flat',
+    },
+    {
+      releaseId: 'nav2-0.1.0',
+      version: '0.1.0',
+      sequence: 40,
+      channel: 'stable',
+      model: 'THUNDER 01',
+      hardwareRevision: 'arm64-universal',
+      artifactSizeBytes: 8_000,
+      artifactSha256: 'd'.repeat(64),
+      artifactType: 'component_release',
+      component: 'nav2',
+    },
+    bundleRel,
+  ];
+  const { selectableReleases, archivedReleases } = partitionCatalogForFirmwareScreen(catalog);
+  assert.deepEqual(
+    selectableReleases.map((r) => r.releaseId),
+    ['bundle-2.0.0-stable', 'nav2-0.1.0'],
+    'primary list must prioritize ReleaseBundle and move already-bundled standalone packages to archived',
+  );
+  assert.deepEqual(
+    archivedReleases.map((r) => r.releaseId).sort(),
+    ['bs-1.2.0', 'pol-flat-1.1.0', 'voice-0.3.0'],
+  );
+
+  // App version compatibility gate
+  assert.equal(isReleaseSupportedByApp({ minAppVersion: undefined }, '0.0.7'), true);
+  assert.equal(isReleaseSupportedByApp({ minAppVersion: '0.0.7' }, '0.0.7'), true);
+  assert.equal(isReleaseSupportedByApp({ minAppVersion: '0.0.8' }, '0.0.7'), false);
+  assert.equal(
+    getRequiredAppVersionForReleases(
+      [{ minAppVersion: '0.0.7' }, { minAppVersion: '0.0.8' }, { minAppVersion: '0.0.10' }],
+      '0.0.7',
+    ),
+    '0.0.10',
+  );
+  assert.equal(
+    getRequiredAppVersionForReleases([{ minAppVersion: '0.0.7' }], '0.0.9'),
+    null,
+  );
+
+  // Bundle installed-version diffing
+  assert.equal(
+    isReleaseNewerThanRobot(bundleRel, {
+      currentVersion: '1.2.0',
+      componentVersions: { brainstem: '1.2.0', voice: '0.3.0', 'policy-flat': '1.1.0' },
+    }),
+    false,
+  );
+  assert.equal(
+    isReleaseNewerThanRobot(bundleRel, {
+      currentVersion: '1.2.0',
+      componentVersions: { brainstem: '1.2.0', voice: '0.3.0', 'policy-flat': '1.0.0' },
+    }),
+    true,
+  );
+
+  // Friendly error mapping
+  assert.equal(formatDirectOtaError('component_dependency_too_old: brainstem requires >= 1.2.0'), '需先升级主控固件');
+  assert.equal(formatDirectOtaError('bundle_item_policy_failed(policy-flat): bad'), '安装异常，已自动回滚');
+  assert.equal(formatDirectOtaError('min_app_version_invalid'), '请先升级 App');
 });

@@ -20,6 +20,15 @@ export interface CloudOtaDeviceStatus {
   slots?: Record<string, string>;
 }
 
+export interface CloudOtaBundleItem {
+  component: string;
+  version: string;
+  artifactType?: string;
+  policySlot?: string;
+  artifactSizeBytes?: number;
+  requires?: Record<string, string>;
+}
+
 export interface CloudOtaRelease {
   releaseId: string;
   version: string;
@@ -32,6 +41,9 @@ export interface CloudOtaRelease {
   artifactType: 'brainstem_release' | 'policy_package' | 'component_release' | 'release_bundle' | string;
   policySlot?: string;
   component?: string;
+  minAppVersion?: string;
+  requires?: Record<string, string>;
+  bundleItems?: CloudOtaBundleItem[];
   adminOnly?: boolean;
   changelog?: string;
   publishedAtMs?: number;
@@ -123,6 +135,28 @@ export function formatFirmwareDate(timestampMs: number | null | undefined, compa
   const m = String(d.getMonth() + 1).padStart(2, '0');
   const day = String(d.getDate()).padStart(2, '0');
   return compact ? `${m}-${day}` : `${y}-${m}-${day}`;
+}
+
+export function describeBundleItemLabel(
+  item: Pick<CloudOtaBundleItem, 'component' | 'artifactType' | 'policySlot'>,
+): string {
+  const comp = (item.component ?? '').trim().toLowerCase();
+  const slot = (
+    item.policySlot
+    ?? (comp.startsWith('policy-') ? comp.slice('policy-'.length) : '')
+  ).trim().toLowerCase();
+  if (item.artifactType === 'policy_package' || Boolean(item.policySlot) || comp.startsWith('policy-')) {
+    if (slot === 'flat') return '平地策略';
+    if (slot === 'stairs') return '爬楼策略';
+    if (slot === 'height') return '高度策略';
+    if (slot === 'recovery') return '起身策略';
+    return '运动策略';
+  }
+  if (comp === 'brainstem' || item.artifactType === 'brainstem_release') return '主控';
+  if (comp === 'voice') return '语音';
+  if (comp === 'cloud-link') return '通信';
+  if (comp === 'nav' || comp === 'nav2' || comp === 'lingtu') return '导航';
+  return '组件';
 }
 
 export function describeReleaseTitle(release: CloudOtaRelease): string {
