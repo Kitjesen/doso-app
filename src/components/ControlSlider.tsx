@@ -15,14 +15,15 @@ type Props = Readonly<{
   testID: string;
   disabled?: boolean;
   glass?: boolean;
+  orientation?: 'horizontal' | 'vertical';
   formatValue?: (value: number) => string;
   onValueChange?: (value: number) => void;
   onSlidingComplete: (value: number) => void;
 }>;
 type TouchIdentifier = string | number;
-type Touch = Readonly<{ identifier: TouchIdentifier; pageX: number; locationX?: number }>;
+type Touch = Readonly<{ identifier: TouchIdentifier; pageX: number; pageY?: number; locationX?: number; locationY?: number }>;
 type Gesture = Readonly<{
-  identifier: TouchIdentifier; originX: number; width: number; startValue: number; startedAt: number | null;
+  identifier: TouchIdentifier; origin: number; extent: number; startValue: number; startedAt: number | null;
 }>;
 type KeyboardInput = Readonly<{ key: string; preventDefault?: () => void }>;
 const THUMB_SIZE = 28;
@@ -45,7 +46,8 @@ function validIdentifier(value: unknown): value is TouchIdentifier {
 
 /** Layout-only input. Preview moves are separate from the one release commit. */
 export function ControlSlider({ value, minimumValue, maximumValue, step = 0.01, label, accessibilityLabel,
-  testID, disabled = false, glass = false, formatValue = String, onValueChange, onSlidingComplete }: Props) {
+  testID, disabled = false, glass = false, orientation = 'horizontal', formatValue = String, onValueChange, onSlidingComplete }: Props) {
+  const vertical = orientation === 'vertical';
   const { isDark } = useAppTheme();
   const appearance = glass ? { ...getProductAppearance(true), ...controlSetupAppearance, canvas: '#F2F2F2' } : getProductAppearance(isDark);
   const validRange = Number.isFinite(minimumValue) && Number.isFinite(maximumValue) && maximumValue > minimumValue
@@ -59,15 +61,15 @@ export function ControlSlider({ value, minimumValue, maximumValue, step = 0.01, 
   };
   const unavailable = disabled || !validRange || !Number.isFinite(value);
   const [displayValue, setDisplayValue] = useState(normalize(value));
-  const [width, setWidth] = useState(0);
+  const [extent, setExtent] = useState(0);
   const [active, setActive] = useState(false);
   const mounted = useRef(true);
   const gesture = useRef<Gesture | null>(null);
-  const widthRef = useRef(0);
+  const extentRef = useRef(0);
   const frame = useRef({ width: 0, height: 0, x: 0, y: 0 });
   const displayed = useRef(displayValue);
-  const current = useRef({ unavailable, min, max, step, value: normalize(value), normalize, onValueChange, onSlidingComplete });
-  current.current = { unavailable, min, max, step, value: normalize(value), normalize, onValueChange, onSlidingComplete };
+  const current = useRef({ unavailable, vertical, min, max, step, value: normalize(value), normalize, onValueChange, onSlidingComplete });
+  current.current = { unavailable, vertical, min, max, step, value: normalize(value), normalize, onValueChange, onSlidingComplete };
 
   const show = useCallback((next: number, notify: boolean) => {
     if (!mounted.current) return;
@@ -102,44 +104,56 @@ export function ControlSlider({ value, minimumValue, maximumValue, step = 0.01, 
   const onLayout = useCallback((event: LayoutChangeEvent) => {
     if (!mounted.current) return;
     const measuredFrame = event.nativeEvent.layout;
-    const measured = measuredFrame.width;
+    const measured = current.current.vertical ? measuredFrame.height : measuredFrame.width;
     const next = Number.isFinite(measured) && measured > THUMB_SIZE ? measured : 0;
     const finite = (number: number) => Number.isFinite(number) ? number : 0;
-    const nextFrame = { width: next, height: finite(measuredFrame.height), x: finite(measuredFrame.x), y: finite(measuredFrame.y) };
+    const nextFrame = {
+      width: current.current.vertical ? finite(measuredFrame.width) : next,
+      height: current.current.vertical ? next : finite(measuredFrame.height),
+      x: finite(measuredFrame.x),
+      y: finite(measuredFrame.y),
+    };
     if (Object.keys(nextFrame).every(key => nextFrame[key as keyof typeof nextFrame] === frame.current[key as keyof typeof nextFrame])) return;
     // A resized track has a different page origin; do not retarget a held finger.
     retire(true);
     frame.current = nextFrame;
-    widthRef.current = next;
-    setWidth(next);
+    extentRef.current = next;
+    setExtent(next);
   }, [retire]);
   const isStale = (event: GestureResponderEvent, held: Gesture) => {
     const at = timestamp(event);
     return held.startedAt !== null && at !== null && at < held.startedAt;
   };
-  const moveTo = useCallback((pageX: number, held: Gesture) => {
-    if (!Number.isFinite(pageX) || held.width <= THUMB_SIZE) return;
-    const ratio = Math.min(1, Math.max(0, (pageX - held.originX - RADIUS) / (held.width - THUMB_SIZE)));
+  const moveTo = useCallback((pagePos: number, held: Gesture) => {
+    if (!Number.isFinite(pagePos) || held.extent <= THUMB_SIZE) return;
+    const rawRatio = (pagePos - held.origin - RADIUS) / (held.extent - THUMB_SIZE);
+    const ratio = Math.min(1, Math.max(0, current.current.vertical ? 1 - rawRatio : rawRatio));
     show(current.current.min + ratio * (current.current.max - current.current.min), true);
   }, [show]);
+  const readPagePos = (item: Touch, isVertical: boolean) => (isVertical ? item.pageY : item.pageX);
   const onGrant = useCallback((event: GestureResponderEvent) => {
-    if (!mounted.current || current.current.unavailable || gesture.current || widthRef.current <= THUMB_SIZE) return;
-    const isEligible = (item: Touch) => validIdentifier(item.identifier) && Number.isFinite(item.pageX);
+    if (!mounted.current || current.current.unavailable || gesture.current || extentRef.current <= THUMB_SIZE) return;
+    const isVertical = current.current.vertical;
+    const isEligible = (item: Touch) => validIdentifier(item.identifier) && Number.isFinite(readPagePos(item, isVertical));
     const owner = touches(event, true).find(isEligible) ?? touches(event).find(isEligible);
     if (!owner) return;
-    const local = Number.isFinite(owner.locationX) ? owner.locationX : event.nativeEvent.locationX;
+    const pagePos = readPagePos(owner, isVertical) as number;
+    const ownerLocal = isVertical ? owner.locationY : owner.locationX;
+    const eventLocal = isVertical ? event.nativeEvent.locationY : event.nativeEvent.locationX;
+    const local = Number.isFinite(ownerLocal) ? ownerLocal : eventLocal;
     if (!Number.isFinite(local)) return;
-    const held: Gesture = { identifier: owner.identifier, originX: owner.pageX - Number(local), width: widthRef.current,
+    const held: Gesture = { identifier: owner.identifier, origin: pagePos - Number(local), extent: extentRef.current,
       startValue: displayed.current, startedAt: timestamp(event) };
     gesture.current = held;
     setActive(true);
-    moveTo(owner.pageX, held);
+    moveTo(pagePos, held);
   }, [moveTo]);
   const onMove = useCallback((event: GestureResponderEvent) => {
     const held = gesture.current;
     if (!mounted.current || current.current.unavailable || !held || isStale(event, held)) return;
     const owner = touches(event).find(item => item.identifier === held.identifier);
-    if (owner) moveTo(owner.pageX, held);
+    const pagePos = owner ? readPagePos(owner, current.current.vertical) : undefined;
+    if (typeof pagePos === 'number' && Number.isFinite(pagePos)) moveTo(pagePos, held);
   }, [moveTo]);
   const onEnd = useCallback((event: GestureResponderEvent) => {
     const held = gesture.current;
@@ -147,7 +161,8 @@ export function ControlSlider({ value, minimumValue, maximumValue, step = 0.01, 
     const changed = touches(event, true).find(item => item.identifier === held.identifier);
     const remaining = touches(event).some(item => item.identifier === held.identifier);
     if (!changed && remaining) return;
-    if (changed) moveTo(changed.pageX, held);
+    const changedPos = changed ? readPagePos(changed, current.current.vertical) : undefined;
+    if (typeof changedPos === 'number' && Number.isFinite(changedPos)) moveTo(changedPos, held);
     if (!mounted.current || current.current.unavailable || gesture.current !== held) return;
     const completed = displayed.current;
     retire(false);
@@ -184,9 +199,9 @@ export function ControlSlider({ value, minimumValue, maximumValue, step = 0.01, 
   const keyboardProps: { onKeyDown?: (event: KeyboardInput) => void; tabIndex?: -1 | 0 } = Platform.OS === 'web'
     ? { onKeyDown, tabIndex: unavailable ? -1 : 0 } : {};
   const fraction = (displayValue - min) / (max - min);
-  const thumbLeft = Math.max(0, width - THUMB_SIZE) * fraction;
+  const travel = Math.max(0, extent - THUMB_SIZE) * fraction;
 
-  return <View style={styles.container}>
+  return <View style={[styles.container, vertical && styles.containerVertical]}>
     {label ? <View pointerEvents="none" style={styles.labelRow}>
       <Text style={[styles.label, glass && styles.labelGlass, { color: appearance.secondary }]}>{label}</Text>
       <Text style={[styles.value, { color: appearance.ink }]} testID={`${testID}-value`}>{formatValue(displayValue)}</Text>
@@ -196,30 +211,50 @@ export function ControlSlider({ value, minimumValue, maximumValue, step = 0.01, 
       accessibilityValue={{ min, max, now: displayValue, text: formatValue(displayValue) }}
       accessibilityActions={[{ name: 'increment', label: '增大' }, { name: 'decrement', label: '减小' }]}
       onAccessibilityAction={onAccessibilityAction} onLayout={onLayout} testID={testID}
-      onStartShouldSetResponder={() => mounted.current && !current.current.unavailable && widthRef.current > THUMB_SIZE}
-      onMoveShouldSetResponder={() => mounted.current && !current.current.unavailable && widthRef.current > THUMB_SIZE}
+      onStartShouldSetResponder={() => mounted.current && !current.current.unavailable && extentRef.current > THUMB_SIZE}
+      onMoveShouldSetResponder={() => mounted.current && !current.current.unavailable && extentRef.current > THUMB_SIZE}
       onResponderGrant={onGrant} onResponderMove={onMove} onResponderEnd={onEnd} onResponderRelease={onEnd}
       onResponderTerminate={onCancel} onTouchCancel={onCancel} onResponderTerminationRequest={() => false}
-      style={[styles.touchArea, glass && styles.touchAreaGlass, { opacity: unavailable ? 0.4 : 1 }]}>
-      <View pointerEvents="none" style={[styles.track, glass && styles.trackGlass, { backgroundColor: glass ? 'rgba(255, 255, 255, 0.14)' : appearance.border }]} />
-      <View pointerEvents="none" style={[styles.fill, glass && styles.trackGlass, { width: Math.max(0, thumbLeft), backgroundColor: glass ? '#EAEAEA' : appearance.action }]} />
-      <View pointerEvents="none" style={[styles.thumb, glass && styles.thumbGlass, { left: thumbLeft + RADIUS - VISUAL_RADIUS, borderColor: active ? '#FFFFFF' : glass ? 'rgba(18, 18, 18, 0.55)' : appearance.border,
-        backgroundColor: glass ? '#F2F2F2' : appearance.canvas }]} />
+      style={[
+        vertical ? styles.touchAreaVertical : styles.touchArea,
+        !vertical && glass && styles.touchAreaGlass,
+        { opacity: unavailable ? 0.4 : 1 },
+      ]}>
+      {vertical ? (
+        <>
+          <View pointerEvents="none" style={[styles.trackVertical, { backgroundColor: glass ? 'rgba(255, 255, 255, 0.16)' : appearance.border }]} />
+          <View pointerEvents="none" style={[styles.fillVertical, { height: Math.max(0, travel), backgroundColor: glass ? '#EAEAEA' : appearance.action }]} />
+          <View pointerEvents="none" style={[styles.thumbVertical, { bottom: travel + RADIUS - VISUAL_RADIUS, borderColor: active ? '#FFFFFF' : glass ? 'rgba(18, 18, 18, 0.55)' : appearance.border,
+            backgroundColor: glass ? '#F2F2F2' : appearance.canvas }]} />
+        </>
+      ) : (
+        <>
+          <View pointerEvents="none" style={[styles.track, glass && styles.trackGlass, { backgroundColor: glass ? 'rgba(255, 255, 255, 0.14)' : appearance.border }]} />
+          <View pointerEvents="none" style={[styles.fill, glass && styles.trackGlass, { width: Math.max(0, travel), backgroundColor: glass ? '#EAEAEA' : appearance.action }]} />
+          <View pointerEvents="none" style={[styles.thumb, glass && styles.thumbGlass, { left: travel + RADIUS - VISUAL_RADIUS, borderColor: active ? '#FFFFFF' : glass ? 'rgba(18, 18, 18, 0.55)' : appearance.border,
+            backgroundColor: glass ? '#F2F2F2' : appearance.canvas }]} />
+        </>
+      )}
     </View>
   </View>;
 }
 
 const styles = StyleSheet.create({
   container: { gap: 0 },
+  containerVertical: { alignItems: 'center', flex: 1, width: '100%' },
   labelRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 12 },
   label: { fontSize: 14, lineHeight: 22 },
   labelGlass: { fontSize: 12.5, lineHeight: 17 },
   value: { fontSize: 12, lineHeight: 18, fontWeight: '500', fontVariant: ['tabular-nums'] },
   touchArea: { height: 44, minHeight: 44, justifyContent: 'center' },
   touchAreaGlass: { height: 34, minHeight: 34 },
+  touchAreaVertical: { alignItems: 'center', flex: 1, justifyContent: 'center', minHeight: 54, width: 30, minWidth: 30 },
   track: { position: 'absolute', top: 20, left: RADIUS, right: RADIUS, height: 4, borderRadius: 2 },
   fill: { position: 'absolute', top: 20, left: RADIUS, height: 4, borderRadius: 2 },
   trackGlass: { top: 15, height: 4, borderRadius: 2 },
+  trackVertical: { position: 'absolute', top: RADIUS, bottom: RADIUS, left: 13, width: 4, borderRadius: 2 },
+  fillVertical: { position: 'absolute', bottom: RADIUS, left: 13, width: 4, borderRadius: 2 },
   thumb: { position: 'absolute', top: 14.5, height: VISUAL_THUMB, width: VISUAL_THUMB, borderRadius: VISUAL_RADIUS, borderWidth: 1, elevation: 1 },
   thumbGlass: { top: 9.5 },
+  thumbVertical: { position: 'absolute', left: 15 - VISUAL_RADIUS, height: VISUAL_THUMB, width: VISUAL_THUMB, borderRadius: VISUAL_RADIUS, borderWidth: 1, elevation: 1 },
 });

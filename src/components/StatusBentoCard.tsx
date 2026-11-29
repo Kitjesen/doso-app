@@ -141,15 +141,6 @@ function thermalDotColor(tempC: number | null | undefined, hasFault: boolean, is
   return 'rgba(255, 255, 255, 0.22)';
 }
 
-function formatControlOwner(owner: StatusBentoBody['controlOwner']) {
-  if (owner === 'none') return '无';
-  if (owner === 'grpc') return '控制端';
-  if (owner === 'this-device') return '本机';
-  if (owner === 'yunzhuo' || owner === 'robot-remote') return '遥控器';
-  if (owner === 'remote') return '远程';
-  return '—';
-}
-
 export function StatusBentoCard({
   floating = false,
   isWorkspace = false,
@@ -274,6 +265,12 @@ export function StatusBentoCard({
     return { maxTemp, hasFault, dotColor };
   };
 
+  const reportedTemps = reportedJoints
+    .filter(joint => joint.online === true)
+    .map(joint => (effectiveModule === 'driver' ? joint.driverTemperatureC : joint.temperatureC))
+    .filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
+  const maxJointTemp = reportedTemps.length > 0 ? Math.max(...reportedTemps) : null;
+
   const kpiItems = [
     {
       id: 'posture',
@@ -288,22 +285,16 @@ export function StatusBentoCard({
       accent: body?.motorState === 'enabled' ? STATUS_NEUTRAL.emerald : body?.motorState === 'disabled' ? inkCol : mutedCol,
     },
     {
-      id: 'authority',
-      label: '控制权',
-      value: body?.controlAuthority === 'held' ? '本机' : body?.controlAuthority === 'not-held' ? '未取得' : '—',
-      accent: body?.controlAuthority === 'held' ? inkCol : mutedCol,
-    },
-    {
-      id: 'owner',
-      label: '控制源',
-      value: formatControlOwner(body?.controlOwner),
-      accent: body?.controlOwner && body.controlOwner !== 'none' && body.controlOwner !== 'unknown' ? inkCol : mutedCol,
-    },
-    {
-      id: 'lease',
-      label: '租约',
-      value: body?.leaseActive === true ? '有效' : body?.leaseActive === false ? '未持有' : '—',
-      accent: body?.leaseActive === true ? STATUS_NEUTRAL.emerald : mutedCol,
+      id: 'temp',
+      label: '最高温',
+      value: maxJointTemp !== null ? `${Math.round(maxJointTemp)}°C` : '—',
+      accent: maxJointTemp === null
+        ? mutedCol
+        : maxJointTemp >= 80
+          ? faultColor
+          : maxJointTemp >= 65
+            ? STATUS_NEUTRAL.amber
+            : inkCol,
     },
     {
       id: 'fault',
@@ -622,7 +613,7 @@ export function StatusBentoCard({
                 {voltageLive ? `${body!.voltageV!.toFixed(1)} V` : '-- V'}
               </Text>
               <Text numberOfLines={1} style={[styles.voltageSub, { color: subtleCol }]}>
-                {body?.leaseActive === true ? '租约有效' : '42–55V'}
+                42–55V
               </Text>
             </View>
             <View style={[styles.voltageTrack, { backgroundColor: recessedBg }]}>

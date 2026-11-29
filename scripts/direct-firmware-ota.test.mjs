@@ -1,0 +1,392 @@
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import test from 'node:test';
+import {
+  buildPublicFirmwareLatestUrl,
+  buildRobotOtaOrigin,
+  buildRobotSafetyChecks,
+  cancelRobotLocalOtaJobWithFetch,
+  compareFirmwareVersions,
+  describeRobotServiceLabel,
+  fetchPublicStableFirmwareWithFetch,
+  formatDirectOtaError,
+  formatDirectOtaPhaseLabel,
+  formatRobotServiceState,
+  getDirectOtaStageIndex,
+  getRobotInstalledVersionForRelease,
+  isCachedPackageCompatibleWithRobot,
+  isCachedPackageExpired,
+  isPrivateLanOrLoopbackHost,
+  isReleaseNewerThanRobot,
+  isRestartingOtaPhase,
+  makeArtifactCacheKey,
+  makeBootstrapAgentCacheKey,
+  parsePublicFirmwareLatestPayload,
+  readRobotLocalOtaStatusWithFetch,
+  shouldDisplayRobotService,
+  startRobotLocalOtaJobWithFetch,
+  totalPublicDownloadBytes,
+  triggerRobotLocalOtaInstallWithFetch,
+  validatePublicFirmwareDownloadUrl,
+} from '../src/services/directFirmwareOtaCore.ts';
+
+test('LAN host validation allows RFC1918/link-local/loopback and blocks public hosts', () => {
+  for (const okHost of ['192.168.66.13', '192.168.66.64', '10.0.0.5', '172.16.1.2', '169.254.1.1', '127.0.0.1', 'localhost']) {
+    assert.equal(isPrivateLanOrLoopbackHost(okHost), true, `expected ${okHost} allowed`);
+    assert.equal(buildRobotOtaOrigin(okHost), `http://${okHost}:13147`);
+  }
+  for (const badHost of ['203.0.113.10', '8.8.8.8', '172.32.0.1', 'evil.example.com', '']) {
+    assert.equal(isPrivateLanOrLoopbackHost(badHost), false, `expected ${badHost} blocked`);
+    assert.throws(() => buildRobotOtaOrigin(badHost));
+  }
+});
+
+test('public firmware URL validation enforces HTTPS and strips unsafe download URLs', () => {
+  const url = buildPublicFirmwareLatestUrl({
+    model: 'THUNDER 01',
+    hardwareRevision: 'rdk-s100p',
+  });
+  assert.equal(
+    url,
+    'https://api.dosorobotics.com/ota/v1/public/firmware/latest?model=THUNDER+01&hardware_revision=rdk-s100p',
+  );
+  assert.equal(
+    validatePublicFirmwareDownloadUrl('https://api.dosorobotics.com/ota/v1/public/firmware/download?release_id=rel-1'),
+    'https://api.dosorobotics.com/ota/v1/public/firmware/download?release_id=rel-1',
+  );
+  assert.throws(() => validatePublicFirmwareDownloadUrl('http://api.dosorobotics.com/ota/file.tar.gz'));
+  assert.throws(() => validatePublicFirmwareDownloadUrl('https://user:pass@api.dosorobotics.com/ota/file.tar.gz'));
+});
+
+test('parsePublicFirmwareLatestPayload accepts signed stable package and rejects non-stable or unsigned payloads', () => {
+  const validRaw = {
+    release: {
+      releaseId: 'brainstem-1.2.0',
+      version: '1.2.0',
+      sequence: 120,
+      channel: 'stable',
+      model: 'THUNDER 01',
+      hardwareRevision: 'arm64-universal',
+      artifactSizeBytes: 8192,
+      artifactSha256: 'a'.repeat(64),
+      artifactType: 'brainstem_release',
+    },
+    manifest: { payload: 'eyJ0ZXN0IjoxfQ', signature: 'c2ln' },
+    manifestExpiresAtMs: Date.now() + 7 * 24 * 3600 * 1000,
+    downloadUrl: 'https://api.dosorobotics.com/ota/v1/public/firmware/download?release_id=brainstem-1.2.0',
+    artifacts: [
+      {
+        version: '1.2.0',
+        artifactSizeBytes: 8192,
+        artifactSha256: 'a'.repeat(64),
+        downloadUrl: 'https://api.dosorobotics.com/ota/v1/public/firmware/download?release_id=brainstem-1.2.0',
+      },
+    ],
+    availableReleases: [],
+  };
+  const parsed = parsePublicFirmwareLatestPayload({
+    ...validRaw,
+    bootstrapAgent: {
+      version: '0.1.0',
+      arch: 'aarch64',
+      sizeBytes: 6350328,
+      sha256: 'b'.repeat(64),
+      downloadUrl: 'https://api.dosorobotics.com/ota/v1/public/firmware/bootstrap-agent',
+      verifyKeyPem: '-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAtest\n-----END PUBLIC KEY-----\n',
+    },
+  });
+  assert.equal(parsed.release.releaseId, 'brainstem-1.2.0');
+  assert.equal(parsed.artifacts.length, 1);
+  assert.equal(parsed.bootstrapAgent?.arch, 'aarch64');
+  assert.equal(totalPublicDownloadBytes(parsed), 8192 + 6350328);
+  assert.equal(makeBootstrapAgentCacheKey('B'.repeat(64)), `doso-ota-${'b'.repeat(16)}.bin`);
+
+  // Reject malformed bootstrapAgent (non-HTTPS URL or invalid pubkey).
+  assert.throws(() =>
+    parsePublicFirmwareLatestPayload({
+      ...validRaw,
+      bootstrapAgent: {
+        version: '0.1.0',
+        arch: 'aarch64',
+        sizeBytes: 1024,
+        sha256: 'b'.repeat(64),
+        downloadUrl: 'http://api.dosorobotics.com/ota/v1/public/firmware/bootstrap-agent',
+        verifyKeyPem: '-----BEGIN PUBLIC KEY-----\nMCow\n-----END PUBLIC KEY-----',
+      },
+    }),
+  );
+  assert.throws(() =>
+    parsePublicFirmwareLatestPayload({
+      ...validRaw,
+      bootstrapAgent: {
+        version: '0.1.0',
+        arch: 'aarch64',
+        sizeBytes: 1024,
+        sha256: 'b'.repeat(64),
+        downloadUrl: 'https://api.dosorobotics.com/ota/v1/public/firmware/bootstrap-agent',
+        verifyKeyPem: 'not-a-pem',
+      },
+    }),
+  );
+
+  // Reject qa channel even if server returns it unexpectedly.
+  assert.throws(() =>
+    parsePublicFirmwareLatestPayload({
+      ...validRaw,
+      release: { ...validRaw.release, channel: 'qa' },
+    }),
+  );
+  // Reject missing signature.
+  assert.throws(() =>
+    parsePublicFirmwareLatestPayload({
+      ...validRaw,
+      manifest: { payload: 'abc', signature: '' },
+    }),
+  );
+  // Reject bad sha256.
+  assert.throws(() =>
+    parsePublicFirmwareLatestPayload({
+      ...validRaw,
+      artifacts: [{ ...validRaw.artifacts[0], artifactSha256: 'not-a-sha' }],
+    }),
+  );
+});
+
+test('compatibility, expiration, cache key, semver, and user-facing error mapping work cleanly', () => {
+  assert.equal(makeArtifactCacheKey('rel/1.2.0', 'brainstem'), 'rel_1.2.0__brainstem.tar.gz');
+  assert.equal(compareFirmwareVersions('1.2.0', '1.1.9'), 1);
+  assert.equal(compareFirmwareVersions('1.2.0', '1.2.0-rust'), 1);
+  assert.equal(compareFirmwareVersions('1.1.0', '1.2.0'), -1);
+
+  const profile = {
+    model: 'THUNDER 01',
+    hardwareRevision: 'rdk-s100p',
+    currentVersion: '1.1.0',
+    componentVersions: { brainstem: '1.1.0' },
+  };
+  assert.equal(
+    isCachedPackageCompatibleWithRobot(
+      { release: { model: 'THUNDER 01', hardwareRevision: 'arm64-universal' } },
+      profile,
+    ),
+    true,
+  );
+  assert.equal(
+    isCachedPackageCompatibleWithRobot(
+      { release: { model: 'OTHER', hardwareRevision: 'rdk-s100p' } },
+      profile,
+    ),
+    false,
+  );
+  assert.equal(
+    isReleaseNewerThanRobot({ version: '1.2.0', artifactType: 'brainstem_release' }, profile),
+    true,
+  );
+  assert.equal(
+    isReleaseNewerThanRobot({ version: '1.1.0', artifactType: 'brainstem_release' }, profile),
+    false,
+  );
+  assert.equal(
+    getRobotInstalledVersionForRelease({ artifactType: 'brainstem_release' }, profile),
+    '1.1.0',
+  );
+  assert.equal(
+    getRobotInstalledVersionForRelease({ artifactType: 'component_release', component: 'brainstem' }, profile),
+    '1.1.0',
+  );
+  assert.equal(
+    getRobotInstalledVersionForRelease({ artifactType: 'component_release', component: 'voice' }, profile),
+    null,
+  );
+  assert.equal(isRestartingOtaPhase('installing'), true);
+  assert.equal(isRestartingOtaPhase('rebooting'), true);
+  assert.equal(isRestartingOtaPhase('health_checking'), true);
+  assert.equal(isRestartingOtaPhase('downloading'), false);
+  assert.equal(isRestartingOtaPhase('succeeded'), false);
+  assert.equal(isCachedPackageExpired({ manifestExpiresAtMs: 1000 }, 2000), true);
+  assert.equal(isCachedPackageExpired({ manifestExpiresAtMs: 200_000 }, 10_000), false);
+
+  assert.equal(formatDirectOtaError('motor_output_enabled'), '请先失能电机');
+  assert.equal(formatDirectOtaError('cms_state_not_grounded: standing'), '请先让机器狗趴下');
+  assert.equal(formatDirectOtaError('storage_insufficient'), '手机存储空间不足');
+  assert.equal(formatDirectOtaError('manifest_signature_invalid'), '签名校验未通过');
+  assert.equal(formatDirectOtaError('ota_lan_manifest_not_allowed'), '该版本不支持直连升级');
+  assert.equal(formatDirectOtaError('ssh_auth_failed'), '用户名或密码错误');
+  assert.equal(formatDirectOtaError('ECONNREFUSED 192.168.66.1:13147'), '设备未启动升级服务');
+  assert.equal(formatDirectOtaError('bootstrap_arch_unsupported:x86_64'), '不支持当前设备');
+  assert.equal(formatDirectOtaError('service_control_failed'), '服务操作失败');
+  assert.equal(describeRobotServiceLabel('doso-ota.service'), '升级服务');
+  assert.equal(describeRobotServiceLabel('doso-brainstem.service'), '主控服务');
+  assert.equal(describeRobotServiceLabel('doso-ops-tunnel.service'), '运维隧道');
+  assert.equal(describeRobotServiceLabel('doso-cloud-link.service'), '连云服务');
+  assert.equal(describeRobotServiceLabel('doso-voice.service'), '语音服务');
+  assert.equal(formatRobotServiceState({ installed: true, active: true, state: 'active' }), '运行中');
+  assert.equal(formatRobotServiceState({ installed: true, active: false, state: 'inactive' }), '已停止');
+  assert.equal(formatRobotServiceState({ installed: false, active: false, state: 'not-found' }), '未安装');
+  assert.equal(shouldDisplayRobotService({ unit: 'doso-ota.service', installed: false }), true);
+  assert.equal(shouldDisplayRobotService({ unit: 'doso-voice.service', installed: false }), false);
+  assert.equal(shouldDisplayRobotService({ unit: 'doso-voice.service', installed: true }), true);
+  assert.equal(formatDirectOtaPhaseLabel('verifying', true), '推送中');
+  assert.equal(formatDirectOtaPhaseLabel('waiting_safe_window', false), '待安全条件');
+
+  const safetyWarn = buildRobotSafetyChecks({
+    profile: { batteryPercent: 85 },
+    safety: { ready: false, motorOutputEnabled: true, cmsState: 'standing', vbusMinV: 52.3, batteryPercent: 85 },
+  });
+  assert.deepEqual(
+    safetyWarn.map((c) => [c.key, c.ok, c.label]),
+    [
+      ['motor', false, '需失能电机'],
+      ['posture', false, '需先趴下'],
+      ['power', true, '52.3V'],
+    ],
+  );
+  assert.equal(getDirectOtaStageIndex('verifying', false), 1);
+  assert.equal(getDirectOtaStageIndex('waiting_safe_window', false), 2);
+  assert.equal(getDirectOtaStageIndex('installing', false), 3);
+  assert.equal(getDirectOtaStageIndex('succeeded', false), 4);
+  assert.equal(getDirectOtaStageIndex(null, true), 0);
+});
+
+test('two-layer direct OTA HTTP helpers talk cleanly to cloud public API and robot LAN agent', async () => {
+  const cloud = await fetchPublicStableFirmwareWithFetch({
+    model: 'THUNDER 01',
+    hardwareRevision: 'rdk-s100p',
+    fetchImpl: async () =>
+      new Response(
+        JSON.stringify({
+          release: {
+            releaseId: 'rel-stable-1',
+            version: '1.3.0',
+            sequence: 130,
+            channel: 'stable',
+            model: 'THUNDER 01',
+            hardwareRevision: 'rdk-s100p',
+            artifactSizeBytes: 1024,
+            artifactSha256: 'f'.repeat(64),
+            artifactType: 'brainstem_release',
+          },
+          manifest: { payload: 'cGF5bG9hZA', signature: 'c2lnbmF0dXJl' },
+          manifestExpiresAtMs: Date.now() + 86_400_000,
+          downloadUrl: 'https://api.dosorobotics.com/ota/v1/public/firmware/download?release_id=rel-stable-1',
+          artifacts: [
+            {
+              version: '1.3.0',
+              artifactSizeBytes: 1024,
+              artifactSha256: 'f'.repeat(64),
+              downloadUrl: 'https://api.dosorobotics.com/ota/v1/public/firmware/download?release_id=rel-stable-1',
+            },
+          ],
+          availableReleases: [],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
+  });
+  assert.equal(cloud?.release.version, '1.3.0');
+
+  const status = await readRobotLocalOtaStatusWithFetch('192.168.66.13', {
+    fetchImpl: async (url) => {
+      assert.equal(url, 'http://192.168.66.13:13147/v1/ota/status');
+      return new Response(
+        JSON.stringify({
+          profile: {
+            deviceId: 'dog3',
+            model: 'THUNDER 01',
+            hardwareRevision: 'rdk-s100p',
+            bootloaderVersion: '1.0.0',
+            brainstemVersion: '1.2.0',
+            currentVersion: '1.2.0',
+            batteryPercent: 88,
+            online: true,
+            taskRunning: false,
+          },
+          job: null,
+          lanDirectOta: true,
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    },
+  });
+  assert.equal(status.lanDirectOta, true);
+  assert.equal(status.profile.currentVersion, '1.2.0');
+
+  const started = await startRobotLocalOtaJobWithFetch(
+    '192.168.66.13',
+    { payload: 'p', signature: 's' },
+    'idem-1',
+    {
+      fetchImpl: async (url, init) => {
+        assert.equal(url, 'http://192.168.66.13:13147/v1/ota/jobs');
+        assert.equal(init?.method, 'POST');
+        return new Response(
+          JSON.stringify({
+            jobId: 'job-1',
+            idempotencyKey: 'idem-1',
+            deviceId: 'dog3',
+            releaseId: 'rel-stable-1',
+            version: '1.3.0',
+            phase: 'scheduled',
+            downloadedBytes: 0,
+            totalBytes: 1024,
+          }),
+          { status: 202, headers: { 'content-type': 'application/json' } },
+        );
+      },
+    },
+  );
+  assert.equal(started.jobId, 'job-1');
+
+  const installed = await triggerRobotLocalOtaInstallWithFetch('192.168.66.13', 'job-1', {
+    fetchImpl: async (url) => {
+      assert.equal(url, 'http://192.168.66.13:13147/v1/ota/jobs/job-1/install?auto_verify=true');
+      return new Response(JSON.stringify({ ...started, phase: 'rebooting' }), {
+        status: 202,
+        headers: { 'content-type': 'application/json' },
+      });
+    },
+  });
+  assert.equal(installed.phase, 'rebooting');
+
+  const cancelled = await cancelRobotLocalOtaJobWithFetch('192.168.66.13', 'job-1', {
+    fetchImpl: async (url) => {
+      assert.equal(url, 'http://192.168.66.13:13147/v1/ota/jobs/job-1/cancel');
+      return new Response(JSON.stringify({ ...started, phase: 'cancelled' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    },
+  });
+  assert.equal(cancelled.phase, 'cancelled');
+});
+
+test('Control settings expose firmware update entry and FirmwareUpdateScreen stays free of internal jargon', async () => {
+  const [appSrc, controlSrc, refUiSrc, screenSrc] = await Promise.all([
+    readFile(new URL('../App.tsx', import.meta.url), 'utf8'),
+    readFile(new URL('../src/screens/ControlScreen.tsx', import.meta.url), 'utf8'),
+    readFile(new URL('../src/components/ControlReferenceUi.tsx', import.meta.url), 'utf8'),
+    readFile(new URL('../src/screens/FirmwareUpdateScreen.tsx', import.meta.url), 'utf8'),
+  ]);
+
+  assert.ok(appSrc.includes("onOpenFirmwareUpdate={() => setStage('firmware-update')}"));
+  assert.ok(appSrc.includes('robotHost={directEndpoint?.host ?? null}'));
+  assert.ok(controlSrc.includes('onOpenFirmwareUpdate:'));
+  assert.ok(refUiSrc.includes("'control-settings-firmware-update'"));
+  assert.ok(refUiSrc.includes("'control-about-firmware-update'"));
+  assert.ok(screenSrc.includes('testID="firmware-phone-cache-card"'));
+  assert.ok(screenSrc.includes('testID="firmware-robot-push-card"'));
+  assert.ok(screenSrc.includes('testID="firmware-safety-checks"'));
+  assert.ok(screenSrc.includes('testID="firmware-stage-rail"'));
+  assert.ok(screenSrc.includes('testID="firmware-open-connection"'));
+  assert.ok(screenSrc.includes('testID="firmware-service-init"'));
+  assert.ok(screenSrc.includes('testID="firmware-init-passcode"'));
+  assert.ok(screenSrc.includes('testID="firmware-services-toggle"'));
+  assert.ok(screenSrc.includes('testID="firmware-services-panel"'));
+  assert.ok(screenSrc.includes('testID="firmware-offline-ready"'));
+  assert.ok(screenSrc.includes('testID="firmware-history-toggle"'));
+  assert.ok(screenSrc.includes('趴下失能并升级'));
+  assert.ok(screenSrc.includes('启动异常，已自动退回原版本'));
+  assert.doesNotMatch(
+    screenSrc,
+    /Ed25519|SHA-256|13147|doso-ota|Supabase|HTTP|gRPC|JSON|LAN|SSH|SFTP|systemd|暂未接入|仅作预览|暂不可用/,
+  );
+});

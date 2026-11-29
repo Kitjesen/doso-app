@@ -1,0 +1,25 @@
+plugins {
+  id 'com.android.library'
+  id 'expo-module-gradle-plugin'
+}
+
+group = 'expo.modules.firmwarecache'
+version = '1.0.0'
+
+android {
+  namespace 'expo.modules.firmwarecache'
+  defaultConfig {
+    minSdkVersion 24
+    versionCode 1
+    versionName '1.0.0'
+  }
+  compileOptions {
+    sourceCompatibility JavaVersion.VERSION_17
+    targetCompatibility JavaVersion.VERSION_17
+  }
+}
+
+dependencies {
+  compileOnly 'com.facebook.react:react-android'
+  implementation 'com.github.mwiede:jsch:0.2.21'
+}

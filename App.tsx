@@ -39,6 +39,7 @@ import {
 } from './src/services/brainstemGrpc';
 import { getBrainstemIntegrationReadiness } from './src/services/brainstemIntegrationReadiness';
 import { createDirectRobotConnectionSnapshot, describeDirectRobotConnection } from './src/services/directRobotConnection';
+import { compareFirmwareVersions, fetchPublicStableFirmware } from './src/services/directFirmwareOta';
 import { validateLingtuOrigin } from './src/services/lingtuReadOnly';
 import { AppearanceControlContext, ThemePreferenceContext, useAppTheme } from './src/theme';
 import type { AppStage } from './src/types';
@@ -95,8 +96,11 @@ export default function App() {
     setLowLatencyMode(enabled);
   }, []);
   const [notice, setNotice] = useState<ToastNotice | null>(null);
+  const [firmwareUpdateBadge, setFirmwareUpdateBadge] = useState<string | null>(null);
   const noticeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const appUpdateCheckBusy = useRef(false);
+  const autoUpdatePromptedCodeRef = useRef<number | null>(null);
+  const lastAutoUpdateOkAtRef = useRef(0);
 
   const workspaceTab: RobotMainTab = stage === 'control' ? 'control' : stage === 'joint-status' ? 'status' : 'settings';
   const isRobotWorkspace = stage === 'control' || stage === 'joint-status' || stage === 'main';
@@ -117,6 +121,11 @@ export default function App() {
     if (appUpdateCheckBusy.current) return;
     appUpdateCheckBusy.current = true;
     void checkAndPromptAppUpdate({
+      onStatus: label => {
+        if (label.startsWith('下载中') || label === '请允许安装后重试' || label === '正在安装') {
+          notify('应用更新', label, 'info', label.startsWith('下载中') ? null : 3200);
+        }
+      },
       onDownloadError: () => {
         notify('应用更新', '下载失败', 'error');
       },
@@ -132,6 +141,51 @@ export default function App() {
       .finally(() => {
         appUpdateCheckBusy.current = false;
       });
+  }, [notify]);
+
+  useEffect(() => {
+    if (Platform.OS !== 'android') return undefined;
+    let cancelled = false;
+    let prevAppState = AppState.currentState;
+    const runSilentCheck = () => {
+      if (cancelled || appUpdateCheckBusy.current) return;
+      if (Date.now() - lastAutoUpdateOkAtRef.current < 60_000) return;
+      appUpdateCheckBusy.current = true;
+      void checkAndPromptAppUpdate({
+        shouldPrompt: (info) => Boolean(info.forceUpdate || autoUpdatePromptedCodeRef.current !== info.versionCode),
+        onStatus: label => {
+          if (!cancelled && (label.startsWith('下载中') || label === '请允许安装后重试' || label === '正在安装')) {
+            notify('应用更新', label, 'info', label.startsWith('下载中') ? null : 3200);
+          }
+        },
+        onAvailable: (info) => {
+          if (info?.updateAvailable) {
+            autoUpdatePromptedCodeRef.current = info.versionCode;
+          }
+        },
+        onDownloadError: () => {
+          if (!cancelled) notify('应用更新', '下载失败', 'error');
+        },
+      })
+        .then(() => {
+          lastAutoUpdateOkAtRef.current = Date.now();
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          appUpdateCheckBusy.current = false;
+        });
+    };
+    const timer = setTimeout(runSilentCheck, 2500);
+    const subscription = AppState.addEventListener('change', (nextState) => {
+      const resumed = prevAppState !== 'active' && nextState === 'active';
+      prevAppState = nextState;
+      if (resumed) runSilentCheck();
+    });
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+      subscription.remove();
+    };
   }, [notify]);
 
   useEffect(() => () => {
@@ -513,6 +567,35 @@ export default function App() {
     || '待同步';
   const workspaceLastSync = statusObservation?.observedAt ? lastSeenLabel(statusObservation.observedAt) : '尚未同步';
 
+  useEffect(() => {
+    let cancelled = false;
+    void fetchPublicStableFirmware({ model: 'THUNDER 01' })
+      .then((latest) => {
+        if (cancelled || !latest) return;
+        const robotVer = workspaceRobotVersion !== '待同步' ? workspaceRobotVersion : null;
+        if (robotVer && (compareFirmwareVersions(latest.release.version, robotVer) ?? 0) > 0) {
+          setFirmwareUpdateBadge(`有新版本 v${latest.release.version}`);
+        } else {
+          setFirmwareUpdateBadge(null);
+        }
+      })
+      .catch(() => undefined);
+    return () => { cancelled = true; };
+  }, [workspaceRobotVersion]);
+
+  const handleEnterFirmwareSafeState = useCallback(async () => {
+    if (!brainstemControl.state.connected) return;
+    const fsm = brainstemControl.state.status?.fsmKind;
+    if (fsm === 'standing' || fsm === 'walking') {
+      await brainstemControl.operationCallbacks.sit();
+      await new Promise((r) => setTimeout(r, 400));
+    }
+    if (brainstemControl.state.status?.motorOutputEnabled !== false) {
+      await brainstemControl.operationCallbacks.disableMotor();
+      await new Promise((r) => setTimeout(r, 350));
+    }
+  }, [brainstemControl]);
+
   if (portraitGuardActive) {
     return (
       <SafeAreaProvider>
@@ -631,6 +714,9 @@ export default function App() {
         {stage === 'firmware-update' ? (
           <FirmwareUpdateScreen
             deviceName={workspaceDeviceName}
+            robotHost={directEndpoint?.host ?? null}
+            onEnterSafeState={brainstemControl.state.connected ? handleEnterFirmwareSafeState : undefined}
+            onOpenConnection={() => setRobotConnectionVisible(true)}
             onBack={returnToDeviceSettings}
           />
         ) : null}
@@ -742,6 +828,10 @@ export default function App() {
                     onStatusCardOpenChange={setControlStatusCardOpen}
                     openSettingsSignal={openSettingsSignal}
                     onOpenWorkspaceSettings={() => openRobotPage('settings')}
+                    onOpenFirmwareUpdate={() => setStage('firmware-update')}
+                    firmwareUpdateHost={directEndpoint?.host ?? null}
+                    onEnterFirmwareSafeState={brainstemControl.state.connected ? handleEnterFirmwareSafeState : undefined}
+                    firmwareUpdateBadge={firmwareUpdateBadge}
                     canRecall={false}
                     recallBlockedReason="暂不支持召回"
                     directConnection={controlEndpoint

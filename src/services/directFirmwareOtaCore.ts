@@ -1,0 +1,678 @@
+import type { CloudOtaRelease } from './firmwareOtaCore';
+
+export const DEFAULT_OTA_BASE_URL = 'https://api.dosorobotics.com/ota';
+export const DEFAULT_ROBOT_OTA_PORT = 13147;
+export const DEFAULT_ROBOT_MODEL = 'THUNDER 01';
+export const DEFAULT_ROBOT_HW_REV = 'rdk-s100p';
+
+const PHASE_LABELS: Record<string, string> = {
+  idle: '就绪',
+  scheduled: '等待下载',
+  downloading: '下载中',
+  waiting_safe_window: '待安全条件',
+  verifying: '校验中',
+  installing: '安装中',
+  rebooting: '重启中',
+  health_checking: '自检中',
+  succeeded: '更新完成',
+  failed: '更新失败',
+  rollback_pending: '准备回滚',
+  rolling_back: '回滚中',
+  rolled_back: '已自动回滚',
+  recovery_required: '需人工恢复',
+  cancelled: '已取消',
+};
+
+export interface SignedManifestEnvelope {
+  payload: string;
+  signature: string;
+}
+
+export interface PublicFirmwareArtifact {
+  component?: string;
+  version: string;
+  artifactSizeBytes: number;
+  artifactSha256: string;
+  downloadUrl: string;
+}
+
+export interface PublicBootstrapAgent {
+  version: string;
+  arch: string;
+  sizeBytes: number;
+  sha256: string;
+  downloadUrl: string;
+  verifyKeyPem: string;
+}
+
+export interface CachedBootstrapAgent extends PublicBootstrapAgent {
+  cacheKey: string;
+}
+
+export interface PublicFirmwareLatestPayload {
+  release: CloudOtaRelease;
+  manifest: SignedManifestEnvelope;
+  manifestExpiresAtMs: number;
+  downloadUrl?: string | null;
+  artifacts: PublicFirmwareArtifact[];
+  availableReleases: CloudOtaRelease[];
+  bootstrapAgent?: PublicBootstrapAgent | null;
+}
+
+export interface CachedFirmwareArtifact {
+  cacheKey: string;
+  component?: string;
+  version: string;
+  artifactSizeBytes: number;
+  artifactSha256: string;
+}
+
+export interface CachedFirmwarePackage {
+  release: CloudOtaRelease;
+  manifest: SignedManifestEnvelope;
+  manifestExpiresAtMs: number;
+  cachedAtMs: number;
+  artifacts: CachedFirmwareArtifact[];
+  bootstrapAgent?: CachedBootstrapAgent | null;
+}
+
+export interface RobotLocalOtaProfile {
+  deviceId: string;
+  model: string;
+  hardwareRevision: string;
+  bootloaderVersion: string;
+  brainstemVersion: string;
+  currentVersion: string;
+  batteryPercent: number;
+  online: boolean;
+  taskRunning: boolean;
+  componentVersions?: Record<string, string>;
+}
+
+export interface RobotLocalOtaJob {
+  jobId: string;
+  idempotencyKey: string;
+  deviceId: string;
+  releaseId: string;
+  version: string;
+  phase: string;
+  downloadedBytes: number;
+  totalBytes: number;
+  error?: string | null;
+}
+
+export interface RobotLiveSafetySummary {
+  ready: boolean;
+  reason?: string | null;
+  motorOutputEnabled?: boolean | null;
+  cmsState?: string | null;
+  vbusMinV?: number | null;
+  batteryPercent?: number | null;
+}
+
+export interface RobotLocalOtaStatus {
+  profile: RobotLocalOtaProfile;
+  job: RobotLocalOtaJob | null;
+  lanDirectOta: boolean;
+  safety?: RobotLiveSafetySummary | null;
+}
+
+export interface SafetyCheckChip {
+  key: 'motor' | 'posture' | 'power';
+  ok: boolean;
+  label: string;
+}
+
+export const ROBOT_OTA_SERVICE_UNIT = 'doso-ota.service';
+
+export interface RobotServiceStatus {
+  unit: string;
+  installed: boolean;
+  active: boolean;
+  state: string;
+}
+
+export interface RobotServicesSnapshot {
+  services: RobotServiceStatus[];
+  lanDirectOta: boolean;
+  motorOutputEnabled: boolean | null;
+}
+
+export type RobotServiceAction = 'start' | 'restart' | 'stop';
+
+const SERVICE_LABELS: Record<string, string> = {
+  'doso-ota.service': '升级服务',
+  'doso-brainstem.service': '主控服务',
+  'doso-cloud-link.service': '连云服务',
+  'doso-ops-tunnel.service': '运维隧道',
+  'doso-voice.service': '语音服务',
+};
+
+export function describeRobotServiceLabel(unit: string): string {
+  return SERVICE_LABELS[unit.trim()] ?? unit;
+}
+
+export function formatRobotServiceState(svc: Pick<RobotServiceStatus, 'installed' | 'active' | 'state'>): string {
+  if (!svc.installed) return '未安装';
+  if (svc.active) return '运行中';
+  if (svc.state === 'failed') return '异常';
+  if (svc.state === 'activating') return '启动中';
+  return '已停止';
+}
+
+export function shouldDisplayRobotService(svc: Pick<RobotServiceStatus, 'unit' | 'installed'>): boolean {
+  if (svc.installed) return true;
+  // Always surface core OTA & brainstem status; hide optional services not installed on this robot.
+  return svc.unit === 'doso-ota.service' || svc.unit === 'doso-brainstem.service';
+}
+
+export const DIRECT_OTA_STAGE_STEPS = ['推送', '校验', '安全', '安装', '完成'] as const;
+
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost']);
+const HEX64_RE = /^[0-9a-f]{64}$/i;
+const IPV4_RE = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
+
+export function isPrivateLanOrLoopbackHost(rawHost: string): boolean {
+  const host = rawHost.trim().toLowerCase();
+  if (!host) return false;
+  if (LOOPBACK_HOSTS.has(host)) return true;
+  const match = IPV4_RE.exec(host);
+  if (!match) return false;
+  const parts = match.slice(1).map((segment) => Number(segment));
+  if (parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
+  const [a, b] = parts;
+  if (a === 10) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 127) return true;
+  return false;
+}
+
+export function buildRobotOtaOrigin(rawHost: string, port = DEFAULT_ROBOT_OTA_PORT): string {
+  const host = rawHost.trim();
+  if (!isPrivateLanOrLoopbackHost(host)) {
+    throw new Error('仅支持局域网或机器狗热点直连升级');
+  }
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error('设备升级端口无效');
+  }
+  return `http://${host}:${port}`;
+}
+
+export function validatePublicFirmwareDownloadUrl(rawUrl: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    throw new Error('固件下载地址无效');
+  }
+  const host = parsed.hostname.toLowerCase();
+  const isLoopback = LOOPBACK_HOSTS.has(host);
+  if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && isLoopback)) {
+    throw new Error('固件下载地址必须使用安全连接');
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('固件下载地址无效');
+  }
+  return parsed.toString();
+}
+
+function resolvePublicOtaBaseUrl(raw?: string | null): string {
+  const trimmed = raw?.trim();
+  if (!trimmed) return DEFAULT_OTA_BASE_URL;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error('更新服务地址无效');
+  }
+  const isLoopback = LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase());
+  if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && isLoopback)) {
+    throw new Error('更新服务必须使用安全连接');
+  }
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+    throw new Error('更新服务地址无效');
+  }
+  return parsed.toString().replace(/\/+$/, '');
+}
+
+export function buildPublicFirmwareLatestUrl(options?: {
+  baseUrl?: string | null;
+  model?: string | null;
+  hardwareRevision?: string | null;
+  releaseId?: string | null;
+}): string {
+  const base = resolvePublicOtaBaseUrl(options?.baseUrl ?? DEFAULT_OTA_BASE_URL);
+  const params = new URLSearchParams();
+  params.set('model', options?.model?.trim() || DEFAULT_ROBOT_MODEL);
+  params.set('hardware_revision', options?.hardwareRevision?.trim() || DEFAULT_ROBOT_HW_REV);
+  if (options?.releaseId?.trim()) {
+    params.set('release_id', options.releaseId.trim());
+  }
+  return `${base}/v1/public/firmware/latest?${params.toString()}`;
+}
+
+export function makeArtifactCacheKey(releaseId: string, component?: string | null): string {
+  const clean = (value: string) => value.trim().replace(/[^A-Za-z0-9._-]/g, '_');
+  const rel = clean(releaseId) || 'firmware';
+  const comp = component?.trim() ? clean(component) : '';
+  const key = comp ? `${rel}__${comp}.tar.gz` : `${rel}.tar.gz`;
+  return key.slice(0, 128);
+}
+
+export function makeBootstrapAgentCacheKey(sha256: string): string {
+  const cleanSha = sha256.trim().toLowerCase().replace(/[^0-9a-f]/g, '').slice(0, 16) || 'agent';
+  return `doso-ota-${cleanSha}.bin`;
+}
+
+export function isUniversalHardwareRevision(hw: string | null | undefined): boolean {
+  const normalized = (hw ?? '').trim().toLowerCase();
+  return normalized === '*' || normalized === 'any' || normalized === 'arm64-universal';
+}
+
+export function isCachedPackageExpired(
+  pkg: Pick<CachedFirmwarePackage, 'manifestExpiresAtMs'>,
+  nowMs = Date.now(),
+): boolean {
+  return !Number.isFinite(pkg.manifestExpiresAtMs) || nowMs >= pkg.manifestExpiresAtMs - 60_000;
+}
+
+export function isCachedPackageCompatibleWithRobot(
+  pkg: Pick<CachedFirmwarePackage, 'release'>,
+  profile: Pick<RobotLocalOtaProfile, 'model' | 'hardwareRevision'>,
+): boolean {
+  if (pkg.release.model !== profile.model) return false;
+  return (
+    isUniversalHardwareRevision(pkg.release.hardwareRevision)
+    || pkg.release.hardwareRevision === profile.hardwareRevision
+  );
+}
+
+export function parsePublicFirmwareLatestPayload(raw: unknown): PublicFirmwareLatestPayload {
+  if (!raw || typeof raw !== 'object') {
+    throw new Error('云端版本信息异常');
+  }
+  const obj = raw as Record<string, unknown>;
+  const release = obj.release as CloudOtaRelease | undefined;
+  const manifest = obj.manifest as SignedManifestEnvelope | undefined;
+  const manifestExpiresAtMs = Number(obj.manifestExpiresAtMs);
+  const rawArtifacts = Array.isArray(obj.artifacts) ? obj.artifacts : [];
+  const availableReleases = Array.isArray(obj.availableReleases)
+    ? (obj.availableReleases as CloudOtaRelease[])
+    : [];
+
+  if (
+    !release
+    || typeof release.releaseId !== 'string'
+    || typeof release.version !== 'string'
+    || release.channel !== 'stable'
+    || !manifest
+    || typeof manifest.payload !== 'string'
+    || typeof manifest.signature !== 'string'
+    || !manifest.payload.trim()
+    || !manifest.signature.trim()
+    || !Number.isFinite(manifestExpiresAtMs)
+    || rawArtifacts.length === 0
+  ) {
+    throw new Error('云端版本信息异常');
+  }
+
+  const artifacts: PublicFirmwareArtifact[] = rawArtifacts.map((item) => {
+    const entry = item as Record<string, unknown>;
+    const size = Number(entry.artifactSizeBytes);
+    const sha = typeof entry.artifactSha256 === 'string' ? entry.artifactSha256.trim().toLowerCase() : '';
+    const version = typeof entry.version === 'string' ? entry.version.trim() : '';
+    const downloadUrl = typeof entry.downloadUrl === 'string'
+      ? validatePublicFirmwareDownloadUrl(entry.downloadUrl)
+      : '';
+    if (!version || !Number.isFinite(size) || size <= 0 || !HEX64_RE.test(sha) || !downloadUrl) {
+      throw new Error('固件包校验信息缺失');
+    }
+    return {
+      ...(typeof entry.component === 'string' && entry.component.trim()
+        ? { component: entry.component.trim() }
+        : {}),
+      version,
+      artifactSizeBytes: size,
+      artifactSha256: sha,
+      downloadUrl,
+    };
+  });
+
+  let bootstrapAgent: PublicBootstrapAgent | null = null;
+  if (obj.bootstrapAgent && typeof obj.bootstrapAgent === 'object') {
+    const rawAgent = obj.bootstrapAgent as Record<string, unknown>;
+    const version = typeof rawAgent.version === 'string' ? rawAgent.version.trim() : '';
+    const arch = typeof rawAgent.arch === 'string' ? rawAgent.arch.trim() : '';
+    const sizeBytes = Number(rawAgent.sizeBytes);
+    const sha256 = typeof rawAgent.sha256 === 'string' ? rawAgent.sha256.trim().toLowerCase() : '';
+    const downloadUrl = typeof rawAgent.downloadUrl === 'string'
+      ? validatePublicFirmwareDownloadUrl(rawAgent.downloadUrl)
+      : '';
+    const verifyKeyPem = typeof rawAgent.verifyKeyPem === 'string' ? rawAgent.verifyKeyPem.trim() : '';
+    if (
+      !version
+      || !arch
+      || !Number.isFinite(sizeBytes)
+      || sizeBytes <= 0
+      || !HEX64_RE.test(sha256)
+      || !downloadUrl
+      || !verifyKeyPem.includes('-----BEGIN PUBLIC KEY-----')
+    ) {
+      throw new Error('初始化组件校验信息异常');
+    }
+    bootstrapAgent = {
+      version,
+      arch,
+      sizeBytes,
+      sha256,
+      downloadUrl,
+      verifyKeyPem,
+    };
+  }
+
+  return {
+    release,
+    manifest,
+    manifestExpiresAtMs,
+    downloadUrl: typeof obj.downloadUrl === 'string'
+      ? validatePublicFirmwareDownloadUrl(obj.downloadUrl)
+      : null,
+    artifacts,
+    availableReleases,
+    bootstrapAgent,
+  };
+}
+
+function parseSemverTuple(raw: string): [number, number, number, string] | null {
+  const cleaned = raw.trim().replace(/^v/i, '');
+  const [core, pre = ''] = cleaned.split('-', 2);
+  const parts = core.split('.');
+  if (parts.length !== 3) return null;
+  const nums = parts.map((p) => Number(p));
+  if (nums.some((n) => !Number.isInteger(n) || n < 0)) return null;
+  return [nums[0], nums[1], nums[2], pre];
+}
+
+export function compareFirmwareVersions(left: string, right: string): number | null {
+  const a = parseSemverTuple(left);
+  const b = parseSemverTuple(right);
+  if (!a || !b) return null;
+  for (let i = 0; i < 3; i += 1) {
+    if (a[i] !== b[i]) return a[i] > b[i] ? 1 : -1;
+  }
+  if (a[3] === b[3]) return 0;
+  if (!a[3]) return 1;
+  if (!b[3]) return -1;
+  return a[3] > b[3] ? 1 : -1;
+}
+
+export function getRobotInstalledVersionForRelease(
+  release: Pick<CloudOtaRelease, 'artifactType' | 'component'>,
+  profile: Pick<RobotLocalOtaProfile, 'currentVersion' | 'componentVersions'> | null,
+): string | null {
+  if (!profile) return null;
+  if (release.artifactType === 'component_release' && release.component) {
+    return profile.componentVersions?.[release.component]?.trim() || null;
+  }
+  if (release.artifactType === 'brainstem_release') {
+    return profile.currentVersion?.trim() || null;
+  }
+  return null;
+}
+
+export function isRestartingOtaPhase(phase: string | null | undefined): boolean {
+  return phase === 'installing' || phase === 'rebooting' || phase === 'health_checking';
+}
+
+export function isReleaseNewerThanRobot(
+  release: Pick<CloudOtaRelease, 'version' | 'artifactType' | 'component'>,
+  profile: Pick<RobotLocalOtaProfile, 'currentVersion' | 'componentVersions'> | null,
+): boolean {
+  if (!profile) return true;
+  if (release.artifactType === 'policy_package' || release.artifactType === 'release_bundle') {
+    return true;
+  }
+  const installed = getRobotInstalledVersionForRelease(release, profile);
+  if (!installed) return true;
+  const cmp = compareFirmwareVersions(release.version, installed);
+  return cmp === null ? release.version !== installed : cmp > 0;
+}
+
+export function totalCachedPackageBytes(pkg: Pick<CachedFirmwarePackage, 'artifacts'>): number {
+  return pkg.artifacts.reduce((sum, item) => sum + Math.max(0, item.artifactSizeBytes), 0);
+}
+
+export function totalPublicDownloadBytes(
+  payload: Pick<PublicFirmwareLatestPayload, 'artifacts' | 'bootstrapAgent'>,
+): number {
+  const firmwareBytes = payload.artifacts.reduce((sum, item) => sum + Math.max(0, item.artifactSizeBytes), 0);
+  const agentBytes = payload.bootstrapAgent ? Math.max(0, payload.bootstrapAgent.sizeBytes) : 0;
+  return firmwareBytes + agentBytes;
+}
+
+export function formatDirectOtaError(raw: unknown): string {
+  const text = raw instanceof Error ? raw.message : String(raw ?? '');
+  const lower = text.toLowerCase();
+  if (lower.includes('ssh_auth_failed')) return '用户名或密码错误';
+  if (lower.includes('ssh_username_invalid')) return '请输入用户名';
+  if (lower.includes('ssh_password_invalid')) return '请输入密码';
+  if (lower.includes('ssh_connect_failed') || lower.includes('ssh_command_timeout')) return '无法连接机器狗';
+  if (lower.includes('bootstrap_arch_unsupported')) return '不支持当前设备';
+  if (lower.includes('bootstrap_agent_missing')) return '请先在有网时下载固件';
+  if (lower.includes('bootstrap_install_failed')) return '初始化升级服务失败';
+  if (lower.includes('bootstrap_native_unavailable')) return '请使用客户端操作';
+  if (lower.includes('service_unit_not_allowed') || lower.includes('service_action_not_allowed')) return '不支持该服务操作';
+  if (lower.includes('service_control_failed')) return '服务操作失败';
+  if (lower.includes('econnrefused') || lower.includes('connection refused')) return '设备未启动升级服务';
+  if (lower.includes('ehostunreach') || lower.includes('enetunreach') || lower.includes('failed to connect')) return '无法连接机器狗';
+  if (lower.includes('storage_insufficient')) return '手机存储空间不足';
+  if (lower.includes('motor_output_enabled')) return '请先失能电机';
+  if (lower.includes('cms_state_not_grounded')) return '请先让机器狗趴下';
+  if (lower.includes('vbus_too_low') || lower.includes('battery_too_low')) return '电量过低，请先充电';
+  if (lower.includes('task_running') || lower.includes('task_in_progress')) return '请先停止当前任务';
+  if (lower.includes('safety_check_unreachable')) return '设备状态待就绪';
+  if (lower.includes('manifest_signature')) return '签名校验未通过';
+  if (lower.includes('manifest_expired')) return '固件包已过期，请重新下载';
+  if (lower.includes('ota_lan_manifest_not_allowed')) return '该版本不支持直连升级';
+  if (lower.includes('version_not_newer') || lower.includes('release_sequence_not_new')) return '机器狗已是最新';
+  if (lower.includes('target_model_mismatch') || lower.includes('target_hardware_mismatch')) return '机型不匹配';
+  if (lower.includes('artifact_hash_mismatch') || lower.includes('artifact_size_mismatch')) return '固件包校验失败';
+  if (lower.includes('ota_job_already_active') || lower.includes('ota_upload_in_progress')) return '设备正在更新中';
+  if (lower.includes('ota_authorization_required') || lower.includes('ota_admin_required')) return '设备未开启直连升级';
+  if (lower.includes('public_firmware_not_found')) return '暂无可用固件';
+  if (lower.includes('abort') || lower.includes('timeout')) return '连接超时';
+  if (lower.includes('network') || lower.includes('failed to fetch')) return '当前无外网连接';
+  if (text && /[\u4e00-\u9fff]/.test(text) && text.length <= 28) return text;
+  return '更新失败';
+}
+
+export function buildRobotSafetyChecks(
+  status: Pick<RobotLocalOtaStatus, 'profile' | 'safety'> | null,
+): SafetyCheckChip[] {
+  if (!status) return [];
+  const safety = status.safety ?? null;
+  const motorDisabled = safety?.motorOutputEnabled == null ? true : !safety.motorOutputEnabled;
+  const cms = (safety?.cmsState ?? '').trim().toLowerCase();
+  const isGrounded = !cms || cms === 'grounded';
+  const battery = safety?.batteryPercent ?? status.profile.batteryPercent;
+  const vbus = safety?.vbusMinV ?? null;
+  const powerOk = battery >= 20 && (vbus === null || vbus <= 0 || vbus >= 44);
+  const powerLabel = vbus !== null && vbus > 0
+    ? `${vbus.toFixed(1)}V`
+    : `电量 ${battery}%`;
+  return [
+    { key: 'motor', ok: motorDisabled, label: motorDisabled ? '电机已失能' : '需失能电机' },
+    { key: 'posture', ok: isGrounded, label: isGrounded ? '已趴地' : '需先趴下' },
+    { key: 'power', ok: powerOk, label: powerOk ? powerLabel : '电量偏低' },
+  ];
+}
+
+export function getDirectOtaStageIndex(phase: string | null | undefined, pushing = false): number {
+  if (pushing) return 0;
+  switch (phase) {
+    case 'scheduled':
+    case 'downloading':
+      return 0;
+    case 'verifying':
+      return 1;
+    case 'waiting_safe_window':
+      return 2;
+    case 'installing':
+    case 'rebooting':
+    case 'health_checking':
+    case 'rollback_pending':
+    case 'rolling_back':
+      return 3;
+    case 'succeeded':
+    case 'rolled_back':
+      return 4;
+    default:
+      return -1;
+  }
+}
+
+export function formatDirectOtaPhaseLabel(phase: string | null | undefined, uploading = false): string {
+  if (uploading) return '推送中';
+  if (!phase) return '未知状态';
+  return PHASE_LABELS[phase] ?? phase;
+}
+
+export async function fetchPublicStableFirmwareWithFetch(options?: {
+  baseUrl?: string | null;
+  model?: string | null;
+  hardwareRevision?: string | null;
+  releaseId?: string | null;
+  fetchImpl?: typeof fetch;
+}): Promise<PublicFirmwareLatestPayload | null> {
+  const fetchFn = options?.fetchImpl ?? globalThis.fetch;
+  const url = buildPublicFirmwareLatestUrl(options);
+  const response = await fetchFn(url, {
+    method: 'GET',
+    headers: { Accept: 'application/json' },
+  });
+  if (response.status === 404) {
+    return null;
+  }
+  if (!response.ok) {
+    throw new Error(`检查固件失败 (${response.status})`);
+  }
+  const raw = await response.json();
+  return parsePublicFirmwareLatestPayload(raw);
+}
+
+export async function readRobotLocalOtaStatusWithFetch(
+  host: string,
+  options?: {
+    port?: number;
+    timeoutMs?: number;
+    fetchImpl?: typeof fetch;
+  },
+): Promise<RobotLocalOtaStatus> {
+  const fetchFn = options?.fetchImpl ?? globalThis.fetch;
+  const origin = buildRobotOtaOrigin(host, options?.port ?? DEFAULT_ROBOT_OTA_PORT);
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = controller
+    ? setTimeout(() => controller.abort(), options?.timeoutMs ?? 4_000)
+    : null;
+  try {
+    const response = await fetchFn(`${origin}/v1/ota/status`, {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      ...(controller ? { signal: controller.signal } : {}),
+    });
+    if (!response.ok) {
+      const errBody = (await response.json().catch(() => null)) as { error?: string } | null;
+      throw new Error(errBody?.error || `robot_ota_http_${response.status}`);
+    }
+    const data = (await response.json()) as {
+      profile?: RobotLocalOtaProfile;
+      job?: RobotLocalOtaJob | null;
+      lanDirectOta?: boolean;
+      safety?: RobotLiveSafetySummary | null;
+    };
+    if (!data?.profile || typeof data.profile.model !== 'string') {
+      throw new Error('设备状态异常');
+    }
+    return {
+      profile: data.profile,
+      job: data.job ?? null,
+      lanDirectOta: Boolean(data.lanDirectOta),
+      safety: data.safety ?? null,
+    };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+export async function startRobotLocalOtaJobWithFetch(
+  host: string,
+  manifest: SignedManifestEnvelope,
+  idempotencyKey: string,
+  options?: { port?: number; fetchImpl?: typeof fetch },
+): Promise<RobotLocalOtaJob> {
+  const fetchFn = options?.fetchImpl ?? globalThis.fetch;
+  const origin = buildRobotOtaOrigin(host, options?.port ?? DEFAULT_ROBOT_OTA_PORT);
+  const response = await fetchFn(`${origin}/v1/ota/jobs`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      Accept: 'application/json',
+    },
+    body: JSON.stringify({ manifest, idempotencyKey }),
+  });
+  const body = (await response.json().catch(() => null)) as
+    | (RobotLocalOtaJob & { error?: string })
+    | null;
+  if (!response.ok || !body?.jobId) {
+    throw new Error(body?.error || `robot_ota_start_http_${response.status}`);
+  }
+  return body;
+}
+
+export async function triggerRobotLocalOtaInstallWithFetch(
+  host: string,
+  jobId: string,
+  options?: { port?: number; fetchImpl?: typeof fetch },
+): Promise<RobotLocalOtaJob> {
+  const fetchFn = options?.fetchImpl ?? globalThis.fetch;
+  const origin = buildRobotOtaOrigin(host, options?.port ?? DEFAULT_ROBOT_OTA_PORT);
+  const response = await fetchFn(
+    `${origin}/v1/ota/jobs/${encodeURIComponent(jobId)}/install?auto_verify=true`,
+    {
+      method: 'POST',
+      headers: { Accept: 'application/json' },
+    },
+  );
+  const body = (await response.json().catch(() => null)) as
+    | (RobotLocalOtaJob & { error?: string })
+    | null;
+  if (!response.ok || !body?.jobId) {
+    throw new Error(body?.error || `robot_ota_install_http_${response.status}`);
+  }
+  return body;
+}
+
+export async function cancelRobotLocalOtaJobWithFetch(
+  host: string,
+  jobId: string,
+  options?: { port?: number; fetchImpl?: typeof fetch },
+): Promise<RobotLocalOtaJob> {
+  const fetchFn = options?.fetchImpl ?? globalThis.fetch;
+  const origin = buildRobotOtaOrigin(host, options?.port ?? DEFAULT_ROBOT_OTA_PORT);
+  const response = await fetchFn(
+    `${origin}/v1/ota/jobs/${encodeURIComponent(jobId)}/cancel`,
+    {
+      method: 'POST',
+      headers: { Accept: 'application/json' },
+    },
+  );
+  const body = (await response.json().catch(() => null)) as
+    | (RobotLocalOtaJob & { error?: string })
+    | null;
+  if (!response.ok || !body?.jobId) {
+    throw new Error(body?.error || `robot_ota_cancel_http_${response.status}`);
+  }
+  return body;
+}

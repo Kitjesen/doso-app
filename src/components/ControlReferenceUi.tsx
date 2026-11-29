@@ -74,7 +74,7 @@ export type ControlSettingsCategory =
   | '机器人'
   | '安全'
   | '关于';
-export type ControlSettingsSubview = 'tabs' | 'layout' | 'input' | 'privacy' | 'zeroing';
+export type ControlSettingsSubview = 'tabs' | 'layout' | 'input' | 'privacy' | 'zeroing' | 'firmware';
 
 export function normalizeSettingsCategory(category: ControlSettingsCategory): ControlSettingsTab {
   switch (category) {
@@ -118,6 +118,17 @@ export type InlineConnectionSettingsProps = Readonly<{
   onOpenAdvanced?: () => void;
   onOpenBle?: () => void;
 }>;
+
+const MAINT_MATRIX_LEGS = [
+  { id: 'front-left', label: '左前腿', shortLabel: '左前', joints: [['3', '髋关节'], ['4', '大腿'], ['5', '小腿'], ['13', '足轮']] },
+  { id: 'front-right', label: '右前腿', shortLabel: '右前', joints: [['0', '髋关节'], ['1', '大腿'], ['2', '小腿'], ['12', '足轮']] },
+  { id: 'rear-left', label: '左后腿', shortLabel: '左后', joints: [['9', '髋关节'], ['10', '大腿'], ['11', '小腿'], ['15', '足轮']] },
+  { id: 'rear-right', label: '右后腿', shortLabel: '右后', joints: [['6', '髋关节'], ['7', '大腿'], ['8', '小腿'], ['14', '足轮']] },
+] as const;
+
+const MAINT_MATRIX_COLS = ['髋', '大腿', '小腿', '足轮'] as const;
+
+const ZERO_SIT_LINE_ASSET = require('../../assets/robot/thunder-v4-zero-sit-line.png') as number;
 
 export function DosoWordmark({ width = 92, color = controlHudColors.ink }: { width?: number; color?: string }) {
   return (
@@ -210,6 +221,7 @@ type SettingsProps = {
   inHudOverlay?: boolean;
   subview?: ControlSettingsSubview;
   subviewTitle?: string;
+  subviewHeaderAccessory?: ReactNode;
   subviewContent?: ReactNode;
   onBackSubview?: () => void;
   onOpenPrivacySubview?: () => void;
@@ -277,6 +289,8 @@ type SettingsProps = {
   stopDisabled?: boolean;
   onOpenHudJointParams?: () => void;
   onOpenHudJointTemp?: () => void;
+  bodyHeightActive?: boolean;
+  onOpenHudBodyHeight?: () => void;
   onOpenWorkspaceSettings?: () => void;
   webStageMode?: 'g20-16-9' | 'fill';
   onToggleWebStageMode?: () => void;
@@ -308,6 +322,8 @@ type SettingsProps = {
   appUpdateActionLabel?: string | null;
   onCheckAppUpdate?: () => void;
   onDownloadAppUpdate?: () => void;
+  onOpenFirmwareUpdate?: () => void;
+  firmwareUpdateBadge?: string | null;
   connectionTipsOpen?: boolean;
   onToggleConnectionTips?: () => void;
 };
@@ -396,7 +412,6 @@ export function renderControlSettings(p: SettingsProps) {
   const activeSubview = p.subview ?? 'tabs';
   const observed = p.connected && p.runtimeState?.controlLink === 'connected' ? p.runtimeState : undefined;
   const inputLabel = p.inputSource === 'physical' ? 'G20 实体摇杆' : '屏幕虚拟摇杆';
-  const ownerLabel = observed ? p.ownerLabel : '未读取';
   const postureLabel = observed?.posture === 'standing' ? '站立' : observed?.posture === 'sitting' ? '坐下' : '未读取';
   const motorLabel = observed?.motorState === 'enabled' ? '已使能' : observed?.motorState === 'disabled' ? '已失能' : '未读取';
   const policyLabel = observed?.currentPolicy?.label ?? '未读取';
@@ -440,7 +455,6 @@ export function renderControlSettings(p: SettingsProps) {
         labelOverride ??
         ({
           'control-setting-overlay': '画面叠加信息',
-          'control-setting-hud-dashboard': '诊断栏常驻',
           'control-setting-dual-camera': '双摄画中画',
           'control-setting-virtual-discs': '圆盘控制',
           'control-setting-mirror': '镜像控制',
@@ -697,74 +711,88 @@ export function renderControlSettings(p: SettingsProps) {
     const groundedOk = observed?.posture === 'sitting';
     const controlFreeOk = Boolean(observed && !p.controlLeaseActiveForZeroing && observed.controlOwner !== 'robot-remote');
     const zeroingSteps = [
-      { step: '1', title: '平稳放地并趴下', body: '将机器狗平放于水平地面，切至坐下/趴地状态，确认已释放控制权。' },
-      { step: '2', title: '摆正四腿零点姿态', body: '确认周围无人员及障碍物，将四条腿轻放至机械零点限位姿态。' },
-      { step: '3', title: '确认条件并执行标零', body: '下方三项前置条件全部就绪后，点击开始标零并二次确认。' },
+      { step: '1', title: '平稳放地并坐下', body: '平放水平地面，切至坐下贴地并保持静止' },
+      { step: '2', title: '摆正四腿零点姿态', body: '四腿轻靠机械零点限位，周围无人员障碍' },
+      { step: '3', title: '确认就绪后执行', body: '下方三项全部就绪后点击开始标零' },
     ] as const;
     const checks = [
       { id: 'conn', label: '机器狗连接', ok: connectedOk, statusText: connectedOk ? '已连接' : '未连接' },
-      { id: 'posture', label: '坐下 / 趴地姿态', ok: groundedOk, statusText: groundedOk ? '已就绪' : '需先坐下' },
-      { id: 'lease', label: '释放控制权', ok: controlFreeOk, statusText: controlFreeOk ? '已释放' : '占用中' },
+      { id: 'posture', label: '坐下贴地', ok: groundedOk, statusText: groundedOk ? '已就绪' : '需先坐下' },
+      { id: 'lease', label: '保持静止', ok: controlFreeOk, statusText: controlFreeOk ? '已静止' : '请先停止' },
     ] as const;
     content = (
       <View style={st.paneStack} testID="control-settings-subview-zeroing">
         {group('操作步骤', (
-          <View style={st.zeroStepList}>
-            {zeroingSteps.map(item => (
-              <View key={item.step} style={st.zeroStepRow}>
-                <View style={[st.zeroStepBadge, { backgroundColor: accent.pillBg, borderColor: accent.pillBorder }]}>
-                  <Text style={[st.zeroStepNum, { color: accent.pillInk }]}>{item.step}</Text>
+          <View style={[st.zeroGuideLayout, narrow && st.zeroGuideLayoutStacked]}>
+            <View style={[st.zeroDiagramCard, narrow && st.zeroDiagramCardStacked]} testID="control-zeroing-sit-diagram">
+              <Image
+                accessibilityLabel="机器狗坐下标零姿态示意线图"
+                resizeMode="contain"
+                source={ZERO_SIT_LINE_ASSET}
+                style={st.zeroDiagramImg}
+                tintColor="#DCE4EE"
+              />
+              <Text numberOfLines={1} style={st.zeroDiagramCaption}>标零坐姿 · 四腿折叠贴地</Text>
+            </View>
+            <View style={st.zeroStepList}>
+              {zeroingSteps.map(item => (
+                <View key={item.step} style={st.zeroStepRow}>
+                  <View style={[st.zeroStepBadge, { backgroundColor: accent.pillBg, borderColor: accent.pillBorder }]}>
+                    <Text style={[st.zeroStepNum, { color: accent.pillInk }]}>{item.step}</Text>
+                  </View>
+                  <View style={st.zeroStepCopy}>
+                    <Text style={[text, { fontWeight: '600' }]}>{item.title}</Text>
+                    <Text style={small}>{item.body}</Text>
+                  </View>
                 </View>
-                <View style={st.zeroStepCopy}>
-                  <Text style={text}>{item.title}</Text>
-                  <Text style={small}>{item.body}</Text>
-                </View>
-              </View>
-            ))}
+              ))}
+            </View>
           </View>
         ))}
 
-        {group('前置条件检查', (
+        {group('前置条件', (
           <View style={st.zeroCheckList}>
-            {checks.map(item => (
-              <View key={item.id} style={st.row}>
-                <View style={st.zeroCheckLeft}>
-                  <Ionicons
-                    color={item.ok ? c.green : '#F59E0B'}
-                    name={item.ok ? 'checkmark-circle' : 'alert-circle-outline'}
-                    size={16}
-                  />
-                  <Text numberOfLines={1} style={text}>{item.label}</Text>
+            <View style={st.zeroCheckGrid}>
+              {checks.map(item => (
+                <View key={item.id} style={st.zeroCheckTile}>
+                  <View style={st.zeroCheckLeft}>
+                    <Ionicons
+                      color={item.ok ? c.green : '#F59E0B'}
+                      name={item.ok ? 'checkmark-circle' : 'alert-circle-outline'}
+                      size={14}
+                    />
+                    <Text numberOfLines={1} style={[small, { color: c.ink, fontWeight: '500', flexShrink: 1 }]}>{item.label}</Text>
+                  </View>
+                  <View style={st.zeroCheckBottom}>
+                    <Text numberOfLines={1} style={[small, { color: item.ok ? c.green : '#F59E0B', fontWeight: '600' }]}>
+                      {item.statusText}
+                    </Text>
+                    {item.id === 'posture' && !item.ok && p.sitReadyForZeroing && p.onSitForZeroing ? (
+                      <Pressable
+                        accessibilityLabel="执行坐下准备标零"
+                        accessibilityRole="button"
+                        onPress={p.onSitForZeroing}
+                        style={({ pressed }) => [st.zeroMiniBtn, pressed && st.pressed]}
+                        testID="control-zeroing-quick-sit"
+                      >
+                        <Text numberOfLines={1} style={st.zeroMiniBtnText}>坐下</Text>
+                      </Pressable>
+                    ) : null}
+                    {item.id === 'lease' && !item.ok && p.controlLeaseActiveForZeroing && p.onReleaseControlForZeroing ? (
+                      <Pressable
+                        accessibilityLabel="停止移动"
+                        accessibilityRole="button"
+                        onPress={p.onReleaseControlForZeroing}
+                        style={({ pressed }) => [st.zeroMiniBtn, pressed && st.pressed]}
+                        testID="control-zeroing-quick-release"
+                      >
+                        <Text numberOfLines={1} style={st.zeroMiniBtnText}>停止</Text>
+                      </Pressable>
+                    ) : null}
+                  </View>
                 </View>
-                <View style={st.inlineBtnGroup}>
-                  {item.id === 'posture' && !item.ok && p.sitReadyForZeroing && p.onSitForZeroing ? (
-                    <Pressable
-                      accessibilityLabel="执行坐下准备标零"
-                      accessibilityRole="button"
-                      onPress={p.onSitForZeroing}
-                      style={({ pressed }) => [st.inlineActionBtn, pressed && st.pressed]}
-                      testID="control-zeroing-quick-sit"
-                    >
-                      <Text numberOfLines={1} style={st.inlineActionText}>坐下</Text>
-                    </Pressable>
-                  ) : null}
-                  {item.id === 'lease' && !item.ok && p.controlLeaseActiveForZeroing && p.onReleaseControlForZeroing ? (
-                    <Pressable
-                      accessibilityLabel="释放控制权"
-                      accessibilityRole="button"
-                      onPress={p.onReleaseControlForZeroing}
-                      style={({ pressed }) => [st.inlineActionBtn, pressed && st.pressed]}
-                      testID="control-zeroing-quick-release"
-                    >
-                      <Text numberOfLines={1} style={st.inlineActionText}>释放</Text>
-                    </Pressable>
-                  ) : null}
-                  <Text numberOfLines={1} style={[small, { color: item.ok ? c.green : '#F59E0B', fontWeight: '600' }]}>
-                    {item.statusText}
-                  </Text>
-                </View>
-              </View>
-            ))}
+              ))}
+            </View>
             <View style={st.zeroActionFooter}>
               <Pressable
                 accessibilityLabel="开始电机标零"
@@ -1314,16 +1342,6 @@ export function renderControlSettings(p: SettingsProps) {
                 </>
               )}
             </>)}
-
-            {group('控制权与终端', <>
-              {row('当前控制者', value(ownerLabel))}
-              <View style={st.leaseSlot}>
-                {p.lease ?? <Text style={small}>{!p.connected ? '未连接' : p.inputSource === 'touch' ? '推杆自动接管' : '无控制操作'}</Text>}
-              </View>
-              {row('当前输入', value(inputLabel))}
-              {p.onToggleDocks ? row('诊断栏常驻', toggle('control-setting-hud-dashboard', Boolean(p.docksExpanded), p.onToggleDocks)) : null}
-              {inputLink()}
-            </>)}
           </View>
         );
         break;
@@ -1372,25 +1390,40 @@ export function renderControlSettings(p: SettingsProps) {
                     ? '复位'
                     : '在线';
 
+        const powerTempValue = [
+          typeof batteryVoltage === 'number' && Number.isFinite(batteryVoltage) ? `${batteryVoltage.toFixed(1)}V` : null,
+          maxTempC !== null ? `${maxTempC}°C` : null,
+        ].filter(Boolean).join(' · ') || '未读取';
+        const postureMotorValue = postureLabel === motorLabel ? postureLabel : `${postureLabel} · ${motorLabel}`;
+        const faultText = observed?.faultStatus === 'clear'
+          ? '正常'
+          : observed?.faultStatus === 'active'
+            ? (observed.faultSummary ?? '存在故障')
+            : '未读取';
+        const statusTiles = [
+          { id: 'posture', label: '姿态 · 电机', val: postureMotorValue, tone: observed?.motorState === 'enabled' ? 'good' : 'muted' },
+          { id: 'policy', label: '当前模式', val: policyLabel, tone: observed ? 'ink' : 'muted' },
+          { id: 'power', label: '电池 · 温度', val: powerTempValue, tone: powerTempValue !== '未读取' ? 'ink' : 'muted' },
+          { id: 'fault', label: '故障状态', val: faultText, tone: observed?.faultStatus === 'clear' ? 'good' : observed?.faultStatus === 'active' ? 'bad' : 'muted' },
+        ] as const;
+
         content = (
           <View style={st.paneStack} testID="control-settings-page-机器狗维护">
             {group('电机标零', (
-              <View style={st.zeroHeroBox} testID="control-settings-zeroing-card">
-                <View style={st.zeroHeroTop}>
-                  <View style={{ flex: 1, gap: 2, minWidth: 0 }}>
-                    <Text numberOfLines={1} style={[text, { fontWeight: '600' }]}>关节零点标定</Text>
-                    <Text numberOfLines={1} style={small}>
-                      {observed && p.zeroReady ? '条件已就绪，可执行标零' : (p.zeroHint ?? '需连接机器狗并保持坐下趴地')}
-                    </Text>
-                  </View>
+              <View style={[st.zeroHeroCompact, narrow && st.zeroHeroCompactStacked]} testID="control-settings-zeroing-card">
+                <View style={{ flex: 1, gap: 2, minWidth: 0 }}>
+                  <Text numberOfLines={1} style={[text, { fontWeight: '600' }]}>关节零点标定</Text>
+                  <Text numberOfLines={1} style={small}>
+                    {observed && p.zeroReady ? '条件已就绪，可执行标零' : (p.zeroHint ?? '请先趴地并保持静止')}
+                  </Text>
                 </View>
-                <View style={st.zeroHeroActions}>
+                <View style={st.zeroHeroInlineActions}>
                   {p.onOpenZeroingGuide ? (
                     <Pressable
                       accessibilityLabel="查看标零教程"
                       accessibilityRole="button"
                       onPress={p.onOpenZeroingGuide}
-                      style={({ pressed }) => [st.inlineActionBtn, { flex: 1, justifyContent: 'center' }, pressed && st.pressed]}
+                      style={({ pressed }) => [st.inlineActionBtn, pressed && st.pressed]}
                       testID="control-settings-zeroing-guide"
                     >
                       <Ionicons color={accent.ink} name="book-outline" size={14} />
@@ -1403,21 +1436,46 @@ export function renderControlSettings(p: SettingsProps) {
             ))}
 
             {group('机器人状态', <>
-              {row('姿态 · 电机', value(postureLabel === motorLabel ? postureLabel : `${postureLabel} · ${motorLabel}`, observed?.motorState === 'enabled'))}
-              {row('当前模式', value(policyLabel))}
-              {row(
-                '电池与温度',
-                value(
-                  [
-                    typeof batteryVoltage === 'number' && Number.isFinite(batteryVoltage) ? `${batteryVoltage.toFixed(1)}V` : null,
-                    maxTempC !== null ? `${maxTempC}°C` : null,
-                  ].filter(Boolean).join(' · ') || '未读取',
-                ),
-              )}
-              {row('故障状态', value(observed?.faultStatus === 'clear' ? '正常' : observed?.faultStatus === 'active' ? observed.faultSummary ?? '存在故障' : '未读取', observed?.faultStatus === 'clear'))}
-              {p.onStopNow
-                ? row(
-                    '紧急制动',
+              <View style={st.statusMetricGrid} testID="control-settings-status-grid">
+                {statusTiles.map(tile => (
+                  <View key={tile.id} style={[st.statusMetricCell, narrow && st.statusMetricCellNarrow]}>
+                    <Text numberOfLines={1} style={st.statusMetricLabel}>{tile.label}</Text>
+                    <Text
+                      numberOfLines={1}
+                      style={[
+                        st.statusMetricValue,
+                        tile.tone === 'good' && { color: c.green },
+                        tile.tone === 'bad' && { color: '#FCA5A5' },
+                        tile.tone === 'muted' && { color: c.muted, fontWeight: '500' },
+                      ]}
+                    >
+                      {tile.val}
+                    </Text>
+                  </View>
+                ))}
+              </View>
+              {p.onOpenFirmwareUpdate || p.onStopNow ? (
+                <View style={st.statusQuickBar}>
+                  {p.onOpenFirmwareUpdate ? (
+                    <Pressable
+                      accessibilityLabel="固件更新"
+                      accessibilityRole="button"
+                      onPress={p.onOpenFirmwareUpdate}
+                      style={({ pressed }) => [st.statusFirmwareLink, pressed && st.pressed]}
+                      testID={'control-settings-firmware-update'}
+                    >
+                      <Text numberOfLines={1} style={[text, { fontWeight: '500' }]}>固件更新</Text>
+                      <View style={st.statusFirmwareRight}>
+                        {(p.firmwareUpdateBadge ?? p.inlineConnection?.firmwareVersion ?? snapshot.firmware) ? (
+                          <Text numberOfLines={1} style={small}>
+                            {p.firmwareUpdateBadge ?? p.inlineConnection?.firmwareVersion ?? snapshot.firmware}
+                          </Text>
+                        ) : null}
+                        <Ionicons color={c.muted} name="chevron-forward" size={14} />
+                      </View>
+                    </Pressable>
+                  ) : null}
+                  {p.onStopNow ? (
                     <Pressable
                       accessibilityLabel="立即执行软急停"
                       accessibilityRole="button"
@@ -1428,43 +1486,88 @@ export function renderControlSettings(p: SettingsProps) {
                     >
                       <Ionicons color="#FFFFFF" name="hand-left-outline" size={14} />
                       <Text numberOfLines={1} style={[st.inlineActionText, { color: '#FFFFFF', fontWeight: '600' }]}>立即急停</Text>
-                    </Pressable>,
-                  )
-                : null}
+                    </Pressable>
+                  ) : null}
+                </View>
+              ) : null}
             </>)}
 
             {group(`四腿电机矩阵 ${joints.length ? `${onlineCount}/${joints.length}` : ''}`.trim(), <>
-              {joints.length === 0 ? (
-                row('关节状态', value('未读取'))
-              ) : (
-                <View style={st.motorGrid} testID="control-settings-motor-list">
-                  {joints.map(joint => {
-                    const health = motorHealth(joint);
-                    const bad = health === '故障' || health === '离线';
-                    return (
-                      <View
-                        key={joint.id}
-                        style={[st.motorCell, bad && st.motorCellBad]}
-                        testID={`control-settings-motor-${joint.id}`}
-                        accessible
-                        accessibilityLabel={`${joint.label} ${health}`}
-                      >
-                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                          <View style={[st.motorDot, { backgroundColor: bad ? '#EF4444' : joint.online ? '#34D399' : '#6B6B6B' }]} />
-                          <Text numberOfLines={1} style={[text, { flex: 1, fontSize: sp(12) }]}>{joint.label}</Text>
-                        </View>
-                        <Text numberOfLines={1} style={[small, { fontSize: sp(11.5), fontVariant: ['tabular-nums'] }]}>
-                          {[
-                            health,
-                            typeof joint.temperatureC === 'number' && Number.isFinite(joint.temperatureC) ? `${Math.round(joint.temperatureC)}°C` : null,
-                            typeof joint.positionDeg === 'number' && Number.isFinite(joint.positionDeg) ? `${Math.round(joint.positionDeg)}°` : null,
-                          ].filter(Boolean).join(' · ')}
-                        </Text>
-                      </View>
-                    );
-                  })}
+              <View style={st.matrixWrap} testID="control-settings-motor-list">
+                <View style={st.matrixColHead}>
+                  <View style={st.matrixLegCol} />
+                  {MAINT_MATRIX_COLS.map(col => (
+                    <Text key={col} numberOfLines={1} style={st.matrixColLabel}>{col}</Text>
+                  ))}
                 </View>
-              )}
+                <View style={st.matrixRows}>
+                  {MAINT_MATRIX_LEGS.map(leg => (
+                    <View key={leg.id} style={st.matrixRow}>
+                      <View style={st.matrixLegCol}>
+                        <Text numberOfLines={1} style={st.matrixLegLabel}>{leg.shortLabel}</Text>
+                      </View>
+                      {leg.joints.map(([id, fullLabel]) => {
+                        const joint = joints.find(item => item.id === id);
+                        const health = joint ? motorHealth(joint) : '未同步';
+                        const hasFault = Boolean(joint && (joint.fault === 'active' || (joint.errors?.length ?? 0) > 0));
+                        const isOffline = Boolean(joint && joint.online === false);
+                        const isOnline = Boolean(joint && joint.online === true);
+                        const tempNum = isOnline && typeof joint?.temperatureC === 'number' && Number.isFinite(joint.temperatureC)
+                          ? Math.round(joint.temperatureC)
+                          : null;
+                        const dotColor = hasFault
+                          ? '#EF4444'
+                          : isOffline
+                            ? '#666666'
+                            : tempNum !== null && tempNum >= 75
+                              ? '#EF4444'
+                              : tempNum !== null && tempNum >= 60
+                                ? '#F59E0B'
+                                : isOnline
+                                  ? '#34D399'
+                                  : 'rgba(255, 255, 255, 0.22)';
+                        const cellText = !joint
+                          ? '--'
+                          : hasFault
+                            ? '故障'
+                            : isOffline
+                              ? '离线'
+                              : tempNum !== null
+                                ? `${tempNum}°C`
+                                : health;
+                        return (
+                          <Pressable
+                            key={id}
+                            accessibilityLabel={`${leg.label}${fullLabel} ${health}`}
+                            accessibilityRole="button"
+                            disabled={!p.onDiagnostics}
+                            onPress={p.onDiagnostics}
+                            style={({ pressed }) => [
+                              st.matrixCell,
+                              isOffline && st.matrixCellOffline,
+                              hasFault && st.matrixCellBad,
+                              pressed && p.onDiagnostics && st.pressed,
+                            ]}
+                            testID={`control-settings-motor-${id}`}
+                          >
+                            <View style={[st.matrixDot, { backgroundColor: dotColor }]} />
+                            <Text
+                              numberOfLines={1}
+                              style={[
+                                st.matrixCellText,
+                                isOnline && !hasFault && { color: c.ink },
+                                hasFault && { color: '#FCA5A5', fontWeight: '600' },
+                              ]}
+                            >
+                              {cellText}
+                            </Text>
+                          </Pressable>
+                        );
+                      })}
+                    </View>
+                  ))}
+                </View>
+              </View>
               {link('control-open-diagnostics', '电机诊断', p.onDiagnostics)}
               {p.onOpenHudJointParams ? link('control-settings-open-joint-params', '关节参数浮窗', p.onOpenHudJointParams) : null}
               {p.onOpenHudJointTemp ? link('control-settings-open-joint-temp', '关节温度浮窗', p.onOpenHudJointTemp) : null}
@@ -1476,14 +1579,19 @@ export function renderControlSettings(p: SettingsProps) {
               </View>
               <View style={st.chipWrap} testID="control-settings-mode-list">
                 {livePolicies.length > 0 ? (
-                  livePolicies.map(option =>
-                    chip(
-                      `control-settings-mode-${option.id}`,
-                      option.label,
-                      p.onSelectPolicy ? () => p.onSelectPolicy?.(option.id) : undefined,
-                      { active: option.selected, disabled: option.disabled || option.selected, hint: option.hint },
-                    ),
-                  )
+                  <>
+                    {livePolicies.map(option =>
+                      chip(
+                        `control-settings-mode-${option.id}`,
+                        option.label,
+                        p.onSelectPolicy ? () => p.onSelectPolicy?.(option.id) : undefined,
+                        { active: option.selected, disabled: option.disabled || option.selected, hint: option.hint },
+                      ),
+                    )}
+                    {p.onOpenHudBodyHeight
+                      ? chip('control-settings-mode-height', '升降', p.onOpenHudBodyHeight, { active: Boolean(p.bodyHeightActive) })
+                      : null}
+                  </>
                 ) : (
                   <Text style={small}>未读取</Text>
                 )}
@@ -1562,7 +1670,14 @@ export function renderControlSettings(p: SettingsProps) {
                     p.appUpdateStatusLabel ?? undefined,
                   )
                 : null}
-              {row('机器人版本', value(p.inlineConnection?.firmwareVersion ?? snapshot.firmware ?? '未读取'))}
+              {p.onOpenFirmwareUpdate
+                ? link(
+                    'control-about-firmware-update',
+                    '机器人固件',
+                    p.onOpenFirmwareUpdate,
+                    p.firmwareUpdateBadge ?? p.inlineConnection?.firmwareVersion ?? snapshot.firmware ?? '固件更新',
+                  )
+                : row('机器人版本', value(p.inlineConnection?.firmwareVersion ?? snapshot.firmware ?? '未读取'))}
               {p.inlineConnection?.lastSyncLabel ? row('最近同步', value(p.inlineConnection.lastSyncLabel)) : null}
               {row('显示字库', value('MiSans'))}
             </>)}
@@ -1683,15 +1798,18 @@ export function renderControlSettings(p: SettingsProps) {
               </Text>
             </View>
 
-            <Pressable
-              testID="control-close-settings"
-              accessibilityLabel="关闭设置"
-              accessibilityRole="button"
-              onPress={p.onClose}
-              style={({ pressed }) => [st.closeBtn, pressed && st.pressed]}
-            >
-              <Ionicons name="close" size={17} color={c.ink} />
-            </Pressable>
+            <View style={st.paneHeaderRight}>
+              {activeSubview !== 'tabs' && p.subviewHeaderAccessory ? p.subviewHeaderAccessory : null}
+              <Pressable
+                testID="control-close-settings"
+                accessibilityLabel="关闭设置"
+                accessibilityRole="button"
+                onPress={p.onClose}
+                style={({ pressed }) => [st.closeBtn, pressed && st.pressed]}
+              >
+                <Ionicons name="close" size={17} color={c.ink} />
+              </Pressable>
+            </View>
           </View>
 
           {activeSubview === 'layout' || activeSubview === 'input' ? (
@@ -1849,8 +1967,15 @@ const st = StyleSheet.create({
   paneTitleGroup: {
     alignItems: 'center',
     flexDirection: 'row',
+    flexShrink: 1,
     gap: 8,
     minWidth: 0,
+  },
+  paneHeaderRight: {
+    alignItems: 'center',
+    flexDirection: 'row',
+    flexShrink: 0,
+    gap: 10,
   },
   backSubviewBtn: {
     alignItems: 'center',
@@ -2165,11 +2290,6 @@ const st = StyleSheet.create({
     paddingVertical: 0,
     textAlignVertical: 'center',
   },
-  leaseSlot: {
-    borderBottomColor: controlSettingsColors.lineSoft,
-    borderBottomWidth: StyleSheet.hairlineWidth,
-    paddingVertical: 6,
-  },
 
   /* Maintenance Chips & 4-Leg Motor Matrix */
   chipWrap: {
@@ -2196,80 +2316,260 @@ const st = StyleSheet.create({
     fontWeight: '500',
     lineHeight: 17,
   },
-  motorGrid: {
+  matrixWrap: {
+    gap: 5,
+    paddingVertical: 6,
+  },
+  matrixColHead: {
+    alignItems: 'center',
+    flexDirection: 'row',
+    gap: 6,
+    paddingBottom: 2,
+  },
+  matrixLegCol: {
+    justifyContent: 'center',
+    width: 34,
+  },
+  matrixColLabel: {
+    color: 'rgba(255, 255, 255, 0.42)',
+    flex: 1,
+    fontSize: 10.5,
+    fontWeight: '500',
+    textAlign: 'center',
+  },
+  matrixRows: {
+    gap: 5,
+  },
+  matrixRow: {
+    alignItems: 'center',
+    flexDirection: 'row',
+    gap: 6,
+  },
+  matrixLegLabel: {
+    color: controlSettingsColors.muted,
+    fontSize: 11.5,
+    fontWeight: '600',
+  },
+  matrixCell: {
+    alignItems: 'center',
+    backgroundColor: controlSettingsColors.track,
+    borderColor: controlSettingsColors.lineSoft,
+    borderRadius: 8,
+    borderWidth: 1,
+    flex: 1,
+    flexDirection: 'row',
+    gap: 5,
+    height: 30,
+    justifyContent: 'center',
+    paddingHorizontal: 6,
+  },
+  matrixCellOffline: {
+    backgroundColor: '#242424',
+  },
+  matrixCellBad: {
+    backgroundColor: 'rgba(239, 68, 68, 0.14)',
+    borderColor: 'rgba(239, 68, 68, 0.46)',
+  },
+  matrixDot: {
+    borderRadius: 3,
+    height: 6,
+    width: 6,
+  },
+  matrixCellText: {
+    color: controlSettingsColors.muted,
+    fontSize: 11.5,
+    fontVariant: ['tabular-nums'],
+    fontWeight: '500',
+  },
+
+  /* Compact Robot Status Grid & Quick Action Bar */
+  statusMetricGrid: {
     flexDirection: 'row',
     flexWrap: 'wrap',
     gap: 6,
-    paddingVertical: 6,
+    paddingTop: 6,
+    paddingBottom: 6,
   },
-  motorCell: {
+  statusMetricCell: {
     backgroundColor: controlSettingsColors.track,
     borderColor: controlSettingsColors.lineSoft,
     borderRadius: 9,
     borderWidth: 1,
-    flexBasis: '48%',
+    flexBasis: '23%',
     flexGrow: 1,
-    gap: 2,
-    paddingHorizontal: 9,
-    paddingVertical: 6,
+    gap: 3,
+    minWidth: 108,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
   },
-  motorCellBad: {
-    backgroundColor: 'rgba(248, 113, 113, 0.10)',
-    borderColor: 'rgba(248, 113, 113, 0.50)',
+  statusMetricCellNarrow: {
+    flexBasis: '47%',
   },
-  motorDot: {
-    borderRadius: 3.5,
-    height: 7,
-    width: 7,
+  statusMetricLabel: {
+    color: controlSettingsColors.muted,
+    fontSize: 10.5,
+    fontWeight: '500',
+    lineHeight: 14,
+  },
+  statusMetricValue: {
+    color: controlSettingsColors.ink,
+    fontSize: 13,
+    fontVariant: ['tabular-nums'],
+    fontWeight: '600',
+    lineHeight: 17,
+  },
+  statusQuickBar: {
+    alignItems: 'center',
+    borderTopColor: controlSettingsColors.lineSoft,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    flexDirection: 'row',
+    gap: 8,
+    paddingTop: 8,
+    paddingBottom: 2,
+  },
+  statusFirmwareLink: {
+    alignItems: 'center',
+    backgroundColor: controlSettingsColors.track,
+    borderColor: controlSettingsColors.lineSoft,
+    borderRadius: 8,
+    borderWidth: 1,
+    flex: 1,
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    minHeight: 32,
+    paddingHorizontal: 10,
+  },
+  statusFirmwareRight: {
+    alignItems: 'center',
+    flexDirection: 'row',
+    gap: 5,
   },
 
-  /* Motor Zeroing Card & Interactive Guide */
-  zeroHeroBox: {
+  /* Motor Zeroing Card & Interactive Guide with CAD Blueprint */
+  zeroHeroCompact: {
+    alignItems: 'center',
+    flexDirection: 'row',
     gap: 10,
-    paddingVertical: 6,
+    paddingVertical: 5,
   },
-  zeroHeroTop: {
+  zeroHeroCompactStacked: {
+    alignItems: 'stretch',
+    flexDirection: 'column',
+  },
+  zeroHeroInlineActions: {
     alignItems: 'center',
     flexDirection: 'row',
     gap: 8,
-    justifyContent: 'space-between',
+    flexShrink: 0,
   },
-  zeroHeroActions: {
+  zeroGuideLayout: {
+    alignItems: 'center',
     flexDirection: 'row',
+    gap: 12,
+    paddingVertical: 6,
+  },
+  zeroGuideLayoutStacked: {
+    alignItems: 'stretch',
+    flexDirection: 'column',
+  },
+  zeroDiagramCard: {
+    alignItems: 'center',
+    backgroundColor: controlSettingsColors.track,
+    borderColor: controlSettingsColors.lineSoft,
+    borderRadius: 10,
+    borderWidth: 1,
     gap: 8,
+    justifyContent: 'center',
+    overflow: 'hidden',
+    paddingHorizontal: 12,
+    paddingVertical: 12,
+    width: '44%',
+  },
+  zeroDiagramCardStacked: {
+    width: '100%',
+  },
+  zeroDiagramImg: {
+    height: 76,
+    maxWidth: 260,
+    width: '100%',
+  },
+  zeroDiagramCaption: {
+    color: controlSettingsColors.muted,
+    fontSize: 11,
+    fontWeight: '500',
+    lineHeight: 14,
   },
   zeroStepList: {
-    gap: 10,
-    paddingVertical: 6,
+    flex: 1,
+    gap: 9,
+    minWidth: 0,
   },
   zeroStepRow: {
     alignItems: 'flex-start',
     flexDirection: 'row',
-    gap: 10,
+    gap: 9,
   },
   zeroStepBadge: {
     alignItems: 'center',
     borderColor: controlSettingsColors.line,
-    borderRadius: 12,
+    borderRadius: 11,
     borderWidth: 1,
-    height: 24,
+    height: 22,
     justifyContent: 'center',
     marginTop: 1,
-    width: 24,
+    width: 22,
   },
   zeroStepNum: {
     color: controlSettingsColors.ink,
-    fontSize: 12,
+    fontSize: 11.5,
     fontVariant: ['tabular-nums'],
     fontWeight: '700',
   },
   zeroStepCopy: {
     flex: 1,
-    gap: 2,
+    gap: 1,
     minWidth: 0,
   },
   zeroCheckList: {
-    gap: 2,
+    gap: 4,
+    paddingTop: 4,
+  },
+  zeroCheckGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 6,
+  },
+  zeroCheckTile: {
+    backgroundColor: controlSettingsColors.track,
+    borderColor: controlSettingsColors.lineSoft,
+    borderRadius: 9,
+    borderWidth: 1,
+    flexBasis: '31%',
+    flexGrow: 1,
+    gap: 5,
+    minWidth: 116,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+  },
+  zeroCheckBottom: {
+    alignItems: 'center',
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    gap: 6,
+  },
+  zeroMiniBtn: {
+    backgroundColor: controlSettingsColors.surfaceElevated,
+    borderColor: controlSettingsColors.line,
+    borderRadius: 6,
+    borderWidth: 1,
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+  },
+  zeroMiniBtnText: {
+    color: controlSettingsColors.ink,
+    fontSize: 11,
+    fontWeight: '600',
+    lineHeight: 14,
   },
   zeroCheckLeft: {
     alignItems: 'center',

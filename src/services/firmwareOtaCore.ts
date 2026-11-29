@@ -33,6 +33,8 @@ export interface CloudOtaRelease {
   policySlot?: string;
   component?: string;
   adminOnly?: boolean;
+  changelog?: string;
+  publishedAtMs?: number;
 }
 
 export interface CloudOtaInspectResult {
@@ -113,19 +115,38 @@ export function formatFirmwareBytes(bytes: number | null | undefined): string {
   return `${Math.round(bytes)} B`;
 }
 
+export function formatFirmwareDate(timestampMs: number | null | undefined, compact = false): string {
+  if (typeof timestampMs !== 'number' || !Number.isFinite(timestampMs) || timestampMs <= 0) return '—';
+  const d = new Date(timestampMs);
+  if (Number.isNaN(d.getTime())) return '—';
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return compact ? `${m}-${day}` : `${y}-${m}-${day}`;
+}
+
 export function describeReleaseTitle(release: CloudOtaRelease): string {
-  if (release.artifactType === 'release_bundle') return '整机系统更新';
-  if (release.artifactType === 'brainstem_release') return '主控系统更新';
-  if (release.artifactType === 'policy_package') return '步态策略更新';
+  if (release.artifactType === 'release_bundle') return '整机固件包';
+  if (release.artifactType === 'brainstem_release') return '主控固件';
+  if (release.artifactType === 'policy_package') {
+    const slot = (release.policySlot ?? '').trim().toLowerCase();
+    if (slot === 'flat') return '平地运动策略';
+    if (slot === 'stairs') return '爬楼越障策略';
+    if (slot === 'height') return '机身高度策略';
+    if (slot === 'recovery') return '自主起身策略';
+    return '运动控制策略';
+  }
   if (release.artifactType === 'component_release') {
     const comp = (release.component ?? '').toLowerCase();
-    if (comp === 'voice') return '语音交互更新';
-    if (comp === 'brainstem') return '主控系统更新';
-    if (comp === 'fw-esp32') return '外设板固件';
+    if (comp === 'voice') return '语音交互固件';
+    if (comp === 'brainstem') return '主控固件';
+    if (comp === 'cloud-link') return '云端通信固件';
+    if (comp === 'nav' || comp === 'nav2' || comp === 'lingtu') return '定位导航固件';
+    if (comp === 'fw-esp32') return '外设控制板固件';
     if (comp === 'fw-bms') return '电池管理固件';
-    if (comp === 'ota') return '更新服务组件';
+    if (comp === 'ota') return '升级服务固件';
   }
-  return '系统组件更新';
+  return '系统固件';
 }
 
 export function partitionFirmwareReleases(releases: readonly CloudOtaRelease[]): {

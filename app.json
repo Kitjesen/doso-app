@@ -3,7 +3,7 @@
     "name": "DOSO",
     "slug": "hongsen",
     "scheme": "doso",
-    "version": "0.0.1",
+    "version": "0.0.7",
     "orientation": "landscape",
     "icon": "./assets/brand/doso-lighthouse-app-icon.png",
     "userInterfaceStyle": "automatic",
@@ -23,7 +23,7 @@
       },
       "predictiveBackGestureEnabled": false,
       "package": "com.doso.robot",
-      "versionCode": 1,
+      "versionCode": 7,
       "intentFilters": [
         {
           "action": "VIEW",

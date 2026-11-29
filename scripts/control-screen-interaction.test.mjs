@@ -126,6 +126,7 @@ vm.runInNewContext(ts.transpileModule(readFileSync(new URL('../src/components/co
   exports: landscapeHudModule.exports,
   require(name) {
     if (name in hudComponentDependencies) return hudComponentDependencies[name];
+    if (name === 'expo-linear-gradient') return { LinearGradient: 'LinearGradient' };
     if (name === './ControlHudDashboard') return controlHudDashboardModule.exports;
     if (name === './ControlHudPanels') return controlHudPanelsModule.exports;
     throw new Error(`Unexpected landscape HUD dependency: ${name}`);
@@ -317,6 +318,7 @@ function mount({ dev = true, initialAppState = 'active', dimensions = { fontScal
     'expo-linear-gradient': { LinearGradient: 'LinearGradient' },
     '../components/ControlPanelMotion': { ControlPanelMotion: 'ControlPanelMotion' },
     './ControlPanelMotion': { ControlPanelMotion: 'ControlPanelMotion' },
+    './FirmwareUpdateScreen': { FirmwareUpdateScreen: 'FirmwareUpdateScreen', FirmwareHeaderSteps: 'FirmwareHeaderSteps' },
     'react-native-safe-area-context': { useSafeAreaInsets: () => ({ top: 0, left: 0, right: 0, bottom: 0 }), SafeAreaView: 'SafeAreaView' },
     '../components/ControlJoystick': { ControlJoystickPair },
     '../components/standby3d/standbyDriveBus': standbyDriveBusStub,
@@ -386,7 +388,9 @@ function mount({ dev = true, initialAppState = 'active', dimensions = { fontScal
               ? { FsdSegmentedControl: 'FsdSegmentedControl', FsdSwitch: 'FsdSwitch', FsdDetentSlider: 'FsdDetentSlider', FsdSheetMotion: 'FsdSheetMotion', FsdTabReveal: 'FsdTabReveal', FsdRadarPulse: 'FsdRadarPulse', triggerFsdLayoutSpring() { } }
               : name === '../screens/WifiDiscoveryPanel'
                 ? { WifiDiscoveryPanel: 'WifiDiscoveryPanel' }
-                : dependencies[name],
+                : name === '../../assets/robot/thunder-v4-zero-sit-line.png'
+                  ? { uri: 'asset://robot/thunder-v4-zero-sit-line.png' }
+                  : dependencies[name],
   });
   dependencies['../components/ControlReferenceUi'] = referenceUi.exports;
 
@@ -656,8 +660,8 @@ function capableProps() {
 
 test('landscape shows the current control owner without guessing', () => {
   const screen = mount({ dev: false, dimensions: { fontScale: 1, width: 800, height: 480 } });
-  for (const [owner, label] of [['none', '无人控制'], ['this-device', '本设备控制'],
-  ['remote', '远程控制中'], ['robot-remote', '机器人侧遥控中'], ['unknown', '控制状态未知']]) {
+  for (const [owner, label] of [['none', '就绪'], ['this-device', '本机操控'],
+  ['remote', '远程操控中'], ['robot-remote', '遥控器使用中'], ['unknown', '状态未知']]) {
     screen.render({ connected: true, runtimeState: { controlLink: 'connected', controlOwner: owner } });
     assert.equal(screen.find('control-owner').props.accessibilityLabel, label);
     assert.ok(screen.find('control-open-connection').props.accessibilityLabel.includes(label));
@@ -938,7 +942,8 @@ test('all five FSD settings pages show distinct content without granting control
     assert.ok(screen.find('control-action-stop'));
     assert.ok(screen.find('control-close-settings'));
     assert.equal(screen.find(`control-settings-tab-${page}`).props.accessibilityState.selected, true);
-    assert.equal(Boolean(screen.find('control-lease')), page === '连接与设备');
+    assert.equal(Boolean(screen.find('control-settings-hotspot-radar')), page === '连接与设备');
+    assert.equal(screen.find('control-lease'), undefined);
     assert.equal(screen.pair.disabled, true);
   }
   assert.equal(sent, 0); assert.equal(acquired, 0); assert.equal(released, 0);
@@ -955,8 +960,9 @@ test('settings keep robot authority separate from input source and retire discon
     connected: true, inputSource: 'physical', runtimeState
   });
   screen.find('control-open-more').props.onPress(); screen.render();
+  assert.match(screen.copy, /G20 实体摇杆/);
   screen.find('control-settings-tab-连接与设备').props.onPress(); screen.render();
-  assert.match(screen.copy, /机器人侧遥控中/); assert.match(screen.copy, /G20 实体摇杆/);
+  assert.doesNotMatch(screen.copy, /控制权与终端/);
   screen.find('control-settings-tab-机器狗维护').props.onPress(); screen.render();
   assert.match(screen.copy, /已使能/); assert.match(screen.copy, /楼梯/);
   screen.render({ connected: false, runtimeState: { ...runtimeState, controlLink: 'disconnected' } });
@@ -1760,7 +1766,7 @@ test('a successful stop reports control revocation without claiming measured phy
   screen.find('control-action-stop').props.onPress();
   await new Promise(resolve => setImmediate(resolve)); screen.render();
   screen.render({ runtimeState: { controlLink: 'connected', controlAuthority: 'not-held' } });
-  assert.match(screen.copy, /控制权撤销已确认/);
+  assert.match(screen.copy, /已停止操控/);
   assert.doesNotMatch(screen.copy, /机器人已停止|机身已静止/);
   screen.unmount();
 });
@@ -2476,7 +2482,8 @@ test('compact landscape keeps the stop visible and moves lease management into s
   });
   screen.find('control-open-more').props.onPress(); screen.render();
   screen.find('control-settings-tab-连接与设备').props.onPress(); screen.render();
-  assert.ok(screen.find('control-lease'));
+  assert.ok(screen.find('control-settings-hotspot-radar'));
+  assert.equal(screen.find('control-lease'), undefined);
   assert.ok(screen.find('control-action-stop'));
   screen.unmount();
 });
@@ -3121,13 +3128,12 @@ test('G20 camera HUD settings overlay keeps live video HUD mounted, updates HUD 
   screen.find('control-setting-camera-swap').props.onPress();
   screen.render();
 
-  // Switch to 连接与设备 tab and toggle bottom dashboard expansion.
+  // Switch to 连接与设备 tab and verify redundant 控制权与终端 group is omitted.
   screen.find('control-settings-tab-连接与设备').props.onPress();
   screen.render();
   assert.ok(screen.find('control-settings-page-连接与设备'));
   assert.ok(screen.find('control-settings-hotspot-radar'));
-  screen.find('control-setting-hud-dashboard').props.onPress();
-  screen.render();
+  assert.equal(screen.find('control-setting-hud-dashboard'), undefined);
 
   // Emergency stop in the top HUD bar remains live while settings is open and closes the overlay immediately.
   screen.find('control-hud-stop').props.onPress();
@@ -3136,7 +3142,6 @@ test('G20 camera HUD settings overlay keeps live video HUD mounted, updates HUD 
   assert.equal(screen.find('control-settings-menu'), undefined);
   assert.ok(screen.find('control-landscape-hud'));
   assert.ok(screen.find('control-hud-pip-window'));
-  assert.ok(screen.find('control-hud-dashboard-collapsed'));
   assert.match(screen.find('control-hud-speed-limit-toggle').props.accessibilityLabel, /60%/);
   screen.unmount();
 });
@@ -3574,13 +3579,16 @@ test('body height panel enforces safety guards, dynamic robot range, mutual excl
     onRefreshBodyHeight: async () => { refreshes += 1; },
   });
 
-  // 1. Disconnected: open via center dock 姿态 -> 机身高度 (bottom-left dock stays clean) -> fallback 0.15–0.50 m range, all controls disabled with short truthful hint.
+  // 1. Disconnected: 升降 sits directly in Row 3 alongside 平地/楼梯/高台; bottom dock stays clean; 1-tap opens vertical left-edge rail.
   assert.equal(screen.find('control-hud-height-toggle'), undefined);
-  screen.find('control-hud-category-posture').props.onPress();
-  screen.render();
-  screen.find('control-hud-posture-height').props.onPress();
+  assert.equal(screen.find('control-hud-category-posture'), undefined);
+  assert.equal(screen.find('control-hud-posture-height'), undefined);
+  assert.ok(screen.find('control-hud-posture-prone'), '趴下 sits directly on bottom posture dock');
+  assert.ok(screen.find('control-hud-terrain-capsule-height'), '升降 sits at peer level with 平地/楼梯/高台');
+  screen.find('control-hud-terrain-capsule-height').props.onPress();
   screen.render();
   assert.ok(screen.find('control-hud-height-panel'));
+  assert.equal(screen.find('control-hud-height-slider').props.orientation, 'vertical');
   assert.equal(screen.find('control-hud-height-range').props.children.props.children, '0.15–0.50 m');
   assert.equal(screen.find('control-hud-height-hint').props.children, '请先连接机器狗');
   assert.equal(screen.find('control-hud-height-mode-toggle').props.disabled, true);
@@ -3590,10 +3598,30 @@ test('body height panel enforces safety guards, dynamic robot range, mutual excl
   assert.equal(screen.find('control-hud-height-preset-low').props.disabled, true);
   assert.doesNotMatch(screen.copy, /gRPC|SwitchProfile|SetBodyHeight|ONNX|暂未接入/);
 
-  // 2. Mutual exclusion: opening 姿态 drawer closes height panel; clicking 姿态 -> 机身高度 reopens it and refreshes when connected.
+  // 2. Connected while grounded (sitting): can switch directly into 升降 mode (same rule as 平地/楼梯/高台), then height adjustment requires standing first.
   screen.render({
     connected: true,
-    runtimeState: { controlLink: 'connected', controlAuthority: 'not-held', posture: 'standing', motorState: 'enabled' },
+    runtimeState: {
+      controlLink: 'connected',
+      controlAuthority: 'not-held',
+      posture: 'sitting',
+      motorState: 'enabled',
+      terrainMode: {
+        current: 'stairs',
+        catalogStatus: 'synced',
+        source: 'device',
+        options: [
+          { id: 'flat', label: '平地模式' },
+          { id: 'stairs', label: '楼梯模式' },
+          { id: 'platform', label: '高台模式' },
+        ],
+      },
+      policyOptions: [
+        { id: 'flat', label: '平地模式', terrainModeId: 'flat' },
+        { id: 'stairs', label: '楼梯模式', terrainModeId: 'stairs' },
+        { id: 'platform', label: '高台模式', terrainModeId: 'platform' },
+      ],
+    },
     bodyHeight: {
       available: true,
       modeId: 'height',
@@ -3607,17 +3635,23 @@ test('body height panel enforces safety guards, dynamic robot range, mutual excl
       rateMps: 0.05,
     },
   });
-  screen.find('control-hud-category-posture').props.onPress();
-  screen.render();
-  screen.find('control-hud-posture-height').props.onPress();
+  assert.equal(screen.find('control-hud-height-panel'), undefined, 'connection transition closes stale offline panel');
+  screen.find('control-hud-terrain-capsule-height').props.onPress();
   screen.render();
   assert.ok(screen.find('control-hud-height-panel'));
   assert.equal(refreshes, 1);
+  screen.find('control-hud-terrain-capsule-height').props.onPress();
+  screen.render();
+  assert.equal(screen.find('control-hud-height-panel'), undefined);
+  screen.find('control-hud-terrain-capsule-height').props.onPress();
+  screen.render();
+  assert.ok(screen.find('control-hud-height-panel'));
+  assert.equal(refreshes, 2);
 
-  // 3. Connected with height_v2 bounds (0.25–0.50 m) while mode inactive: slider disabled, hint '请先开启高度模式', mode toggle enabled.
+  // 3. Connected with height_v2 bounds (0.25–0.50 m) while mode inactive: slider disabled, hint '请先开启升降模式', mode toggle enabled even when grounded.
   assert.equal(screen.find('control-hud-height-range').props.children.props.children, '0.25–0.50 m');
   assert.equal(screen.find('control-hud-height-current').props.children, '--');
-  assert.equal(screen.find('control-hud-height-hint').props.children, '请先开启高度模式');
+  assert.equal(screen.find('control-hud-height-hint').props.children, '请先开启升降模式');
   assert.equal(screen.find('control-hud-height-slider').props.disabled, true);
   assert.equal(screen.find('control-hud-height-mode-toggle').props.disabled, false);
 
@@ -3625,7 +3659,7 @@ test('body height panel enforces safety guards, dynamic robot range, mutual excl
   await screen.settle();
   assert.deepEqual(modeCalls, [true]);
 
-  // 4. Active height mode: live readouts, slider drag preview + clamped commit, ±0.02 m fine steps, and 3 quick presets.
+  // 3b. Active 升降 mode while still grounded (sitting): slider stays locked with '请先站立' until robot stands up.
   screen.render({
     bodyHeight: {
       available: true,
@@ -3640,6 +3674,35 @@ test('body height panel enforces safety guards, dynamic robot range, mutual excl
       rateMps: 0.05,
     },
   });
+  assert.equal(screen.find('control-hud-height-slider').props.disabled, true);
+  assert.equal(screen.find('control-hud-height-hint').props.children, '请先站立');
+
+  // 4. Stand up in active 升降 mode: live readouts, vertical slider drag preview + clamped commit, ±0.02 m fine steps, and 3 quick presets unlock.
+  screen.render({
+    runtimeState: {
+      controlLink: 'connected',
+      controlAuthority: 'not-held',
+      posture: 'standing',
+      motorState: 'enabled',
+      terrainMode: {
+        current: 'flat',
+        catalogStatus: 'synced',
+        source: 'device',
+        options: [
+          { id: 'flat', label: '平地模式' },
+          { id: 'stairs', label: '楼梯模式' },
+          { id: 'platform', label: '高台模式' },
+        ],
+      },
+      policyOptions: [
+        { id: 'flat', label: '平地模式', terrainModeId: 'flat' },
+        { id: 'stairs', label: '楼梯模式', terrainModeId: 'stairs' },
+        { id: 'platform', label: '高台模式', terrainModeId: 'platform' },
+      ],
+    },
+  });
+  assert.equal(screen.find('control-hud-terrain-capsule-height').props.accessibilityState.selected, true);
+  assert.equal(screen.find('control-hud-terrain-capsule-flat').props.accessibilityState.selected, false, '升降 mode is mutually exclusive with 平地');
   assert.equal(screen.find('control-hud-height-current').props.children, '0.38 m');
   assert.equal(screen.find('control-hud-height-target').props.children, '0.38 m');
   assert.equal(screen.find('control-hud-height-hint'), undefined);
@@ -3973,6 +4036,21 @@ test('proactive alert banner, physical auto-hide discs, unified openSettingsSign
   screen.render();
   assert.equal(stood, 1);
   assert.ok(screen.hapticCalls.includes('confirm'));
+  // Robot reports standing after stand-up completes, unlocking body height adjustments.
+  screen.render({
+    runtimeState: {
+      controlLink: 'connected',
+      controlAuthority: 'not-held',
+      controlOwner: 'none',
+      posture: 'standing',
+      motorState: 'enabled',
+      faultStatus: 'clear',
+      battery: { voltageV: 53.0 },
+      joints: [
+        { id: '12', label: '前右足轮', source: 'device', online: true, statusCode: 2, temperatureC: 42 },
+      ],
+    },
+  });
 
   screen.find('control-hud-speed-limit-toggle').props.onPress();
   screen.render();
@@ -3980,9 +4058,7 @@ test('proactive alert banner, physical auto-hide discs, unified openSettingsSign
   screen.render();
   assert.equal(screen.hapticCalls.filter(k => k === 'step').length, 1);
 
-  screen.find('control-hud-category-posture').props.onPress();
-  screen.render();
-  screen.find('control-hud-posture-height').props.onPress();
+  screen.find('control-hud-terrain-capsule-height').props.onPress();
   screen.render();
   screen.find('control-hud-height-inc').props.onPress();
   screen.render();
@@ -4025,7 +4101,8 @@ test('proactive alert banner, physical auto-hide discs, unified openSettingsSign
   screen.render({ connected: false, runtimeState: { controlLink: 'disconnected' } });
   screen.find('control-settings-tab-机器狗维护').props.onPress();
   screen.render();
-  assert.match(screen.copy, /关节状态/);
+  assert.match(screen.copy, /四腿电机矩阵/);
+  assert.match(screen.copy, /左前/);
   assert.doesNotMatch(screen.copy, /未读取 · 未读取/);
   assert.doesNotMatch(JSON.stringify(screen.find('control-settings-open-joint-params')), /"L1"/);
 
@@ -4890,10 +4967,8 @@ test('G20 and landscape HUD keep notifications strictly below top bar, clear of 
     screen.find('control-hud-voice-toggle').props.onPress();
     screen.render();
 
-    // 7. Floating panel (Body Height): suppresses passive prompt, anchors active hudNotice at bottom-center, and never shifts panel top.
-    screen.find('control-hud-category-posture').props.onPress();
-    screen.render();
-    screen.find('control-hud-posture-height').props.onPress();
+    // 7. Vertical left-edge 升降 rail: opens via Row 3 升降 mode capsule, suppresses passive prompt, anchors active hudNotice at bottom-center, and never shifts rail top.
+    screen.find('control-hud-terrain-capsule-height').props.onPress();
     screen.render();
     const overlayStackBefore = flat(screen.find('control-hud-overlay-stack').props.style);
     assert.equal(screen.find('control-operation-feedback'), undefined, `${vp.name}: passive prompt suppressed under BodyHeightPanel`);
