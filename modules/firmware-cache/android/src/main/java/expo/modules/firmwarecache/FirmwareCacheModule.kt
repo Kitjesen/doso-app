@@ -485,6 +485,7 @@ class FirmwareCacheModule : Module() {
         }
         if (installRes.exitCode != 0 || !installRes.stdout.contains("BOOTSTRAP_OK")) {
           val detail = (installRes.stderr + "\n" + installRes.stdout).trim()
+          android.util.Log.e("DosoFirmwareCache", "bootstrap_install_failed (rc=${installRes.exitCode}): $detail")
           if (detail.contains("incorrect password", ignoreCase = true) || detail.contains("Sorry, try again", ignoreCase = true)) {
             throw IOException("ssh_auth_failed")
           }
@@ -809,7 +810,7 @@ RuntimeDirectoryPreserve=yes
 DROPIN
 if test -f /etc/doso/brainstem.env && grep -Eq '^[[:space:]]*(DOSO_FIRMWARE_VERSION|DOSO_RELEASE_ID|DOSO_GESTURES_DIR)=' /etc/doso/brainstem.env; then
   cp -a /etc/doso/brainstem.env "/etc/doso/brainstem.env.bak.$(date -u +%Y%m%dT%H%M%SZ)"
-  sed -i -E 's|^([[:space:]]*(DOSO_FIRMWARE_VERSION|DOSO_RELEASE_ID|DOSO_GESTURES_DIR)=.*)|# [bootstrap-cleared] \1|' /etc/doso/brainstem.env
+  sed -i -E 's@^([[:space:]]*(DOSO_FIRMWARE_VERSION|DOSO_RELEASE_ID|DOSO_GESTURES_DIR)=.*)@# [bootstrap-cleared] \1@' /etc/doso/brainstem.env
 fi
 install -o root -g root -m 0755 "$remoteBin" /opt/doso/components/ota/releases/bootstrap/doso-ota.new
 mv -f /opt/doso/components/ota/releases/bootstrap/doso-ota.new /opt/doso/components/ota/releases/bootstrap/doso-ota
@@ -858,9 +859,9 @@ if test -z "${'$'}HW_REV"; then
   esac
 fi
 
-BS_VER=$(get_kv "${'$'}ENV_FILE" DOSO_BRAINSTEM_VERSION)
+BS_VER=$(curl -sS --max-time 2 http://127.0.0.1:5054/health 2>/dev/null | sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"v\?\([^"]*\)".*/\1/p' | head -n1 || true)
 if test -z "${'$'}BS_VER"; then
-  BS_VER=$(curl -sS --max-time 2 http://127.0.0.1:5054/health 2>/dev/null | sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"v\?\([^"]*\)".*/\1/p' | head -n1 || true)
+  BS_VER=$(get_kv "${'$'}ENV_FILE" DOSO_BRAINSTEM_VERSION)
 fi
 test -n "${'$'}BS_VER" || BS_VER="0.0.1"
 
@@ -871,7 +872,7 @@ test -n "$(get_kv "${'$'}ENV_FILE" DOSO_MODEL)" || set_kv "${'$'}ENV_FILE" DOSO_
 set_kv "${'$'}ENV_FILE" DOSO_HARDWARE_REVISION "${'$'}HW_REV"
 test -n "$(get_kv "${'$'}ENV_FILE" DOSO_BOOTLOADER_VERSION)" || set_kv "${'$'}ENV_FILE" DOSO_BOOTLOADER_VERSION "1.0.0"
 set_kv "${'$'}ENV_FILE" DOSO_BRAINSTEM_VERSION "${'$'}BS_VER"
-test -n "$(get_kv "${'$'}ENV_FILE" DOSO_BRAINSTEM_RELEASE)" || set_kv "${'$'}ENV_FILE" DOSO_BRAINSTEM_RELEASE "v${'$'}BS_VER"
+set_kv "${'$'}ENV_FILE" DOSO_BRAINSTEM_RELEASE "v${'$'}BS_VER"
 test -n "$(get_kv "${'$'}ENV_FILE" DOSO_BATTERY_PERCENT)" || set_kv "${'$'}ENV_FILE" DOSO_BATTERY_PERCENT "100"
 set_kv "${'$'}ENV_FILE" DOSO_OTA_VERIFY_KEY "/etc/doso/ota-release-signing.pub.pem"
 set_kv "${'$'}ENV_FILE" DOSO_DEVICE_ONLINE "true"
@@ -923,7 +924,7 @@ systemctl restart doso-ota.service
 READY=0
 for _ in $(seq 1 16); do
   H=$(curl -sS --max-time 2 http://127.0.0.1:13147/health 2>/dev/null || true)
-  if echo "${'$'}H" | grep -q '"lanDirectOta":true'; then
+  if echo "${'$'}H" | grep -Eq '"lanDirectOta"[[:space:]]*:[[:space:]]*true'; then
     READY=1
     break
   fi

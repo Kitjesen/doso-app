@@ -389,4 +389,15 @@ test('Control settings expose firmware update entry and FirmwareUpdateScreen sta
     screenSrc,
     /Ed25519|SHA-256|13147|doso-ota|Supabase|HTTP|gRPC|JSON|LAN|SSH|SFTP|systemd|暂未接入|仅作预览|暂不可用/,
   );
+
+  const ktSrc = await readFile(
+    new URL('../modules/firmware-cache/android/src/main/java/expo/modules/firmwarecache/FirmwareCacheModule.kt', import.meta.url),
+    'utf8',
+  );
+  assert.doesNotMatch(
+    ktSrc,
+    /sed -i -E 's\|[^']*\|[^']*\|/,
+    'bootstrap sed -E must not use | delimiter with regex alternation',
+  );
+  assert.ok(ktSrc.includes("sed -i -E 's@^([[:space:]]*(DOSO_FIRMWARE_VERSION|DOSO_RELEASE_ID|DOSO_GESTURES_DIR)=.*)@# [bootstrap-cleared] \\1@'"));
 });

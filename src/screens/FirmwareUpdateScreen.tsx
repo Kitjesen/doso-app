@@ -1032,6 +1032,7 @@ export function FirmwareUpdateScreen({
 
   const jobBusy = Boolean(activeJob && !isTerminalOtaPhase(activeJob.phase));
   const restartingPhase = Boolean(activeJob && isRestartingOtaPhase(activeJob.phase));
+  const hasConnectedRobot = Boolean(robotHost && activeRobotHost === robotHost);
   const needsFirstInit = Boolean(
     selectedCachedPackages.length > 0
     && sharedBootstrapAgent
@@ -1511,16 +1512,20 @@ export function FirmwareUpdateScreen({
           <View style={st.well} testID="firmware-robot-push-card">
                 <View style={st.robotRow}>
                   <View style={st.robotLeft}>
-                    <View style={[st.dot, robotConnected && st.dotLive]} />
+                    <View style={[st.dot, robotConnected ? st.dotLive : hasConnectedRobot ? st.dotWarn : null]} />
                     <View style={st.rowMain}>
                       <Text numberOfLines={1} style={st.itemTitle}>
                         {robotProfile
                           ? `${robotProfile.model} · v${robotProfile.currentVersion}`
                           : connectedOverrideHost || robotHost || (deviceName !== '机器狗 Wi-Fi' ? deviceName : '未连接')}
                       </Text>
-                      {checkingRobot || connectingInline || robotConnected ? (
+                      {checkingRobot || connectingInline || robotConnected || hasConnectedRobot ? (
                         <Text numberOfLines={1} style={st.itemSub}>
-                          {checkingRobot || connectingInline ? '连接检测中…' : (activeRobotHost ?? '已连接')}
+                          {checkingRobot || connectingInline
+                            ? '连接检测中…'
+                            : robotConnected
+                              ? (activeRobotHost ?? '已连接')
+                              : '已连机器狗 · 需开启更新服务'}
                         </Text>
                       ) : null}
                     </View>
@@ -1563,7 +1568,7 @@ export function FirmwareUpdateScreen({
                     >
                       <Ionicons color={c.ink} name="wifi-outline" size={13} />
                       <Text numberOfLines={1} style={st.ghostBtnText}>
-                        {connectDrawerOpen ? '收起' : robotConnected ? '切换' : '连接'}
+                        {connectDrawerOpen ? '收起' : (robotConnected || hasConnectedRobot) ? '切换' : '连接'}
                       </Text>
                     </Pressable>
                   </View>
@@ -1833,11 +1838,11 @@ export function FirmwareUpdateScreen({
                   </View>
                 ) : null}
 
-                {/* On-demand One-Time Verification Drawer (user @ ip + password) */}
+                {/* On-demand One-Time Verification Drawer */}
                 {firstInitPromptOpen && needsFirstInit ? (
                   <View style={st.authDrawer} testID="firmware-service-init">
                     <View style={st.rowBetween}>
-                      <Text style={st.authTitle}>首次登录验证</Text>
+                      <Text style={st.authTitle}>{hasConnectedRobot ? '首次开启更新服务' : '首次登录验证'}</Text>
                       {!serviceInitializing ? (
                         <Pressable
                           onPress={() => setFirstInitPromptOpen(false)}
@@ -1848,86 +1853,130 @@ export function FirmwareUpdateScreen({
                       ) : null}
                     </View>
 
-                    <View style={st.inputRow}>
-                      <TextInput
-                        autoCapitalize="none"
-                        autoCorrect={false}
-                        editable={!serviceInitializing}
-                        onChangeText={setDeviceAccount}
-                        placeholder="用户名"
-                        placeholderTextColor="#6B6B6B"
-                        style={[st.inputField, { flex: 0.9 }]}
-                        testID="firmware-init-account"
-                        value={deviceAccount}
-                      />
-                      <Text style={st.atSep}>@</Text>
-                      <TextInput
-                        autoCapitalize="none"
-                        autoCorrect={false}
-                        editable={!serviceInitializing}
-                        onChangeText={setDeviceHost}
-                        placeholder="机器狗 IP"
-                        placeholderTextColor="#6B6B6B"
-                        style={[st.inputField, { flex: 1.4 }]}
-                        testID="firmware-init-host"
-                        value={deviceHost}
-                      />
-                    </View>
-
-                    {!robotHost ? (
-                      <View style={st.presetRow}>
-                        {QUICK_ROBOT_HOSTS.map((preset) => {
-                          const active = deviceHost.trim() === preset.host;
-                          return (
-                            <Pressable
-                              key={preset.host}
-                              disabled={serviceInitializing}
-                              onPress={() => setDeviceHost(preset.host)}
-                              style={({ pressed }) => [
-                                st.presetChip,
-                                active && st.presetChipActive,
-                                pressed && st.pressed,
-                              ]}
-                            >
-                              <Text numberOfLines={1} style={[st.presetChipText, active && st.presetChipTextActive]}>
-                                {preset.label}
-                              </Text>
-                            </Pressable>
-                          );
-                        })}
+                    {hasConnectedRobot ? (
+                      <View style={st.inputRow}>
+                        <TextInput
+                          autoCapitalize="none"
+                          autoCorrect={false}
+                          editable={!serviceInitializing}
+                          onChangeText={setDeviceAccount}
+                          placeholder="用户名"
+                          placeholderTextColor="#6B6B6B"
+                          style={[st.inputField, { flex: 0.72 }]}
+                          testID="firmware-init-account"
+                          value={deviceAccount}
+                        />
+                        <TextInput
+                          autoCapitalize="none"
+                          autoCorrect={false}
+                          editable={!serviceInitializing}
+                          onChangeText={setDevicePasscode}
+                          placeholder="密码"
+                          placeholderTextColor="#6B6B6B"
+                          secureTextEntry
+                          style={[st.inputField, { flex: 1 }]}
+                          testID="firmware-init-passcode"
+                          value={devicePasscode}
+                        />
+                        <Pressable
+                          accessibilityLabel="确认并升级"
+                          accessibilityRole="button"
+                          disabled={serviceInitializing || !deviceAccount.trim() || !devicePasscode}
+                          onPress={() => { void handleConfirmFirstInitUpgrade(); }}
+                          style={({ pressed }) => [
+                            st.confirmMiniBtn,
+                            (serviceInitializing || !deviceAccount.trim() || !devicePasscode) && st.disabled,
+                            pressed && st.pressed,
+                          ]}
+                          testID="firmware-init-and-upgrade"
+                        >
+                          <Text numberOfLines={1} style={st.confirmMiniBtnText}>
+                            {serviceInitializing ? '处理中…' : '确认升级'}
+                          </Text>
+                        </Pressable>
                       </View>
-                    ) : null}
+                    ) : (
+                      <>
+                        <View style={st.inputRow}>
+                          <TextInput
+                            autoCapitalize="none"
+                            autoCorrect={false}
+                            editable={!serviceInitializing}
+                            onChangeText={setDeviceAccount}
+                            placeholder="用户名"
+                            placeholderTextColor="#6B6B6B"
+                            style={[st.inputField, { flex: 0.9 }]}
+                            testID="firmware-init-account"
+                            value={deviceAccount}
+                          />
+                          <Text style={st.atSep}>@</Text>
+                          <TextInput
+                            autoCapitalize="none"
+                            autoCorrect={false}
+                            editable={!serviceInitializing}
+                            onChangeText={setDeviceHost}
+                            placeholder="机器狗 IP"
+                            placeholderTextColor="#6B6B6B"
+                            style={[st.inputField, { flex: 1.4 }]}
+                            testID="firmware-init-host"
+                            value={deviceHost}
+                          />
+                        </View>
 
-                    <View style={st.inputRow}>
-                      <TextInput
-                        autoCapitalize="none"
-                        autoCorrect={false}
-                        editable={!serviceInitializing}
-                        onChangeText={setDevicePasscode}
-                        placeholder="密码"
-                        placeholderTextColor="#6B6B6B"
-                        secureTextEntry
-                        style={[st.inputField, { flex: 1 }]}
-                        testID="firmware-init-passcode"
-                        value={devicePasscode}
-                      />
-                      <Pressable
-                        accessibilityLabel="确认并升级"
-                        accessibilityRole="button"
-                        disabled={serviceInitializing || !deviceHost.trim() || !deviceAccount.trim() || !devicePasscode}
-                        onPress={() => { void handleConfirmFirstInitUpgrade(); }}
-                        style={({ pressed }) => [
-                          st.confirmMiniBtn,
-                          (serviceInitializing || !deviceHost.trim() || !deviceAccount.trim() || !devicePasscode) && st.disabled,
-                          pressed && st.pressed,
-                        ]}
-                        testID="firmware-init-and-upgrade"
-                      >
-                        <Text numberOfLines={1} style={st.confirmMiniBtnText}>
-                          {serviceInitializing ? '处理中…' : '确认升级'}
-                        </Text>
-                      </Pressable>
-                    </View>
+                        <View style={st.presetRow}>
+                          {QUICK_ROBOT_HOSTS.map((preset) => {
+                            const active = deviceHost.trim() === preset.host;
+                            return (
+                              <Pressable
+                                key={preset.host}
+                                disabled={serviceInitializing}
+                                onPress={() => setDeviceHost(preset.host)}
+                                style={({ pressed }) => [
+                                  st.presetChip,
+                                  active && st.presetChipActive,
+                                  pressed && st.pressed,
+                                ]}
+                              >
+                                <Text numberOfLines={1} style={[st.presetChipText, active && st.presetChipTextActive]}>
+                                  {preset.label}
+                                </Text>
+                              </Pressable>
+                            );
+                          })}
+                        </View>
+
+                        <View style={st.inputRow}>
+                          <TextInput
+                            autoCapitalize="none"
+                            autoCorrect={false}
+                            editable={!serviceInitializing}
+                            onChangeText={setDevicePasscode}
+                            placeholder="密码"
+                            placeholderTextColor="#6B6B6B"
+                            secureTextEntry
+                            style={[st.inputField, { flex: 1 }]}
+                            testID="firmware-init-passcode"
+                            value={devicePasscode}
+                          />
+                          <Pressable
+                            accessibilityLabel="确认并升级"
+                            accessibilityRole="button"
+                            disabled={serviceInitializing || !deviceHost.trim() || !deviceAccount.trim() || !devicePasscode}
+                            onPress={() => { void handleConfirmFirstInitUpgrade(); }}
+                            style={({ pressed }) => [
+                              st.confirmMiniBtn,
+                              (serviceInitializing || !deviceHost.trim() || !deviceAccount.trim() || !devicePasscode) && st.disabled,
+                              pressed && st.pressed,
+                            ]}
+                            testID="firmware-init-and-upgrade"
+                          >
+                            <Text numberOfLines={1} style={st.confirmMiniBtnText}>
+                              {serviceInitializing ? '处理中…' : '确认升级'}
+                            </Text>
+                          </Pressable>
+                        </View>
+                      </>
+                    )}
 
                     {serviceInitializing && serviceInitProgress ? (
                       <View style={st.progressWrap}>
