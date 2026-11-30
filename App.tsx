@@ -13,6 +13,7 @@ import { useBrainstemControl } from './src/features/control/useBrainstemControl'
 import { useBrainstemTelemetry } from './src/features/control/useBrainstemTelemetry';
 import { useG20Input } from './src/features/control/useG20Input';
 import { useRememberedBrainstemConnection } from './src/features/control/useRememberedBrainstemConnection';
+import { useRobotHardwareStatus } from './src/features/control/useRobotHardwareStatus';
 import { createRobotDiagnosticsGateway } from './src/features/robot-lifecycle/robotDiagnosticsGateway';
 import { useDirectRobotConnection } from './src/features/robot-lifecycle/useDirectRobotConnection';
 import { wifiDiscoveryAdapter } from './src/features/robot-lifecycle/wifiDiscoveryAdapter';
@@ -257,6 +258,12 @@ export default function App() {
     endpoint: controlEndpoint,
     active: !robotConnectionVisible && (stage === 'main' || stage === 'joint-status' || (stage === 'control' && brainstemControl.state.connected)),
   });
+  const [jointHardwareRefreshSignal, setJointHardwareRefreshSignal] = useState(0);
+  const jointStatusHardware = useRobotHardwareStatus(
+    controlEndpoint?.host ?? null,
+    !robotConnectionVisible && stage === 'joint-status',
+    jointHardwareRefreshSignal,
+  );
 
   const devLoopbackBootstrapped = useRef(false);
   useEffect(() => {
@@ -748,10 +755,14 @@ export default function App() {
                       robotDiagram={images.thunderJointDiagram}
                       studioDiagram={THUNDER_R44_TOP_STUDIO}
                       joints={statusRuntime?.joints}
+                      hardware={jointStatusHardware}
                       observedAt={statusObservation?.observedAt}
                       refreshing={directTelemetry.refreshing}
                       error={directTelemetry.error}
-                      onRefresh={controlEndpoint ? () => { void directTelemetry.refresh(); } : undefined}
+                      onRefresh={controlEndpoint ? () => {
+                        setJointHardwareRefreshSignal(n => n + 1);
+                        void directTelemetry.refresh();
+                      } : undefined}
                       showImu
                       imu={liveControlState?.imu ?? null}
                       body={{

@@ -8,6 +8,7 @@ import { controlLandscapeHud, deriveHudAlertBanner } from '../components/control
 import { GestureDeckPanel } from '../components/ControlHudPanels';
 import { StatusBentoCard } from '../components/StatusBentoCard';
 import { ControlVoiceChatPanel } from '../components/ControlVoiceChatPanel';
+import { useRobotHardwareStatus } from '../features/control/useRobotHardwareStatus';
 import { useRobotVoiceChat } from '../features/control/useRobotVoiceChat';
 import { clampBodyHeightM, clampSpeedLimitPercent, collectHudFaults, DEFAULT_THUNDER_GESTURES, projectHudGestures, scaleControlVector, type HudBodyHeightState, type HudCameraPosition, type HudForwardDirection, type HudGestureCategoryId, type HudGestureInput, type HudHeadlightMode, type HudJointModuleKind, type HudLeftCategory, type HudLegId } from '../components/controlHudModel';
 import { triggerControlHaptic } from '../utils/haptics';
@@ -327,8 +328,14 @@ export function ControlScreen({
   const [tempModuleKind, setTempModuleKind] = useState<HudJointModuleKind>('motor');
   const [faultPanelOpen, setFaultPanelOpen] = useState(false);
   const [statusCardOpen, setStatusCardOpen] = useState(false);
+  const [hardwareRefreshSignal, setHardwareRefreshSignal] = useState(0);
   const statusCardOpenRef = useRef(false);
   statusCardOpenRef.current = statusCardOpen;
+  const robotHardware = useRobotHardwareStatus(
+    firmwareUpdateHost ?? videoProbeHost,
+    statusCardOpen && appActive && !leaving,
+    hardwareRefreshSignal,
+  );
   const voiceChatOpenRef = useRef(false);
   const voiceChatEstopRef = useRef<(() => void) | null>(null);
   const [bodyHeightPanelOpen, setBodyHeightPanelOpen] = useState(false);
@@ -2338,6 +2345,11 @@ export function ControlScreen({
           connectionLabel={immersiveConnectionLabel}
           deviceName={immersiveRobotName === 'DOSO 机器狗' ? '机器狗 Wi-Fi' : immersiveRobotName}
           joints={runtimeState?.joints}
+          hardware={robotHardware}
+          videoPhase={videoPresentation?.phase ?? null}
+          hasDedicatedRearCamera={hasDedicatedRearCamera}
+          depthActive={depthModeActive}
+          voicePhase={voiceChat.phase}
           showImu
           imu={runtimeState?.imu ?? null}
           body={{
@@ -2349,7 +2361,10 @@ export function ControlScreen({
             voltageV: runtimeState?.battery?.voltageV ?? null,
             leaseActive: controlSession?.leaseActive ?? (runtimeState?.controlAuthority === 'held' ? true : null),
           }}
-          onRefresh={onReconnect}
+          onRefresh={() => {
+            setHardwareRefreshSignal(n => n + 1);
+            onReconnect?.();
+          }}
           onClose={() => setStatusCardOpen(false)}
           maxWidth={Math.min(720, Math.max(280, effectiveSafeWidth - 16))}
           maxHeight={Math.max(220, effectiveSafeHeight - 114)}

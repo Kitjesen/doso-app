@@ -12,6 +12,7 @@ import {
 import { getProductAppearance } from '../appearance';
 import type { ControlImuReading, ControlJointState } from '../features/control/controlOperations';
 import { setControlNavigationHidden } from '../services/brainstemGrpc';
+import type { RobotHardwareStatusSnapshot } from '../services/robotHardwareStatusCore';
 import { useAppTheme } from '../theme';
 
 type Props = {
@@ -25,6 +26,11 @@ type Props = {
   robotDiagram?: ImageSourcePropType;
   studioDiagram?: ImageSourcePropType;
   joints?: readonly ControlJointState[];
+  hardware?: RobotHardwareStatusSnapshot | null;
+  videoPhase?: 'unconfigured' | 'connecting' | 'receiving' | 'stalled' | 'error' | null;
+  hasDedicatedRearCamera?: boolean;
+  depthActive?: boolean;
+  voicePhase?: string | null;
   observedAt?: string;
   refreshing?: boolean;
   error?: string | null;
@@ -43,6 +49,11 @@ export function JointStatusScreen({
   imu = null,
   showImu = false,
   joints = [],
+  hardware = null,
+  videoPhase = null,
+  hasDedicatedRearCamera = false,
+  depthActive = false,
+  voicePhase = null,
   observedAt,
   refreshing = false,
   error,
@@ -106,9 +117,12 @@ export function JointStatusScreen({
           <StatusBentoCard
             body={body}
             connectionLabel={connectionLabel}
+            depthActive={depthActive}
             deviceName={deviceName}
             emptyBanner={emptyBanner}
             error={error}
+            hardware={hardware}
+            hasDedicatedRearCamera={hasDedicatedRearCamera}
             imu={imu}
             isWorkspace={isWorkspace}
             joints={validatedJoints}
@@ -121,6 +135,8 @@ export function JointStatusScreen({
             robotDiagram={robotDiagram}
             showImu={showImu}
             studioDiagram={studioDiagram}
+            videoPhase={videoPhase}
+            voicePhase={voicePhase}
           />
         </View>
       </ScrollView>

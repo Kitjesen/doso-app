@@ -5,6 +5,13 @@ import { Image, type ImageSourcePropType, Modal, Pressable, ScrollView, StyleShe
 import { Text } from './AppText';
 import { getProductAppearance } from '../appearance';
 import type { ControlImuReading, ControlJointState } from '../features/control/controlOperations';
+import {
+  buildHardwareModulesSummary,
+  formatControlOwnerLabel,
+  type HardwareHealthTone,
+  type HardwareModuleId,
+  type RobotHardwareStatusSnapshot,
+} from '../services/robotHardwareStatusCore';
 import { useAppTheme } from '../theme';
 import { typography } from '../typography';
 
@@ -67,6 +74,11 @@ export type StatusBentoCardProps = Readonly<{
   robotDiagram?: ImageSourcePropType;
   studioDiagram?: ImageSourcePropType;
   joints?: readonly ControlJointState[];
+  hardware?: RobotHardwareStatusSnapshot | null;
+  videoPhase?: 'unconfigured' | 'connecting' | 'receiving' | 'stalled' | 'error' | null;
+  hasDedicatedRearCamera?: boolean;
+  depthActive?: boolean;
+  voicePhase?: string | null;
   observedAt?: string;
   refreshing?: boolean;
   error?: string | null;
@@ -141,6 +153,26 @@ function thermalDotColor(tempC: number | null | undefined, hasFault: boolean, is
   return 'rgba(255, 255, 255, 0.22)';
 }
 
+function hardwareToneColor(tone: HardwareHealthTone, isDark: boolean) {
+  if (tone === 'ok') return STATUS_NEUTRAL.emerald;
+  if (tone === 'warn') return STATUS_NEUTRAL.amber;
+  if (tone === 'error') return isDark ? STATUS_NEUTRAL.red : '#D92D20';
+  return isDark ? 'rgba(255, 255, 255, 0.24)' : 'rgba(20, 20, 20, 0.22)';
+}
+
+function hardwareToneTextColor(
+  tone: HardwareHealthTone,
+  isDark: boolean,
+  inkCol: string,
+  mutedCol: string,
+  faultColor: string,
+) {
+  if (tone === 'error') return faultColor;
+  if (tone === 'warn') return STATUS_NEUTRAL.amber;
+  if (tone === 'ok') return inkCol;
+  return isDark ? STATUS_NEUTRAL.subtle : mutedCol;
+}
+
 export function StatusBentoCard({
   floating = false,
   isWorkspace = false,
@@ -153,6 +185,11 @@ export function StatusBentoCard({
   robotDiagram,
   studioDiagram,
   joints = [],
+  hardware = null,
+  videoPhase = null,
+  hasDedicatedRearCamera = false,
+  depthActive = false,
+  voicePhase = null,
   observedAt,
   refreshing = false,
   error,
@@ -164,6 +201,7 @@ export function StatusBentoCard({
   maxHeight,
 }: StatusBentoCardProps) {
   const [selectedMotor, setSelectedMotor] = useState<{ id: string; label: string } | null>(null);
+  const [selectedHardwareId, setSelectedHardwareId] = useState<HardwareModuleId | null>(null);
   const [activeLegId, setActiveLegId] = useState<(typeof STATUS_LEGS)[number]['id']>('front-left');
   const [tempModule, setTempModule] = useState<'motor' | 'driver'>('motor');
   const [detailsExpanded, setDetailsExpanded] = useState(false);
@@ -231,18 +269,17 @@ export function StatusBentoCard({
       ? STATUS_NEUTRAL.amber
       : subtleCol;
 
-  const activeLegSpec = STATUS_LEGS.find(leg => leg.id === activeLegId) ?? STATUS_LEGS[0];
   const effectiveWidth = typeof maxWidth === 'number' && maxWidth > 0 ? maxWidth : 656;
   const stacked = effectiveWidth < 520;
   const compact = floating || effectiveWidth <= 680;
   const bayWidth = stacked
     ? undefined
-    : Math.max(168, Math.min(compact ? 216 : 254, Math.round(effectiveWidth * 0.34)));
-  const narrowBay = !stacked && (bayWidth ?? 222) < 196;
-  const heroWidth = narrowBay ? 94 : floating ? 102 : compact ? 116 : 138;
-  const heroHeight = narrowBay ? 114 : floating ? 124 : compact ? 144 : 172;
-  const haloOuterSize = narrowBay ? 112 : floating ? 124 : compact ? 138 : 166;
-  const haloInnerSize = narrowBay ? 76 : floating ? 82 : compact ? 92 : 114;
+    : Math.max(176, Math.min(compact ? 218 : 254, Math.round(effectiveWidth * 0.34)));
+  const narrowBay = !stacked && (bayWidth ?? 218) < 196;
+  const heroWidth = narrowBay ? 88 : floating ? 94 : compact ? 110 : 132;
+  const heroHeight = narrowBay ? 106 : floating ? 112 : compact ? 136 : 162;
+  const haloOuterSize = narrowBay ? 104 : floating ? 114 : compact ? 132 : 158;
+  const haloInnerSize = narrowBay ? 70 : floating ? 76 : compact ? 88 : 108;
 
   const getLegSummary = (leg: (typeof STATUS_LEGS)[number]) => {
     const temps: number[] = [];
@@ -271,6 +308,35 @@ export function StatusBentoCard({
     .filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
   const maxJointTemp = reportedTemps.length > 0 ? Math.max(...reportedTemps) : null;
 
+  const hardwareSummary = buildHardwareModulesSummary({
+    connected: isConnected,
+    hardware,
+    joints: validJoints,
+    imu,
+    maxJointTempC: maxJointTemp,
+    videoPhase,
+    hasDedicatedRearCamera,
+    depthActive,
+    voicePhase,
+  });
+  const selectedHardware = selectedHardwareId
+    ? hardwareSummary.modules.find(item => item.id === selectedHardwareId) ?? null
+    : null;
+  const controlOwnerInfo = formatControlOwnerLabel(body?.controlOwner, body?.leaseActive, isConnected);
+  const hasMotorFault = body?.faultStatus === 'active' || faultCount > 0;
+  const faultValueLabel = hasMotorFault
+    ? '有故障'
+    : hardwareSummary.issueCount > 0
+      ? `${hardwareSummary.issueCount} 项异常`
+      : body?.faultStatus === 'clear' || (isConnected && faultCount === 0)
+        ? '无故障'
+        : '—';
+  const faultAccentColor = hasMotorFault || hardwareSummary.issueCount > 0
+    ? faultColor
+    : faultValueLabel === '无故障'
+      ? STATUS_NEUTRAL.emerald
+      : mutedCol;
+
   const kpiItems = [
     {
       id: 'posture',
@@ -285,22 +351,20 @@ export function StatusBentoCard({
       accent: body?.motorState === 'enabled' ? STATUS_NEUTRAL.emerald : body?.motorState === 'disabled' ? inkCol : mutedCol,
     },
     {
-      id: 'temp',
-      label: '最高温',
-      value: maxJointTemp !== null ? `${Math.round(maxJointTemp)}°C` : '—',
-      accent: maxJointTemp === null
-        ? mutedCol
-        : maxJointTemp >= 80
-          ? faultColor
-          : maxJointTemp >= 65
-            ? STATUS_NEUTRAL.amber
-            : inkCol,
+      id: 'owner',
+      label: '控权',
+      value: controlOwnerInfo.label,
+      accent: controlOwnerInfo.tone === 'ok'
+        ? STATUS_NEUTRAL.emerald
+        : controlOwnerInfo.tone === 'warn'
+          ? STATUS_NEUTRAL.amber
+          : mutedCol,
     },
     {
       id: 'fault',
       label: '故障',
-      value: body?.faultStatus === 'clear' ? '无故障' : body?.faultStatus === 'active' ? '有故障' : '—',
-      accent: body?.faultStatus === 'active' ? faultColor : body?.faultStatus === 'clear' ? STATUS_NEUTRAL.emerald : mutedCol,
+      value: faultValueLabel,
+      accent: faultAccentColor,
     },
   ];
 
@@ -427,6 +491,98 @@ export function StatusBentoCard({
     </View>
   ) : null;
 
+  const hardwareDetailInnerCard = selectedHardware ? (
+    <View
+      accessibilityViewIsModal
+      style={[
+        styles.detailCard,
+        { backgroundColor: cardBg, borderColor: hairlineCol },
+      ]}
+      testID="hardware-module-detail"
+    >
+      <View style={styles.detailHeader}>
+        <View style={styles.detailTitleCol}>
+          <View style={styles.hwDetailTitleRow}>
+            <View style={[styles.statusDot, { backgroundColor: hardwareToneColor(selectedHardware.tone, isDark) }]} />
+            <Text accessibilityRole="header" numberOfLines={1} style={[styles.detailTitle, { color: inkCol }]}>
+              {`${selectedHardware.label}状态`}
+            </Text>
+            <View
+              style={[
+                styles.badgePill,
+                {
+                  backgroundColor: selectedHardware.tone === 'error'
+                    ? STATUS_NEUTRAL.redSoft
+                    : selectedHardware.tone === 'warn'
+                      ? STATUS_NEUTRAL.amberSoft
+                      : selectedHardware.tone === 'ok'
+                        ? STATUS_NEUTRAL.emeraldSoft
+                        : recessedBg,
+                },
+              ]}
+            >
+              <Text
+                numberOfLines={1}
+                style={[
+                  styles.badgeText,
+                  {
+                    color: selectedHardware.tone === 'error'
+                      ? faultColor
+                      : selectedHardware.tone === 'warn'
+                        ? STATUS_NEUTRAL.amber
+                        : selectedHardware.tone === 'ok'
+                          ? STATUS_NEUTRAL.emerald
+                          : mutedCol,
+                  },
+                ]}
+              >
+                {selectedHardware.statusLabel}
+              </Text>
+            </View>
+          </View>
+          <Text numberOfLines={1} style={[styles.detailSub, { color: mutedCol }]}>{deviceName}</Text>
+        </View>
+        <Pressable
+          accessibilityLabel={`关闭${selectedHardware.label}状态`}
+          accessibilityRole="button"
+          onPress={() => setSelectedHardwareId(null)}
+          style={({ pressed }) => [styles.iconBtn, { backgroundColor: recessedBg, borderColor: hairlineSoftCol }, pressed && styles.pressed]}
+          testID="hardware-module-detail-close"
+        >
+          <Ionicons color={inkCol} name="close" size={16} />
+        </Pressable>
+      </View>
+      <ScrollView contentContainerStyle={styles.hwDetailBody}>
+        <View style={styles.hwDetailGrid}>
+          {selectedHardware.details.map(item => (
+            <View
+              key={item.label}
+              style={[
+                styles.hwDetailCell,
+                { backgroundColor: recessedBg, borderColor: hairlineSoftCol },
+              ]}
+            >
+              <Text numberOfLines={1} style={[styles.hwDetailLabel, { color: mutedCol }]}>{item.label}</Text>
+              <Text
+                numberOfLines={1}
+                style={[
+                  styles.hwDetailValue,
+                  {
+                    color: item.tone
+                      ? hardwareToneTextColor(item.tone, isDark, inkCol, mutedCol, faultColor)
+                      : inkCol,
+                  },
+                ]}
+              >
+                {item.value}
+              </Text>
+            </View>
+          ))}
+        </View>
+      </ScrollView>
+    </View>
+  ) : null;
+
   const bentoColumns = (
     <View style={[styles.bentoGrid, stacked && styles.bentoGridStacked]}>
       {/* Left Sculpted Chassis Bay */}
@@ -538,61 +694,81 @@ export function StatusBentoCard({
           )}
         </View>
 
-        {/* Bottom 4-Cell Selected-Leg Breakdown Bar */}
-        <View style={[styles.legBreakdown, { borderTopColor: hairlineSoftCol }]}>
-          <View style={styles.legBreakdownHead}>
-            <Text numberOfLines={1} style={[styles.legBreakdownTitle, { color: inkCol }]}>
-              {activeLegSpec.shortLabel}明细
+        {/* Bottom 2×3 Hardware Modules Grid */}
+        <View style={[styles.hardwareSection, { borderTopColor: hairlineSoftCol }]} testID="status-hardware-grid">
+          <View style={styles.hardwareHead}>
+            <Text numberOfLines={1} style={[styles.hardwareTitle, { color: inkCol }]}>
+              硬件模块
             </Text>
-            <Text numberOfLines={1} style={[styles.legBreakdownHint, { color: subtleCol }]}>
-              {hasDeviceSnapshot ? '点击切换' : '未同步'}
+            <Text
+              numberOfLines={1}
+              style={[
+                styles.hardwareSummaryText,
+                {
+                  color: hardwareSummary.issueCount > 0
+                    ? faultColor
+                    : hardware || hasDeviceSnapshot || isConnected
+                      ? (hardwareSummary.okCount === hardwareSummary.totalCount ? STATUS_NEUTRAL.emerald : mutedCol)
+                      : subtleCol,
+                },
+              ]}
+              testID="status-hardware-summary"
+            >
+              {hardwareSummary.issueCount > 0
+                ? `${hardwareSummary.issueCount} 项异常`
+                : hardware || hasDeviceSnapshot || isConnected
+                  ? `${hardwareSummary.okCount}/${hardwareSummary.totalCount}`
+                  : '未同步'}
             </Text>
           </View>
-          <View style={styles.legMiniRow}>
-            {activeLegSpec.joints.map(([id, fullLabel, shortJoint]) => {
-              const joint = knownJoints.find(item => item.id === id);
-              const health = joint ? motorHealthLabel(joint) : '未上报';
-              const hasFault = joint?.source === 'device' && (joint.fault === 'active' || (joint.errors?.length ?? 0) > 0);
-              const isOffline = joint?.source === 'device' && joint.online === false;
-              const isRunning = health === '运行';
-              const isSelected = selectedMotor?.id === id;
-              const rawTemp = joint?.source === 'device' && joint.online === true
-                ? (effectiveModule === 'driver' ? joint.driverTemperatureC : joint.temperatureC)
-                : null;
-              const tempNum = typeof rawTemp === 'number' && Number.isFinite(rawTemp) ? rawTemp : null;
-              const posNum = joint?.source === 'device' && joint.online === true
-                && typeof joint.positionDeg === 'number' && Number.isFinite(joint.positionDeg)
-                ? joint.positionDeg
-                : null;
-              const dotCol = thermalDotColor(tempNum, hasFault, isOffline, isRunning, isDark);
-              return (
-                <Pressable
-                  key={id}
-                  accessibilityLabel={`${activeLegSpec.label}${fullLabel}，${health}`}
-                  accessibilityRole="button"
-                  onPress={() => setSelectedMotor({ id, label: `${activeLegSpec.label} · ${fullLabel}` })}
-                  style={({ pressed }) => [
-                    styles.legMiniCell,
-                    {
-                      backgroundColor: isSelected ? activeBg : cardBg,
-                      borderColor: isSelected ? activeBorder : hairlineSoftCol,
-                    },
-                    pressed && styles.pressed,
-                  ]}
-                >
-                  <View style={styles.legMiniTop}>
-                    <Text numberOfLines={1} style={[styles.legMiniName, { color: mutedCol }]}>{shortJoint}</Text>
-                    <View style={[styles.miniDot, { backgroundColor: dotCol }]} />
-                  </View>
-                  <Text numberOfLines={1} style={[styles.legMiniTemp, { color: hasFault ? faultColor : tempNum !== null ? inkCol : subtleCol }]}>
-                    {tempNum !== null ? `${Math.round(tempNum)}°` : '--'}
-                  </Text>
-                  <Text numberOfLines={1} style={[styles.legMiniPos, { color: subtleCol }]}>
-                    {posNum !== null ? `${posNum.toFixed(1)}°` : '—'}
-                  </Text>
-                </Pressable>
-              );
-            })}
+          <View style={styles.hwGrid}>
+            {[0, 3].map(rowStart => (
+              <View key={rowStart} style={styles.hwRow}>
+                {hardwareSummary.modules.slice(rowStart, rowStart + 3).map(mod => {
+                  const isSelected = selectedHardwareId === mod.id;
+                  const dotCol = hardwareToneColor(mod.tone, isDark);
+                  const valCol = hardwareToneTextColor(mod.tone, isDark, inkCol, mutedCol, faultColor);
+                  return (
+                    <Pressable
+                      key={mod.id}
+                      accessibilityHint="查看硬件详情"
+                      accessibilityLabel={`${mod.label}，${mod.statusLabel}`}
+                      accessibilityRole="button"
+                      onPress={() => {
+                        setSelectedMotor(null);
+                        setSelectedHardwareId(mod.id);
+                      }}
+                      style={({ pressed }) => [
+                        styles.hwTile,
+                        {
+                          backgroundColor: isSelected
+                            ? activeBg
+                            : mod.tone === 'error'
+                              ? (isDark ? STATUS_NEUTRAL.redSoft : '#FDECE9')
+                              : cardBg,
+                          borderColor: isSelected ? activeBorder : hairlineSoftCol,
+                        },
+                        pressed && styles.pressed,
+                      ]}
+                      testID={`status-hw-${mod.id}`}
+                    >
+                      <View style={styles.hwTileTop}>
+                        <View style={[styles.miniDot, { backgroundColor: dotCol }]} />
+                        <Text numberOfLines={1} style={[styles.hwTileName, { color: mutedCol }]}>{mod.label}</Text>
+                      </View>
+                      <Text
+                        adjustsFontSizeToFit
+                        minimumFontScale={0.82}
+                        numberOfLines={1}
+                        style={[styles.hwTileStatus, { color: valCol }]}
+                      >
+                        {mod.statusLabel}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            ))}
           </View>
         </View>
       </View>
@@ -687,6 +863,24 @@ export function StatusBentoCard({
                   <Text numberOfLines={1} style={[styles.inlineSummaryText, { color: offlineCount > 0 ? offlineColor : subtleCol }]} testID="joint-status-offline-count">
                     离线 {offlineCount}
                   </Text>
+                  {maxJointTemp !== null ? (
+                    <Text
+                      numberOfLines={1}
+                      style={[
+                        styles.inlineSummaryText,
+                        {
+                          color: maxJointTemp >= 80
+                            ? faultColor
+                            : maxJointTemp >= 65
+                              ? STATUS_NEUTRAL.amber
+                              : mutedCol,
+                        },
+                      ]}
+                      testID="joint-status-max-temp"
+                    >
+                      {`最高温 ${Math.round(maxJointTemp)}°C`}
+                    </Text>
+                  ) : null}
                   {updatedTime ? (
                     <Text numberOfLines={1} style={[styles.updatedText, { color: subtleCol }]} testID="joint-status-updated">
                       {updatedTime}
@@ -772,6 +966,7 @@ export function StatusBentoCard({
                         accessibilityRole="button"
                         onPress={() => {
                           setActiveLegId(leg.id);
+                          setSelectedHardwareId(null);
                           setSelectedMotor({ id, label: `${leg.label} · ${fullLabel}` });
                         }}
                         style={({ pressed }) => [
@@ -1002,6 +1197,32 @@ export function StatusBentoCard({
           </View>
         </Modal>
       ) : null}
+
+      {selectedHardware && floating ? (
+        <View style={styles.inlineDetailOverlay} testID="hardware-module-detail-overlay">
+          <Pressable
+            accessibilityLabel="关闭硬件状态背景"
+            accessibilityRole="button"
+            onPress={() => setSelectedHardwareId(null)}
+            style={StyleSheet.absoluteFill}
+          />
+          {hardwareDetailInnerCard}
+        </View>
+      ) : null}
+
+      {selectedHardware && !floating ? (
+        <Modal
+          animationType="fade"
+          transparent
+          supportedOrientations={['landscape-left', 'landscape-right']}
+          onRequestClose={() => setSelectedHardwareId(null)}
+          testID="hardware-module-detail-modal"
+        >
+          <View style={styles.modalBackdrop}>
+            {hardwareDetailInnerCard}
+          </View>
+        </Modal>
+      ) : null}
     </View>
   );
 }
@@ -1147,11 +1368,11 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     flex: 1,
     justifyContent: 'center',
-    minHeight: 186,
+    minHeight: 168,
     position: 'relative',
   },
   bayStageFloating: {
-    minHeight: 152,
+    minHeight: 136,
   },
   haloOuter: {
     alignItems: 'center',
@@ -1219,64 +1440,68 @@ const styles = StyleSheet.create({
   diagramBranch: { borderTopWidth: 1.5, position: 'absolute', width: 14 },
   diagramFoot: { borderRadius: 4, borderWidth: 1.5, height: 8, position: 'absolute', top: -4.5, width: 8 },
 
-  /* Selected-leg Bottom 4-Cell Bar */
-  legBreakdown: {
+  /* Bottom 2×3 Hardware Modules Grid */
+  hardwareSection: {
     borderTopWidth: 1,
     gap: 5,
-    marginTop: 6,
+    marginTop: 5,
     paddingTop: 6,
   },
-  legBreakdownHead: {
+  hardwareHead: {
     alignItems: 'center',
     flexDirection: 'row',
     justifyContent: 'space-between',
   },
-  legBreakdownTitle: {
+  hardwareTitle: {
     fontSize: 10.5,
     fontWeight: '700',
     lineHeight: 14,
   },
-  legBreakdownHint: {
-    fontSize: 9.5,
-    lineHeight: 12,
+  hardwareSummaryText: {
+    fontSize: 10,
+    fontVariant: ['tabular-nums'],
+    fontWeight: '600',
+    lineHeight: 13,
   },
-  legMiniRow: {
+  hwGrid: {
+    gap: 4,
+  },
+  hwRow: {
     flexDirection: 'row',
     gap: 4,
   },
-  legMiniCell: {
+  hwTile: {
     borderRadius: 7,
     borderWidth: 1,
     flex: 1,
-    gap: 1,
-    paddingHorizontal: 4,
+    gap: 2,
+    minWidth: 0,
+    paddingHorizontal: 5,
     paddingVertical: 4,
   },
-  legMiniTop: {
+  hwTileTop: {
     alignItems: 'center',
     flexDirection: 'row',
-    justifyContent: 'space-between',
+    gap: 3,
+    minWidth: 0,
   },
-  legMiniName: {
+  hwTileName: {
+    flexShrink: 1,
     fontSize: 9.5,
     fontWeight: '500',
     lineHeight: 12,
   },
   miniDot: {
     borderRadius: 2.5,
+    flexShrink: 0,
     height: 5,
     width: 5,
   },
-  legMiniTemp: {
-    fontSize: 11.5,
+  hwTileStatus: {
+    fontSize: 10.5,
     fontVariant: ['tabular-nums'],
     fontWeight: '700',
-    lineHeight: 14,
-  },
-  legMiniPos: {
-    fontSize: 9,
-    fontVariant: ['tabular-nums'],
-    lineHeight: 11,
+    lineHeight: 13,
   },
 
   /* Right Tight Bento Stack */
@@ -1702,6 +1927,41 @@ const styles = StyleSheet.create({
     gap: 8,
     paddingBottom: 14,
     paddingHorizontal: 14,
+  },
+  hwDetailTitleRow: {
+    alignItems: 'center',
+    flexDirection: 'row',
+    gap: 6,
+  },
+  hwDetailBody: {
+    paddingBottom: 12,
+    paddingHorizontal: 14,
+  },
+  hwDetailGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 6,
+  },
+  hwDetailCell: {
+    borderRadius: 9,
+    borderWidth: 1,
+    flexBasis: '48%',
+    flexGrow: 1,
+    gap: 2,
+    minWidth: 130,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+  },
+  hwDetailLabel: {
+    fontSize: 10.5,
+    fontWeight: '500',
+    lineHeight: 14,
+  },
+  hwDetailValue: {
+    fontSize: 13,
+    fontVariant: ['tabular-nums'],
+    fontWeight: '700',
+    lineHeight: 17,
   },
   detailRow: {
     borderTopWidth: 1,

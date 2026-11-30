@@ -8,6 +8,7 @@ import ts from 'typescript';
 
 const rootDir = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const source = readFileSync(resolve(rootDir, 'src/components/StatusBentoCard.tsx'), 'utf8');
+const hardwareCoreSource = readFileSync(resolve(rootDir, 'src/services/robotHardwareStatusCore.ts'), 'utf8');
 const compiled = ts.transpileModule(source, {
   compilerOptions: {
     jsx: ts.JsxEmit.ReactJSX,
@@ -15,6 +16,26 @@ const compiled = ts.transpileModule(source, {
     target: ts.ScriptTarget.ES2022,
   },
 }).outputText;
+const compiledHardwareCore = ts.transpileModule(hardwareCoreSource, {
+  compilerOptions: {
+    module: ts.ModuleKind.CommonJS,
+    target: ts.ScriptTarget.ES2022,
+  },
+}).outputText;
+const hardwareCoreModule = { exports: {} };
+vm.runInNewContext(compiledHardwareCore, {
+  module: hardwareCoreModule,
+  exports: hardwareCoreModule.exports,
+  require(name) {
+    if (name === './directFirmwareOtaCore') {
+      return {
+        DEFAULT_ROBOT_OTA_PORT: 13147,
+        buildRobotOtaOrigin: (host, port = 13147) => `http://${host}:${port}`,
+      };
+    }
+    throw new Error(`Unexpected hardwareCore require: ${name}`);
+  },
+});
 
 function mountBento(props, { isDark = false } = {}) {
   const states = [];
@@ -52,6 +73,7 @@ function mountBento(props, { isDark = false } = {}) {
       if (name === '@expo/vector-icons') return { Ionicons: 'Ionicons' };
       if (name === './AppText') return { Text: 'Text' };
       if (name === '../appearance') return { getProductAppearance: () => ({ canvas: '#FFFFFF', surface: '#F4F4F4', ink: '#141414', secondary: '#666666' }) };
+      if (name === '../services/robotHardwareStatusCore') return hardwareCoreModule.exports;
       if (name === '../theme') return { useAppTheme: () => ({ isDark }) };
       if (name === '../typography') return { typography: { tabular: {} } };
       if (name.endsWith('.png')) return { uri: name };
@@ -212,4 +234,114 @@ test('16-joint matrix shows live temperature and angle in both enabled (statusCo
 
   assert.equal(collectText(findByTestId(tree, 'joint-status-overview-1')).join(' '), '离线');
   assert.equal(collectText(findByTestId(tree, 'joint-status-overview-2')).join(' '), '故障');
+});
+
+test('2x3 hardware module grid surfaces voice, camera, depth, lidar, IMU, control owner, and click-to-inspect detail overlay', () => {
+  const joints = Array.from({ length: 16 }, (_, idx) => ({
+    id: String(idx),
+    label: `关节${idx}`,
+    source: 'device',
+    online: true,
+    statusCode: 0,
+    temperatureC: 35,
+    positionDeg: 0,
+  }));
+  const hardware = {
+    observedAtMs: 1764500000000,
+    motors: {
+      reachable: true,
+      brainstemReady: true,
+      onlineCount: 16,
+      totalCount: 16,
+      canUpCount: 4,
+      canTotalCount: 4,
+      firmwareVersion: 'v0.0.7',
+      motorOutputEnabled: false,
+      cmsState: 'grounded',
+      vbusMinV: 56.8,
+    },
+    imu: { online: true, hz: 198.0 },
+    voice: {
+      serviceOnline: true,
+      audioRuntimeOnline: true,
+      boardConnected: false,
+      micStreaming: false,
+      volume: 80,
+      liveState: 'idle',
+      version: '0.1.2',
+      roleName: '默认伙伴',
+    },
+    camera: {
+      frontOnline: true,
+      rearOnline: true,
+      streaming: true,
+      streamCount: 2,
+      usbDevicePresent: true,
+      depthStatus: 'standby',
+      depthFps: null,
+      colorFps: null,
+    },
+    lidar: {
+      serviceOnline: true,
+      online: true,
+      hz: 10.0,
+      odomHz: 9.0,
+      trackingStatus: 'tracking',
+    },
+  };
+
+  const props = {
+    floating: true,
+    deviceName: 'DOSO THUNDER',
+    connectionLabel: '已连接',
+    joints,
+    hardware,
+    body: {
+      posture: 'sitting',
+      motorState: 'disabled',
+      controlOwner: 'yunzhuo',
+      faultStatus: 'clear',
+      voltageV: 56.8,
+      leaseActive: false,
+    },
+    imu: {
+      quaternion: { w: 1, x: 0, y: 0, z: 0 },
+    },
+  };
+
+  const host = mountBento(props, { isDark: true });
+  let tree = host.render(props);
+
+  // Summary badge and bottom KPI reflect 1 hardware anomaly (voice board offline) and remote control owner.
+  assert.equal(collectText(findByTestId(tree, 'status-hardware-summary')).join(''), '1 项异常');
+  const bodyText = collectText(findByTestId(tree, 'joint-status-body')).join(' ');
+  assert.match(bodyText, /控权/);
+  assert.match(bodyText, /遥控器/);
+  assert.match(bodyText, /1 项异常/);
+
+  // Each of the 6 tiles displays crisp status labels.
+  assert.match(collectText(findByTestId(tree, 'status-hw-motors')).join(' '), /16\/16/);
+  assert.match(collectText(findByTestId(tree, 'status-hw-voice')).join(' '), /板卡离线/);
+  assert.match(collectText(findByTestId(tree, 'status-hw-camera')).join(' '), /双摄/);
+  assert.match(collectText(findByTestId(tree, 'status-hw-depth')).join(' '), /待机/);
+  assert.match(collectText(findByTestId(tree, 'status-hw-lidar')).join(' '), /正常/);
+  assert.match(collectText(findByTestId(tree, 'status-hw-imu')).join(' '), /正常/);
+
+  // Tapping the voice tile opens the hardware detail overlay with plain-Chinese diagnostics.
+  const voiceTile = findByTestId(tree, 'status-hw-voice');
+  voiceTile.props.onPress();
+  tree = host.render(props);
+  const overlay = findByTestId(tree, 'hardware-module-detail-overlay');
+  assert.ok(overlay, 'floating mode opens inline hardware detail overlay');
+  const detailText = collectText(findByTestId(tree, 'hardware-module-detail')).join(' ');
+  assert.match(detailText, /语音状态/);
+  assert.match(detailText, /未连接/);
+  assert.match(detailText, /v0\.1\.2/);
+  // No internal jargon or sampling frequency strings leak into user-facing UI.
+  assert.doesNotMatch(detailText, /Hz|gRPC|go2rtc|USB|CAN|8780|5050/i);
+
+  // Closing hardware detail overlay dismisses cleanly.
+  findByTestId(tree, 'hardware-module-detail-close').props.onPress();
+  tree = host.render(props);
+  assert.equal(findByTestId(tree, 'hardware-module-detail-overlay'), null);
 });

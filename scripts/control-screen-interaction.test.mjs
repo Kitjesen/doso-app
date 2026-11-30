@@ -193,6 +193,9 @@ const compiledVoicePanel = ts.transpileModule(readFileSync(new URL('../src/compo
 const compiledStatusBento = ts.transpileModule(readFileSync(new URL('../src/components/StatusBentoCard.tsx', import.meta.url), 'utf8'), {
   compilerOptions: { jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
 }).outputText;
+const compiledHardwareCore = ts.transpileModule(readFileSync(new URL('../src/services/robotHardwareStatusCore.ts', import.meta.url), 'utf8'), {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+}).outputText;
 
 // Executes the real ControlScreen state, handlers and lifecycle effects. The joystick
 // responder math and native layout have their own focused tests; this harness invokes
@@ -504,6 +507,25 @@ function mount({ dev = true, initialAppState = 'active', dimensions = { fontScal
       }];
     },
   };
+  const hardwareCoreModule = { exports: {} };
+  vm.runInNewContext(compiledHardwareCore, {
+    module: hardwareCoreModule,
+    exports: hardwareCoreModule.exports,
+    require(name) {
+      if (name === './directFirmwareOtaCore') {
+        return {
+          DEFAULT_ROBOT_OTA_PORT: 13147,
+          buildRobotOtaOrigin: (host, port = 13147) => `http://${host}:${port}`,
+        };
+      }
+      throw new Error(`Unexpected robotHardwareStatusCore dependency: ${name}`);
+    },
+  });
+  dependencies['../services/robotHardwareStatusCore'] = hardwareCoreModule.exports;
+  dependencies['../features/control/useRobotHardwareStatus'] = {
+    useRobotHardwareStatus: () => overrides.hardwareStatus ?? null,
+  };
+
   const statusBentoModule = { exports: {} };
   vm.runInNewContext(compiledStatusBento, {
     module: statusBentoModule,
