@@ -12,10 +12,12 @@ import {
   formatDirectOtaError,
   formatDirectOtaPhaseLabel,
   formatRobotServiceState,
+  formatSafePrepStepLabel,
   getBundleCoveredCategoryKeys,
   getDirectOtaStageIndex,
   getRequiredAppVersionForReleases,
   getRobotInstalledVersionForRelease,
+  isAlreadyAdvancingInstallError,
   isCachedPackageCompatibleWithRobot,
   isCachedPackageExpired,
   isPrivateLanOrLoopbackHost,
@@ -24,10 +26,13 @@ import {
   isRestartingOtaPhase,
   makeArtifactCacheKey,
   makeBootstrapAgentCacheKey,
+  packagesRequireSafetyGate,
   parsePublicFirmwareLatestPayload,
   partitionCatalogForFirmwareScreen,
   policyBundleComponentKey,
   readRobotLocalOtaStatusWithFetch,
+  releaseRequiresSafetyGate,
+  runRobotSafePrepSequence,
   shouldDisplayRobotService,
   startRobotLocalOtaJobWithFetch,
   totalPublicDownloadBytes,
@@ -553,4 +558,205 @@ test('ReleaseBundle atomic preference, policy component keys, and minAppVersion 
   assert.equal(formatDirectOtaError('component_dependency_too_old: brainstem requires >= 1.2.0'), '需先升级主控固件');
   assert.equal(formatDirectOtaError('bundle_item_policy_failed(policy-flat): bad'), '安装异常，已自动回滚');
   assert.equal(formatDirectOtaError('min_app_version_invalid'), '请先升级 App');
+  assert.equal(formatDirectOtaError('legacy_robot_migration_required'), '需先完成底层迁移');
+  assert.equal(formatDirectOtaError('robot_can_mapping_missing'), '未配置电机总线映射');
+  assert.equal(formatDirectOtaError('remote_controller_active'), '请先退出遥控器控制');
+  assert.equal(formatDirectOtaError('critical_motor_fault'), '存在电机故障');
+  assert.equal(formatDirectOtaError('recovery_mode_active'), '请先退出恢复模式');
+  assert.equal(formatDirectOtaError('robot_control_disconnected'), '控制连接已断开');
+  assert.equal(isAlreadyAdvancingInstallError(new Error('ota_install_phase_invalid')), true);
+  assert.equal(isAlreadyAdvancingInstallError(new Error('motor_output_enabled')), false);
+  assert.equal(formatSafePrepStepLabel('waiting_transition'), '等待姿态稳定…');
+  assert.equal(formatSafePrepStepLabel('sitting'), '正在趴下…');
+  assert.equal(formatSafePrepStepLabel('disabling'), '正在失能…');
+  assert.equal(formatSafePrepStepLabel('verifying'), '确认状态…');
+});
+
+test('runRobotSafePrepSequence never cuts motors while standing or transitioning and handles real sit duration', async () => {
+  const makeFakeClock = () => {
+    let t = 1_000;
+    return {
+      now: () => t,
+      sleep: async (ms) => { t += ms; },
+      time: () => t,
+    };
+  };
+
+  // 1. Standing robot takes 5s to reach grounded -> disableMotor MUST NOT run until grounded!
+  {
+    const clock = makeFakeClock();
+    let fsm = 'standing';
+    let motorOn = true;
+    const events = [];
+    const steps = [];
+    let sitStartedAt = null;
+    await runRobotSafePrepSequence({
+      now: clock.now,
+      sleep: async (ms) => {
+        await clock.sleep(ms);
+        if (sitStartedAt !== null) {
+          const elapsed = clock.time() - sitStartedAt;
+          if (elapsed >= 5_000) fsm = 'grounded';
+          else if (elapsed >= 250) fsm = 'transitioning';
+        }
+      },
+      readSnapshot: () => ({ connected: true, fsmKind: fsm, motorOutputEnabled: motorOn }),
+      sit: async () => {
+        events.push(`sit@${fsm}`);
+        sitStartedAt = clock.time();
+      },
+      disableMotor: async () => {
+        assert.equal(fsm, 'grounded', 'disableMotor must never fire before grounded posture is confirmed');
+        events.push(`disable@${fsm}`);
+        motorOn = false;
+      },
+      onStep: (s) => steps.push(s),
+    });
+    assert.deepEqual(events, ['sit@standing', 'disable@grounded']);
+    assert.deepEqual(steps, ['sitting', 'disabling', 'verifying']);
+  }
+
+  // 2. Sit times out while robot stays standing -> MUST abort WITHOUT calling disableMotor!
+  {
+    const clock = makeFakeClock();
+    let disableCalled = false;
+    await assert.rejects(
+      () => runRobotSafePrepSequence({
+        now: clock.now,
+        sleep: clock.sleep,
+        sitTimeoutMs: 2_000,
+        pollIntervalMs: 250,
+        readSnapshot: () => ({ connected: true, fsmKind: 'standing', motorOutputEnabled: true }),
+        sit: async () => {},
+        disableMotor: async () => { disableCalled = true; },
+      }),
+      /cms_state_not_grounded/,
+    );
+    assert.equal(disableCalled, false, 'must never cut motors if sit-down did not reach grounded');
+  }
+
+  // 3. Starting in transitioning -> waits until settled into standing, then sits, then disables!
+  {
+    const clock = makeFakeClock();
+    let polls = 0;
+    let fsm = 'transitioning';
+    let motorOn = true;
+    const events = [];
+    await runRobotSafePrepSequence({
+      now: clock.now,
+      sleep: async (ms) => {
+        await clock.sleep(ms);
+        polls += 1;
+        if (polls === 3 && fsm === 'transitioning') fsm = 'standing';
+        if (polls >= 6 && fsm === 'standing') fsm = 'grounded';
+      },
+      readSnapshot: () => ({ connected: true, fsmKind: fsm, motorOutputEnabled: motorOn }),
+      sit: async () => {
+        assert.equal(fsm, 'standing');
+        events.push('sit');
+      },
+      disableMotor: async () => {
+        assert.equal(fsm, 'grounded');
+        events.push('disable');
+        motorOn = false;
+      },
+    });
+    assert.deepEqual(events, ['sit', 'disable']);
+  }
+
+  // 4. Already grounded + motors enabled -> skips sit(), only disables motors.
+  {
+    const clock = makeFakeClock();
+    let motorOn = true;
+    const events = [];
+    await runRobotSafePrepSequence({
+      now: clock.now,
+      sleep: clock.sleep,
+      readSnapshot: () => ({ connected: true, fsmKind: 'grounded', motorOutputEnabled: motorOn }),
+      sit: async () => { events.push('sit'); },
+      disableMotor: async () => {
+        events.push('disable');
+        motorOn = false;
+      },
+    });
+    assert.deepEqual(events, ['disable']);
+  }
+
+  // 5. Already grounded + motors disabled -> complete no-op.
+  {
+    const clock = makeFakeClock();
+    let touched = false;
+    await runRobotSafePrepSequence({
+      now: clock.now,
+      sleep: clock.sleep,
+      readSnapshot: () => ({ connected: true, fsmKind: 'grounded', motorOutputEnabled: false }),
+      sit: async () => { touched = true; },
+      disableMotor: async () => { touched = true; },
+    });
+    assert.equal(touched, false);
+  }
+
+  // 6. Remote controller (`yunzhuo`) holding authority -> fails fast with remote_controller_active.
+  {
+    const clock = makeFakeClock();
+    await assert.rejects(
+      () => runRobotSafePrepSequence({
+        now: clock.now,
+        sleep: clock.sleep,
+        readSnapshot: () => ({ connected: true, fsmKind: 'standing', motorOutputEnabled: true, owner: 'yunzhuo' }),
+        sit: async () => { throw new Error('should not be called'); },
+        disableMotor: async () => { throw new Error('should not be called'); },
+      }),
+      /remote_controller_active/,
+    );
+  }
+});
+
+test('safety gate scope, legacy/CAN bootstrap guardrails, and changelog/batch resume wiring are enforced', async () => {
+  assert.equal(releaseRequiresSafetyGate({ artifactType: 'brainstem_release' }), true);
+  assert.equal(releaseRequiresSafetyGate({ artifactType: 'component_release', component: 'brainstem' }), true);
+  assert.equal(releaseRequiresSafetyGate({ artifactType: 'component_release', component: 'voice' }), false);
+  assert.equal(releaseRequiresSafetyGate({ artifactType: 'component_release', component: 'cloud-link' }), false);
+  assert.equal(releaseRequiresSafetyGate({ artifactType: 'policy_package', policySlot: 'flat' }), true);
+  assert.equal(releaseRequiresSafetyGate({ artifactType: 'policy_package', policySlot: 'recovery' }), false);
+  assert.equal(
+    packagesRequireSafetyGate([
+      { release: { artifactType: 'component_release', component: 'voice' } },
+      { release: { artifactType: 'component_release', component: 'cloud-link' } },
+    ]),
+    false,
+  );
+  assert.equal(
+    packagesRequireSafetyGate([
+      { release: { artifactType: 'component_release', component: 'voice' } },
+      { release: { artifactType: 'brainstem_release' } },
+    ]),
+    true,
+  );
+
+  const [appSrc, screenSrc, ktSrc] = await Promise.all([
+    readFile(new URL('../App.tsx', import.meta.url), 'utf8'),
+    readFile(new URL('../src/screens/FirmwareUpdateScreen.tsx', import.meta.url), 'utf8'),
+    readFile(
+      new URL('../modules/firmware-cache/android/src/main/java/expo/modules/firmwarecache/FirmwareCacheModule.kt', import.meta.url),
+      'utf8',
+    ),
+  ]);
+  assert.ok(
+    appSrc.includes("stage === 'firmware-update'") && appSrc.includes('runRobotSafePrepSequence'),
+    'App.tsx must keep brainstem control alive during firmware-update stage and use safe prep sequence',
+  );
+  assert.ok(
+    screenSrc.includes('testID="firmware-changelog"')
+      && screenSrc.includes('趴下失能并继续')
+      && screenSrc.includes('pendingBatchRef'),
+    'FirmwareUpdateScreen must render changelog, support safe-window resume CTA, and preserve queued batch items',
+  );
+  assert.ok(
+    ktSrc.includes('LEGACY_ROBOT_MIGRATION_REQUIRED')
+      && ktSrc.includes('ROBOT_CAN_MAPPING_MISSING')
+      && ktSrc.includes('legacy_robot_migration_required')
+      && ktSrc.includes('robot_can_mapping_missing'),
+    'FirmwareCacheModule bootstrap must fail closed on legacy robots and robots missing DOSO_CAN_IFACES',
+  );
 });

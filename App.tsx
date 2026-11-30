@@ -39,7 +39,7 @@ import {
 } from './src/services/brainstemGrpc';
 import { getBrainstemIntegrationReadiness } from './src/services/brainstemIntegrationReadiness';
 import { createDirectRobotConnectionSnapshot, describeDirectRobotConnection } from './src/services/directRobotConnection';
-import { compareFirmwareVersions, fetchPublicStableFirmware } from './src/services/directFirmwareOta';
+import { compareFirmwareVersions, fetchPublicStableFirmware, runRobotSafePrepSequence, type SafePrepStep } from './src/services/directFirmwareOta';
 import { validateLingtuOrigin } from './src/services/lingtuReadOnly';
 import { AppearanceControlContext, ThemePreferenceContext, useAppTheme } from './src/theme';
 import type { AppStage } from './src/types';
@@ -224,11 +224,13 @@ export default function App() {
 
   const brainstemControl = useBrainstemControl({
     ownerKey: WORKSPACE_OWNER_KEY,
-    ready: robotConnectionVisible || isRobotWorkspace,
+    ready: robotConnectionVisible || isRobotWorkspace || stage === 'firmware-update',
     autoConnectEndpoint: !robotConnectionVisible ? rememberedControl.connection?.endpoint : null,
     autoConnectPrincipal: rememberedControl.connection?.principal,
     autoReconnectEnabled: !robotConnectionVisible,
   });
+  const brainstemControlRef = useRef(brainstemControl);
+  brainstemControlRef.current = brainstemControl;
 
   useEffect(() => {
     if (stage !== 'control') setControlStatusCardOpen(false);
@@ -583,18 +585,25 @@ export default function App() {
     return () => { cancelled = true; };
   }, [workspaceRobotVersion]);
 
-  const handleEnterFirmwareSafeState = useCallback(async () => {
-    if (!brainstemControl.state.connected) return;
-    const fsm = brainstemControl.state.status?.fsmKind;
-    if (fsm === 'standing' || fsm === 'walking') {
-      await brainstemControl.operationCallbacks.sit();
-      await new Promise((r) => setTimeout(r, 400));
-    }
-    if (brainstemControl.state.status?.motorOutputEnabled !== false) {
-      await brainstemControl.operationCallbacks.disableMotor();
-      await new Promise((r) => setTimeout(r, 350));
-    }
-  }, [brainstemControl]);
+  const handleEnterFirmwareSafeState = useCallback(async (onStep?: (step: SafePrepStep) => void) => {
+    await runRobotSafePrepSequence({
+      readSnapshot: () => {
+        const ctrl = brainstemControlRef.current;
+        const st = ctrl.state.status;
+        return {
+          connected: ctrl.state.connected,
+          fsmKind: st?.fsmKind ?? null,
+          motorOutputEnabled: st?.motorOutputEnabled ?? null,
+          owner: st?.owner ?? null,
+          criticalMotorFault: st?.criticalMotorFault ?? null,
+          activeModeId: ctrl.state.profile?.activeModeId ?? null,
+        };
+      },
+      sit: () => brainstemControlRef.current.operationCallbacks.sit(),
+      disableMotor: () => brainstemControlRef.current.operationCallbacks.disableMotor(),
+      onStep,
+    });
+  }, []);
 
   if (portraitGuardActive) {
     return (

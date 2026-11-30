@@ -610,6 +610,13 @@ export function formatDirectOtaError(raw: unknown): string {
   if (lower.includes('ssh_username_invalid')) return '请输入用户名';
   if (lower.includes('ssh_password_invalid')) return '请输入密码';
   if (lower.includes('ssh_connect_failed') || lower.includes('ssh_command_timeout')) return '无法连接机器狗';
+  if (lower.includes('legacy_robot_migration_required')) return '需先完成底层迁移';
+  if (lower.includes('robot_can_mapping_missing')) return '未配置电机总线映射';
+  if (lower.includes('robot_udev_rules_missing')) return '未固定通信口映射';
+  if (lower.includes('remote_controller_active')) return '请先退出遥控器控制';
+  if (lower.includes('critical_motor_fault')) return '存在电机故障';
+  if (lower.includes('recovery_mode_active')) return '请先退出恢复模式';
+  if (lower.includes('robot_control_disconnected')) return '控制连接已断开';
   if (lower.includes('bootstrap_arch_unsupported')) return '不支持当前设备';
   if (lower.includes('bootstrap_agent_missing')) return '请先在有网时下载固件';
   if (lower.includes('bootstrap_install_failed')) return '初始化升级服务失败';
@@ -670,6 +677,179 @@ export function buildRobotSafetyChecks(
     { key: 'posture', ok: isGrounded, label: isGrounded ? '已趴地' : '需先趴下' },
     { key: 'power', ok: powerOk, label: powerOk ? powerLabel : '电量偏低' },
   ];
+}
+
+export type SafePrepStep = 'waiting_transition' | 'sitting' | 'disabling' | 'verifying';
+
+export interface LiveRobotControlSnapshot {
+  connected: boolean;
+  fsmKind?: string | null;
+  motorOutputEnabled?: boolean | null;
+  owner?: string | null;
+  criticalMotorFault?: boolean | null;
+  activeModeId?: string | null;
+}
+
+export function formatSafePrepStepLabel(step: SafePrepStep | null): string {
+  switch (step) {
+    case 'waiting_transition':
+      return '等待姿态稳定…';
+    case 'sitting':
+      return '正在趴下…';
+    case 'disabling':
+      return '正在失能…';
+    case 'verifying':
+      return '确认状态…';
+    default:
+      return '安全待机中…';
+  }
+}
+
+function isConfirmedGroundedFsm(fsmKind: string | null | undefined): boolean {
+  const normalized = (fsmKind ?? '').trim().toLowerCase();
+  return normalized === 'grounded' || normalized === 'zero';
+}
+
+function assertSafePrepControlReady(snap: LiveRobotControlSnapshot | null): asserts snap is LiveRobotControlSnapshot {
+  if (!snap || !snap.connected) {
+    throw new Error('robot_control_disconnected');
+  }
+  if (snap.owner === 'yunzhuo') {
+    throw new Error('remote_controller_active');
+  }
+  if (snap.criticalMotorFault) {
+    throw new Error('critical_motor_fault');
+  }
+}
+
+/**
+ * Safely prepares a physical robot for firmware installation:
+ * never cuts motor power while standing, walking, or transitioning.
+ * Waits for any in-progress transition to settle, commands `sit`, waits for
+ * confirmed `grounded`/`zero` posture, and only then calls `disableMotor`.
+ */
+export async function runRobotSafePrepSequence(options: {
+  readSnapshot: () => LiveRobotControlSnapshot | null;
+  sit: () => Promise<void>;
+  disableMotor: () => Promise<void>;
+  onStep?: (step: SafePrepStep) => void;
+  sleep?: (ms: number) => Promise<void>;
+  now?: () => number;
+  transitionTimeoutMs?: number;
+  sitTimeoutMs?: number;
+  disableTimeoutMs?: number;
+  pollIntervalMs?: number;
+}): Promise<void> {
+  const sleep = options.sleep ?? ((ms: number) => new Promise((resolve) => setTimeout(resolve, ms)));
+  const now = options.now ?? (() => Date.now());
+  const pollIntervalMs = options.pollIntervalMs ?? 250;
+  const transitionTimeoutMs = options.transitionTimeoutMs ?? 8_000;
+  const sitTimeoutMs = options.sitTimeoutMs ?? 14_000;
+  const disableTimeoutMs = options.disableTimeoutMs ?? 4_000;
+
+  let snap = options.readSnapshot();
+  assertSafePrepControlReady(snap);
+  if (snap.motorOutputEnabled === false && (!snap.fsmKind || isConfirmedGroundedFsm(snap.fsmKind))) {
+    options.onStep?.('verifying');
+    return;
+  }
+
+  // Never disable motors mid-transition; wait until the active motion completes first.
+  if (snap.fsmKind === 'transitioning') {
+    options.onStep?.('waiting_transition');
+    const deadline = now() + transitionTimeoutMs;
+    while (now() < deadline) {
+      await sleep(pollIntervalMs);
+      snap = options.readSnapshot();
+      assertSafePrepControlReady(snap);
+      if (snap.fsmKind !== 'transitioning') break;
+    }
+    if (snap.fsmKind === 'transitioning') {
+      throw new Error('cms_state_not_grounded');
+    }
+  }
+
+  // If still not grounded while motors are enabled, command sit and wait for full touchdown.
+  if (snap.motorOutputEnabled !== false && !isConfirmedGroundedFsm(snap.fsmKind)) {
+    if (snap.activeModeId === 'recovery') {
+      throw new Error('recovery_mode_active');
+    }
+    options.onStep?.('sitting');
+    await options.sit();
+    const deadline = now() + sitTimeoutMs;
+    while (now() < deadline) {
+      await sleep(pollIntervalMs);
+      snap = options.readSnapshot();
+      assertSafePrepControlReady(snap);
+      if (snap.motorOutputEnabled === false && (!snap.fsmKind || isConfirmedGroundedFsm(snap.fsmKind))) {
+        options.onStep?.('verifying');
+        return;
+      }
+      if (isConfirmedGroundedFsm(snap.fsmKind)) break;
+    }
+    if (!isConfirmedGroundedFsm(snap.fsmKind)) {
+      throw new Error('cms_state_not_grounded');
+    }
+  }
+
+  // Only disable motors once grounded posture is confirmed.
+  snap = options.readSnapshot();
+  assertSafePrepControlReady(snap);
+  if (snap.motorOutputEnabled !== false) {
+    if (!isConfirmedGroundedFsm(snap.fsmKind)) {
+      throw new Error('cms_state_not_grounded');
+    }
+    options.onStep?.('disabling');
+    await options.disableMotor();
+    const deadline = now() + disableTimeoutMs;
+    while (now() < deadline) {
+      await sleep(pollIntervalMs);
+      snap = options.readSnapshot();
+      assertSafePrepControlReady(snap);
+      if (snap.motorOutputEnabled === false) break;
+    }
+    if (snap.motorOutputEnabled !== false) {
+      throw new Error('motor_output_enabled');
+    }
+  }
+
+  options.onStep?.('verifying');
+}
+
+export function releaseRequiresSafetyGate(
+  release: Pick<CloudOtaRelease, 'artifactType' | 'component' | 'policySlot' | 'bundleItems'>,
+): boolean {
+  if (release.artifactType === 'brainstem_release') return true;
+  if (release.artifactType === 'component_release') {
+    return (release.component ?? '').trim().toLowerCase() === 'brainstem';
+  }
+  if (release.artifactType === 'policy_package') {
+    return (release.policySlot ?? '').trim().toLowerCase() !== 'recovery';
+  }
+  if (release.artifactType === 'release_bundle') {
+    if (!Array.isArray(release.bundleItems) || release.bundleItems.length === 0) return true;
+    return release.bundleItems.some((item) => {
+      const comp = (item.component ?? '').trim().toLowerCase();
+      if (comp === 'brainstem' || item.artifactType === 'brainstem_release') return true;
+      if (item.artifactType === 'policy_package' || Boolean(item.policySlot) || comp.startsWith('policy-')) {
+        const slot = (item.policySlot ?? comp.replace(/^policy-/, '')).trim().toLowerCase();
+        return slot !== 'recovery';
+      }
+      return false;
+    });
+  }
+  return true;
+}
+
+export function packagesRequireSafetyGate(
+  pkgs: readonly Pick<CachedFirmwarePackage, 'release'>[],
+): boolean {
+  return pkgs.some((pkg) => releaseRequiresSafetyGate(pkg.release));
+}
+
+export function isAlreadyAdvancingInstallError(raw: unknown): boolean {
+  const text = raw instanceof Error ? raw.message : String(raw ?? '');
+  return text.toLowerCase().includes('ota_install_phase_invalid');
 }
 
 export function getDirectOtaStageIndex(phase: string | null | undefined, pushing = false): number {

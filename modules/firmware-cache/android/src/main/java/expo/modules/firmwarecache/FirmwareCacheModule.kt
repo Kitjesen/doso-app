@@ -444,16 +444,22 @@ class FirmwareCacheModule : Module() {
       try {
         session.connect(12_000)
 
-        // Step 1: Preflight architecture & motor safety check
+        // Step 1: Preflight architecture, Rust brainstem base & motor safety check
         val pre = execSshCommand(
           session,
-          "printf 'ARCH=%s\\n' \"$(uname -m)\"; printf 'HEALTH=%s\\n' \"$(curl -sS --max-time 2 http://127.0.0.1:5054/health 2>/dev/null || echo '{}')\"",
+          "printf 'ARCH=%s\\n' \"$(uname -m)\"; " +
+            "printf 'BS_LOAD=%s\\n' \"$(systemctl show -p LoadState --value doso-brainstem.service 2>/dev/null || echo not-found)\"; " +
+            "printf 'HEALTH=%s\\n' \"$(curl -sS --max-time 2 http://127.0.0.1:5054/health 2>/dev/null || echo '{}')\"",
           null,
           10_000,
         )
         val arch = pre.stdout.lineSequence().firstOrNull { it.startsWith("ARCH=") }?.removePrefix("ARCH=")?.trim() ?: ""
         if (arch != "aarch64") {
           throw IOException("bootstrap_arch_unsupported:$arch")
+        }
+        val bsLoad = pre.stdout.lineSequence().firstOrNull { it.startsWith("BS_LOAD=") }?.removePrefix("BS_LOAD=")?.trim() ?: ""
+        if (bsLoad != "loaded") {
+          throw IOException("legacy_robot_migration_required")
         }
         val healthJson = pre.stdout.lineSequence().firstOrNull { it.startsWith("HEALTH=") }?.removePrefix("HEALTH=")?.trim() ?: ""
         if (healthJson.replace(" ", "").contains("\"motor_output_enabled\":true")) {
@@ -521,16 +527,24 @@ class FirmwareCacheModule : Module() {
           if (detail.contains("incorrect password", ignoreCase = true) || detail.contains("Sorry, try again", ignoreCase = true)) {
             throw IOException("ssh_auth_failed")
           }
+          if (detail.contains("LEGACY_ROBOT_MIGRATION_REQUIRED")) {
+            throw IOException("legacy_robot_migration_required")
+          }
+          if (detail.contains("ROBOT_CAN_MAPPING_MISSING")) {
+            throw IOException("robot_can_mapping_missing")
+          }
           throw IOException("bootstrap_install_failed:${detail.takeLast(240)}")
         }
 
         val devId = installRes.stdout.lineSequence().firstOrNull { it.startsWith("DEVICE_ID=") }?.removePrefix("DEVICE_ID=")?.trim() ?: ""
         val hwRev = installRes.stdout.lineSequence().firstOrNull { it.startsWith("HW_REV=") }?.removePrefix("HW_REV=")?.trim() ?: ""
+        val udevMapped = installRes.stdout.lineSequence().firstOrNull { it.startsWith("UDEV_MAPPED=") }?.removePrefix("UDEV_MAPPED=")?.trim() == "1"
         mapOf(
           "ok" to true,
           "lanDirectOta" to true,
           "deviceId" to devId,
           "hardwareRevision" to hwRev,
+          "udevMapped" to udevMapped,
           "services" to parseServiceStatusLines(installRes.stdout),
         )
       } catch (e: com.jcraft.jsch.JSchException) {
@@ -1028,6 +1042,26 @@ trap 'rm -f "$remoteBin" "$remotePub" "$remoteScript"' EXIT
 ACTUAL_SHA=$(sha256sum "$remoteBin" | awk '{print $1}')
 test "${'$'}{ACTUAL_SHA,,}" = "$expectedSha" || { echo "SHA_MISMATCH:${'$'}ACTUAL_SHA" >&2; exit 1; }
 
+BS_LOAD=$(systemctl show -p LoadState --value doso-brainstem.service 2>/dev/null || echo not-found)
+if test "${'$'}BS_LOAD" != "loaded"; then
+  echo "LEGACY_ROBOT_MIGRATION_REQUIRED" >&2
+  exit 1
+fi
+HAS_CAN_ENV=0
+if test -f /etc/doso/brainstem.env && grep -Eq '^[[:space:]]*DOSO_CAN_IFACES=[^[:space:]#]+' /etc/doso/brainstem.env; then
+  HAS_CAN_ENV=1
+elif systemctl show -p Environment doso-brainstem.service 2>/dev/null | grep -Eq 'DOSO_CAN_IFACES=[^[:space:]]+'; then
+  HAS_CAN_ENV=1
+fi
+if test "${'$'}HAS_CAN_ENV" -ne 1; then
+  echo "ROBOT_CAN_MAPPING_MISSING" >&2
+  exit 1
+fi
+UDEV_MAPPED=0
+if test -s /etc/udev/rules.d/90-doso-hardware.rules; then
+  UDEV_MAPPED=1
+fi
+
 install -d -o root -g root -m 0755 /opt/doso/components/ota/releases/bootstrap /opt/doso/ota/bin /usr/local/lib/doso-ota /etc/doso /etc/tmpfiles.d /etc/systemd/system/doso-ota.service.d /var/lib/doso-ota /ota/staging /opt/doso/releases /opt/doso/components
 install -d -o root -g root -m 0777 /run/doso
 chmod 0777 /run/doso
@@ -1181,6 +1215,7 @@ done
 
 echo "DEVICE_ID=${'$'}DEV_ID"
 echo "HW_REV=${'$'}HW_REV"
+echo "UDEV_MAPPED=${'$'}UDEV_MAPPED"
 echo "BOOTSTRAP_OK"
 """.trimIndent()
 

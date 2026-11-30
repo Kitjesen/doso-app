@@ -65,6 +65,7 @@ type NativeFirmwareCacheModule = {
     lanDirectOta: boolean;
     deviceId: string;
     hardwareRevision: string;
+    udevMapped?: boolean;
     services?: RobotServiceStatus[];
   }>;
   inspectRobotServices?: (
@@ -92,6 +93,7 @@ export interface BootstrapRobotResult {
   lanDirectOta: boolean;
   deviceId: string;
   hardwareRevision: string;
+  udevMapped?: boolean;
   services?: RobotServiceStatus[];
 }
 

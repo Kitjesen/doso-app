@@ -51,6 +51,7 @@ import { JoystickLayoutSettings } from '../components/JoystickLayoutSettings';
 import { createDefaultJoystickLayoutPreferences, loadJoystickLayoutPreferences, resetJoystickLayout, resolveJoystickLayout, saveJoystickLayoutPreferences, updateJoystickPlacement, type JoystickPlacement, type JoystickSide } from '../features/control/joystickLayoutPreferences';
 import { G20InputPanel } from '../components/G20InputPanel';
 import { FirmwareHeaderSteps, FirmwareUpdateScreen, type FirmwareWizardStep } from './FirmwareUpdateScreen';
+import type { SafePrepStep } from '../services/directFirmwareOta';
 import { G20IntentGate } from '../features/control/g20InputModel';
 import type { G20InputController } from '../features/control/useG20Input';
 import { Text } from '../components/AppText';
@@ -117,7 +118,7 @@ type Props = {
   onOpenWorkspaceSettings?: () => void;
   onOpenFirmwareUpdate?: () => void;
   firmwareUpdateHost?: string | null;
-  onEnterFirmwareSafeState?: () => Promise<void>;
+  onEnterFirmwareSafeState?: (onStep?: (step: SafePrepStep) => void) => Promise<void>;
   firmwareUpdateBadge?: string | null;
   mapContent?: ReactNode;
   video?: ControlVideoPresentation;
