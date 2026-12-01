@@ -121,6 +121,7 @@ test("bash syntax check and CLI flag validation (POSIX environments)", { skip: p
     "--skip-driver",
     "--skip-apt",
     "--provision-consumer-identity",
+    "--rotate-psk",
     "--identity-file",
     "/tmp/nonexistent-doso-id-test.env",
     "--qr-out",

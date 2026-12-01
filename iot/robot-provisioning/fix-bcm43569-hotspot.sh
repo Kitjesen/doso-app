@@ -73,9 +73,9 @@ Options:
   --psk PASSPHRASE         Hotspot WPA2 passphrase (optional for existing profile; required only when creating one)
   --provision-consumer-identity
                            Generate/reuse C-end production SSID (DOSO-XXXXXX, 6 unambiguous chars without 0/O/1/I/L)
-                           derived from motherboard/device ID plus a unique 10-char per-device WPA2 passphrase persisted
-                           in --identity-file (0600)
-  --rotate-psk             With --provision-consumer-identity, rotate the persisted per-device WPA2 passphrase
+                           derived from motherboard/device ID; preserves existing profile PSK or applies --psk
+                           (pass --rotate-psk to generate a random 10-char per-device PSK)
+  --rotate-psk             With --provision-consumer-identity, generate/rotate a random 10-char per-device WPA2 passphrase
   --identity-file PATH     Persisted hotspot identity file (default: /etc/doso/hotspot-identity.env)
   --qr-out PATH            Write standard Wi-Fi QR payload (WIFI:T:WPA;S:...;P:...;;) with 0600 mode for factory label printing
   --sync-avahi             Sync /etc/avahi/services/doso-robot.service with the hotspot SSID (auto-enabled with --provision-consumer-identity)
@@ -136,10 +136,16 @@ validate_ssid_pattern() {
 }
 
 provision_consumer_identity() {
+  local conn="$1"
   command -v python3 >/dev/null 2>&1 || fail "python3 is required for --provision-consumer-identity."
 
+  local existing_nm_psk=""
+  if [[ -z "$HOTSPOT_PSK" && "$ROTATE_PSK" -eq 0 ]] && command -v nmcli >/dev/null 2>&1; then
+    existing_nm_psk="$(nmcli -s -g 802-11-wireless-security.psk connection show id "$conn" 2>/dev/null | head -n 1 || true)"
+  fi
+
   local id_output
-  id_output="$(python3 - "$IDENTITY_FILE" "$HOTSPOT_SSID" "$HOTSPOT_PSK" "$ROTATE_PSK" "$DRY_RUN" << 'PYEOF'
+  id_output="$(python3 - "$IDENTITY_FILE" "$HOTSPOT_SSID" "$HOTSPOT_PSK" "$ROTATE_PSK" "$DRY_RUN" "$existing_nm_psk" << 'PYEOF'
 import hashlib, os, pathlib, re, secrets, sys
 
 # 31 unambiguous uppercase alphanumeric chars (excludes 0, O, 1, I, L)
@@ -152,6 +158,7 @@ override_ssid = sys.argv[2].strip()
 override_psk = sys.argv[3].strip()
 rotate_psk = sys.argv[4] == "1"
 dry_run = sys.argv[5] == "1"
+existing_nm_psk = sys.argv[6].strip()
 
 existing = {}
 if identity_path.is_file():
@@ -206,10 +213,14 @@ else:
 
 if override_psk:
     psk = override_psk
-elif (not rotate_psk) and existing.get("DOSO_HOTSPOT_PSK"):
+elif rotate_psk:
+    psk = gen_psk()
+elif existing_nm_psk:
+    psk = existing_nm_psk
+elif existing.get("DOSO_HOTSPOT_PSK"):
     psk = existing["DOSO_HOTSPOT_PSK"]
 else:
-    psk = gen_psk()
+    psk = ""
 
 if not dry_run:
     identity_path.parent.mkdir(parents=True, exist_ok=True)
@@ -217,7 +228,8 @@ if not dry_run:
     fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         fh.write(f"DOSO_HOTSPOT_SSID={ssid}\n")
-        fh.write(f"DOSO_HOTSPOT_PSK={psk}\n")
+        if psk:
+            fh.write(f"DOSO_HOTSPOT_PSK={psk}\n")
         fh.write(f"DOSO_HOTSPOT_IDENTITY_SOURCE={seed.split(':', 1)[0]}\n")
     os.replace(str(tmp), str(identity_path))
 
@@ -231,7 +243,9 @@ PYEOF
   log "Consumer hotspot identity ready: SSID=${HOTSPOT_SSID} (persisted in ${IDENTITY_FILE}, PSK redacted)"
 
   if [[ -n "$QR_OUT_FILE" ]]; then
-    if [[ "$DRY_RUN" -eq 1 ]]; then
+    if [[ -z "$HOTSPOT_PSK" ]]; then
+      warn "--qr-out requested but no PSK is set (pass --psk or --rotate-psk to export Wi-Fi QR)."
+    elif [[ "$DRY_RUN" -eq 1 ]]; then
       log "[dry-run] Write Wi-Fi QR payload for ${HOTSPOT_SSID} to ${QR_OUT_FILE} (0600)"
     else
       python3 - "$QR_OUT_FILE" "$HOTSPOT_SSID" "$HOTSPOT_PSK" << 'PYEOF'
@@ -811,7 +825,7 @@ if [[ "$DRY_RUN" -eq 0 && "$EUID" -ne 0 ]]; then
 fi
 
 if [[ "$PROVISION_CONSUMER_IDENTITY" -eq 1 ]]; then
-  provision_consumer_identity
+  provision_consumer_identity "$RESOLVED_CONN"
   validate_ssid_pattern "$HOTSPOT_SSID"
 fi
 
