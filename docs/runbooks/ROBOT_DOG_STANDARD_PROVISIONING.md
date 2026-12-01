@@ -103,6 +103,27 @@ cat /dev/shm/lingtu/camera_status.json && echo ""
 
 ## 四、常见问题与本体进阶服务开启（`RobotRecovery` 与机载动作库）
 
+### 0. RDK S100P（`6.1.158-rt58-DR-4.0.5`）插 BCM43569（`0a5c:0bdc`）USB 网卡无法起热点 / 无广播 / 无 DHCP
+
+在 RDK S100P `6.1.158-rt58-DR-4.0.5` 上部署 BCM43569A2（`0a5c:0bdc`，固件 `7.35.143.46`）并发双网卡热点时，存在三层连环问题，已沉淀为独立一键脚本 [fix-bcm43569-hotspot.sh](../../iot/robot-provisioning/fix-bcm43569-hotspot.sh) 并接入 `provision-robot-dog.sh`：
+
+1. **驱动 `clm_blob` 初始化死锁 + 强制签名校验**：
+   - 原厂 `brcmfmac.ko` 在 `brcmf_usb_up()` 调用 `brcmf_fw_get_firmware_sync()` 时，即使 `brcm/brcmfmac43569.clm_blob` 标为可选，缺失或 0 字节仍返回 `-2 (ENOENT)` 中止；放入任意非空 `clm_blob` 后又会下发 `clmload` IOVAR，被 BCM43569A2 固件以 `-52 (BCME_UNSUPPORTED)` 拒绝并以 `-5 (EIO)` 退出。
+   - 同时内核开启 `CONFIG_MODULE_SIG_FORCE=y`（SHA-512），且单独替换主线 `brcmfmac.ko` 会与原厂 `brcmutil.ko` 发生通道结构 ABI 不兼容（`Invalid band 0x0000`）。
+   - **解法**：利用 `/usr/src/linux-headers-$(uname -r)` 自带的内核构建密钥（`certs/module_signature.pem` + `certs/signing_key.x509`），保留完整 `UTS_RELEASE` 编译**成对主线 `v6.1.158` 的 `brcmutil.ko` + `brcmfmac.ko`**，`strip --strip-debug` 后再通过 `scripts/sign-file sha512` 签名安装至 `/lib/modules/$(uname -r)/updates/` 并执行 `depmod -a`（不绕过内核签名校验，重启自动生效）。
+2. **2.4 GHz `bg` 模式不发 Beacon**：
+   - 实测 BCM43569A2 固件 `7.35.143.46` 在 2.4 GHz `band=bg` 下虽返回 `AP` 状态但空口无信标；切换为 **5 GHz 非 DFS 信道（`band=a`, `channel=149`, 5745 MHz）** 并固定纯 WPA2-CCMP（`proto=rsn`, `pairwise=ccmp`, `group=ccmp`, `pmf=disable`, `powersave=2`）配合 `99-doso-wlan1-txpower`（`18 dBm`）后空口正常广播。
+3. **缺少 `dnsmasq` 导致无法分配 IP**：
+   - 精简镜像无 `/usr/sbin/dnsmasq` 时，NetworkManager `ipv4.method=shared` 会激活连接但跳过 DHCP 启动（`could not start dnsmasq`）。安装 **`dnsmasq-base --no-install-recommends`** 即可按接口自动在 `192.168.50.1` 监听 UDP `:67` / `:53`，不安装全局 `dnsmasq.service`，与 `systemd-resolved`（`127.0.0.53:53`）零冲突。
+
+```bash
+# 一键修复（不触碰 wlan0 外网连接；离线机器可传 --source-dir 或 --source-tarball）
+sudo bash /home/sunrise/robot-provisioning/fix-bcm43569-hotspot.sh
+
+# 只读巡检（校验 updates/ 签名模块、5 GHz AP、power_save=off、txpower 钩子、UDP :67 DHCP 与 OTA mode=dual）
+sudo bash /home/sunrise/robot-provisioning/fix-bcm43569-hotspot.sh --check-only
+```
+
 ### 1. Android 12/13 掌机连接 `DOSOrobotics` 四次握手被拒（Reason Code 17）
 Broadcom `brcmfmac`（BCM43569）在热点模式下若配置 `ieee80211w=1`（PMF 可选），其固件信标 RSN IE 与 `hostapd` EAPOL Msg3 RSN IE 不一致，会导致 Android 12/13 掌机在 `FOUR_WAY_HANDSHAKE` 阶段断开（`reasonCode: 17 / REASON_IE_IN_4WAY_DIFFERS`）。
 - **必须保持 `ieee80211w=0`**（`hostapd.conf` 中设置 `ieee80211w=0`，或 NetworkManager 执行 `nmcli connection modify dog-hotspot 802-11-wireless-security.pmf 1`）。
@@ -189,12 +210,15 @@ THUNDER_GESTURE_LIBRARY=/home/sunrise/gesture-library/gestures/library.json
    ```
    确认日志打印 `Service "DOSO-THUNDER-001" (/services/doso-robot.service) successfully established.`，且在同网段开发机向 `224.0.0.251:5353` 发送 `_doso-robot._tcp.local` PTR 查询可返回对应 IPv4、端口 `13145` 及完整 6 条 TXT 记录，同时 `lt-camera.service` 的 `NRestarts` 仍为 `0`。
 
-### 2. 多台机器狗热点命名规范（`DOSO-<id>`）
+### 2. C 端量产热点命名与一机一密规范（`DOSO-XXXXXX`）
 
-- **量产/多机规则**：每台机器狗的 5 GHz 热点 SSID 统一命名为 `DOSO-<id>`（匹配 `^DOSO-[A-Za-z0-9_-]{2,24}$`，例如 `DOSO-THUNDER-001`、`DOSO-AB12CD`），同时 App 端向下兼容研发遗留热点名 `DOSOrobotics`。
-- **单机改名命令**（保持既有 `192.168.50.1/28`、5 GHz `channel=149`、`txpower 18 dBm` 与 `pmf=1` / `ieee80211w=0` 不变）：
+- **标准 SSID 格式**：统一采用 **`DOSO-<6位短码>`**（总长 11 字符，例如 `DOSO-4A9C2F`），字符集限定为 31 位无歧义大写字母与数字 **`23456789ABCDEFGHJKMNPQRSTUVWXYZ`**（剔除 `0/O/1/I/L`，避免铭牌/口述混淆，组合空间 $31^6 \approx 8.87\text{ 亿}$），天然命中 App 现有自动识别正则 `^DOSO-[A-Za-z0-9_-]{2,24}$`（并向下兼容研发遗留名 `DOSOrobotics` 与 `DOSO-03` 等）。
+- **主板绑定、防换网卡漂移**：短码优先由 `/etc/doso/ota.env` 的 `DOSO_OTA_DEVICE_ID`（其次 `/etc/machine-id`、主板 `wlan0` MAC）经 SHA-256 确定性派生，并持久化在 `/etc/doso/hotspot-identity.env`（`0600`），**绝不绑定可拔插 USB 热点网卡 MAC**，确保更换 USB 网卡或重刷配置后仍与机身二维码铭牌一致。
+- **初始密码与用户自助改密**：出厂阶段通过 `--psk <初始密码>` 统一灌装初始 WPA2-CCMP 密码（或在更新既有机器时自动沿用原密码），后续在 App 设置中支持用户自行修改热点密码；如需严格一机一密铭牌二维码，可追加 `--rotate-psk --qr-out /root/doso-hotspot-qr.txt` 随机生成 10 位无歧义密码并导出 `WIFI:T:WPA;S:DOSO-XXXXXX;P:<PSK>;;`：
   ```bash
-  sudo nmcli connection modify dog-hotspot 802-11-wireless.ssid "DOSO-<id>"
-  sudo nmcli connection up dog-hotspot
+  # 产线初始化 C 端热点名（保留原密码或通过 --psk 传入统一初始密码，同步 Avahi）
+  sudo bash /home/sunrise/robot-provisioning/fix-bcm43569-hotspot.sh \
+    --provision-consumer-identity \
+    --psk "<初始热点密码>"
   ```
-- **同步更新 mDNS**：修改热点 SSID 后，务必同步更新 `/etc/avahi/services/doso-robot.service` 中的 `<name>`、`<txt-record>name=DOSO-<id></txt-record>` 与 `<txt-record>ap=DOSO-<id></txt-record>`，并执行 `sudo systemctl reload avahi-daemon.service`，确保 App 的局域网自动发现与热点扫描展示一致。
+- **同步 mDNS**：`--provision-consumer-identity` 会自动将 `/etc/avahi/services/doso-robot.service` 中的 `<name>`、`name=`、`ap=` 同步为同一个 `DOSO-XXXXXX`，保证 App 局域网发现与热点列表一致。手动改名时可执行 `sudo bash fix-bcm43569-hotspot.sh --skip-driver --ssid "DOSO-<6位码>" --sync-avahi`。

@@ -92,4 +92,5 @@ jobs:
             scripts/status-bento-card.test.mjs \
             scripts/metro-config.test.mjs \
             scripts/bounded-command.test.mjs \
+            scripts/bcm43569-hotspot-provisioning.test.mjs \
             tools/ble-provisioning-sim/protocol.test.mjs

@@ -7,7 +7,7 @@
 set -euo pipefail
 
 PROFILE="30fps"
-HOTSPOT_CONN="dog-hotspot"
+HOTSPOT_CONN=""
 HOTSPOT_IFACE="wlan1"
 HOTSPOT_CHANNEL="149"
 HOTSPOT_CIDR="192.168.50.1/28"
@@ -23,6 +23,7 @@ Options:
   --profile 30fps|15fps   Camera & WebRTC preset (default: 30fps)
                             30fps: 848x480@30 (16:9) MJPG + 1200 kbps zero-buffer H.264
                             15fps: 640x480@15 (4:3)  MJPG + 800 kbps low-power H.264
+  --hotspot-conn NAME     NetworkManager hotspot profile (default: auto-detect DOSO-Hotspot or dog-hotspot)
   --extra-lan-ip IP       Optional extra LAN IP (e.g. wlan0 192.168.66.64) for go2rtc & whitelist
   --lingtu-src DIR        Path to lingtu-src checkout (default: /home/sunrise/lingtu-src)
   --verify-seconds N      Post-deploy stability check duration (default: 30)
@@ -33,6 +34,7 @@ EOF
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --profile) PROFILE="$2"; shift 2 ;;
+    --hotspot-conn) HOTSPOT_CONN="$2"; shift 2 ;;
     --extra-lan-ip) EXTRA_LAN_IP="$2"; shift 2 ;;
     --lingtu-src) LINGTU_SRC="$2"; shift 2 ;;
     --verify-seconds) VERIFY_SECONDS="$2"; shift 2 ;;
@@ -49,6 +51,15 @@ fi
 if [[ "$PROFILE" != "15fps" && "$PROFILE" != "30fps" ]]; then
   echo "ERROR: --profile must be 15fps or 30fps (got: $PROFILE)" >&2
   exit 2
+fi
+
+if [[ -z "$HOTSPOT_CONN" ]]; then
+  EXISTING_CONNS="$(nmcli -t -f NAME connection show 2>/dev/null || true)"
+  if grep -Fxq "DOSO-Hotspot" <<< "$EXISTING_CONNS"; then
+    HOTSPOT_CONN="DOSO-Hotspot"
+  else
+    HOTSPOT_CONN="dog-hotspot"
+  fi
 fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -76,12 +87,33 @@ install_lf() {
   chmod "$mode" "$dst"
 }
 
-echo "[2/7] Configuring 5 GHz hotspot ($HOTSPOT_IFACE ch $HOTSPOT_CHANNEL $HOTSPOT_CIDR) & usb0 route guard ..."
+echo "[2/7] Configuring 5 GHz hotspot ($HOTSPOT_CONN on $HOTSPOT_IFACE ch $HOTSPOT_CHANNEL $HOTSPOT_CIDR), DHCP, & usb0 route guard ..."
+if lsusb -d 0a5c:0bdc >/dev/null 2>&1 && [[ -f "$SCRIPT_DIR/fix-bcm43569-hotspot.sh" ]]; then
+  KREL="$(uname -r)"
+  if [[ "$(modinfo -k "$KREL" -n brcmfmac 2>/dev/null || true)" != *"/updates/brcmfmac.ko" ]] \
+    || [[ "$(modinfo -k "$KREL" -n brcmutil 2>/dev/null || true)" != *"/updates/brcmutil.ko" ]]; then
+    echo "  -> Detected BCM43569 (0a5c:0bdc) on stock kernel brcmfmac; installing signed paired updates/ modules ..."
+    bash "$SCRIPT_DIR/fix-bcm43569-hotspot.sh" \
+      --conn "$HOTSPOT_CONN" \
+      --iface "$HOTSPOT_IFACE" \
+      --channel "$HOTSPOT_CHANNEL" \
+      --cidr "$HOTSPOT_CIDR"
+  fi
+fi
+if ! command -v dnsmasq >/dev/null 2>&1; then
+  echo "  -> Installing dnsmasq-base so NetworkManager ipv4.method=shared can serve DHCP ..."
+  DEBIAN_FRONTEND=noninteractive apt-get update -qq
+  DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends dnsmasq-base
+fi
 if nmcli -t -f NAME connection show | grep -Fxq "$HOTSPOT_CONN"; then
-  nmcli connection modify "$HOTSPOT_CONN" \
+  nmcli connection modify id "$HOTSPOT_CONN" \
     802-11-wireless.band a \
     802-11-wireless.channel "$HOTSPOT_CHANNEL" \
     802-11-wireless.powersave 2 \
+    802-11-wireless-security.proto rsn \
+    802-11-wireless-security.pairwise ccmp \
+    802-11-wireless-security.group ccmp \
+    802-11-wireless-security.pmf disable \
     ipv4.method shared \
     ipv4.addresses "$HOTSPOT_CIDR" \
     ipv4.never-default yes \
