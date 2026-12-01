@@ -103,6 +103,27 @@ cat /dev/shm/lingtu/camera_status.json && echo ""
 
 ## 四、常见问题与本体进阶服务开启（`RobotRecovery` 与机载动作库）
 
+### 0. RDK S100P（`6.1.158-rt58-DR-4.0.5`）插 BCM43569（`0a5c:0bdc`）USB 网卡无法起热点 / 无广播 / 无 DHCP
+
+在 RDK S100P `6.1.158-rt58-DR-4.0.5` 上部署 BCM43569A2（`0a5c:0bdc`，固件 `7.35.143.46`）并发双网卡热点时，存在三层连环问题，已沉淀为独立一键脚本 [fix-bcm43569-hotspot.sh](../../iot/robot-provisioning/fix-bcm43569-hotspot.sh) 并接入 `provision-robot-dog.sh`：
+
+1. **驱动 `clm_blob` 初始化死锁 + 强制签名校验**：
+   - 原厂 `brcmfmac.ko` 在 `brcmf_usb_up()` 调用 `brcmf_fw_get_firmware_sync()` 时，即使 `brcm/brcmfmac43569.clm_blob` 标为可选，缺失或 0 字节仍返回 `-2 (ENOENT)` 中止；放入任意非空 `clm_blob` 后又会下发 `clmload` IOVAR，被 BCM43569A2 固件以 `-52 (BCME_UNSUPPORTED)` 拒绝并以 `-5 (EIO)` 退出。
+   - 同时内核开启 `CONFIG_MODULE_SIG_FORCE=y`（SHA-512），且单独替换主线 `brcmfmac.ko` 会与原厂 `brcmutil.ko` 发生通道结构 ABI 不兼容（`Invalid band 0x0000`）。
+   - **解法**：利用 `/usr/src/linux-headers-$(uname -r)` 自带的内核构建密钥（`certs/module_signature.pem` + `certs/signing_key.x509`），保留完整 `UTS_RELEASE` 编译**成对主线 `v6.1.158` 的 `brcmutil.ko` + `brcmfmac.ko`**，`strip --strip-debug` 后再通过 `scripts/sign-file sha512` 签名安装至 `/lib/modules/$(uname -r)/updates/` 并执行 `depmod -a`（不绕过内核签名校验，重启自动生效）。
+2. **2.4 GHz `bg` 模式不发 Beacon**：
+   - 实测 BCM43569A2 固件 `7.35.143.46` 在 2.4 GHz `band=bg` 下虽返回 `AP` 状态但空口无信标；切换为 **5 GHz 非 DFS 信道（`band=a`, `channel=149`, 5745 MHz）** 并固定纯 WPA2-CCMP（`proto=rsn`, `pairwise=ccmp`, `group=ccmp`, `pmf=disable`, `powersave=2`）配合 `99-doso-wlan1-txpower`（`18 dBm`）后空口正常广播。
+3. **缺少 `dnsmasq` 导致无法分配 IP**：
+   - 精简镜像无 `/usr/sbin/dnsmasq` 时，NetworkManager `ipv4.method=shared` 会激活连接但跳过 DHCP 启动（`could not start dnsmasq`）。安装 **`dnsmasq-base --no-install-recommends`** 即可按接口自动在 `192.168.50.1` 监听 UDP `:67` / `:53`，不安装全局 `dnsmasq.service`，与 `systemd-resolved`（`127.0.0.53:53`）零冲突。
+
+```bash
+# 一键修复（不触碰 wlan0 外网连接；离线机器可传 --source-dir 或 --source-tarball）
+sudo bash /home/sunrise/robot-provisioning/fix-bcm43569-hotspot.sh
+
+# 只读巡检（校验 updates/ 签名模块、5 GHz AP、power_save=off、txpower 钩子、UDP :67 DHCP 与 OTA mode=dual）
+sudo bash /home/sunrise/robot-provisioning/fix-bcm43569-hotspot.sh --check-only
+```
+
 ### 1. Android 12/13 掌机连接 `DOSOrobotics` 四次握手被拒（Reason Code 17）
 Broadcom `brcmfmac`（BCM43569）在热点模式下若配置 `ieee80211w=1`（PMF 可选），其固件信标 RSN IE 与 `hostapd` EAPOL Msg3 RSN IE 不一致，会导致 Android 12/13 掌机在 `FOUR_WAY_HANDSHAKE` 阶段断开（`reasonCode: 17 / REASON_IE_IN_4WAY_DIFFERS`）。
 - **必须保持 `ieee80211w=0`**（`hostapd.conf` 中设置 `ieee80211w=0`，或 NetworkManager 执行 `nmcli connection modify dog-hotspot 802-11-wireless-security.pmf 1`）。
