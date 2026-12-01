@@ -7,7 +7,9 @@ import {
   buildRobotSafetyChecks,
   cancelRobotLocalOtaJobWithFetch,
   compareFirmwareVersions,
+  DEFAULT_ROBOT_HW_REV,
   describeRobotServiceLabel,
+  extractSignedManifestHardwareRevision,
   fetchPublicStableFirmwareWithFetch,
   formatDirectOtaError,
   formatDirectOtaPhaseLabel,
@@ -24,6 +26,7 @@ import {
   isReleaseNewerThanRobot,
   isReleaseSupportedByApp,
   isRestartingOtaPhase,
+  isSignedManifestCompatibleWithRobot,
   makeArtifactCacheKey,
   makeBootstrapAgentCacheKey,
   packagesRequireSafetyGate,
@@ -32,6 +35,7 @@ import {
   policyBundleComponentKey,
   readRobotLocalOtaStatusWithFetch,
   releaseRequiresSafetyGate,
+  resolveDownloadHardwareRevision,
   runRobotSafePrepSequence,
   shouldDisplayRobotService,
   startRobotLocalOtaJobWithFetch,
@@ -231,6 +235,9 @@ test('compatibility, expiration, cache key, semver, and user-facing error mappin
   assert.equal(describeRobotServiceLabel('doso-ops-tunnel.service'), '运维隧道');
   assert.equal(describeRobotServiceLabel('doso-cloud-link.service'), '连云服务');
   assert.equal(describeRobotServiceLabel('doso-voice.service'), '语音服务');
+  assert.equal(describeRobotServiceLabel('lt-host.service'), '导航网关');
+  assert.equal(describeRobotServiceLabel('lt-slam.service'), '定位建图');
+  assert.equal(describeRobotServiceLabel('lt-nav.service'), '自主导航');
   assert.equal(formatRobotServiceState({ installed: true, active: true, state: 'active' }), '运行中');
   assert.equal(formatRobotServiceState({ installed: true, active: false, state: 'inactive' }), '已停止');
   assert.equal(formatRobotServiceState({ installed: false, active: false, state: 'not-found' }), '未安装');
@@ -758,5 +765,54 @@ test('safety gate scope, legacy/CAN bootstrap guardrails, and changelog/batch re
       && ktSrc.includes('legacy_robot_migration_required')
       && ktSrc.includes('robot_can_mapping_missing'),
     'FirmwareCacheModule bootstrap must fail closed on legacy robots and robots missing DOSO_CAN_IFACES',
+  );
+});
+
+test('Jetson and RDK boards share arm64-universal downloads and detect board-stamped signed manifests', () => {
+  assert.equal(DEFAULT_ROBOT_HW_REV, 'arm64-universal');
+  assert.equal(
+    buildPublicFirmwareLatestUrl({ model: 'THUNDER 01' }),
+    'https://api.dosorobotics.com/ota/v1/public/firmware/latest?model=THUNDER+01&hardware_revision=arm64-universal',
+  );
+  assert.equal(resolveDownloadHardwareRevision('arm64-universal', 'rdk-s100p'), 'arm64-universal');
+  assert.equal(resolveDownloadHardwareRevision('arm64-universal', 'jetson-xavier-nx'), 'arm64-universal');
+  assert.equal(resolveDownloadHardwareRevision('jetson-orin-nx', null), 'jetson-orin-nx');
+
+  const encodePayload = (obj) => Buffer.from(JSON.stringify(obj), 'utf8').toString('base64url');
+  const universalManifest = { payload: encodePayload({ hardwareRevision: 'arm64-universal' }) };
+  const rdkStampedManifest = { payload: encodePayload({ hardwareRevision: 'rdk-s100p' }) };
+  const jetsonStampedManifest = { payload: encodePayload({ hardwareRevision: 'jetson-xavier-nx' }) };
+
+  assert.equal(extractSignedManifestHardwareRevision(universalManifest), 'arm64-universal');
+  assert.equal(extractSignedManifestHardwareRevision(rdkStampedManifest), 'rdk-s100p');
+
+  const jetsonXavier = { model: 'THUNDER 01', hardwareRevision: 'jetson-xavier-nx' };
+  const jetsonOrin = { model: 'THUNDER 01', hardwareRevision: 'jetson-orin-nx' };
+  const rdkS100p = { model: 'THUNDER 01', hardwareRevision: 'rdk-s100p' };
+
+  assert.equal(isSignedManifestCompatibleWithRobot(universalManifest, jetsonXavier), true);
+  assert.equal(isSignedManifestCompatibleWithRobot(universalManifest, jetsonOrin), true);
+  assert.equal(isSignedManifestCompatibleWithRobot(universalManifest, rdkS100p), true);
+
+  assert.equal(isSignedManifestCompatibleWithRobot(rdkStampedManifest, jetsonXavier), false);
+  assert.equal(isSignedManifestCompatibleWithRobot(rdkStampedManifest, jetsonOrin), false);
+  assert.equal(isSignedManifestCompatibleWithRobot(rdkStampedManifest, rdkS100p), true);
+
+  assert.equal(isSignedManifestCompatibleWithRobot(jetsonStampedManifest, jetsonXavier), true);
+  assert.equal(isSignedManifestCompatibleWithRobot(jetsonStampedManifest, rdkS100p), false);
+
+  assert.equal(
+    isCachedPackageCompatibleWithRobot(
+      { release: { model: 'THUNDER 01', hardwareRevision: 'arm64-universal' } },
+      jetsonXavier,
+    ),
+    true,
+  );
+  assert.equal(
+    isCachedPackageCompatibleWithRobot(
+      { release: { model: 'THUNDER 01', hardwareRevision: 'arm64-universal' } },
+      jetsonOrin,
+    ),
+    true,
   );
 });

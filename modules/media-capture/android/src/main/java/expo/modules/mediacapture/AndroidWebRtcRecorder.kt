@@ -268,11 +268,14 @@ internal class ActiveWebRtcRecording private constructor(
     val activeMuxer = muxer ?: return
     val bufferInfo = MediaCodec.BufferInfo()
     val timeoutUs = if (endOfStream) 10_000L else 0L
+    var emptyEosAttempts = 0
     while (true) {
       val outputIndex = activeCodec.dequeueOutputBuffer(bufferInfo, timeoutUs)
       when {
         outputIndex == MediaCodec.INFO_TRY_AGAIN_LATER -> {
           if (!endOfStream) break
+          emptyEosAttempts += 1
+          if (emptyEosAttempts >= 200) break
         }
         outputIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
           if (muxerStarted) continue
@@ -281,6 +284,7 @@ internal class ActiveWebRtcRecording private constructor(
           muxerStarted = true
         }
         outputIndex >= 0 -> {
+          emptyEosAttempts = 0
           val encodedData = activeCodec.getOutputBuffer(outputIndex)
           if (encodedData != null && bufferInfo.size > 0 && (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 && muxerStarted) {
             encodedData.position(bufferInfo.offset)

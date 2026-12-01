@@ -591,19 +591,23 @@ test('the live control session does not select or offer an ambiguous terrain slo
   } finally { f.session.dispose(); }
 });
 
-test('Walking needs an explicit stand after confirmed lease release; release and refresh never stand automatically', async () => {
+test('Walking never claims standing before StandUp, allows stationary switch/stand under own idle lease, and blocks remote lease', async () => {
   const f = fixture();
-  f.set({ fsmKind: 'walking', motorOutputEnabled: true });
+  f.set({ fsmKind: 'walking', motorOutputEnabled: true, grpcLeaseActive: true, owner: 'grpc' });
   await f.session.connect(endpoint, 'doso-g20@robot');
   assert.equal(f.session.runtimeState.posture, 'unknown', 'Walking must not complete a fixed-pose stand');
-  await f.session.acquire();
-  assert.equal(f.session.operationReadiness.stand.ready, false);
+  assert.equal(f.session.operationReadiness.stand.ready, false, 'remote lease blocks stand');
+  assert.equal(f.session.operationReadiness.switchPolicy.ready, false, 'remote lease blocks profile switch');
   await assert.rejects(f.session.action('stand-up'), /不允许/);
+  f.set({ fsmKind: 'walking', motorOutputEnabled: true, grpcLeaseActive: false, owner: 'none' });
+  await f.session.refresh();
+  await f.session.acquire();
+  assert.equal(f.session.operationReadiness.stand.ready, true, 'own stationary lease yields cleanly for stand');
+  assert.equal(f.session.operationReadiness.switchPolicy.ready, true, 'own stationary lease yields cleanly for mode switch');
   await f.session.interrupt();
   await f.session.refresh();
   assert.equal(f.session.operationReadiness.stand.ready, true);
   assert.equal(f.calls.some(call => call[0] === 'action'), false);
-  assert.equal(f.session.operationReadiness.switchPolicy.ready, false);
   await f.session.action('stand-up');
   assert.deepEqual(f.calls.filter(call => call[0] === 'action'), [['action', 'stand-up', undefined]]);
   assert.equal(f.session.state.status.fsmKind, 'transitioning');
@@ -1166,11 +1170,10 @@ test('unknown profile never dispatches and switch waits for a real catalogue and
   await f.session.disconnect();
 });
 
-test('profile switching allows standing or grounded with either enable state, but rejects walk, lease and faults', async () => {
+test('profile switching allows standing, grounded, stationary walking and own idle lease, but rejects zero, remote lease and faults', async () => {
   const f = fixture(); await f.session.connect(endpoint, 'doso-g20@robot');
   assert.equal(f.session.operationReadiness.switchPolicy.ready, true);
   for (const patch of [
-    { fsmKind: 'walking', motorOutputEnabled: true, grpcLeaseActive: false },
     { fsmKind: 'zero', motorOutputEnabled: false, grpcLeaseActive: false },
     { fsmKind: 'grounded', motorOutputEnabled: false, grpcLeaseActive: true },
   ]) {
@@ -1184,7 +1187,18 @@ test('profile switching allows standing or grounded with either enable state, bu
     assert.equal(f.session.operationReadiness.switchPolicy.ready, true);
     await f.session.action('switch-profile', 'stairs');
   }
-  assert.equal(f.calls.filter(c => c[0] === 'action').length, 4);
+  // Stationary walking (no active stick movement) is switchable — native layer settles/stands before switching.
+  f.set({ fsmKind: 'walking', motorOutputEnabled: true, grpcLeaseActive: false }); await f.session.refresh();
+  assert.equal(f.session.operationReadiness.switchPolicy.ready, true);
+  assert.equal(f.session.runtimeState.fsmState, 'walking');
+  await f.session.action('switch-profile', 'stairs');
+  // Own idle touch lease does not block profile switching either.
+  f.set({ fsmKind: 'standing', motorOutputEnabled: true, grpcLeaseActive: false }); await f.session.refresh();
+  await f.session.acquire();
+  assert.equal(f.session.state.leaseActive, true);
+  assert.equal(f.session.operationReadiness.switchPolicy.ready, true);
+  await f.session.action('switch-profile', 'stairs');
+  assert.equal(f.calls.filter(c => c[0] === 'action').length, 6);
   for (const patch of [{ criticalMotorFault: true }, { criticalMotorFault: false, owner: 'yunzhuo' }]) {
     f.set(patch); await f.session.refresh();
     await assert.rejects(f.session.action('switch-profile', 'stairs'));
@@ -1841,6 +1855,7 @@ test('bodyHeight exposes fallback/advertised bounds, switches height mode cleanl
     setHeights.push(heightM);
     currentHeight = heightM;
     targetHeight = heightM;
+    f.set({ grpcLeaseActive: false, owner: 'none' });
     return {
       ...f.reply({ leaseActive: false, principalVerified: true }),
       bodyHeight: { supported: true, currentHeightM: currentHeight, targetHeightM: targetHeight, minHeightM: 0.25, maxHeightM: 0.50, rateMps: 0.05 },
@@ -1901,6 +1916,33 @@ test('bodyHeight exposes fallback/advertised bounds, switches height mode cleanl
     await tick();
     assert.equal(heightReads, readsBeforeDirect + 1);
     assert.equal(f.session.bodyHeight.supported, true);
+
+    // Own idle lease in height mode allows SetBodyHeight directly without disconnecting.
+    const prevRead = f.transport.read;
+    f.transport.read = async () => f.reply({
+      profile: { ...profile, activeModeId: activeMode, current: activeMode === 'height' ? 'single_frame_height_v2' : `${activeMode}_v1` },
+    });
+    f.set({ fsmKind: 'standing', motorOutputEnabled: true, grpcLeaseActive: false });
+    await f.session.refresh();
+    await f.session.acquire();
+    assert.equal(f.session.state.leaseActive, true);
+    await f.session.setBodyHeight(0.32);
+    assert.equal(setHeights.at(-1), 0.32);
+    assert.equal(f.session.state.connected, true);
+
+    // Asynchronous transitioning exit from low height (robot rises to stand first before activeModeId flips) succeeds without disconnecting.
+    const prevAction = f.transport.action;
+    f.transport.action = async (_id, action, slot) => {
+      f.calls.push(['action', action, slot]);
+      f.set({ fsmKind: 'transitioning', transition: 'none', grpcLeaseActive: false });
+      return f.reply({
+        profile: { ...profile, activeModeId: 'height', current: 'single_frame_height_v2' },
+      });
+    };
+    await f.session.setBodyHeightMode(false);
+    assert.equal(f.session.state.connected, true);
+    f.transport.action = prevAction;
+    f.transport.read = prevRead;
   } finally {
     f.session.dispose();
   }
@@ -2002,6 +2044,12 @@ test('operationReadiness.stop stays ready whenever connected without a stick lea
     // Explicit emergencyStop() ALWAYS dispatches interrupt over transport while connected.
     await f.session.emergencyStop();
     assert.equal(f.calls.filter(c => c[0] === 'interrupt').length, 1);
+
+    // When transport provides dedicated emergencyStop (hardware stop for external LingTu/AskMe/YunZhuo), prefer it.
+    let dedicatedCalls = 0;
+    f.transport.emergencyStop = async () => { dedicatedCalls += 1; return null; };
+    await f.session.emergencyStop();
+    assert.equal(dedicatedCalls, 1);
   } finally {
     f.session.dispose();
   }
@@ -2024,6 +2072,287 @@ test('running gesture allows App joystick acquire, sit-down, and stand-up interr
     assert.equal(f.session.canAcquire, false);
     assert.equal(f.session.operationReadiness.sit.ready, false);
     assert.equal(f.session.operationReadiness.stand.ready, false);
+  } finally {
+    f.session.dispose();
+  }
+});
+
+test('YunZhuo preemption yields local lease without disconnecting and resumes cleanly once remote releases', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const f = fixture();
+  try {
+    await f.session.connect(endpoint, 'doso-g20@robot');
+    f.set({ fsmKind: 'standing', motorOutputEnabled: true });
+    await f.session.refresh();
+    await f.session.acquire();
+    assert.equal(f.session.state.leaseActive, true);
+
+    // Physical YunZhuo remote preempts during WalkChecked: must yield cleanly without disconnect or interrupt!
+    const origInput = f.transport.input;
+    const origRead = f.transport.read;
+    let preempted = false;
+    f.transport.read = async () => preempted ? f.reply({ leaseActive: false, leaseOwnerMatched: false }) : origRead();
+    f.transport.input = async () => {
+      preempted = true;
+      f.set({ owner: 'yunzhuo', grpcLeaseActive: false });
+      throw { code: 'preempted' };
+    };
+    await f.session.drive({ x: 0, y: -0.5 });
+    await tick();
+    assert.equal(f.session.state.connected, true);
+    assert.equal(f.session.state.phase, 'ready');
+    assert.equal(f.session.state.leaseActive, false);
+    assert.equal(f.session.state.error, null);
+    assert.equal(f.session.state.status.owner, 'yunzhuo');
+    assert.equal(f.calls.filter(c => c[0] === 'close').length, 0);
+    assert.equal(f.calls.filter(c => c[0] === 'interrupt').length, 0);
+
+    // Preempted acquire() also yields cleanly without closing the session.
+    const origAcquire = f.transport.acquire;
+    f.set({ owner: 'none', grpcLeaseActive: false });
+    await f.session.refresh();
+    f.transport.acquire = async () => {
+      preempted = true;
+      f.set({ owner: 'yunzhuo', grpcLeaseActive: false });
+      throw { code: 'preempted' };
+    };
+    await f.session.acquire();
+    await tick();
+    assert.equal(f.session.state.connected, true);
+    assert.equal(f.session.state.phase, 'ready');
+    assert.equal(f.session.state.leaseActive, false);
+    assert.equal(f.calls.filter(c => c[0] === 'close').length, 0);
+
+    // Once YunZhuo releases (owner=none), the same open session immediately re-acquires and drives.
+    f.transport.acquire = async (...args) => {
+      preempted = false;
+      return origAcquire(...args);
+    };
+    f.transport.input = origInput;
+    f.set({ owner: 'none', grpcLeaseActive: false });
+    await f.session.refresh();
+    assert.equal(f.session.state.leaseActive, false);
+    await f.session.acquire();
+    assert.equal(f.session.state.leaseActive, true);
+    await f.session.drive({ x: 0, y: -0.4 });
+    assert.equal(f.session.state.sequence, 2);
+  } finally {
+    f.session.dispose();
+  }
+});
+
+test('idle touch lease auto-releases after 1.5s inactivity so robot arbiter returns to None', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const f = fixture();
+  try {
+    await f.session.connect(endpoint, 'doso-g20@robot');
+    f.set({ fsmKind: 'standing', motorOutputEnabled: true });
+    await f.session.refresh();
+    f.session.prepareManualControl();
+    await f.session.drive({ x: 0, y: -0.5 });
+    await f.session.drive({ x: 0, y: -0.5 });
+    await f.session.endTouchGesture();
+    assert.equal(f.session.state.leaseActive, true);
+
+    // At 1.0s idle, lease is still warm with zero keepalives.
+    for (let i = 0; i < 50; i++) { f.advance(20); t.mock.timers.tick(20); await tick(); }
+    assert.equal(f.session.state.leaseActive, true);
+    assert.equal(f.calls.filter(c => c[0] === 'interrupt').length, 0);
+
+    // Crossing 1.5s idle auto-releases cleanly back to ready while staying connected.
+    for (let i = 0; i < 30; i++) { f.advance(20); t.mock.timers.tick(20); await tick(); }
+    assert.equal(f.session.state.connected, true);
+    assert.equal(f.session.state.phase, 'ready');
+    assert.equal(f.session.state.leaseActive, false);
+    assert.equal(f.calls.filter(c => c[0] === 'interrupt').length, 1);
+  } finally {
+    f.session.dispose();
+  }
+});
+
+test('emergencyStop with null native interrupt reply preserves fresh non-leased status instead of flickering disconnected', async () => {
+  const f = fixture();
+  try {
+    await f.session.connect(endpoint, 'doso-g20@robot');
+    f.set({ fsmKind: 'standing', motorOutputEnabled: true, grpcLeaseActive: false, owner: 'none' });
+    await f.session.refresh();
+    assert.equal(f.session.runtimeState.controlLink, 'connected');
+
+    // Mirrors Android ControlSession.interrupt() returning no status when no lease token was held.
+    f.transport.interrupt = async () => null;
+    await f.session.emergencyStop();
+    assert.equal(f.session.state.connected, true);
+    assert.equal(f.session.state.phase, 'ready');
+    assert.equal(f.session.runtimeState.controlLink, 'connected');
+    assert.equal(f.session.runtimeState.controlAuthority, 'not-held');
+  } finally {
+    f.session.dispose();
+  }
+});
+
+test('refreshRecovery stops polling once unimplemented (service=missing) and resets on reconnect', async () => {
+  const f = fixture();
+  let calls = 0;
+  f.transport.readRecovery = async () => {
+    calls++;
+    throw { code: 'unimplemented' };
+  };
+  try {
+    await f.session.connect(endpoint, 'doso-g20@robot');
+    await f.session.refreshRecovery();
+    assert.equal(calls, 1);
+    assert.equal(f.session.recoveryStatus?.service, 'missing');
+
+    // Subsequent polls short-circuit immediately without issuing RPCs or blocking auxReads.
+    await f.session.refreshRecovery();
+    await f.session.refreshRecovery();
+    assert.equal(calls, 1);
+
+    // Reconnecting clears cached missing state so a newly upgraded robot is probed again.
+    await f.session.disconnect();
+    await f.session.connect(endpoint, 'doso-g20@robot');
+    assert.equal(f.session.recoveryStatus, null);
+    await f.session.refreshRecovery();
+    assert.equal(calls, 2);
+  } finally {
+    f.session.dispose();
+  }
+});
+
+test('live ListenHistory stream reports real device speed even under YunZhuo remote ownership, dedupes idle frames, and expires cleanly', async () => {
+  const f = fixture();
+  let emitHistory = null;
+  let stopped = 0;
+  f.transport.listenHistory = (_id, onSample) => {
+    emitHistory = onSample;
+    return () => { stopped++; emitHistory = null; };
+  };
+  try {
+    await f.session.connect(endpoint, 'doso-g20@robot');
+    f.set({ owner: 'yunzhuo', fsmKind: 'walking', motorOutputEnabled: true });
+    await f.session.refresh();
+    assert.equal(f.session.runtimeState.speed.source, 'unknown', 'without ListenHistory sample, remote ownership stays unknown');
+
+    let notifications = 0;
+    const unsub = f.session.subscribe(() => { notifications++; });
+
+    // Hardware remote drives robot forward at ~1.4 m/s (wheel angular velocity = 1.4 / 0.093 ≈ 15.0538 rad/s).
+    const omega = 1.4 / 0.093;
+    emitHistory({
+      commandKind: 'walk',
+      walkX: 1.4,
+      walkY: 0,
+      walkZ: 0.1,
+      wheelFr: omega,
+      wheelFl: -omega,
+      wheelRr: omega,
+      wheelRl: -omega,
+      gyroZ: 0.08,
+      timestampMs: 500,
+    });
+    assert.equal(f.session.runtimeState.speed.source, 'device');
+    assert.ok(Math.abs(f.session.runtimeState.speed.linearMps - 1.4) < 1e-4);
+    assert.equal(f.session.runtimeState.speed.lateralMps, 0);
+    assert.equal(f.session.runtimeState.speed.yawRps, 0.08);
+    assert.equal(notifications, 1, 'live speed update notifies UI immediately');
+
+    // Repeated stationary frames must not spam React re-renders.
+    emitHistory({ commandKind: 'idle', walkX: 0, walkY: 0, walkZ: 0, wheelFr: 0, wheelFl: 0, wheelRr: 0, wheelRl: 0, gyroZ: 0 });
+    assert.equal(f.session.runtimeState.speed.linearMps, 0);
+    const afterZero = notifications;
+    emitHistory({ commandKind: 'idle', walkX: 0, walkY: 0, walkZ: 0, wheelFr: 0.1, wheelFl: -0.1, wheelRr: 0.1, wheelRl: -0.1, gyroZ: 0 });
+    assert.equal(notifications, afterZero, 'duplicate zero-speed frames do not re-render UI');
+
+    // Stale ListenHistory (>=1000ms without fresh frames) falls back cleanly.
+    emitHistory({ commandKind: 'walk', walkX: 1.0, walkY: 0, walkZ: 0, wheelFr: 10, wheelFl: -10, wheelRr: 10, wheelRl: -10 });
+    assert.equal(f.session.runtimeState.speed.source, 'device');
+    f.advance(1001);
+    assert.equal(f.session.runtimeState.speed.source, 'unknown');
+
+    unsub();
+    await f.session.disconnect();
+    assert.equal(stopped, 1, 'disconnect stops ListenHistory stream');
+  } finally {
+    f.session.dispose();
+  }
+});
+
+test('continuous active driving keeps profile valid beyond 5s, ignores unused turn.y, and releases lease on pre-dispatch rejection', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const f = fixture();
+  try {
+    await f.session.connect(endpoint, 'doso-g20@robot');
+    f.set({ fsmKind: 'standing', motorOutputEnabled: true });
+    await f.session.refresh();
+    assert.equal(f.session.runtimeState.currentPolicy?.id, 'flat');
+
+    // Pure turn.y deflection must NOT acquire a gRPC lease or send WalkChecked.
+    f.session.prepareManualControl();
+    await f.session.sticks({ x: 0, y: 0 }, { x: 0, y: -0.9 }, 1000);
+    assert.equal(f.session.state.leaseActive, false, 'unused turn.y must not acquire lease');
+    assert.equal(f.calls.some(call => call[0] === 'acquire'), false);
+
+    // Acquire and drive continuously past the 5s profile TTL while keeping status fresh.
+    await f.session.acquire();
+    for (let step = 0; step < 60; step++) {
+      f.advance(100);
+      await f.session.drive({ x: 0, y: -0.5 });
+      t.mock.timers.tick(20);
+      await tick();
+    }
+    assert.equal(f.session.state.leaseActive, true);
+    assert.equal(f.session.runtimeState.currentPolicy?.id, 'flat', 'profile must remain valid while lease is active and fresh');
+
+    // Pre-dispatch rejection in setSpeedMode (e.g. status went stale while lease held) must release own native lease instead of desyncing.
+    f.transport.setSpeedMode = async (_id, mode) => ({ ...f.reply(), leaseActive: false, leaseOwnerMatched: false, speedMode: mode });
+    f.advance(1600);
+    const interruptsBefore = f.calls.filter(call => call[0] === 'interrupt').length;
+    await assert.rejects(() => f.session.setSpeedMode('high'));
+    assert.equal(f.session.state.leaseActive, false, 'rejected setSpeedMode must clear leaseActive');
+    assert.ok(f.calls.filter(call => call[0] === 'interrupt').length > interruptsBefore, 'rejected setSpeedMode must release own native lease');
+  } finally {
+    f.session.dispose();
+  }
+});
+
+test('slow emergencyStop interrupt keeps controlLink connected while awaiting confirmation and stale IMU expires on refresh', async () => {
+  const f = fixture();
+  let emitImu = null;
+  f.transport.listenImu = (_id, onSample) => {
+    emitImu = onSample;
+    return () => { emitImu = null; };
+  };
+  try {
+    await f.session.connect(endpoint, 'doso-g20@robot');
+    f.set({ fsmKind: 'standing', motorOutputEnabled: true });
+    await f.session.refresh();
+
+    // IMU expires cleanly on refresh() when >= 1000ms old and notifies subscribers when enabled.
+    f.session.setImuNotifyEnabled(true);
+    emitImu({ quatW: 1, quatX: 0, quatY: 0, quatZ: 0, gyroX: 0, gyroY: 0, gyroZ: 0, accelX: 0, accelY: 0, accelZ: 9.8, timestampMs: 100 });
+    assert.ok(f.session.runtimeState.imu);
+    let imuNotifications = 0;
+    const unsub = f.session.subscribe(() => { imuNotifications++; });
+    f.advance(1100);
+    await f.session.refresh();
+    assert.equal(f.session.runtimeState.imu, undefined, 'stale IMU sample must expire on refresh');
+    assert.ok(imuNotifications > 0, 'IMU expiry must notify UI when imuNotifyEnabled');
+    unsub();
+
+    // Slow emergencyStop > 1500ms must keep controlLink connected while in flight.
+    await f.session.acquire();
+    let resolveStop;
+    f.transport.emergencyStop = () => new Promise(resolve => {
+      resolveStop = () => {
+        f.set({ grpcLeaseActive: false, owner: 'none' });
+        resolve({ ...f.reply(), leaseActive: false, leaseOwnerMatched: false });
+      };
+    });
+    const stopping = f.session.emergencyStop();
+    f.advance(2000);
+    assert.equal(f.session.runtimeState.controlLink, 'connected', 'in-flight emergencyStop must not flip controlLink to disconnected');
+    resolveStop();
+    await stopping;
   } finally {
     f.session.dispose();
   }

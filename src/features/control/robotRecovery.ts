@@ -1,6 +1,6 @@
 import type { BrainstemGrpcProfile } from '../../services/brainstemGrpc';
 // @ts-expect-error Node 24 type stripping requires explicit TypeScript extensions.
-import { controlTerrainSwitchBlock, type ControlRuntimeState } from './controlOperations.ts';
+import { controlTerrainMotionBlock, type ControlRuntimeState } from './controlOperations.ts';
 
 export type RobotRecoveryPhase = 'unspecified' | 'absent' | 'selected' | 'enabled' | 'getting-up' | 'stable-stand' | 'exiting';
 export type RobotRecoveryReason =
@@ -147,7 +147,8 @@ export function presentRobotRecovery(input: {
   runtimeState?: ControlRuntimeState;
 }): RobotRecoveryPresentation {
   const status = input.status ?? emptyRecoveryStatus();
-  const walking = controlTerrainSwitchBlock(input.runtimeState);
+  const walking = controlTerrainMotionBlock(input.runtimeState)
+    ?? (input.runtimeState?.fsmState === 'transitioning' ? '当前不可切换模式' : null);
   const capability = recoveryCapability(input.profile);
   let reason: string | null = null;
   if (!input.status) reason = '请先连接机器人';

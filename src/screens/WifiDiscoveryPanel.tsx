@@ -1,74 +1,46 @@
+import { Ionicons } from '@expo/vector-icons';
 import { useEffect, useRef, useState } from 'react';
-import { Animated, AppState, Easing, Linking, Pressable, StyleSheet, View } from 'react-native';
-import { Text } from '../components/AppText';
+import { Animated, Easing, Linking, Pressable, StyleSheet, View } from 'react-native';
+
 import { getProductAppearance } from '../appearance';
-import { useAppTheme } from '../theme';
-import { typography } from '../typography';
+import { Text, TextInput } from '../components/AppText';
+import type { RecentRobotsStore } from '../features/robot-lifecycle/recentRobotsStore';
 import {
-  initialWifiPanelState,
-  reduceWifiPanel,
-  wifiDiscoveryHint,
-  wifiSettingsAction,
-  wifiStatusText,
-  type AppliedDiscoveryEndpoint,
-  type WifiPanelState,
-} from '../features/robot-lifecycle/wifiDiscoveryCopy';
-import {
-  autoApplyHotspot,
-  LEGACY_ROBOT_HOTSPOT_SSID,
-  matchRobotHotspot,
-  normalizeSsid,
-  ROBOT_HOTSPOT_HOST,
-  ROBOT_HOTSPOT_RULES,
-  sameHotspotEndpoint,
-  type RobotHotspotRule,
-} from '../features/robot-lifecycle/robotHotspotRules';
+  useRobotDiscovery,
+  type ConnectRobotMeta,
+  type RobotDiscoveryCandidate,
+} from '../features/robot-lifecycle/useRobotDiscovery';
 import { wifiDiscoveryAdapter } from '../features/robot-lifecycle/wifiDiscoveryAdapter';
 import {
-  DEFAULT_LAN_DISCOVERY_TIMEOUT_MS,
-  interpretAndroidScan,
-  interpretCurrentNetwork,
-  reconcileDiscoveryResults,
-  sameLanEndpoint,
-  shouldInterruptWifiDiscoveryForAppState,
-  wifiErrorFromUnknown,
-  type DiscoveredLanRobot,
-  type HotspotSighting,
-  type LanDiscoveryPayload,
-  type WifiDiscoveryAdapter,
-} from '../features/robot-lifecycle/wifiDiscoverySession';
+  ROBOT_DISCOVERY_COPY,
+  robotDiscoveryChannelLabel,
+} from '../features/robot-lifecycle/wifiDiscoveryCopy';
+import type { WifiDiscoveryAdapter } from '../features/robot-lifecycle/wifiDiscoverySession';
+import { useAppTheme } from '../theme';
+import { typography } from '../typography';
 
-const FSD_RADAR = {
+const FSD_DISCOVERY = {
   sheet: '#1C1C1C',
   card: '#222222',
-  cardSelected: '#2A2A2A',
+  cardHover: '#282828',
   recessed: '#161616',
   activePill: '#303030',
   border: 'rgba(255, 255, 255, 0.08)',
-  selectedEdge: 'rgba(255, 255, 255, 0.20)',
+  borderSoft: 'rgba(255, 255, 255, 0.06)',
   ink: '#F2F2F2',
   muted: '#9A9A9A',
+  dim: '#666666',
   cta: '#F2F2F2',
   ctaInk: '#141414',
-  stopBg: '#303030',
-  stopInk: '#F2F2F2',
   ghostBg: '#2A2A2A',
-  badgeBg: '#303030',
-  badgeInk: '#F2F2F2',
-  channelBg: 'rgba(255, 255, 255, 0.08)',
-  channelInk: '#B8B8B8',
-  connectedBg: 'rgba(52, 211, 153, 0.16)',
-  connectedInk: '#34D399',
+  dangerBg: 'rgba(239, 68, 68, 0.14)',
+  dangerInk: '#FCA5A5',
   emerald: '#34D399',
+  emeraldSoft: 'rgba(52, 211, 153, 0.16)',
   amber: '#F59E0B',
   radarWell: '#222222',
   radarPulse: 'rgba(255, 255, 255, 0.36)',
-  radarCoreIdle: '#F2F2F2',
-  radarCoreActive: '#34D399',
-  barInactive: 'rgba(255, 255, 255, 0.16)',
 } as const;
-
-const SIGNAL_BAR_HEIGHTS = [4, 7, 10, 13] as const;
 
 const AnimatedView = Animated?.View ?? View;
 const HAS_RN_ANIMATED = typeof Animated?.Value === 'function'
@@ -76,134 +48,191 @@ const HAS_RN_ANIMATED = typeof Animated?.Value === 'function'
   && typeof Animated?.timing === 'function'
   && typeof Animated?.sequence === 'function';
 
-type Props = {
+export type ConnectedRobotSummary = Readonly<{
+  id?: string;
+  name: string;
+  model?: string;
+  host?: string;
+  port?: number;
+  channel?: 'wifi' | 'hotspot';
+}>;
+
+export type RobotDiscoveryConnectMeta = Readonly<{
+  id?: string;
+  name?: string;
+  model?: string;
+  channel?: 'wifi' | 'hotspot';
+  hotspotSsid?: string | null;
+  firmwareVersion?: string | null;
+}>;
+
+export type WifiDiscoveryPanelProps = {
   testID?: string;
-  disabled?: boolean;
+  variant?: 'settings' | 'compact' | 'sheet';
   embedded?: boolean;
   surfaceTone?: 'auto' | 'dark';
-  currentHost: string;
-  currentPort: string;
-  onApplyAddress: (host: string, port: number) => void;
-  onQuickConnect?: (host: string, port: number) => void;
+  disabled?: boolean;
+  autoScan?: boolean;
+  scanTrigger?: number;
+  currentHost?: string;
+  currentPort?: string;
+  connectedRobot?: ConnectedRobotSummary | null;
+  onApplyAddress?: (host: string, port: number) => void;
+  onQuickConnect?: (
+    host: string,
+    port: number,
+    meta?: RobotDiscoveryConnectMeta,
+  ) => Promise<boolean | void> | boolean | void;
+  onDisconnect?: () => Promise<void> | void;
   releaseRef?: { current: () => void };
   adapter?: WifiDiscoveryAdapter;
+  recentStore?: Pick<RecentRobotsStore, 'load' | 'save' | 'remove' | 'clear'>
+    & Partial<Pick<RecentRobotsStore, 'getCached' | 'subscribe'>>;
 };
 
-const EMPTY_SIGHTING: HotspotSighting = {
-  matches: [],
-  currentSsid: null,
-  unrelatedCurrent: false,
-  otherCount: 0,
-  apply: null,
-};
-
-function SignalBars({
-  level,
-  activeColor,
-  inactiveColor,
-}: {
-  level: 1 | 2 | 3 | 4;
-  activeColor: string;
-  inactiveColor: string;
-}) {
-  return (
-    <View accessible={false} style={styles.signalBars}>
-      {SIGNAL_BAR_HEIGHTS.map((barHeight, idx) => (
-        <View
-          key={barHeight}
-          style={[
-            styles.signalBar,
-            {
-              height: barHeight,
-              backgroundColor: idx < level ? activeColor : inactiveColor,
-            },
-          ]}
-        />
-      ))}
-    </View>
-  );
+function isSameConnectedCandidate(
+  candidate: RobotDiscoveryCandidate,
+  connectedRobot: ConnectedRobotSummary | null | undefined,
+): boolean {
+  if (!connectedRobot) return false;
+  if (connectedRobot.id && candidate.id === connectedRobot.id) return true;
+  if (connectedRobot.host && candidate.host.toLowerCase() === connectedRobot.host.trim().toLowerCase()) {
+    if (connectedRobot.port && candidate.port !== connectedRobot.port) return false;
+    return true;
+  }
+  return false;
 }
 
-export function WifiDiscoveryPanel({
+export function RobotDiscoveryPanel({
   testID = 'connection-wifi-discovery',
-  disabled = false,
+  variant,
   embedded = false,
   surfaceTone = 'auto',
-  currentHost,
-  currentPort,
+  disabled = false,
+  autoScan = true,
+  scanTrigger = 0,
+  currentHost = '',
+  currentPort = '13145',
+  connectedRobot = null,
   onApplyAddress,
   onQuickConnect,
+  onDisconnect,
   releaseRef,
   adapter = wifiDiscoveryAdapter,
-}: Props) {
+  recentStore,
+}: WifiDiscoveryPanelProps) {
   const { colors, isDark } = useAppTheme();
   const useDark = surfaceTone === 'dark' || isDark;
   const appearance = getProductAppearance(useDark);
-  const [state, setState] = useState<WifiPanelState>(initialWifiPanelState);
-  const stateRef = useRef(state);
-  const requestRef = useRef(0);
-  const pendingRef = useRef(false);
+  const resolvedVariant = variant ?? (embedded ? 'settings' : 'sheet');
+  const isCompact = resolvedVariant === 'compact';
+  const isEmbedded = embedded || resolvedVariant === 'settings' || resolvedVariant === 'compact';
+
+  const [manualOpen, setManualOpen] = useState(false);
+  const [manualDraft, setManualDraft] = useState('');
+  const [hotspotPassDraft, setHotspotPassDraft] = useState('');
+  const [showHotspotPass, setShowHotspotPass] = useState(false);
+  const [connectFeedback, setConnectFeedback] = useState<string | null>(null);
+  const [disconnecting, setDisconnecting] = useState(false);
   const mountedRef = useRef(true);
-  const hostRef = useRef(currentHost);
-  const portRef = useRef(currentPort);
+  const lastTriggerRef = useRef(scanTrigger);
   const pulseARef = useRef(HAS_RN_ANIMATED ? new Animated.Value(0) : null);
   const pulseBRef = useRef(HAS_RN_ANIMATED ? new Animated.Value(0) : null);
-  stateRef.current = state;
-  hostRef.current = currentHost;
-  portRef.current = currentPort;
 
-  const dispatch = (event: Parameters<typeof reduceWifiPanel>[1]) => {
-    setState(current => reduceWifiPanel(current, event));
-  };
-  const currentRequest = (id: number) => mountedRef.current && requestRef.current === id;
+  const parsedPort = Number(currentPort);
+  const connectedHost = connectedRobot?.host ?? null;
+  const connectedPort = connectedRobot?.port ?? (Number.isInteger(parsedPort) && parsedPort > 0 ? parsedPort : null);
 
-  const stopLanScan = () => {
-    if (typeof adapter.stopLanDiscovery === 'function') {
-      void adapter.stopLanDiscovery().catch(() => {});
+  const recordRecentRef = useRef<(input: {
+    id?: string;
+    name?: string;
+    model?: string;
+    host: string;
+    port: number;
+    channel: 'wifi' | 'hotspot';
+    hotspotSsid?: string;
+    firmwareVersion?: string;
+  }) => Promise<void>>(async () => {});
+
+  const handleConnectHost = async (host: string, port: number, meta: ConnectRobotMeta) => {
+    setConnectFeedback(null);
+    onApplyAddress?.(host, port);
+    if (!onQuickConnect) return;
+    try {
+      const result = await Promise.resolve(onQuickConnect(host, port, meta));
+      if (!mountedRef.current) return;
+      if (result === false) {
+        setConnectFeedback(ROBOT_DISCOVERY_COPY.connectFailed);
+        return;
+      }
+      setConnectFeedback(null);
+      await recordRecentRef.current({
+        id: meta.id,
+        name: meta.name,
+        model: meta.model,
+        host,
+        port,
+        channel: meta.channel,
+        hotspotSsid: meta.hotspotSsid,
+        firmwareVersion: meta.firmwareVersion,
+      });
+    } catch {
+      if (mountedRef.current) {
+        setConnectFeedback(ROBOT_DISCOVERY_COPY.connectFailed);
+      }
     }
   };
 
-  const releaseNetwork = () => {
-    const holding = stateRef.current.holding || (stateRef.current.phase === 'loading' && stateRef.current.action === 'join');
-    if (!holding) return;
-    if (mountedRef.current) setState(current => reduceWifiPanel(current, { type: 'release' }));
-    void adapter.releaseJoinedNetwork();
-  };
-  const releaseNetworkRef = useRef(releaseNetwork);
-  releaseNetworkRef.current = releaseNetwork;
+  const discovery = useRobotDiscovery({
+    adapter,
+    autoScan,
+    connectedHost,
+    connectedPort,
+    onConnectHost: handleConnectHost,
+    recentStore,
+    disabled: disabled || disconnecting,
+  });
+
+  recordRecentRef.current = discovery.recordRecent;
 
   useEffect(() => {
     mountedRef.current = true;
-    if (releaseRef) releaseRef.current = () => releaseNetworkRef.current();
-    const subscription = AppState.addEventListener('change', next => {
-      if (stateRef.current.phase !== 'loading') return;
-      // Android reports the system hotspot join dialog as background.
-      // Keep the join until that native call settles; stop searches on background.
-      if (stateRef.current.action === 'join') return;
-      if (!shouldInterruptWifiDiscoveryForAppState(next)) return;
-      requestRef.current += 1;
-      pendingRef.current = false;
-      stopLanScan();
-      setState(current => reduceWifiPanel(current, { type: 'interrupt' }));
-    });
     return () => {
       mountedRef.current = false;
-      requestRef.current += 1;
-      pendingRef.current = false;
-      stopLanScan();
-      subscription.remove();
-      if (releaseRef) releaseRef.current = () => {};
     };
-  }, [adapter, releaseRef]);
+  }, []);
 
-  const loading = state.phase === 'loading';
-  const searching = loading && state.action === 'search';
+  useEffect(() => {
+    if (!releaseRef) return undefined;
+    releaseRef.current = () => {
+      void discovery.releaseHotspot();
+    };
+    return () => {
+      releaseRef.current = () => {};
+    };
+  }, [discovery.releaseHotspot, releaseRef]);
+
+  useEffect(() => {
+    setHotspotPassDraft('');
+    setShowHotspotPass(false);
+  }, [discovery.passwordPromptSsid]);
+
+  useEffect(() => {
+    if (scanTrigger > 0 && scanTrigger !== lastTriggerRef.current) {
+      lastTriggerRef.current = scanTrigger;
+      setConnectFeedback(null);
+      void discovery.startScan({ requestPermission: false });
+    }
+  }, [discovery.startScan, scanTrigger]);
+
+  const busyConnecting = discovery.connectingCandidateId !== null || discovery.switchingHotspot;
+  const isActionBusy = disabled || disconnecting || busyConnecting;
 
   useEffect(() => {
     if (!HAS_RN_ANIMATED || !pulseARef.current || !pulseBRef.current) return undefined;
     const pulseA = pulseARef.current;
     const pulseB = pulseBRef.current;
-    if (!searching) {
+    if (!discovery.scanning) {
       pulseA.stopAnimation?.();
       pulseB.stopAnimation?.();
       pulseA.setValue(0);
@@ -237,217 +266,7 @@ export function WifiDiscoveryPanel({
       pulseA.setValue(0);
       pulseB.setValue(0);
     };
-  }, [searching]);
-
-  const applyHotspot = (rule: RobotHotspotRule, manual: boolean) => {
-    onApplyAddress(rule.host, rule.port);
-    if (manual) dispatch({ type: 'fill-hotspot', rule });
-  };
-
-  const selectLanRobot = (robot: DiscoveredLanRobot) => {
-    if (stateRef.current.holding && robot.host !== ROBOT_HOTSPOT_HOST) {
-      releaseNetworkRef.current();
-    }
-    onApplyAddress(robot.host, robot.port);
-    dispatch({ type: 'select-lan', robot });
-  };
-
-  const publishSearch = (
-    sighting: HotspotSighting,
-    lanRobots: readonly DiscoveredLanRobot[],
-    throttled = false,
-  ) => {
-    const reconciled = reconcileDiscoveryResults(sighting, lanRobots, hostRef.current, portRef.current);
-    const applyCandidate = reconciled.lanRobots.length === 0 ? reconciled.sighting.apply : null;
-    const autoApplied = autoApplyHotspot(hostRef.current, portRef.current, applyCandidate);
-    if (autoApplied) applyHotspot(autoApplied, false);
-    const appliedEndpoint: AppliedDiscoveryEndpoint | null = autoApplied
-      ? { host: autoApplied.host, port: autoApplied.port }
-      : null;
-    dispatch({
-      type: 'search',
-      sighting: reconciled.sighting,
-      lanRobots: reconciled.lanRobots,
-      hotspotMetadata: reconciled.hotspotMetadata,
-      throttled,
-      appliedEndpoint,
-    });
-  };
-
-  const run = async (action: 'search' | 'join', work: (id: number) => Promise<void>) => {
-    if (disabled || pendingRef.current || AppState.currentState !== 'active') return;
-    const id = ++requestRef.current;
-    pendingRef.current = true;
-    dispatch({ type: 'start', action });
-    try {
-      await work(id);
-    } catch (error) {
-      if (currentRequest(id)) dispatch({ type: 'error', code: wifiErrorFromUnknown(error).code });
-    } finally {
-      if (id === requestRef.current) pendingRef.current = false;
-    }
-  };
-
-  const runLanDiscovery = (): Promise<LanDiscoveryPayload> => {
-    if (adapter.canDiscoverLan === false || typeof adapter.discoverLanRobots !== 'function') {
-      return Promise.resolve({ robots: [], timedOut: false });
-    }
-    return adapter.discoverLanRobots(DEFAULT_LAN_DISCOVERY_TIMEOUT_MS);
-  };
-
-  const search = () => run('search', async id => {
-    if (adapter.platform === 'android-scan') {
-      const [wifiOutcome, lanOutcome] = await Promise.allSettled([
-        Promise.all([
-          adapter.scan(),
-          adapter.currentSsid().catch(() => null),
-        ]),
-        runLanDiscovery(),
-      ]);
-      if (!currentRequest(id)) return;
-      const lanRobots = lanOutcome.status === 'fulfilled' ? lanOutcome.value.robots : [];
-      if (wifiOutcome.status === 'fulfilled') {
-        const [payload, currentSsid] = wifiOutcome.value;
-        publishSearch(interpretAndroidScan(payload.ssids, currentSsid), lanRobots, payload.throttled);
-        return;
-      }
-      if (lanRobots.length > 0) {
-        publishSearch(EMPTY_SIGHTING, lanRobots, false);
-        return;
-      }
-      throw wifiOutcome.reason;
-    }
-
-    if (adapter.platform === 'ios-current') {
-      const [currentOutcome, lanOutcome] = await Promise.allSettled([
-        adapter.currentSsid(),
-        runLanDiscovery(),
-      ]);
-      if (!currentRequest(id)) return;
-      const lanRobots = lanOutcome.status === 'fulfilled' ? lanOutcome.value.robots : [];
-      if (currentOutcome.status === 'fulfilled') {
-        publishSearch(interpretCurrentNetwork(currentOutcome.value), lanRobots, false);
-        return;
-      }
-      if (lanRobots.length > 0) {
-        publishSearch(EMPTY_SIGHTING, lanRobots, false);
-        return;
-      }
-      throw currentOutcome.reason;
-    }
-
-    throw wifiErrorFromUnknown(null, 'unsupported');
-  });
-
-  const join = (rule: RobotHotspotRule) => run('join', async id => {
-    const result = await adapter.joinKnownHotspot(rule.ssid);
-    if (!currentRequest(id)) return;
-    if (result !== 'cancelled') applyHotspot(rule, false);
-    dispatch({ type: 'join', result, rule });
-  });
-
-  const stop = () => {
-    if (state.phase !== 'loading' || state.action === 'join') return;
-    requestRef.current += 1;
-    pendingRef.current = false;
-    stopLanScan();
-    dispatch({ type: 'stop' });
-  };
-
-  const status = wifiStatusText(state);
-  const hint = wifiDiscoveryHint(adapter.platform);
-  const lanRobots = state.lanRobots;
-  const discoveredHotspots = state.sighting?.matches ?? [];
-  const hasLanApEndpoint = lanRobots.some(robot => robot.host === ROBOT_HOTSPOT_HOST);
-  const hotspots = adapter.platform === 'ios-current' && discoveredHotspots.length === 0 && !hasLanApEndpoint
-    ? ROBOT_HOTSPOT_RULES
-    : discoveredHotspots;
-
-  const panelSurface = useDark ? FSD_RADAR.sheet : (appearance.surface ?? colors.surface ?? colors.background);
-  const cardSurface = useDark ? FSD_RADAR.card : colors.background;
-  const cardSelectedBg = useDark ? FSD_RADAR.cardSelected : cardSurface;
-  const recessedSurface = useDark ? FSD_RADAR.recessed : 'rgba(0, 0, 0, 0.04)';
-  const inkColor = useDark ? FSD_RADAR.ink : appearance.ink;
-  const secondaryColor = useDark ? FSD_RADAR.muted : appearance.secondary;
-  const primaryBg = useDark ? FSD_RADAR.cta : (appearance.action ?? '#141414');
-  const primaryInk = useDark ? FSD_RADAR.ctaInk : (appearance.actionInk ?? '#FFFFFF');
-  const ghostBg = useDark ? FSD_RADAR.ghostBg : 'rgba(0, 0, 0, 0.06)';
-  const badgeBg = useDark ? FSD_RADAR.badgeBg : (appearance.blueSoft ?? panelSurface);
-  const badgeInk = useDark ? FSD_RADAR.badgeInk : (appearance.blueInk ?? appearance.ink);
-  const channelBg = useDark ? FSD_RADAR.channelBg : 'rgba(0, 0, 0, 0.06)';
-  const channelInk = useDark ? FSD_RADAR.channelInk : secondaryColor;
-  const inactiveBarColor = useDark ? FSD_RADAR.barInactive : 'rgba(0, 0, 0, 0.14)';
-
-  const actionButton = (
-    label: string,
-    id: string,
-    press: () => void,
-    blocked = false,
-    variant: 'primary' | 'secondary' | 'stop' = 'secondary',
-    compact = false,
-  ) => {
-    const bg = variant === 'primary'
-      ? primaryBg
-      : variant === 'stop'
-        ? (useDark ? FSD_RADAR.stopBg : ghostBg)
-        : ghostBg;
-    const fg = variant === 'primary'
-      ? primaryInk
-      : variant === 'stop'
-        ? (useDark ? FSD_RADAR.stopInk : inkColor)
-        : inkColor;
-    return (
-      <Pressable
-        accessibilityRole="button"
-        accessibilityState={{ disabled: blocked || disabled, busy: loading }}
-        disabled={blocked || disabled}
-        onPress={press}
-        style={({ pressed }) => [
-          styles.button,
-          compact && styles.buttonCompact,
-          { backgroundColor: bg },
-          pressed && styles.pressed,
-          (blocked || disabled) && styles.disabled,
-        ]}
-        testID={id}
-      >
-        <Text numberOfLines={1} style={[typography.label, styles.buttonText, { color: fg }]}>{label}</Text>
-      </Pressable>
-    );
-  };
-
-  const badge = (label: string, id: string, tone: 'default' | 'connected' | 'channel' = 'default') => (
-    <View
-      style={[
-        styles.badge,
-        {
-          backgroundColor: tone === 'connected'
-            ? (useDark ? FSD_RADAR.connectedBg : badgeBg)
-            : tone === 'channel'
-              ? channelBg
-              : badgeBg,
-        },
-      ]}
-      testID={id}
-    >
-      <Text
-        numberOfLines={1}
-        style={[
-          typography.supporting,
-          styles.badgeText,
-          {
-            color: tone === 'connected'
-              ? (useDark ? FSD_RADAR.connectedInk : badgeInk)
-              : tone === 'channel'
-                ? channelInk
-                : badgeInk,
-          },
-        ]}
-      >
-        {label}
-      </Text>
-    </View>
-  );
+  }, [discovery.scanning]);
 
   const pulseStyle = (anim: Animated.Value | null) => {
     if (!anim || !HAS_RN_ANIMATED || typeof anim.interpolate !== 'function') return null;
@@ -457,137 +276,213 @@ export function WifiDiscoveryPanel({
     };
   };
 
-  const lanCard = (robot: DiscoveredLanRobot) => {
-    const key = `${robot.host}:${robot.port}`;
-    const selected = sameLanEndpoint(currentHost, currentPort, robot);
-    const showRobotId = Boolean(robot.robotId && robot.robotId !== robot.displayName);
-    return (
-      <View
-        key={key}
-        style={[
-          styles.card,
-          { backgroundColor: selected ? cardSelectedBg : cardSurface },
-          selected && useDark && styles.cardSelectedRing,
-        ]}
-        testID={`wifi-discovery-lan-${key}`}
-      >
-        <View style={styles.cardHeader}>
-          <View style={[styles.itemDot, { backgroundColor: selected ? FSD_RADAR.emerald : FSD_RADAR.ink }]} />
-          <Text numberOfLines={1} style={[typography.label, styles.cardTitle, { color: inkColor }]} testID={`wifi-discovery-lan-title-${key}`}>
-            {robot.displayName}
-          </Text>
-          <View style={styles.cardHeaderRight}>
-            <SignalBars
-              level={4}
-              activeColor={selected ? FSD_RADAR.emerald : inkColor}
-              inactiveColor={inactiveBarColor}
-            />
-            {badge('局域网', `wifi-discovery-lan-channel-${key}`, 'channel')}
-            {selected ? badge('已选', `wifi-discovery-lan-selected-${key}`) : null}
-          </View>
-        </View>
-        <View style={styles.cardMetaRow}>
-          {showRobotId ? (
-            <Text numberOfLines={1} style={[typography.supporting, styles.metaText, { color: secondaryColor }]} testID={`wifi-discovery-lan-id-${key}`}>
-              {robot.robotId}
-            </Text>
-          ) : null}
-          <Text numberOfLines={1} style={[typography.supporting, styles.endpoint, { color: inkColor }]} testID={`wifi-discovery-lan-address-${key}`}>
-            {robot.host}:{robot.port}
-          </Text>
-        </View>
-        {!selected ? (
-          actionButton(
-            onQuickConnect ? '一键连接' : '选用此设备',
-            `wifi-discovery-lan-use-${key}`,
-            () => {
-              selectLanRobot(robot);
-              onQuickConnect?.(robot.host, robot.port);
-            },
-            false,
-            onQuickConnect ? 'primary' : 'secondary',
-            true,
-          )
-        ) : onQuickConnect ? (
-          actionButton('一键连接', `wifi-discovery-lan-connect-${key}`, () => onQuickConnect(robot.host, robot.port), false, 'primary', true)
-        ) : null}
-      </View>
-    );
+  const visibleCandidates = connectedRobot
+    ? discovery.candidates.filter(item => !isSameConnectedCandidate(item, connectedRobot))
+    : discovery.candidates;
+  const hasHotspotCandidate = visibleCandidates.some(item => item.channel === 'hotspot')
+    || connectedRobot?.channel === 'hotspot';
+
+  const handleManualConnect = async () => {
+    if (isActionBusy) return;
+    setConnectFeedback(null);
+    const raw = manualDraft.trim() || currentHost.trim();
+    const ok = await discovery.connectManualAddress(raw);
+    if (!ok && mountedRef.current) {
+      setConnectFeedback(ROBOT_DISCOVERY_COPY.invalidAddress);
+    }
   };
 
-  const activeHotspotSsid = state.holding
-    ? state.joinedSsid
-    : matchRobotHotspot(state.sighting?.currentSsid)?.ssid ?? null;
+  const handleDisconnectPress = async () => {
+    if (!onDisconnect || disconnecting) return;
+    setDisconnecting(true);
+    setConnectFeedback(null);
+    try {
+      await Promise.resolve(onDisconnect());
+    } finally {
+      if (mountedRef.current) setDisconnecting(false);
+    }
+  };
 
-  const hotspotCard = (rule: RobotHotspotRule) => {
-    const onNetwork = normalizeSsid(state.sighting?.currentSsid) === rule.ssid
-      || (state.holding && state.joinedSsid === rule.ssid);
-    const discovered = discoveredHotspots.some(match => match.ssid === rule.ssid);
-    const preset = adapter.platform === 'ios-current' && !discovered;
-    const selected = sameHotspotEndpoint(currentHost, currentPort, rule);
-    const showSelectedBadge = selected && (!activeHotspotSsid || activeHotspotSsid === rule.ssid);
-    const mergedLan = state.hotspotMetadata[rule.ssid];
-    const title = mergedLan?.displayName ?? rule.label;
-    const subtitle = mergedLan?.robotId && mergedLan.robotId !== title
-      ? `${rule.ssid} · ${mergedLan.robotId}`
-      : rule.ssid;
-    const channelLabel = rule.ssid === LEGACY_ROBOT_HOTSPOT_SSID ? '5GHz 热点' : '热点';
-    const barLevel: 1 | 2 | 3 | 4 = onNetwork ? 4 : discovered ? 3 : 2;
+  const panelSurface = useDark ? FSD_DISCOVERY.sheet : (appearance.surface ?? colors.surface ?? colors.background);
+  const cardSurface = useDark ? FSD_DISCOVERY.card : colors.background;
+  const recessedSurface = useDark ? FSD_DISCOVERY.recessed : 'rgba(0, 0, 0, 0.04)';
+  const inkColor = useDark ? FSD_DISCOVERY.ink : appearance.ink;
+  const mutedColor = useDark ? FSD_DISCOVERY.muted : appearance.secondary;
+  const primaryBg = useDark ? FSD_DISCOVERY.cta : (appearance.action ?? '#141414');
+  const primaryInk = useDark ? FSD_DISCOVERY.ctaInk : (appearance.actionInk ?? '#FFFFFF');
+  const ghostBg = useDark ? FSD_DISCOVERY.ghostBg : 'rgba(0, 0, 0, 0.06)';
+  const borderColor = useDark ? FSD_DISCOVERY.border : 'rgba(0, 0, 0, 0.08)';
+
+  const headerStatusText = discovery.statusText ?? ROBOT_DISCOVERY_COPY.nearbyTitle;
+  const radarDotColor = discovery.scanning
+    ? FSD_DISCOVERY.emerald
+    : discovery.error
+      ? FSD_DISCOVERY.amber
+      : connectedRobot
+        ? FSD_DISCOVERY.emerald
+        : inkColor;
+
+  const renderCandidateRow = (candidate: RobotDiscoveryCandidate) => {
+    const isRowConnecting = discovery.connectingCandidateId === candidate.id;
+    const isOffline = candidate.online === false;
+    const isChecking = candidate.online === 'checking';
+    const dotColor = isChecking
+      ? mutedColor
+      : isOffline
+        ? FSD_DISCOVERY.dim
+        : candidate.channel === 'wifi' || candidate.hotspotJoined
+          ? FSD_DISCOVERY.emerald
+          : inkColor;
+
+    const hostText = candidate.host?.trim() || null;
+    const metaParts = [
+      hostText && hostText !== candidate.name ? hostText : null,
+      candidate.model && candidate.model !== candidate.name ? candidate.model : null,
+      robotDiscoveryChannelLabel(candidate.channel),
+      isChecking ? ROBOT_DISCOVERY_COPY.checking : isOffline ? ROBOT_DISCOVERY_COPY.offline : null,
+    ].filter(Boolean);
+
+    const actionLabel = isRowConnecting
+      ? (discovery.switchingHotspot ? ROBOT_DISCOVERY_COPY.switchingHotspot : ROBOT_DISCOVERY_COPY.connecting)
+      : isOffline
+        ? ROBOT_DISCOVERY_COPY.reconnect
+        : ROBOT_DISCOVERY_COPY.connect;
+
+    const rowDisabled = isActionBusy && !isRowConnecting;
+    const showPasswordPrompt = candidate.channel === 'hotspot'
+      && Boolean(candidate.hotspotSsid)
+      && discovery.passwordPromptSsid === candidate.hotspotSsid;
+
     return (
       <View
-        key={rule.ssid}
+        key={candidate.id}
         style={[
-          styles.card,
-          { backgroundColor: selected || onNetwork ? cardSelectedBg : cardSurface },
-          (selected || onNetwork) && useDark && styles.cardSelectedRing,
+          styles.rowCardWrap,
+          { backgroundColor: cardSurface, borderColor },
+          isOffline && styles.rowCardOffline,
         ]}
-        testID={`wifi-discovery-match-${rule.ssid}`}
+        testID={`wifi-discovery-item-${candidate.id}`}
       >
-        <View style={styles.cardHeader}>
-          <View style={[styles.itemDot, { backgroundColor: onNetwork ? FSD_RADAR.emerald : selected ? FSD_RADAR.ink : secondaryColor }]} />
-          <Text numberOfLines={1} style={[typography.label, styles.cardTitle, { color: inkColor }]} testID={`wifi-discovery-title-${rule.ssid}`}>
-            {title}
-          </Text>
-          <View style={styles.cardHeaderRight}>
-            <SignalBars
-              level={barLevel}
-              activeColor={onNetwork ? FSD_RADAR.emerald : selected ? inkColor : secondaryColor}
-              inactiveColor={inactiveBarColor}
-            />
-            {badge(channelLabel, `wifi-discovery-channel-${rule.ssid}`, 'channel')}
-            {preset ? badge('默认热点', `wifi-discovery-preset-${rule.ssid}`) : null}
-            {onNetwork ? badge('已连接', `wifi-discovery-connected-${rule.ssid}`, 'connected') : null}
-            {showSelectedBadge ? badge('已选', `wifi-discovery-selected-${rule.ssid}`) : null}
+        <View style={[styles.rowCardInner, isCompact && styles.rowCardCompact]}>
+          <View style={[styles.statusDot, { backgroundColor: dotColor }]} />
+          <View style={styles.rowCopy}>
+            <Text
+              numberOfLines={1}
+              style={[typography.label, styles.rowTitle, { color: isOffline ? mutedColor : inkColor }]}
+              testID={`wifi-discovery-title-${candidate.id}`}
+            >
+              {candidate.name}
+            </Text>
+            <Text
+              numberOfLines={1}
+              style={[typography.supporting, styles.rowSub, { color: mutedColor }]}
+              testID={`wifi-discovery-meta-${candidate.id}`}
+            >
+              {metaParts.join(' · ')}
+            </Text>
+          </View>
+          <View style={styles.rowActions}>
+            {candidate.isRecent && isOffline && !isActionBusy ? (
+              <Pressable
+                accessibilityLabel="移除记录"
+                accessibilityRole="button"
+                onPress={() => { void discovery.removeRecent(candidate.id); }}
+                style={({ pressed }) => [styles.removeBtn, pressed && styles.pressed]}
+                testID={`wifi-discovery-remove-${candidate.id}`}
+              >
+                <Ionicons color={mutedColor} name="close" size={14} />
+              </Pressable>
+            ) : null}
+            <Pressable
+              accessibilityLabel={`${actionLabel} ${candidate.name}`}
+              accessibilityRole="button"
+              accessibilityState={{ disabled: rowDisabled || isRowConnecting, busy: isRowConnecting }}
+              disabled={rowDisabled || isRowConnecting}
+              onPress={() => { void discovery.connectCandidate(candidate); }}
+              style={({ pressed }) => [
+                styles.connectBtn,
+                isCompact && styles.connectBtnCompact,
+                isOffline || isRowConnecting
+                  ? { backgroundColor: ghostBg }
+                  : { backgroundColor: primaryBg },
+                rowDisabled && styles.disabled,
+                pressed && !rowDisabled && styles.pressed,
+              ]}
+              testID={`wifi-discovery-connect-${candidate.id}`}
+            >
+              <Text
+                numberOfLines={1}
+                style={[
+                  typography.label,
+                  styles.connectBtnText,
+                  { color: isOffline || isRowConnecting ? inkColor : primaryInk },
+                ]}
+              >
+                {actionLabel}
+              </Text>
+            </Pressable>
           </View>
         </View>
-        <View style={styles.cardMetaRow}>
-          <Text numberOfLines={1} style={[typography.supporting, styles.metaText, { color: secondaryColor }]} testID={`wifi-discovery-ssid-${rule.ssid}`}>
-            {subtitle}
-          </Text>
-          <Text numberOfLines={1} style={[typography.supporting, styles.endpoint, { color: inkColor }]} testID={`wifi-discovery-address-${rule.ssid}`}>
-            {rule.host}:{rule.port}
-          </Text>
-        </View>
-        {(adapter.canJoinKnownHotspot && !onNetwork) || !selected || onQuickConnect ? (
-          <View style={styles.actionsRow}>
-            {adapter.canJoinKnownHotspot && !onNetwork
-              ? actionButton('加入此热点', `wifi-discovery-join-${rule.ssid}`, () => join(rule), loading, 'secondary', true)
-              : null}
-            {!selected
-              ? actionButton(
-                onQuickConnect ? '一键连接' : '使用此地址',
-                `wifi-discovery-fill-${rule.ssid}`,
-                () => {
-                  applyHotspot(rule, true);
-                  onQuickConnect?.(rule.host, rule.port);
-                },
-                false,
-                onQuickConnect ? 'primary' : 'secondary',
-                true,
-              )
-              : onQuickConnect
-                ? actionButton('一键连接', `wifi-discovery-connect-${rule.ssid}`, () => onQuickConnect(rule.host, rule.port), false, 'primary', true)
-                : null}
+
+        {showPasswordPrompt ? (
+          <View
+            style={[styles.hotspotPassWrap, { borderTopColor: borderColor }]}
+            testID={`wifi-discovery-pass-prompt-${candidate.id}`}
+          >
+            <View style={[styles.hotspotPassInputWrap, { backgroundColor: recessedSurface, borderColor }]}>
+              <TextInput
+                accessibilityLabel={ROBOT_DISCOVERY_COPY.hotspotPassword}
+                autoCapitalize="none"
+                autoCorrect={false}
+                editable={!isActionBusy}
+                onChangeText={setHotspotPassDraft}
+                placeholder={ROBOT_DISCOVERY_COPY.hotspotPassword}
+                placeholderTextColor={FSD_DISCOVERY.dim}
+                secureTextEntry={!showHotspotPass}
+                style={[styles.hotspotPassInput, { color: inkColor }]}
+                testID="wifi-discovery-hotspot-pass-input"
+                value={hotspotPassDraft}
+              />
+              <Pressable
+                accessibilityLabel={showHotspotPass ? '隐藏密码' : '显示密码'}
+                accessibilityRole="button"
+                onPress={() => setShowHotspotPass(v => !v)}
+                style={styles.passEyeBtn}
+              >
+                <Ionicons color={mutedColor} name={showHotspotPass ? 'eye-off-outline' : 'eye-outline'} size={15} />
+              </Pressable>
+            </View>
+            <Pressable
+              accessibilityLabel={ROBOT_DISCOVERY_COPY.connect}
+              accessibilityRole="button"
+              disabled={isActionBusy || hotspotPassDraft.trim().length < 8}
+              onPress={() => { void discovery.connectHotspotWithPassword(candidate, hotspotPassDraft); }}
+              style={({ pressed }) => [
+                styles.hotspotPassSubmitBtn,
+                { backgroundColor: primaryBg },
+                (isActionBusy || hotspotPassDraft.trim().length < 8) && styles.disabled,
+                pressed && !isActionBusy && styles.pressed,
+              ]}
+              testID="wifi-discovery-hotspot-pass-submit"
+            >
+              <Text numberOfLines={1} style={[styles.connectBtnText, { color: primaryInk }]}>
+                {ROBOT_DISCOVERY_COPY.connect}
+              </Text>
+            </Pressable>
+            {discovery.canOpenWifiSettings ? (
+              <Pressable
+                accessibilityLabel={ROBOT_DISCOVERY_COPY.wifiSettings}
+                accessibilityRole="button"
+                disabled={isActionBusy}
+                onPress={() => { void discovery.openWifiSettings(); }}
+                style={({ pressed }) => [styles.hotspotPassWifiBtn, { backgroundColor: ghostBg }, isActionBusy && styles.disabled, pressed && styles.pressed]}
+                testID="wifi-discovery-hotspot-open-wifi"
+              >
+                <Text numberOfLines={1} style={[styles.headerGhostText, { color: inkColor }]}>
+                  {ROBOT_DISCOVERY_COPY.wifiSettings}
+                </Text>
+              </Pressable>
+            ) : null}
           </View>
         ) : null}
       </View>
@@ -596,124 +491,547 @@ export function WifiDiscoveryPanel({
 
   return (
     <View
-      accessibilityState={{ busy: loading }}
+      accessibilityState={{ busy: discovery.scanning || busyConnecting }}
       style={[
         styles.block,
-        embedded
-          ? styles.blockEmbedded
-          : { backgroundColor: panelSurface, borderColor: useDark ? FSD_RADAR.border : 'rgba(0, 0, 0, 0.08)' },
+        isEmbedded
+          ? [styles.blockEmbedded, isCompact && styles.blockCompact]
+          : { backgroundColor: panelSurface, borderColor },
       ]}
       testID={testID}
     >
+      {/* Top Status & Controls Row */}
       <View style={styles.headerRow}>
         <View style={styles.headerLeft}>
-          <View style={[styles.radarRing, { backgroundColor: useDark ? FSD_RADAR.radarWell : badgeBg }]}>
-            {searching && HAS_RN_ANIMATED ? (
+          <View style={[styles.radarRing, { backgroundColor: useDark ? FSD_DISCOVERY.radarWell : ghostBg }]}>
+            {discovery.scanning && HAS_RN_ANIMATED ? (
               <>
                 <AnimatedView
                   pointerEvents="none"
-                  style={[styles.radarPulseRing, { borderColor: FSD_RADAR.radarPulse }, pulseStyle(pulseARef.current)]}
+                  style={[styles.radarPulseRing, { borderColor: FSD_DISCOVERY.radarPulse }, pulseStyle(pulseARef.current)]}
                 />
                 <AnimatedView
                   pointerEvents="none"
-                  style={[styles.radarPulseRing, { borderColor: FSD_RADAR.radarPulse }, pulseStyle(pulseBRef.current)]}
+                  style={[styles.radarPulseRing, { borderColor: FSD_DISCOVERY.radarPulse }, pulseStyle(pulseBRef.current)]}
                 />
               </>
             ) : null}
-            <View style={[styles.radarCore, { backgroundColor: searching ? FSD_RADAR.radarCoreActive : (useDark ? FSD_RADAR.radarCoreIdle : badgeInk) }]} />
+            <View style={[styles.radarCore, { backgroundColor: radarDotColor }]} />
           </View>
           <View style={styles.headerCopy}>
-            <Text numberOfLines={1} style={[typography.label, styles.panelTitle, { color: inkColor }]}>
-              {embedded ? '局域网与机器狗热点' : '热点扫描'}
+            <Text
+              accessibilityLiveRegion="polite"
+              numberOfLines={1}
+              style={[typography.label, styles.panelTitle, { color: inkColor }]}
+              testID="wifi-discovery-status"
+            >
+              {headerStatusText}
             </Text>
-            {hint ? (
-              <Text numberOfLines={1} style={[typography.supporting, styles.subText, { color: secondaryColor }]} testID="wifi-discovery-hint">
-                {hint}
+            {discovery.platformHint ? (
+              <Text
+                numberOfLines={1}
+                style={[typography.supporting, styles.subText, { color: mutedColor }]}
+                testID="wifi-discovery-hint"
+              >
+                {discovery.platformHint}
               </Text>
             ) : null}
           </View>
         </View>
-        {adapter.platform !== 'unsupported' ? (
-          <View style={styles.headerAction}>
-            {actionButton(
-              searching ? '停止搜索' : '搜索机器狗',
-              'wifi-discovery-search',
-              searching ? stop : search,
-              loading && !searching,
-              searching ? 'stop' : 'primary',
-            )}
-          </View>
-        ) : null}
+
+        <View style={styles.headerActions}>
+          {discovery.holdingHotspot ? (
+            <Pressable
+              accessibilityLabel={ROBOT_DISCOVERY_COPY.restoreNetwork}
+              accessibilityRole="button"
+              disabled={isActionBusy}
+              onPress={() => { void discovery.releaseHotspot(); }}
+              style={({ pressed }) => [styles.headerGhostBtn, { backgroundColor: ghostBg }, isActionBusy && styles.disabled, pressed && styles.pressed]}
+              testID="wifi-discovery-release"
+            >
+              <Text numberOfLines={1} style={[styles.headerGhostText, { color: inkColor }]}>
+                {ROBOT_DISCOVERY_COPY.restoreNetwork}
+              </Text>
+            </Pressable>
+          ) : null}
+
+          {discovery.canOpenWifiSettings && (discovery.error === 'wifi_off' || discovery.error === 'join_failed') ? (
+            <Pressable
+              accessibilityLabel={ROBOT_DISCOVERY_COPY.wifiSettings}
+              accessibilityRole="button"
+              onPress={() => { void discovery.openWifiSettings(); }}
+              style={({ pressed }) => [styles.headerGhostBtn, { backgroundColor: ghostBg }, pressed && styles.pressed]}
+              testID="wifi-discovery-wifi-settings"
+            >
+              <Text numberOfLines={1} style={[styles.headerGhostText, { color: inkColor }]}>
+                {ROBOT_DISCOVERY_COPY.wifiSettings}
+              </Text>
+            </Pressable>
+          ) : null}
+
+          {discovery.canOpenSettings ? (
+            <Pressable
+              accessibilityLabel={ROBOT_DISCOVERY_COPY.openSettings}
+              accessibilityRole="button"
+              onPress={() => { void Linking.openSettings(); }}
+              style={({ pressed }) => [styles.headerGhostBtn, { backgroundColor: ghostBg }, pressed && styles.pressed]}
+              testID="wifi-discovery-settings"
+            >
+              <Text numberOfLines={1} style={[styles.headerGhostText, { color: inkColor }]}>
+                {ROBOT_DISCOVERY_COPY.openSettings}
+              </Text>
+            </Pressable>
+          ) : null}
+
+          {discovery.platform !== 'unsupported' ? (
+            <Pressable
+              accessibilityLabel={discovery.scanning ? ROBOT_DISCOVERY_COPY.stop : ROBOT_DISCOVERY_COPY.refresh}
+              accessibilityRole="button"
+              accessibilityState={{ disabled: isActionBusy, busy: discovery.scanning }}
+              disabled={isActionBusy}
+              onPress={() => {
+                if (discovery.scanning) {
+                  discovery.stopScan();
+                } else {
+                  setConnectFeedback(null);
+                  void discovery.startScan({ requestPermission: discovery.needsLocationPermission });
+                }
+              }}
+              style={({ pressed }) => [
+                styles.headerActionBtn,
+                { backgroundColor: discovery.scanning ? FSD_DISCOVERY.activePill : ghostBg },
+                isActionBusy && styles.disabled,
+                pressed && !isActionBusy && styles.pressed,
+              ]}
+              testID="wifi-discovery-search"
+            >
+              <Ionicons
+                color={inkColor}
+                name={discovery.scanning ? 'stop-outline' : 'refresh-outline'}
+                size={14}
+              />
+              <Text numberOfLines={1} style={[styles.headerActionText, { color: inkColor }]}>
+                {discovery.scanning ? ROBOT_DISCOVERY_COPY.stop : ROBOT_DISCOVERY_COPY.refresh}
+              </Text>
+            </Pressable>
+          ) : null}
+        </View>
       </View>
 
-      {status ? (
-        <View style={[styles.statusStrip, { backgroundColor: recessedSurface }]}>
-          <View style={[styles.statusDot, { backgroundColor: searching ? FSD_RADAR.ink : state.error ? FSD_RADAR.amber : FSD_RADAR.emerald }]} />
-          <Text accessibilityLiveRegion="polite" style={[typography.supporting, styles.statusText, { color: secondaryColor }]} testID="wifi-discovery-status">
-            {status}
+      {/* Pinned Connected Robot Banner */}
+      {connectedRobot ? (
+        <View
+          style={[styles.connectedBanner, { backgroundColor: cardSurface, borderColor: FSD_DISCOVERY.emeraldSoft }]}
+          testID="wifi-discovery-connected-banner"
+        >
+          <View style={[styles.statusDot, { backgroundColor: FSD_DISCOVERY.emerald }]} />
+          <View style={styles.rowCopy}>
+            <Text numberOfLines={1} style={[typography.label, styles.rowTitle, { color: inkColor }]}>
+              {connectedRobot.name}
+            </Text>
+            <Text numberOfLines={1} style={[typography.supporting, styles.rowSub, { color: FSD_DISCOVERY.emerald }]}>
+              {[
+                ROBOT_DISCOVERY_COPY.connected,
+                connectedRobot.host && connectedRobot.host.trim() !== connectedRobot.name ? connectedRobot.host.trim() : null,
+                connectedRobot.channel ? robotDiscoveryChannelLabel(connectedRobot.channel) : null,
+              ].filter(Boolean).join(' · ')}
+            </Text>
+          </View>
+          {onDisconnect ? (
+            <Pressable
+              accessibilityLabel={ROBOT_DISCOVERY_COPY.disconnect}
+              accessibilityRole="button"
+              disabled={disconnecting || disabled}
+              onPress={() => { void handleDisconnectPress(); }}
+              style={({ pressed }) => [styles.disconnectBtn, (disconnecting || disabled) && styles.disabled, pressed && styles.pressed]}
+              testID="wifi-discovery-disconnect"
+            >
+              <Text numberOfLines={1} style={styles.disconnectBtnText}>
+                {disconnecting ? '处理中…' : ROBOT_DISCOVERY_COPY.disconnect}
+              </Text>
+            </Pressable>
+          ) : null}
+        </View>
+      ) : null}
+
+      {/* Concise Error / Connect Feedback */}
+      {connectFeedback ? (
+        <View style={[styles.feedbackStrip, { backgroundColor: recessedSurface }]} testID="wifi-discovery-error">
+          <View style={[styles.smallDot, { backgroundColor: FSD_DISCOVERY.amber }]} />
+          <Text accessibilityLiveRegion="polite" numberOfLines={1} style={[typography.supporting, styles.feedbackText, { color: mutedColor }]}>
+            {connectFeedback}
           </Text>
         </View>
       ) : null}
 
-      {wifiSettingsAction(state.error)
-        ? actionButton('打开设置', 'wifi-discovery-settings', () => { void Linking.openSettings(); })
-        : null}
-
-      {lanRobots.length > 0 ? (
-        <View style={styles.section} testID="wifi-discovery-lan-section">
-          <Text numberOfLines={1} style={[typography.supporting, styles.sectionTitle, { color: secondaryColor }]}>局域网</Text>
-          {lanRobots.map(lanCard)}
+      {/* Unified Streaming Candidate List */}
+      {visibleCandidates.length > 0 ? (
+        <View style={styles.listStack} testID="wifi-discovery-list">
+          {visibleCandidates.map(renderCandidateRow)}
+        </View>
+      ) : !discovery.scanning && !connectedRobot && discovery.platform !== 'unsupported' ? (
+        <View style={[styles.emptyCard, { backgroundColor: recessedSurface, borderColor }]} testID="wifi-discovery-empty">
+          <View style={styles.rowCopy}>
+            <Text numberOfLines={1} style={[typography.label, styles.emptyTitle, { color: inkColor }]}>
+              {ROBOT_DISCOVERY_COPY.empty}
+            </Text>
+            <Text numberOfLines={1} style={[typography.supporting, styles.rowSub, { color: mutedColor }]}>
+              {ROBOT_DISCOVERY_COPY.emptyHint}
+            </Text>
+          </View>
+          <View style={styles.rowActions}>
+            {discovery.canOpenWifiSettings ? (
+              <Pressable
+                accessibilityLabel={ROBOT_DISCOVERY_COPY.wifiSettings}
+                accessibilityRole="button"
+                disabled={isActionBusy}
+                onPress={() => { void discovery.openWifiSettings(); }}
+                style={({ pressed }) => [styles.headerGhostBtn, { backgroundColor: ghostBg }, isActionBusy && styles.disabled, pressed && styles.pressed]}
+                testID="wifi-discovery-empty-wifi-settings"
+              >
+                <Text numberOfLines={1} style={[styles.headerGhostText, { color: inkColor }]}>
+                  {ROBOT_DISCOVERY_COPY.wifiSettings}
+                </Text>
+              </Pressable>
+            ) : null}
+            <Pressable
+              accessibilityLabel={ROBOT_DISCOVERY_COPY.refresh}
+              accessibilityRole="button"
+              disabled={isActionBusy}
+              onPress={() => {
+                setConnectFeedback(null);
+                void discovery.startScan({ requestPermission: discovery.needsLocationPermission });
+              }}
+              style={({ pressed }) => [styles.connectBtn, { backgroundColor: ghostBg }, isActionBusy && styles.disabled, pressed && styles.pressed]}
+              testID="wifi-discovery-empty-refresh"
+            >
+              <Text numberOfLines={1} style={[styles.connectBtnText, { color: inkColor }]}>
+                {ROBOT_DISCOVERY_COPY.refresh}
+              </Text>
+            </Pressable>
+          </View>
         </View>
       ) : null}
 
-      {hotspots.length > 0 ? (
-        <View style={styles.section} testID="wifi-discovery-hotspot-section">
-          <Text numberOfLines={1} style={[typography.supporting, styles.sectionTitle, { color: secondaryColor }]}>机器狗热点</Text>
-          {hotspots.map(hotspotCard)}
+      {/* Optional Android Hotspot Scan Permission CTA (non-blocking for same-Wi-Fi discovery) */}
+      {discovery.needsLocationPermission && !discovery.scanning ? (
+        <View style={[styles.helperRow, { backgroundColor: recessedSurface, borderColor }]} testID="wifi-discovery-hotspot-permission">
+          <Text numberOfLines={1} style={[typography.supporting, styles.helperText, { color: mutedColor }]}>
+            未搜索热点
+          </Text>
+          <Pressable
+            accessibilityLabel={ROBOT_DISCOVERY_COPY.allowHotspotScan}
+            accessibilityRole="button"
+            disabled={isActionBusy}
+            onPress={() => {
+              setConnectFeedback(null);
+              void discovery.requestHotspotScan();
+            }}
+            style={({ pressed }) => [styles.headerGhostBtn, { backgroundColor: ghostBg }, isActionBusy && styles.disabled, pressed && styles.pressed]}
+            testID="wifi-discovery-allow-hotspot"
+          >
+            <Text numberOfLines={1} style={[styles.headerGhostText, { color: inkColor }]}>
+              {ROBOT_DISCOVERY_COPY.allowHotspotScan}
+            </Text>
+          </Pressable>
         </View>
       ) : null}
 
-      {state.holding
-        ? actionButton('恢复原网络', 'wifi-discovery-release', () => releaseNetworkRef.current())
-        : null}
+      {/* Optional iOS Direct Hotspot Join Action (honest action without fake scan cards) */}
+      {discovery.platform === 'ios-current' && !discovery.scanning && !hasHotspotCandidate && discovery.canJoinKnownHotspot ? (
+        <View style={[styles.helperRow, { backgroundColor: recessedSurface, borderColor }]} testID="wifi-discovery-ios-hotspot">
+          <Text numberOfLines={1} style={[typography.label, styles.helperText, { color: inkColor }]}>
+            {ROBOT_DISCOVERY_COPY.hotspot}
+          </Text>
+          <Pressable
+            accessibilityLabel={`连接 ${ROBOT_DISCOVERY_COPY.hotspot}`}
+            accessibilityRole="button"
+            disabled={isActionBusy}
+            onPress={() => {
+              setConnectFeedback(null);
+              void discovery.connectDefaultHotspot();
+            }}
+            style={({ pressed }) => [styles.connectBtn, isCompact && styles.connectBtnCompact, { backgroundColor: primaryBg }, isActionBusy && styles.disabled, pressed && styles.pressed]}
+            testID="wifi-discovery-ios-hotspot-connect"
+          >
+            <Text numberOfLines={1} style={[styles.connectBtnText, { color: primaryInk }]}>
+              {ROBOT_DISCOVERY_COPY.connect}
+            </Text>
+          </Pressable>
+        </View>
+      ) : null}
+
+      {/* Folded Manual Address Fallback (Collapsed by Default, No Port Field, Zero Hardcoded Presets) */}
+      <View style={[styles.manualSection, { borderTopColor: FSD_DISCOVERY.borderSoft }]}>
+        <Pressable
+          accessibilityLabel={ROBOT_DISCOVERY_COPY.manualEntry}
+          accessibilityRole="button"
+          accessibilityState={{ expanded: manualOpen }}
+          onPress={() => {
+            setManualOpen(prev => {
+              const next = !prev;
+              if (next && !manualDraft && currentHost.trim()) {
+                setManualDraft(currentHost.trim());
+              }
+              return next;
+            });
+          }}
+          style={({ pressed }) => [styles.manualToggle, pressed && styles.pressed]}
+          testID="wifi-discovery-manual-toggle"
+        >
+          <Text numberOfLines={1} style={[typography.supporting, styles.manualToggleText, { color: mutedColor }]}>
+            {ROBOT_DISCOVERY_COPY.manualEntry}
+          </Text>
+          <Ionicons color={mutedColor} name={manualOpen ? 'chevron-up' : 'chevron-down'} size={15} />
+        </Pressable>
+
+        {manualOpen ? (
+          <View style={styles.manualRow} testID="wifi-discovery-manual-panel">
+            <TextInput
+              accessibilityLabel="机器狗地址"
+              autoCapitalize="none"
+              autoCorrect={false}
+              editable={!isActionBusy}
+              keyboardType="url"
+              onChangeText={value => {
+                setConnectFeedback(null);
+                setManualDraft(value);
+              }}
+              placeholder="输入 IP 地址"
+              placeholderTextColor={FSD_DISCOVERY.dim}
+              style={[styles.manualInput, { backgroundColor: recessedSurface, borderColor, color: inkColor }]}
+              testID="wifi-discovery-manual-input"
+              value={manualDraft}
+            />
+            <Pressable
+              accessibilityLabel={ROBOT_DISCOVERY_COPY.connect}
+              accessibilityRole="button"
+              accessibilityState={{ disabled: isActionBusy || !manualDraft.trim() }}
+              disabled={isActionBusy || !manualDraft.trim()}
+              onPress={() => { void handleManualConnect(); }}
+              style={({ pressed }) => [
+                styles.manualConnectBtn,
+                { backgroundColor: primaryBg },
+                (isActionBusy || !manualDraft.trim()) && styles.disabled,
+                pressed && !isActionBusy && styles.pressed,
+              ]}
+              testID="wifi-discovery-manual-connect"
+            >
+              <Text numberOfLines={1} style={[styles.connectBtnText, { color: primaryInk }]}>
+                {busyConnecting ? ROBOT_DISCOVERY_COPY.connecting : ROBOT_DISCOVERY_COPY.connect}
+              </Text>
+            </Pressable>
+          </View>
+        ) : null}
+      </View>
     </View>
   );
 }
 
+export const WifiDiscoveryPanel = RobotDiscoveryPanel;
+
 const styles = StyleSheet.create({
-  block: { borderRadius: 20, borderWidth: 1, gap: 12, padding: 16 },
-  blockEmbedded: { backgroundColor: 'transparent', borderRadius: 0, borderWidth: 0, gap: 10, paddingHorizontal: 0, paddingVertical: 6 },
-  headerRow: { alignItems: 'center', flexDirection: 'row', gap: 12, justifyContent: 'space-between' },
-  headerLeft: { alignItems: 'center', flex: 1, flexDirection: 'row', gap: 10, minWidth: 0 },
-  headerCopy: { flex: 1, gap: 2, minWidth: 0 },
-  headerAction: { flexShrink: 0 },
-  radarRing: { alignItems: 'center', borderRadius: 16, height: 32, justifyContent: 'center', overflow: 'visible', width: 32 },
-  radarPulseRing: { borderRadius: 16, borderWidth: 1.5, height: 24, position: 'absolute', width: 24 },
-  radarCore: { borderRadius: 4.5, height: 9, width: 9 },
-  panelTitle: { fontSize: 15, fontWeight: '700', lineHeight: 20 },
-  subText: { fontSize: 12, lineHeight: 16 },
-  statusStrip: { alignItems: 'center', borderRadius: 10, flexDirection: 'row', gap: 8, paddingHorizontal: 11, paddingVertical: 8 },
-  statusDot: { borderRadius: 3.5, height: 7, width: 7 },
-  statusText: { flex: 1, fontSize: 12.5, lineHeight: 17 },
-  section: { gap: 8 },
-  sectionTitle: { fontSize: 11.5, fontWeight: '600', letterSpacing: 0.3, lineHeight: 15 },
-  card: { borderRadius: 10, gap: 8, padding: 12 },
-  cardSelectedRing: { borderColor: FSD_RADAR.selectedEdge, borderWidth: 1 },
-  cardHeader: { alignItems: 'center', flexDirection: 'row', gap: 7 },
-  cardHeaderRight: { alignItems: 'center', flexDirection: 'row', flexShrink: 0, gap: 6 },
-  itemDot: { borderRadius: 3.5, height: 7, width: 7 },
-  cardTitle: { flex: 1, fontSize: 14, fontWeight: '600', lineHeight: 19 },
-  cardMetaRow: { alignItems: 'center', flexDirection: 'row', flexWrap: 'wrap', gap: 8, justifyContent: 'space-between' },
-  metaText: { fontSize: 12, lineHeight: 16 },
-  badge: { borderRadius: 999, paddingHorizontal: 8, paddingVertical: 2 },
-  badgeText: { fontSize: 11, fontWeight: '600', lineHeight: 14 },
-  signalBars: { alignItems: 'flex-end', flexDirection: 'row', gap: 2, height: 13 },
-  signalBar: { borderRadius: 1.5, width: 3 },
-  endpoint: { fontSize: 12.5, fontVariant: ['tabular-nums'], fontWeight: '600', lineHeight: 17 },
-  actionsRow: { flexDirection: 'row', gap: 8 },
-  button: { alignItems: 'center', borderRadius: 10, justifyContent: 'center', minHeight: 48, paddingHorizontal: 14, paddingVertical: 10 },
-  buttonCompact: { flex: 1, minHeight: 38, paddingHorizontal: 10, paddingVertical: 7 },
-  buttonText: { fontSize: 13.5, fontWeight: '600', lineHeight: 18 },
+  block: { borderRadius: 20, borderWidth: 1, gap: 10, padding: 14 },
+  blockEmbedded: { backgroundColor: 'transparent', borderRadius: 0, borderWidth: 0, gap: 9, paddingHorizontal: 0, paddingVertical: 4 },
+  blockCompact: { gap: 8, paddingVertical: 2 },
+  headerRow: { alignItems: 'center', flexDirection: 'row', gap: 10, justifyContent: 'space-between', minHeight: 36 },
+  headerLeft: { alignItems: 'center', flex: 1, flexDirection: 'row', gap: 9, minWidth: 0 },
+  headerCopy: { flex: 1, gap: 1, minWidth: 0 },
+  headerActions: { alignItems: 'center', flexDirection: 'row', flexShrink: 0, gap: 6 },
+  radarRing: { alignItems: 'center', borderRadius: 15, height: 30, justifyContent: 'center', overflow: 'visible', width: 30 },
+  radarPulseRing: { borderRadius: 15, borderWidth: 1.5, height: 22, position: 'absolute', width: 22 },
+  radarCore: { borderRadius: 4, height: 8, width: 8 },
+  panelTitle: { fontSize: 14.5, fontWeight: '600', lineHeight: 19 },
+  subText: { fontSize: 11.5, lineHeight: 15 },
+  headerActionBtn: {
+    alignItems: 'center',
+    borderRadius: 9,
+    flexDirection: 'row',
+    gap: 4,
+    justifyContent: 'center',
+    minHeight: 32,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+  },
+  headerActionText: { fontSize: 12.5, fontWeight: '600', lineHeight: 16 },
+  headerGhostBtn: {
+    alignItems: 'center',
+    borderRadius: 8,
+    justifyContent: 'center',
+    minHeight: 30,
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+  },
+  headerGhostText: { fontSize: 12, fontWeight: '600', lineHeight: 16 },
+  connectedBanner: {
+    alignItems: 'center',
+    borderRadius: 12,
+    borderWidth: 1,
+    flexDirection: 'row',
+    gap: 10,
+    minHeight: 52,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+  },
+  disconnectBtn: {
+    alignItems: 'center',
+    backgroundColor: FSD_DISCOVERY.dangerBg,
+    borderRadius: 8,
+    justifyContent: 'center',
+    minHeight: 32,
+    paddingHorizontal: 11,
+    paddingVertical: 5,
+  },
+  disconnectBtnText: { color: FSD_DISCOVERY.dangerInk, fontSize: 12.5, fontWeight: '600', lineHeight: 16 },
+  feedbackStrip: {
+    alignItems: 'center',
+    borderRadius: 9,
+    flexDirection: 'row',
+    gap: 7,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+  },
+  smallDot: { borderRadius: 3, height: 6, width: 6 },
+  feedbackText: { flex: 1, fontSize: 12, lineHeight: 16 },
+  listStack: { gap: 7 },
+  rowCardWrap: {
+    borderRadius: 11,
+    borderWidth: 1,
+    overflow: 'hidden',
+  },
+  rowCardInner: {
+    alignItems: 'center',
+    flexDirection: 'row',
+    gap: 10,
+    minHeight: 52,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+  },
+  rowCardCompact: { minHeight: 46, paddingHorizontal: 10, paddingVertical: 7 },
+  rowCardOffline: { opacity: 0.78 },
+  hotspotPassWrap: {
+    alignItems: 'center',
+    borderTopWidth: StyleSheet.hairlineWidth,
+    flexDirection: 'row',
+    gap: 7,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+  },
+  hotspotPassInputWrap: {
+    alignItems: 'center',
+    borderRadius: 9,
+    borderWidth: 1,
+    flex: 1,
+    flexDirection: 'row',
+    height: 38,
+    paddingLeft: 10,
+    paddingRight: 4,
+  },
+  hotspotPassInput: {
+    flex: 1,
+    fontSize: 13,
+    fontWeight: '500',
+    height: 38,
+    includeFontPadding: false,
+    paddingVertical: 0,
+    textAlignVertical: 'center',
+  },
+  passEyeBtn: {
+    alignItems: 'center',
+    height: 30,
+    justifyContent: 'center',
+    width: 30,
+  },
+  hotspotPassSubmitBtn: {
+    alignItems: 'center',
+    borderRadius: 9,
+    height: 38,
+    justifyContent: 'center',
+    minWidth: 54,
+    paddingHorizontal: 11,
+  },
+  hotspotPassWifiBtn: {
+    alignItems: 'center',
+    borderRadius: 9,
+    height: 38,
+    justifyContent: 'center',
+    paddingHorizontal: 9,
+  },
+  statusDot: { borderRadius: 4, height: 8, width: 8 },
+  rowCopy: { flex: 1, gap: 2, minWidth: 0 },
+  rowTitle: { fontSize: 13.5, fontWeight: '600', lineHeight: 18 },
+  rowSub: { fontSize: 11.5, fontVariant: ['tabular-nums'], lineHeight: 15 },
+  rowActions: { alignItems: 'center', flexDirection: 'row', flexShrink: 0, gap: 6 },
+  removeBtn: {
+    alignItems: 'center',
+    borderRadius: 13,
+    height: 26,
+    justifyContent: 'center',
+    width: 26,
+  },
+  connectBtn: {
+    alignItems: 'center',
+    borderRadius: 9,
+    justifyContent: 'center',
+    minHeight: 34,
+    minWidth: 56,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+  },
+  connectBtnCompact: { minHeight: 30, minWidth: 50, paddingHorizontal: 10, paddingVertical: 5 },
+  connectBtnText: { fontSize: 12.5, fontWeight: '600', lineHeight: 16 },
+  emptyCard: {
+    alignItems: 'center',
+    borderRadius: 11,
+    borderWidth: 1,
+    flexDirection: 'row',
+    gap: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 11,
+  },
+  emptyTitle: { fontSize: 13.5, fontWeight: '600', lineHeight: 18 },
+  helperRow: {
+    alignItems: 'center',
+    borderRadius: 10,
+    borderWidth: 1,
+    flexDirection: 'row',
+    gap: 10,
+    justifyContent: 'space-between',
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+  },
+  helperText: { flex: 1, fontSize: 12.5, lineHeight: 17 },
+  manualSection: { borderTopWidth: StyleSheet.hairlineWidth, gap: 8, paddingTop: 6 },
+  manualToggle: {
+    alignItems: 'center',
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    minHeight: 34,
+    paddingVertical: 4,
+  },
+  manualToggleText: { fontSize: 12.5, fontWeight: '500', lineHeight: 17 },
+  manualRow: { alignItems: 'center', flexDirection: 'row', gap: 8 },
+  manualInput: {
+    borderRadius: 9,
+    borderWidth: 1,
+    flex: 1,
+    fontSize: 13.5,
+    fontVariant: ['tabular-nums'],
+    fontWeight: '500',
+    height: 38,
+    includeFontPadding: false,
+    paddingHorizontal: 11,
+    paddingVertical: 0,
+    textAlignVertical: 'center',
+  },
+  manualConnectBtn: {
+    alignItems: 'center',
+    borderRadius: 9,
+    height: 38,
+    justifyContent: 'center',
+    minWidth: 64,
+    paddingHorizontal: 14,
+  },
   pressed: { opacity: 0.68 },
   disabled: { opacity: 0.44 },
 });

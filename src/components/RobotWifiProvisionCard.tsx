@@ -12,6 +12,7 @@ import {
 } from '../services/robotWifiProvision';
 import {
   mapRobotWifiErrorMessage,
+  type RobotWifiMode,
   type RobotWifiNetwork,
   type RobotWifiStatus,
 } from '../services/robotWifiProvisionCore';
@@ -21,6 +22,8 @@ export type RobotWifiProvisionCardProps = Readonly<{
   connected?: boolean;
   surfaceTone?: 'dark' | 'light';
   onNotice?: (message: string) => void;
+  onRobotNetworkSwitched?: (info: { ssid: string; ipAddress: string | null; mode: RobotWifiMode }) => void;
+  onSwitchToRobotIp?: (ip: string) => void;
   testID?: string;
 }>;
 
@@ -67,6 +70,8 @@ export function RobotWifiProvisionCard({
   host,
   surfaceTone = 'dark',
   onNotice,
+  onRobotNetworkSwitched,
+  onSwitchToRobotIp,
   testID = 'robot-wifi-provision-card',
 }: RobotWifiProvisionCardProps) {
   const cleanHost = host?.trim() ?? '';
@@ -94,6 +99,7 @@ export function RobotWifiProvisionCard({
   const [showPassword, setShowPassword] = useState(false);
   const [manualMode, setManualMode] = useState(false);
   const [manualSsid, setManualSsid] = useState('');
+  const [switchedIp, setSwitchedIp] = useState<string | null>(null);
 
   const refreshStatusAndScan = useCallback(async (doScan: boolean) => {
     if (!hostValid) {
@@ -123,6 +129,9 @@ export function RobotWifiProvisionCard({
       if (!mountedRef.current) return;
       if (scanRes.scan) {
         setNetworks(scanRes.scan.networks);
+        if (stRes.status?.mode === 'single' && !stRes.status.connected && scanRes.scan.networks.length === 0) {
+          setManualMode(true);
+        }
       } else if (scanRes.errorCode) {
         setFeedback({ text: mapRobotWifiErrorMessage(scanRes.errorCode), ok: false });
       }
@@ -135,6 +144,7 @@ export function RobotWifiProvisionCard({
     setPassword('');
     setManualMode(false);
     setManualSsid('');
+    setSwitchedIp(null);
     setNetworks([]);
     if (!hostValid) {
       setStatus(null);
@@ -156,18 +166,41 @@ export function RobotWifiProvisionCard({
     }
     setBusySsid(cleanTarget);
     setFeedback(null);
+    const prevMode = status?.mode ?? 'none';
     const res = await connectRobotToWifi(cleanHost, cleanTarget, targetPassword);
     if (!mountedRef.current) return;
     setBusySsid(null);
     if (res.status) setStatus(res.status);
+    const resolvedMode = res.status?.mode ?? prevMode;
     if (res.ok) {
       setSelectedSsid(null);
       setManualMode(false);
       setPassword('');
       setManualSsid('');
+      const nextIp = res.status?.ipAddress?.trim() || null;
+      setSwitchedIp(nextIp && nextIp !== cleanHost && isPrivateLanOrLoopbackHost(nextIp) ? nextIp : null);
       setFeedback({ text: '已连接', ok: true });
       onNotice?.(`已连接 ${cleanTarget}`);
-      void refreshStatusAndScan(true);
+      onRobotNetworkSwitched?.({
+        ssid: cleanTarget,
+        ipAddress: nextIp,
+        mode: resolvedMode,
+      });
+      if (resolvedMode !== 'single') {
+        void refreshStatusAndScan(true);
+      }
+    } else if (prevMode === 'single' && cleanHost === '192.168.50.1' && res.errorCode === 'timeout' && !res.rolledBackToHotspot) {
+      setSelectedSsid(null);
+      setManualMode(false);
+      setPassword('');
+      setManualSsid('');
+      setFeedback({ text: '已切网，重连中', ok: true });
+      onNotice?.(`已切换 ${cleanTarget}`);
+      onRobotNetworkSwitched?.({
+        ssid: cleanTarget,
+        ipAddress: null,
+        mode: 'single',
+      });
     } else {
       const msg = res.rolledBackToHotspot
         ? '连接失败，已回退热点'
@@ -279,7 +312,9 @@ export function RobotWifiProvisionCard({
           <Text numberOfLines={1} style={[st.title, { color: p.ink }]}>机器狗网络</Text>
           {status?.mode === 'dual' ? (
             <View style={[st.dualBadge, { backgroundColor: p.emeraldSoft }]} testID="robot-wifi-dual-badge">
-              <Text numberOfLines={1} style={[st.dualBadgeText, { color: p.emerald }]}>热点并存</Text>
+              <Text numberOfLines={1} style={[st.dualBadgeText, { color: p.emerald }]}>
+                {status.hotspotSsid ? `热点 ${status.hotspotSsid}` : '热点并存'}
+              </Text>
             </View>
           ) : null}
         </View>
@@ -325,6 +360,11 @@ export function RobotWifiProvisionCard({
               <Text numberOfLines={1} style={[st.statusPrimary, { color: p.ink }]}>
                 {status?.connected && status.ssid ? `已连 ${status.ssid}` : '未连外网'}
               </Text>
+              {status?.connected && status.ipAddress ? (
+                <Text numberOfLines={1} style={[st.statusMeta, { color: p.muted }]} testID="robot-wifi-current-ip">
+                  {status.ipAddress}
+                </Text>
+              ) : null}
               {status?.connected && typeof status.signalPercent === 'number' ? (
                 <Text numberOfLines={1} style={[st.statusMeta, { color: p.muted }]}>
                   {status.signalPercent}%
@@ -345,13 +385,27 @@ export function RobotWifiProvisionCard({
           </View>
 
           {feedback ? (
-            <Text
-              numberOfLines={1}
-              style={[st.feedbackText, { color: feedback.ok ? p.emerald : p.red }]}
-              testID="robot-wifi-feedback"
-            >
-              {feedback.text}
-            </Text>
+            <View style={st.feedbackRow}>
+              <Text
+                numberOfLines={1}
+                style={[st.feedbackText, { color: feedback.ok ? p.emerald : p.red }]}
+                testID="robot-wifi-feedback"
+              >
+                {feedback.text}
+              </Text>
+              {feedback.ok && switchedIp && onSwitchToRobotIp ? (
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => onSwitchToRobotIp(switchedIp)}
+                  style={({ pressed }) => [st.switchIpBtn, { backgroundColor: p.ctaBg }, pressed && st.pressed]}
+                  testID="robot-wifi-switch-ip-btn"
+                >
+                  <Text numberOfLines={1} style={[st.switchIpBtnText, { color: p.ctaInk }]}>
+                    切至 {switchedIp}
+                  </Text>
+                </Pressable>
+              ) : null}
+            </View>
           ) : null}
 
           {networks.length > 0 ? (
@@ -410,6 +464,8 @@ export function RobotWifiProvisionCard({
                         </Text>
                         {isConnected ? (
                           <Text numberOfLines={1} style={[st.connectedTag, { color: p.emerald }]}>已连</Text>
+                        ) : isSaved(net.ssid) ? (
+                          <Text numberOfLines={1} style={[st.savedTag, { color: p.muted }]}>已存</Text>
                         ) : null}
                       </View>
                     </Pressable>
@@ -420,6 +476,38 @@ export function RobotWifiProvisionCard({
             </View>
           ) : !scanning ? (
             <Text numberOfLines={1} style={[st.mutedText, { color: p.subtle }]}>未扫到可用网络</Text>
+          ) : null}
+
+          {(status?.savedSsids ?? []).filter(s => s !== status?.ssid).length > 0 ? (
+            <View style={st.savedRow} testID="robot-wifi-saved-list">
+              {(status?.savedSsids ?? [])
+                .filter(s => s !== status?.ssid)
+                .slice(0, 6)
+                .map(ssid => (
+                  <View key={ssid} style={[st.savedChip, { backgroundColor: p.rowBg, borderColor: p.border }]}>
+                    <Pressable
+                      accessibilityLabel={`连接 ${ssid}`}
+                      accessibilityRole="button"
+                      disabled={busySsid !== null}
+                      onPress={() => void submitConnect(ssid, '')}
+                      style={({ pressed }) => [st.savedChipMain, pressed && st.pressed]}
+                      testID={`robot-wifi-saved-connect-${ssid}`}
+                    >
+                      <Text numberOfLines={1} style={[st.savedChipText, { color: p.ink }]}>{ssid}</Text>
+                    </Pressable>
+                    <Pressable
+                      accessibilityLabel={`移除 ${ssid}`}
+                      accessibilityRole="button"
+                      disabled={busySsid !== null}
+                      onPress={() => void handleForget(ssid)}
+                      style={({ pressed }) => [st.savedChipRemove, pressed && st.pressed]}
+                      testID={`robot-wifi-saved-forget-${ssid}`}
+                    >
+                      <Ionicons color={p.subtle} name="close" size={12} />
+                    </Pressable>
+                  </View>
+                ))}
+            </View>
           ) : null}
 
           <View style={st.footerRow}>
@@ -540,10 +628,58 @@ const st = StyleSheet.create({
     fontSize: 11,
     fontWeight: '500',
   },
+  feedbackRow: {
+    alignItems: 'center',
+    flexDirection: 'row',
+    gap: 8,
+    justifyContent: 'space-between',
+  },
   feedbackText: {
+    flexShrink: 1,
     fontSize: 11.5,
     fontWeight: '500',
     paddingHorizontal: 2,
+  },
+  switchIpBtn: {
+    borderRadius: 7,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+  },
+  switchIpBtnText: {
+    fontSize: 11,
+    fontWeight: '600',
+  },
+  savedTag: {
+    fontSize: 10.5,
+    fontWeight: '500',
+  },
+  savedRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 6,
+  },
+  savedChip: {
+    alignItems: 'center',
+    borderRadius: 999,
+    borderWidth: 1,
+    flexDirection: 'row',
+    maxWidth: 180,
+    paddingLeft: 9,
+    paddingRight: 4,
+  },
+  savedChipMain: {
+    flexShrink: 1,
+    paddingVertical: 4,
+  },
+  savedChipText: {
+    fontSize: 11,
+    fontWeight: '500',
+  },
+  savedChipRemove: {
+    alignItems: 'center',
+    height: 22,
+    justifyContent: 'center',
+    width: 22,
   },
   list: {
     gap: 5,
@@ -598,22 +734,29 @@ const st = StyleSheet.create({
   input: {
     borderRadius: 7,
     borderWidth: 1,
-    fontSize: 12.5,
-    paddingHorizontal: 9,
-    paddingVertical: 6,
+    fontSize: 13,
+    height: 38,
+    includeFontPadding: false,
+    paddingHorizontal: 10,
+    paddingVertical: 0,
+    textAlignVertical: 'center',
   },
   passwordRow: {
     alignItems: 'center',
     borderRadius: 7,
     borderWidth: 1,
     flexDirection: 'row',
-    paddingLeft: 9,
+    height: 38,
+    paddingLeft: 10,
     paddingRight: 4,
   },
   passwordInput: {
     flex: 1,
-    fontSize: 12.5,
-    paddingVertical: 6,
+    fontSize: 13,
+    height: 38,
+    includeFontPadding: false,
+    paddingVertical: 0,
+    textAlignVertical: 'center',
   },
   eyeBtn: {
     padding: 6,

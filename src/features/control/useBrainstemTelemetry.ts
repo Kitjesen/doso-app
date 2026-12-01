@@ -125,6 +125,8 @@ export function useBrainstemTelemetry({ ownerKey, endpoint, active }: Owner) {
     : null;
   return {
     snapshot, presentation,
-    error: current?.error ?? null, refreshing: current?.refreshing ?? false, refresh
+    error: current?.error ?? null,
+    refreshing: Boolean(current?.refreshing || (valid() && pending.current?.owner === captured)),
+    refresh,
   };
 }

@@ -46,6 +46,8 @@ public final class RecoveryStatusParserTest {
     check("unspecified".equals(defaults.get("phase")) && Boolean.FALSE.equals(defaults.get("modelConfigured")));
     try { RecoveryStatusParser.parse(new byte[] { 8, 9 }); throw new AssertionError("accepted unknown phase"); }
     catch (IOException expected) { }
+    try { RecoveryStatusParser.parse(new byte[] { 0x08, 0x02, 0x10, 0x01, 0x38, 0x01 }); throw new AssertionError("accepted v1 recovery schema"); }
+    catch (RecoveryStatusParser.UnsupportedSchemaException expected) { }
 
     ByteArrayOutputStream capability = new ByteArrayOutputStream();
     text(capability, 1, "recovery");

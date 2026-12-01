@@ -101,6 +101,19 @@ test('deriveHudAlertBanner enforces priority: fault > motor overheat >=65C > low
   assert.equal(fault?.text, '电机过流');
   assert.equal(fault?.canClearFault, true);
 
+  // Control session disconnect errors stay out of the hardware alert banner (prevents duplicate HUD toasts & bogus clear button).
+  const sessionOnly = deriveHudAlertBanner({
+    faults: [{ id: 'control-session-error', title: '控制链路提示', detail: '控制已断开', severity: 'warning' }],
+  });
+  assert.equal(sessionOnly, null);
+
+  // Offline joints and recovery errors do not advertise ClearMotorFault.
+  const offlineJoint = deriveHudAlertBanner({
+    faults: [{ id: 'joint-offline-3', title: '左前髋 离线', detail: 'd', severity: 'critical' }],
+  });
+  assert.equal(offlineJoint?.kind, 'fault');
+  assert.equal(offlineJoint?.canClearFault, false);
+
   // Multiple faults or long title collapses to concise copy.
   const multiFault = deriveHudAlertBanner({
     faults: [

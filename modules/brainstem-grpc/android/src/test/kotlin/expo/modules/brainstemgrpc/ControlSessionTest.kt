@@ -32,6 +32,8 @@ private class FakeChannel(val expectedPrincipal: String = PRINCIPAL) : ManagedCh
   var profileCapabilities = emptyList<ByteArray>()
   var profileActiveModeId: String? = null
   var onProfileSwitch: ((ByteArray) -> Unit)? = null
+  var rejectSwitchProfileInWalking = false
+  var onStandUp: (() -> Unit)? = null
   var owner = 0
   var criticalFault = false
   var gesturesPayload = byteArrayOf()
@@ -47,7 +49,11 @@ private class FakeChannel(val expectedPrincipal: String = PRINCIPAL) : ManagedCh
   var failWalk = false
   var dropWalkReply = false
   var failRelease = false
+  var failReleaseCount = 0
   var releaseKeepsLease = false
+  var delayRelease = false
+  val releaseEntered = CountDownLatch(1)
+  val releaseResume = CountDownLatch(1)
   var delayStatus = false
   var beforeWalkCall: (() -> Unit)? = null
   var beforeWalkAck: (() -> Unit)? = null
@@ -81,9 +87,19 @@ private class FakeChannel(val expectedPrincipal: String = PRINCIPAL) : ManagedCh
       override fun halfClose() {
         requests.add(name to request)
         if (name == "WalkChecked" && dropWalkReply) return
-        if (name == "WalkChecked" && failWalk || name == "ReleaseControl" && failRelease) {
+        if (name == "WalkChecked" && failWalk || name == "ReleaseControl" && (failRelease || failReleaseCount > 0)) {
+          if (name == "ReleaseControl" && failReleaseCount > 0) failReleaseCount--
           if (name == "WalkChecked") listener.onHeaders(Metadata())
           if (done.compareAndSet(false, true)) listener.onClose(Status.DEADLINE_EXCEEDED, Metadata())
+          return
+        }
+        if (name == "ReleaseControl" && delayRelease) {
+          releaseEntered.countDown()
+          Thread {
+            releaseResume.await(2, TimeUnit.SECONDS)
+            if (!releaseKeepsLease) { lease = false; owner = 0 }
+            complete(state())
+          }.apply { isDaemon = true }.start()
           return
         }
         if (name == "GetControlStatus" && delayStatus) {
@@ -92,6 +108,10 @@ private class FakeChannel(val expectedPrincipal: String = PRINCIPAL) : ManagedCh
             releaseStatus.await(2, TimeUnit.SECONDS)
             complete(state())
           }.apply { isDaemon = true }.start()
+          return
+        }
+        if (name == "SwitchProfile" && rejectSwitchProfileInWalking && kind == 3) {
+          if (done.compareAndSet(false, true)) listener.onClose(Status.FAILED_PRECONDITION, Metadata())
           return
         }
         val response = when (name) {
@@ -109,14 +129,19 @@ private class FakeChannel(val expectedPrincipal: String = PRINCIPAL) : ManagedCh
               ControlWireTest.f(3, 500), ControlWireTest.b(5, state()))
           }
           "WalkChecked" -> {
-            sequence++
-            ControlWireTest.join(ControlWireTest.f(1, 1), ControlWireTest.f(3, if (wrongAck) sequence + 1 else sequence),
-              ControlWireTest.b(4, state()))
+            if (owner == 2 && !lease) {
+              ControlWireTest.join(ControlWireTest.f(1, 0), ControlWireTest.f(2, 2),
+                ControlWireTest.f(3, sequence + 1), ControlWireTest.b(4, state()))
+            } else {
+              sequence++
+              ControlWireTest.join(ControlWireTest.f(1, 1), ControlWireTest.f(3, if (wrongAck) sequence + 1 else sequence),
+                ControlWireTest.b(4, state()))
+            }
           }
           "ReleaseControl" -> { if (!releaseKeepsLease) { lease = false; owner = 0 }; state() }
           "Enable" -> { enabled = true; byteArrayOf() }
           "Disable" -> { enabled = false; byteArrayOf() }
-          "StandUp" -> { kind = 4; byteArrayOf() }
+          "StandUp" -> { kind = 4; onStandUp?.invoke(); byteArrayOf() }
           "SitDown" -> { kind = 4; byteArrayOf() }
           "SetZero" -> byteArrayOf()
           "ClearMotorFault" -> { criticalFault = false; byteArrayOf() }
@@ -449,6 +474,45 @@ private fun verifyBodyHeight() {
     @Suppress("UNCHECKED_CAST") val exitedProfile = exited["profile"] as Map<String, Any>
     check(exitedProfile["activeModeId"] == "flat")
 
+    // Own active lease + stationary Walking switches into height cleanly (auto-releases own lease first).
+    heightChannel.kind = 3 // Walking
+    session.acquire()
+    val enteredFromWalk = session.action("switch-profile", "height")
+    @Suppress("UNCHECKED_CAST") val enteredWalkProfile = enteredFromWalk["profile"] as Map<String, Any>
+    check(enteredWalkProfile["activeModeId"] == "height")
+    check(enteredFromWalk["leaseActive"] == false)
+
+    // Own active lease in height mode allows SetBodyHeight directly (auto-releases own lease first).
+    session.acquire()
+    val heightAfterWalk = session.setBodyHeight(0.30)
+    @Suppress("UNCHECKED_CAST") val stAfterWalk = heightAfterWalk["bodyHeight"] as Map<String, Any>
+    check(Math.abs((stAfterWalk["targetHeightM"] as Double) - 0.30) < 1e-9)
+
+    // Modern brainstem low-height exit: SwitchProfile returns old activeModeId while entering Transitioning to rise first.
+    val savedOnSwitch = heightChannel.onProfileSwitch
+    heightChannel.kind = 2
+    heightChannel.onProfileSwitch = { _ ->
+      heightChannel.kind = 4 // Transitioning (rising to standard standing height before flipping activeModeId)
+    }
+    val asyncExit = session.action("switch-profile", "flat")
+    @Suppress("UNCHECKED_CAST") val asyncStatus = asyncExit["status"] as Map<String, Any>
+    check(asyncStatus["fsmKind"] == "transitioning")
+    heightChannel.onProfileSwitch = savedOnSwitch
+
+    // Legacy server fallback: if SwitchProfile rejects Walking with FAILED_PRECONDITION, recover via StandUp -> Standing -> SwitchProfile.
+    heightChannel.kind = 3
+    heightChannel.profileCurrent = "single_frame_height_v2"
+    heightChannel.profileActiveModeId = "height"
+    heightChannel.rejectSwitchProfileInWalking = true
+    heightChannel.onStandUp = { heightChannel.kind = 2 }
+    val standBefore = heightChannel.requests.count { it.first == "StandUp" }
+    val recoveredExit = session.action("switch-profile", "flat")
+    @Suppress("UNCHECKED_CAST") val recoveredProfile = recoveredExit["profile"] as Map<String, Any>
+    check(recoveredProfile["activeModeId"] == "flat")
+    check(heightChannel.requests.count { it.first == "StandUp" } == standBefore + 1)
+    heightChannel.rejectSwitchProfileInWalking = false
+    heightChannel.onStandUp = null
+
     // Unavailable body-height capability is rejected.
     heightChannel.profileCapabilities = listOf(
       capability("flat", "flat_v1", kind = 1, availability = 2),
@@ -459,6 +523,34 @@ private fun verifyBodyHeight() {
     session.close()
   }
   println("PASS: native body-height switch, get/set and recovery block")
+}
+
+private fun verifyYunzhuoPreemptionYieldsCleanly() {
+  val channel = FakeChannel().apply { kind = 2; enabled = true }
+  val session = ControlSession(channel, PRINCIPAL) { it() }
+  try {
+    session.acquire()
+    // Simulate YunZhuo RF stick preempting the robot arbiter mid-session.
+    channel.lease = false
+    channel.owner = 2
+    expectFailure("preempted") { session.input(0.0, 0.0, 0.0, SystemClock.elapsedRealtime()) }
+    // Local lease retired cleanly without sending redundant ReleaseControl or breaking the channel.
+    check(channel.requests.none { it.first == "ReleaseControl" }) { "Preemption must not send redundant ReleaseControl" }
+    val statusWhileYunzhuo = session.status()
+    check(statusWhileYunzhuo["leaseActive"] == false)
+    check((statusWhileYunzhuo["status"] as Map<*, *>)["owner"] == "yunzhuo")
+    // Trying to acquire while YunZhuo still owns returns preempted (non-fatal) without closing.
+    expectFailure("preempted") { session.acquire() }
+    // 350ms later YunZhuo releases -> same open session immediately re-acquires and drives!
+    channel.owner = 0
+    val reacquired = session.acquire()
+    check(reacquired["leaseActive"] == true && reacquired["sequence"] == 1L)
+    val driven = session.input(0.3, 0.0, 0.0, SystemClock.elapsedRealtime())
+    check(driven["sequence"] == 2L)
+  } finally {
+    session.close()
+  }
+  println("PASS: YunZhuo preemption yields local lease cleanly without disconnecting")
 }
 
 fun main() {
@@ -487,6 +579,7 @@ fun main() {
   verifyAckReceiveCooldown()
   verifyCalibrationFaultGestureAndSpeedMode()
   verifyBodyHeight()
+  verifyYunzhuoPreemptionYieldsCleanly()
   val channel = FakeChannel()
   val cleanup = ConcurrentLinkedQueue<() -> Unit>()
   val session = ControlSession(channel, PRINCIPAL) { cleanup.add(it) }
@@ -604,7 +697,7 @@ fun main() {
     expectFailure("stop_unconfirmed") { failedPrecondition.action("disable", null) }
     check(failedPreconditionChannel.requests.none { it.first == "Disable" }) { "Unconfirmed stop continued into an actuator write" }
   } finally { failedPrecondition.close() }
-  for ((kind, enabled) in listOf(3 to false, 3 to true, 0 to false, 4 to true)) {
+  for ((kind, enabled) in listOf(0 to false, 4 to true)) {
     val unsafe = FakeChannel().apply { this.kind = kind; this.enabled = enabled }
     val guarded = ControlSession(unsafe, PRINCIPAL) { it() }
     try {
@@ -612,6 +705,13 @@ fun main() {
       check(unsafe.requests.none { it.first == "SwitchProfile" || it.first == "GetProfile" })
     } finally { guarded.close() }
   }
+  // Remote gRPC lease still blocks switch-profile in Walking.
+  val remoteWalk = FakeChannel().apply { kind = 3; enabled = true; lease = true; owner = 1 }
+  val remoteWalkSession = ControlSession(remoteWalk, PRINCIPAL) { it() }
+  try {
+    expectFailure("precondition") { remoteWalkSession.action("switch-profile", "flat") }
+    check(remoteWalk.requests.none { it.first == "SwitchProfile" || it.first == "GetProfile" })
+  } finally { remoteWalkSession.close() }
   for ((safeKind, safeEnabled) in listOf(1 to false, 1 to true, 2 to false, 2 to true)) {
     val safe = FakeChannel().apply { kind = safeKind; enabled = safeEnabled }
     val profile = ControlSession(safe, PRINCIPAL) { it() }
@@ -708,5 +808,98 @@ fun main() {
     check(lanChannel.devHeaders.all { it == lanPrincipal })
     check(lanChannel.requests.any { it.first == "ReleaseControl" })
   } finally { lan.close() }
+
+  // Regression: a single transient ReleaseControl timeout retries once and confirms instead of falsely latching stop_unconfirmed.
+  val transientReleaseChannel = FakeChannel()
+  val transientReleaseSession = ControlSession(transientReleaseChannel, PRINCIPAL) { it() }
+  try {
+    transientReleaseSession.acquire()
+    transientReleaseChannel.failReleaseCount = 1
+    val confirmed = transientReleaseSession.interrupt()
+    check(confirmed["leaseActive"] == false) { "Single transient ReleaseControl failure should retry and confirm" }
+    check(transientReleaseChannel.requests.count { it.first == "ReleaseControl" } == 2)
+  } finally { transientReleaseSession.close() }
+
+  // Regression: concurrent haltImmediately() while ReleaseControl is in flight must NOT cancel ReleaseControl into false stop_unconfirmed.
+  val concurrentHaltChannel = FakeChannel()
+  val concurrentHaltSession = ControlSession(concurrentHaltChannel, PRINCIPAL) { it() }
+  try {
+    concurrentHaltSession.acquire()
+    concurrentHaltChannel.delayRelease = true
+    var interruptError: Throwable? = null
+    val worker = Thread {
+      try { concurrentHaltSession.interrupt() } catch (t: Throwable) { interruptError = t }
+    }
+    worker.start()
+    check(concurrentHaltChannel.releaseEntered.await(2, TimeUnit.SECONDS))
+    concurrentHaltSession.haltImmediately()
+    concurrentHaltChannel.releaseResume.countDown()
+    worker.join(2_000)
+    check(interruptError == null) { "Concurrent haltImmediately sabotaged in-flight ReleaseControl: $interruptError" }
+    check(concurrentHaltSession.status()["leaseActive"] == false)
+  } finally { concurrentHaltSession.close() }
+
+  // Explicit emergencyStop stops external controllers (LingTu/AskMe/YunZhuo) even when App holds no lease.
+  val externalChannel = FakeChannel().apply { kind = 3; enabled = true; owner = 1; lease = true }
+  val externalSession = ControlSession(externalChannel, PRINCIPAL) { it() }
+  try {
+    externalChannel.requests.clear()
+    externalSession.emergencyStop()
+    check(externalChannel.requests.any { it.first == "Damp" || it.first == "Disable" }) {
+      "emergencyStop must halt external controller when App holds no lease"
+    }
+  } finally { externalSession.close() }
+
+  val yzChannel = FakeChannel().apply { kind = 3; enabled = true; owner = 2; lease = false }
+  val yzSession = ControlSession(yzChannel, PRINCIPAL) { it() }
+  try {
+    yzChannel.requests.clear()
+    yzSession.emergencyStop()
+    check(yzChannel.requests.any { it.first == "Disable" } && yzChannel.requests.none { it.first == "Damp" }) {
+      "emergencyStop must bypass Damp and use Disable when YunZhuo owns arbiter"
+    }
+  } finally { yzSession.close() }
+
+  // Idle grounded robot with motors disabled should not trigger spurious Disable/Damp RPCs.
+  val idleChannel = FakeChannel().apply { kind = 1; enabled = false; owner = 0; lease = false }
+  val idleSession = ControlSession(idleChannel, PRINCIPAL) { it() }
+  try {
+    idleChannel.requests.clear()
+    idleSession.emergencyStop()
+    check(idleChannel.requests.none { it.first == "Disable" || it.first == "Damp" })
+  } finally { idleSession.close() }
+
+  // ControlStatus with damping FSM kind (5) must parse cleanly and block conflicting posture actions while permitting disable.
+  val dampChannel = FakeChannel().apply { kind = 5; enabled = true; owner = 0; lease = false }
+  val dampSession = ControlSession(dampChannel, PRINCIPAL) { it() }
+  try {
+    check(dampSession.status()["status"].let { (it as Map<*, *>)["fsmKind"] == "damping" })
+    expectFailure("precondition") { dampSession.action("stand-up", null) }
+    expectFailure("precondition") { dampSession.action("sit-down", null) }
+    expectFailure("precondition") { dampSession.action("switch-profile", "flat") }
+    expectFailure("precondition") { dampSession.acquire() }
+    dampSession.action("disable", null)
+    check(dampChannel.requests.any { it.first == "Disable" })
+  } finally { dampSession.close() }
+
+  // Regression: server lease revocation / YunZhuo takeover during status() disarms locally WITHOUT bumping cancellationEpoch.
+  val preemptChannel = FakeChannel()
+  val preemptSession = ControlSession(preemptChannel, PRINCIPAL) { it() }
+  val epochField = ControlSession::class.java.getDeclaredField("cancellationEpoch").apply { isAccessible = true }
+  try {
+    preemptSession.acquire()
+    val epochBefore = (epochField.get(preemptSession) as java.util.concurrent.atomic.AtomicLong).get()
+    preemptChannel.lease = false
+    preemptChannel.owner = 2
+    val afterPreempt = preemptSession.status()
+    check(afterPreempt["leaseActive"] == false) { "Preempted status() must clear local leaseActive" }
+    val epochAfter = (epochField.get(preemptSession) as java.util.concurrent.atomic.AtomicLong).get()
+    check(epochAfter == epochBefore) {
+      "status() lease preemption must not bump cancellationEpoch and abort BrainstemGrpcModule.runControl"
+    }
+    // Subsequent read-only status calls continue working cleanly without reconnecting the session.
+    check(preemptSession.status()["leaseActive"] == false)
+  } finally { preemptSession.close() }
+
   println("PASS: native lease/ACK/cancellation/stop and grounded disabled profile gate")
 }

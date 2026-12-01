@@ -1,23 +1,42 @@
 package android.net
 
 import java.net.InetAddress
+import javax.net.SocketFactory
 
-class Network(val id: String = "net")
+class Network(
+  val id: String = "net",
+  var socketFactory: SocketFactory = SocketFactory.getDefault(),
+)
 
-class LinkAddress(val address: InetAddress)
+class LinkAddress(
+  val address: InetAddress,
+  val prefixLength: Int = 24,
+)
 
-class LinkProperties(val linkAddresses: List<LinkAddress> = emptyList())
+class RouteInfo(
+  val gateway: InetAddress? = null,
+)
+
+class LinkProperties(
+  val linkAddresses: List<LinkAddress> = emptyList(),
+  val routes: List<RouteInfo> = emptyList(),
+)
 
 class NetworkCapabilities(
   private val transports: Set<Int> = emptySet(),
   var transportInfo: Any? = null,
+  private val capabilities: Set<Int> = emptySet(),
 ) {
   fun hasTransport(transportType: Int): Boolean = transportType in transports
+
+  fun hasCapability(capability: Int): Boolean = capability in capabilities
 
   companion object {
     const val TRANSPORT_CELLULAR = 0
     const val TRANSPORT_WIFI = 1
+    const val TRANSPORT_VPN = 4
     const val NET_CAPABILITY_INTERNET = 12
+    const val NET_CAPABILITY_VALIDATED = 16
   }
 }
 
@@ -37,6 +56,7 @@ class NetworkRequest(val specifier: Any?) {
 class ConnectivityManager {
   open class NetworkCallback {
     open fun onAvailable(network: Network) {}
+    open fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {}
     open fun onUnavailable() {}
     open fun onLost(network: Network) {}
   }
@@ -45,6 +65,7 @@ class ConnectivityManager {
   var allNetworks: Array<Network> = emptyArray()
   val capabilitiesByNetwork = mutableMapOf<Network, NetworkCapabilities>()
   val linkPropertiesByNetwork = mutableMapOf<Network, LinkProperties>()
+  var lastRequest: NetworkRequest? = null
   var lastCallback: NetworkCallback? = null
   var boundNetwork: Network? = null
   var unregisteredCallbacks = 0
@@ -54,6 +75,7 @@ class ConnectivityManager {
   fun getLinkProperties(network: Network): LinkProperties? = linkPropertiesByNetwork[network]
 
   fun requestNetwork(request: NetworkRequest, callback: NetworkCallback, timeoutMs: Int) {
+    lastRequest = request
     lastCallback = callback
   }
 

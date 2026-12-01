@@ -5,7 +5,7 @@ export function presentBrainstemSnapshot(snapshot: BrainstemSnapshot) {
   const states: Record<string, string> = {
     CMS_STATE_KIND_ZERO: '初始化', CMS_STATE_KIND_GROUNDED: '趴下',
     CMS_STATE_KIND_STANDING: '站立', CMS_STATE_KIND_WALKING: '行走',
-    CMS_STATE_KIND_TRANSITIONING: '姿态切换中',
+    CMS_STATE_KIND_TRANSITIONING: '姿态切换中', CMS_STATE_KIND_DAMPING: '软停中',
   };
   const transitions: Record<string, string> = {
     CMS_TRANSITION_KIND_NONE: '无', CMS_TRANSITION_KIND_STAND_UP: '起立',

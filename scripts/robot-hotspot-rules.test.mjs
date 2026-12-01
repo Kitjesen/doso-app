@@ -53,7 +53,13 @@ test('matches legacy DOSOrobotics (exact case) and multi-robot DOSO-* prefix whi
   });
 
   assert.equal(match('DOSO-01')?.label, '机器狗 01');
+  assert.equal(match('DOSO_03')?.ssid, 'DOSO_03');
+  assert.equal(match('DOSO_03')?.label, '机器狗 03');
   assert.equal(match(`DOSO-${'A'.repeat(24)}`)?.ssid, `DOSO-${'A'.repeat(24)}`);
+  assert.equal(rules.DEFAULT_ROBOT_HOTSPOT_PASSPHRASE, 'dosorobotics');
+  assert.equal(rules.isValidWpa2Passphrase('dosorobotics'), true);
+  assert.equal(rules.isValidWpa2Passphrase('1234567'), false);
+  assert.equal(rules.isValidWpa2Passphrase('a'.repeat(64)), false);
 });
 
 test('rejects shared lab routers, placeholders, wrong legacy case, and invalid DOSO-* suffixes', () => {
@@ -105,4 +111,33 @@ test('a typed lab address is not replaced, while an empty address is filled', ()
   assert.equal(rules.autoApplyHotspot('192.168.50.1', '13145', rule), null);
   assert.equal(rules.autoApplyHotspot('192.168.50.1', '80', rule), rule);
   assert.equal(rules.autoApplyHotspot('robot.example.test', '13145', rule), null);
+});
+
+test('parseRobotHotspotQrPayload parses factory DOSO Wi-Fi QR strings and rejects non-DOSO or invalid payloads', () => {
+  const wpa = rules.parseRobotHotspotQrPayload('WIFI:T:WPA;S:DOSO-AB12CD;P:MyPass1234;;');
+  assert.deepEqual(plain(wpa), {
+    rule: { ssid: 'DOSO-AB12CD', host: '192.168.50.1', port: 13145, label: '机器狗 AB12CD' },
+    ssid: 'DOSO-AB12CD',
+    passphrase: 'MyPass1234',
+    secured: true,
+  });
+
+  const escaped = rules.parseRobotHotspotQrPayload('WIFI:T:WPA;S:DOSO-03;P:ab\\;cd\\:1234;;');
+  assert.equal(escaped?.passphrase, 'ab;cd:1234');
+
+  const open = rules.parseRobotHotspotQrPayload('WIFI:T:nopass;S:DOSOrobotics;;');
+  assert.equal(open?.ssid, 'DOSOrobotics');
+  assert.equal(open?.secured, false);
+  assert.equal(open?.passphrase, null);
+
+  for (const bad of [
+    'WIFI:T:WPA;S:Office-5G;P:MyPass1234;;',
+    'WIFI:T:WPA;S:DOSO-03;P:short;;',
+    'WIFI:T:WPA;S:DOSO-03;;',
+    '192.168.50.1',
+    '',
+    null,
+  ]) {
+    assert.equal(rules.parseRobotHotspotQrPayload(bad), null, String(bad));
+  }
 });

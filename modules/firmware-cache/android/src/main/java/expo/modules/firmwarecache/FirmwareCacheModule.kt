@@ -3,6 +3,7 @@ package expo.modules.firmwarecache
 import android.content.Context
 import android.content.Intent
 import android.net.ConnectivityManager
+import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.Uri
@@ -65,6 +66,41 @@ class FirmwareCacheModule : Module() {
 
     Events("onTransferProgress")
 
+    Function("getAppUpdateContext") {
+      val context = appContext.reactContext
+      val pkg = context?.packageName ?: ""
+      val versionCode = try {
+        if (context != null) {
+          @Suppress("DEPRECATION")
+          val info = context.packageManager.getPackageInfo(pkg, 0)
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) info.longVersionCode.toInt() else info.versionCode
+        } else {
+          0
+        }
+      } catch (_: Throwable) {
+        0
+      }
+      val defaultChannel = when {
+        pkg.endsWith(".qa") || pkg.endsWith(".dev") -> "qa"
+        else -> "prod"
+      }
+      mapOf(
+        "packageName" to pkg,
+        "versionCode" to versionCode,
+        "defaultOtaChannel" to defaultChannel,
+      )
+    }
+
+    Function("canRequestPackageInstalls") {
+      val context = appContext.reactContext ?: return@Function false
+      if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return@Function true
+      try {
+        context.packageManager.canRequestPackageInstalls()
+      } catch (_: Throwable) {
+        false
+      }
+    }
+
     AsyncFunction("readMetadata") {
       val dir = cacheDir()
       val file = File(dir, META_FILE_NAME)
@@ -88,6 +124,16 @@ class FirmwareCacheModule : Module() {
       val size = expectedSize.toLong()
       val file = File(cacheDir(), safeKey)
       size > 0L && file.isFile && file.length() == size
+    }
+
+    AsyncFunction("hasVerifiedFile") { cacheKey: String, expectedSize: Double, expectedSha256: String ->
+      val safeKey = validateCacheKey(cacheKey)
+      val size = expectedSize.toLong()
+      val normalizedSha = expectedSha256.trim().lowercase()
+      if (size <= 0L || !HEX_64_REGEX.matches(normalizedSha)) return@AsyncFunction false
+      val file = File(cacheDir(), safeKey)
+      if (!file.isFile || file.length() != size) return@AsyncFunction false
+      computeFileSha256(file) == normalizedSha
     }
 
     AsyncFunction("deleteFile") { cacheKey: String ->
@@ -122,10 +168,14 @@ class FirmwareCacheModule : Module() {
         val permIntent = Intent(
           Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
           Uri.parse("package:${context.packageName}"),
-        ).apply {
-          addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        )
+        val activity = appContext.currentActivity
+        if (activity != null) {
+          activity.startActivity(permIntent)
+        } else {
+          permIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+          context.startActivity(permIntent)
         }
-        context.startActivity(permIntent)
         return@AsyncFunction "permission_required"
       }
       val uri = FileProvider.getUriForFile(
@@ -136,9 +186,14 @@ class FirmwareCacheModule : Module() {
       val installIntent = Intent(Intent.ACTION_VIEW).apply {
         setDataAndType(uri, "application/vnd.android.package-archive")
         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
       }
-      context.startActivity(installIntent)
+      val activity = appContext.currentActivity
+      if (activity != null) {
+        activity.startActivity(installIntent)
+      } else {
+        installIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        context.startActivity(installIntent)
+      }
       "installing"
     }
 
@@ -639,7 +694,35 @@ class FirmwareCacheModule : Module() {
     return dir
   }
 
-  private fun findActiveWifiNetwork(): Network? {
+  private fun ipv4ToLong(host: String): Long? {
+    val parts = host.trim().split('.')
+    if (parts.size != 4) return null
+    var out = 0L
+    for (p in parts) {
+      val v = p.toIntOrNull() ?: return null
+      if (v !in 0..255) return null
+      out = (out shl 8) or v.toLong()
+    }
+    return out
+  }
+
+  private fun ipMatchesLinkProperties(targetHost: String?, props: LinkProperties?): Boolean {
+    if (targetHost == null || props == null) return false
+    val targetLong = ipv4ToLong(targetHost) ?: return false
+    for (linkAddr in props.linkAddresses) {
+      val addr = linkAddr.address
+      if (addr !is Inet4Address) continue
+      val selfLong = ipv4ToLong(addr.hostAddress ?: "") ?: continue
+      val prefix = linkAddr.prefixLength.coerceIn(1, 32)
+      val mask = ((-1L) shl (32 - prefix)) and 0xFFFFFFFFL
+      if ((targetLong and mask) == (selfLong and mask)) {
+        return true
+      }
+    }
+    return false
+  }
+
+  private fun findActiveWifiNetwork(targetHost: String? = null): Network? {
     val context = appContext.reactContext ?: return null
     val connectivity = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
       ?: return null
@@ -650,13 +733,26 @@ class FirmwareCacheModule : Module() {
     for (network in connectivity.allNetworks) {
       if (network != active) candidates.add(network)
     }
-    // Prefer a Wi-Fi network without VPN; on robot hotspots without internet, Android often
-    // keeps cellular as the default active network so binding directly to Wi-Fi prevents timeouts.
-    var fallbackWifi: Network? = null
+    val wifiCandidates = ArrayList<Network>()
     for (network in candidates) {
       val caps = connectivity.getNetworkCapabilities(network) ?: continue
       if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) continue
       if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue
+      wifiCandidates.add(network)
+    }
+    // 1. Prefer the Wi-Fi network whose CIDR subnet directly contains targetHost (critical on dual-Wi-Fi devices).
+    if (targetHost != null) {
+      for (network in wifiCandidates) {
+        val props = try { connectivity.getLinkProperties(network) } catch (_: Throwable) { null }
+        if (ipMatchesLinkProperties(targetHost, props)) {
+          return network
+        }
+      }
+    }
+    // 2. Fallback: prefer an internetless robot hotspot Wi-Fi over validated Wi-Fi when cellular is active.
+    var fallbackWifi: Network? = null
+    for (network in wifiCandidates) {
+      val caps = connectivity.getNetworkCapabilities(network) ?: continue
       val hasInternet = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
       if (!hasInternet) {
         return network
@@ -668,10 +764,39 @@ class FirmwareCacheModule : Module() {
     return fallbackWifi
   }
 
+  private fun findValidatedInternetNetwork(): Network? {
+    val context = appContext.reactContext ?: return null
+    val connectivity = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+      ?: return null
+    val candidates = ArrayList<Network>()
+    val active = connectivity.activeNetwork
+    if (active != null) candidates.add(active)
+    @Suppress("DEPRECATION")
+    for (network in connectivity.allNetworks) {
+      if (network != active) candidates.add(network)
+    }
+    var cellularFallback: Network? = null
+    var otherFallback: Network? = null
+    for (network in candidates) {
+      val caps = connectivity.getNetworkCapabilities(network) ?: continue
+      if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue
+      if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) continue
+      if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) && !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+        return network
+      }
+      if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) && cellularFallback == null) {
+        cellularFallback = network
+      } else if (otherFallback == null) {
+        otherFallback = network
+      }
+    }
+    return cellularFallback ?: otherFallback
+  }
+
   private fun openLanConnection(url: URL): HttpURLConnection {
     val host = url.host.lowercase()
     if (host != "localhost" && host != "127.0.0.1" && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-      val wifi = findActiveWifiNetwork()
+      val wifi = findActiveWifiNetwork(host)
       if (wifi != null) {
         try {
           return wifi.openConnection(url, Proxy.NO_PROXY) as HttpURLConnection
@@ -706,13 +831,15 @@ class FirmwareCacheModule : Module() {
     val cleanHost = host.lowercase()
     var socket: Socket? = null
     if (cleanHost != "localhost" && cleanHost != "127.0.0.1" && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-      val wifi = findActiveWifiNetwork()
+      val wifi = findActiveWifiNetwork(cleanHost)
       if (wifi != null) {
+        var candidate: Socket? = null
         try {
-          val candidate = wifi.socketFactory.createSocket()
+          candidate = wifi.socketFactory.createSocket()
           candidate.connect(InetSocketAddress(host, port), connectTimeoutMs)
           socket = candidate
         } catch (_: Throwable) {
+          try { candidate?.close() } catch (_: Throwable) {}
           // Fall back to default routing if Wi-Fi socket binding fails.
         }
       }
@@ -915,12 +1042,25 @@ class FirmwareCacheModule : Module() {
 
   private fun openDownloadConnection(initialUrl: String, resumeOffset: Long = 0L): HttpURLConnection {
     var currentUrl = validateDownloadUrl(initialUrl)
+    val internetNet = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) findValidatedInternetNetwork() else null
     for (hop in 0..MAX_REDIRECTS) {
-      val conn = (currentUrl.openConnection() as HttpURLConnection).apply {
+      val host = currentUrl.host.lowercase()
+      val isLoopback = host == "127.0.0.1" || host == "localhost"
+      val rawConn = if (!isLoopback && internetNet != null) {
+        try {
+          internetNet.openConnection(currentUrl)
+        } catch (_: Throwable) {
+          currentUrl.openConnection()
+        }
+      } else {
+        currentUrl.openConnection()
+      }
+      val conn = (rawConn as HttpURLConnection).apply {
         requestMethod = "GET"
         connectTimeout = 15_000
         readTimeout = 30_000
         instanceFollowRedirects = false
+        setRequestProperty("Accept-Encoding", "identity")
         if (resumeOffset > 0L) {
           setRequestProperty("Range", "bytes=$resumeOffset-")
         }
@@ -968,7 +1108,7 @@ class FirmwareCacheModule : Module() {
     return object : SocketFactory {
       override fun createSocket(targetHost: String, targetPort: Int): Socket {
         if (cleanHost != "localhost" && cleanHost != "127.0.0.1" && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-          val wifi = findActiveWifiNetwork()
+          val wifi = findActiveWifiNetwork(cleanHost)
           if (wifi != null) {
             try {
               return wifi.socketFactory.createSocket(targetHost, targetPort)
@@ -1118,6 +1258,7 @@ HW_REV=$(get_kv "${'$'}ENV_FILE" DOSO_HARDWARE_REVISION)
 if test -z "${'$'}HW_REV"; then
   DT_MODEL=$(tr -d '\0' < /proc/device-tree/model 2>/dev/null || true)
   case "${'$'}{DT_MODEL,,}" in
+    *orin*) HW_REV="jetson-orin-nx" ;;
     *jetson*|*xavier*) HW_REV="jetson-xavier-nx" ;;
     *x5*) HW_REV="rdk-x5" ;;
     *) HW_REV="rdk-s100p" ;;

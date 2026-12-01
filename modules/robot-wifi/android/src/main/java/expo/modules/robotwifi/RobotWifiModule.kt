@@ -23,21 +23,27 @@ import expo.modules.kotlin.Promise
 import expo.modules.kotlin.functions.Queues
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
+import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.net.ConnectException
 import java.net.Inet4Address
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.util.ArrayDeque
 import java.util.concurrent.Executor
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Wi-Fi hotspot SSID and same-LAN robot discovery.
  * Hotspot scan results expose network names only; radio measurements never cross into JavaScript.
  * Joining a network happens only from joinKnownSsid, after an explicit user action.
- * LAN robot discovery uses bounded NsdManager DNS-SD with scoped MulticastLock lifecycle.
+ * LAN robot discovery runs Wi-Fi-bound multi-port probes + raw HTTP metadata enrichment
+ * alongside non-fatal NsdManager DNS-SD with scoped MulticastLock lifecycle.
  */
 class RobotWifiModule : Module() {
   private val main = Handler(Looper.getMainLooper())
@@ -46,8 +52,11 @@ class RobotWifiModule : Module() {
   private var scanReceiver: BroadcastReceiver? = null
   private var scanTimeout: Runnable? = null
   private var networkCallback: ConnectivityManager.NetworkCallback? = null
+  private var joinDhcpTimeout: Runnable? = null
   private var joinGeneration = 0
   private var bound = false
+  private var joinedSsid: String? = null
+  private var joinedNetwork: Network? = null
   private var activeLanSession: LanDiscoverySession? = null
 
   private data class PendingResolve(
@@ -55,14 +64,41 @@ class RobotWifiModule : Module() {
     val retries: Int = 0,
   )
 
+  private data class LanWifiInfo(
+    val network: Network,
+    val selfIp: String,
+    val prefixLength: Int,
+    val gatewayIp: String?,
+  )
+
+  private data class ProbeTarget(
+    val host: String,
+    val source: String,
+    val isSeed: Boolean,
+  )
+
+  private enum class TcpProbeResult {
+    OPEN,
+    REFUSED,
+    UNREACHABLE,
+  }
+
+  private data class RawHttpResponse(
+    val statusCode: Int,
+    val body: String,
+  )
+
   private class LanDiscoverySession(
-    val nsd: NsdManager,
-    val multicastLock: WifiManager.MulticastLock,
+    val nsd: NsdManager?,
+    var multicastLock: WifiManager.MulticastLock?,
     val promise: Promise,
+    val hasProbeWork: Boolean,
   ) {
     var discoveryListener: NsdManager.DiscoveryListener? = null
     var discoveryRegistered = false
+    var nsdActive = false
     var timeoutRunnable: Runnable? = null
+    var earlyFinishRunnable: Runnable? = null
     var resolveRetryRunnable: Runnable? = null
     var probeExecutor: ExecutorService? = null
     var resolveInFlight = false
@@ -77,25 +113,38 @@ class RobotWifiModule : Module() {
 
   override fun definition() = ModuleDefinition {
     Name("RobotWifi")
+    Events("onLanRobotFound")
 
     AsyncFunction("scanSsids") { promise: Promise ->
       scan(promise)
+    }.runOnQueue(Queues.MAIN)
+
+    AsyncFunction("cachedSsids") {
+      cachedSsids()
     }.runOnQueue(Queues.MAIN)
 
     AsyncFunction("currentSsid") {
       currentSsid()
     }.runOnQueue(Queues.MAIN)
 
-    AsyncFunction("joinKnownSsid") { ssid: String, promise: Promise ->
-      join(ssid, promise)
+    AsyncFunction("joinedHotspotSsid") {
+      joinedHotspotSsid()
+    }.runOnQueue(Queues.MAIN)
+
+    AsyncFunction("joinKnownSsid") { ssid: String, passphrase: String?, promise: Promise ->
+      join(ssid, passphrase, promise)
+    }.runOnQueue(Queues.MAIN)
+
+    AsyncFunction("openWifiSettings") {
+      openWifiSettings()
     }.runOnQueue(Queues.MAIN)
 
     AsyncFunction("releaseJoinedNetwork") {
       release()
     }.runOnQueue(Queues.MAIN)
 
-    AsyncFunction("discoverLanRobots") { timeoutMs: Int?, promise: Promise ->
-      discoverLanRobots(timeoutMs, promise)
+    AsyncFunction("discoverLanRobots") { timeoutMs: Int?, seedHosts: List<String>?, promise: Promise ->
+      discoverLanRobots(timeoutMs, seedHosts, promise)
     }.runOnQueue(Queues.MAIN)
 
     AsyncFunction("stopLanDiscovery") {
@@ -162,15 +211,29 @@ class RobotWifiModule : Module() {
     return normalizeSsid(raw)
   }
 
+  private fun isSecuredScanResult(result: android.net.wifi.ScanResult): Boolean {
+    val caps = result.capabilities?.uppercase() ?: return false
+    return caps.contains("WPA") ||
+      caps.contains("RSN") ||
+      caps.contains("PSK") ||
+      caps.contains("SAE") ||
+      caps.contains("WEP") ||
+      caps.contains("EAP")
+  }
+
   private fun wifiNetworksOf(connectivity: ConnectivityManager): List<Network> {
     val found = ArrayList<Network>()
+    val held = if (bound) joinedNetwork else null
+    if (held != null && connectivity.getNetworkCapabilities(held)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true) {
+      found.add(held)
+    }
     val active = connectivity.activeNetwork
-    if (active != null && connectivity.getNetworkCapabilities(active)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true) {
+    if (active != null && active != held && connectivity.getNetworkCapabilities(active)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true) {
       found.add(active)
     }
     @Suppress("DEPRECATION")
     for (candidate in connectivity.allNetworks) {
-      if (candidate == active) continue
+      if (candidate == active || candidate == held) continue
       if (connectivity.getNetworkCapabilities(candidate)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true) {
         found.add(candidate)
       }
@@ -205,6 +268,54 @@ class RobotWifiModule : Module() {
     }
   }
 
+  private fun joinedHotspotSsid(): String? = if (bound) joinedSsid else null
+
+  private fun readScanResultsUpdated(intent: Intent): Boolean {
+    return try {
+      val method = intent.javaClass.getMethod(
+        "getBooleanExtra",
+        String::class.java,
+        Boolean::class.javaPrimitiveType,
+      )
+      (method.invoke(intent, EXTRA_RESULTS_UPDATED_KEY, true) as? Boolean) ?: true
+    } catch (_: ReflectiveOperationException) {
+      true
+    }
+  }
+
+  private fun collectCachedScanSnapshot(wifi: WifiManager): Pair<List<String>, List<String>> {
+    val names = LinkedHashSet<String>()
+    val secured = LinkedHashSet<String>()
+    for (result in wifi.scanResults) {
+      val ssid = ssidOf(result) ?: continue
+      names.add(ssid)
+      if (isSecuredScanResult(result)) {
+        secured.add(ssid)
+      }
+    }
+    return names.toList() to secured.toList()
+  }
+
+  private fun cachedSsids(): Map<String, Any> {
+    val context = contextOrNull() ?: return mapOf("ssids" to emptyList<String>(), "securedSsids" to emptyList<String>(), "throttled" to true)
+    if (scanProblem(context) != null) {
+      return mapOf("ssids" to emptyList<String>(), "securedSsids" to emptyList<String>(), "throttled" to true)
+    }
+    val wifi = try {
+      context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+    } catch (_: RuntimeException) {
+      null
+    } ?: return mapOf("ssids" to emptyList<String>(), "securedSsids" to emptyList<String>(), "throttled" to true)
+    val (names, secured) = try {
+      collectCachedScanSnapshot(wifi)
+    } catch (_: SecurityException) {
+      emptyList<String>() to emptyList()
+    } catch (_: RuntimeException) {
+      emptyList<String>() to emptyList()
+    }
+    return mapOf("ssids" to names, "securedSsids" to secured, "throttled" to true)
+  }
+
   private fun clearScan() {
     scanTimeout?.let { main.removeCallbacks(it) }
     scanTimeout = null
@@ -232,21 +343,18 @@ class RobotWifiModule : Module() {
     fun deliver(throttled: Boolean) {
       if (destroyed || !settled.compareAndSet(false, true)) return
       clearScan()
-      val names = LinkedHashSet<String>()
-      try {
-        for (result in wifi.scanResults) {
-          val ssid = ssidOf(result) ?: continue
-          names.add(ssid)
-        }
+      val (names, securedNames) = try {
+        collectCachedScanSnapshot(wifi)
       } catch (_: SecurityException) {
         promise.reject("permission_denied", "permission_denied", null)
         return
       }
-      promise.resolve(mapOf("ssids" to names.toList(), "throttled" to throttled))
+      promise.resolve(mapOf("ssids" to names, "securedSsids" to securedNames, "throttled" to throttled))
     }
     val receiver = object : BroadcastReceiver() {
       override fun onReceive(c: Context, intent: Intent) {
-        deliver(false)
+        val updated = readScanResultsUpdated(intent)
+        deliver(!updated)
       }
     }
     scanReceiver = receiver
@@ -267,11 +375,24 @@ class RobotWifiModule : Module() {
     }
     val timeout = Runnable { deliver(true) }
     scanTimeout = timeout
-    main.postDelayed(timeout, 8_000)
+    main.postDelayed(timeout, SCAN_TIMEOUT_MS)
+  }
+
+  private fun hasUsableIpv4(props: android.net.LinkProperties?): Boolean {
+    if (props == null) return false
+    for (linkAddress in props.linkAddresses) {
+      val address = linkAddress.address
+      if (address is Inet4Address && isRfc1918Ipv4(address.hostAddress)) {
+        return true
+      }
+    }
+    return false
   }
 
   private fun release() {
-    if (networkCallback == null && !bound) return
+    joinDhcpTimeout?.let { main.removeCallbacks(it) }
+    joinDhcpTimeout = null
+    if (networkCallback == null && !bound && joinedSsid == null && joinedNetwork == null) return
     joinGeneration += 1
     val context = contextOrNull()
     val callback = networkCallback
@@ -284,12 +405,19 @@ class RobotWifiModule : Module() {
       if (bound) connectivity.bindProcessToNetwork(null)
     }
     bound = false
+    joinedSsid = null
+    joinedNetwork = null
   }
 
-  private fun join(ssid: String, promise: Promise) {
+  private fun join(ssid: String, passphrase: String?, promise: Promise) {
     val clean = normalizeSsid(ssid)
     if (clean == null || clean.length > 32) {
       promise.reject("join_failed", "join_failed", null)
+      return
+    }
+    val cleanPass = passphrase?.trim()?.takeIf { it.isNotEmpty() }
+    if (cleanPass != null && cleanPass.length !in 8..63) {
+      promise.reject("invalid_passphrase", "invalid_passphrase", null)
       return
     }
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
@@ -300,13 +428,17 @@ class RobotWifiModule : Module() {
       promise.reject("join_failed", "join_failed", null)
       return
     }
-    if (currentSsid() == clean) {
+    if (currentSsid() == clean || (bound && joinedSsid == clean)) {
       promise.resolve("already")
       return
     }
     release()
     val generation = joinGeneration
-    val specifier = WifiNetworkSpecifier.Builder().setSsid(clean).build()
+    val specifierBuilder = WifiNetworkSpecifier.Builder().setSsid(clean)
+    if (cleanPass != null) {
+      specifierBuilder.setWpa2Passphrase(cleanPass)
+    }
+    val specifier = specifierBuilder.build()
     val request = NetworkRequest.Builder()
       .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
       .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
@@ -314,16 +446,59 @@ class RobotWifiModule : Module() {
       .build()
     val connectivity = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
     val settled = AtomicBoolean(false)
+    var availableNetwork: Network? = null
+    fun finishJoinAvailable(network: Network) {
+      if (!settled.compareAndSet(false, true)) return
+      main.post {
+        joinDhcpTimeout?.let { main.removeCallbacks(it) }
+        joinDhcpTimeout = null
+      }
+      if (destroyed || generation != joinGeneration) {
+        promise.resolve("cancelled")
+        return
+      }
+      connectivity.bindProcessToNetwork(network)
+      bound = true
+      joinedSsid = clean
+      joinedNetwork = network
+      promise.resolve("joined")
+    }
     val callback = object : ConnectivityManager.NetworkCallback() {
       override fun onAvailable(network: Network) {
-        if (!settled.compareAndSet(false, true)) return
+        if (settled.get()) return
         if (destroyed || generation != joinGeneration) {
-          promise.resolve("cancelled")
+          finishJoinAvailable(network)
           return
         }
+        availableNetwork = network
         connectivity.bindProcessToNetwork(network)
         bound = true
-        promise.resolve("joined")
+        joinedSsid = clean
+        joinedNetwork = network
+        val props = try {
+          connectivity.getLinkProperties(network)
+        } catch (_: RuntimeException) {
+          null
+        }
+        if (props == null || hasUsableIpv4(props)) {
+          finishJoinAvailable(network)
+          return
+        }
+        val dhcpFallback = Runnable {
+          finishJoinAvailable(network)
+        }
+        main.post {
+          if (settled.get() || destroyed || generation != joinGeneration) return@post
+          joinDhcpTimeout?.let { main.removeCallbacks(it) }
+          joinDhcpTimeout = dhcpFallback
+          main.postDelayed(dhcpFallback, JOIN_DHCP_WAIT_MS)
+        }
+      }
+
+      override fun onLinkPropertiesChanged(network: Network, linkProperties: android.net.LinkProperties) {
+        if (availableNetwork == network && hasUsableIpv4(linkProperties)) {
+          finishJoinAvailable(network)
+        }
       }
 
       override fun onUnavailable() {
@@ -348,7 +523,209 @@ class RobotWifiModule : Module() {
     }
   }
 
-  private fun discoverLanRobots(timeoutMs: Int?, promise: Promise) {
+  private fun openWifiSettings(): Boolean {
+    val context = contextOrNull() ?: return false
+    val actions = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+      listOf(Settings.Panel.ACTION_WIFI, Settings.ACTION_WIFI_SETTINGS)
+    } else {
+      listOf(Settings.ACTION_WIFI_SETTINGS)
+    }
+    for (action in actions) {
+      val intent = Intent(action).apply {
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+      }
+      try {
+        context.startActivity(intent)
+        return true
+      } catch (_: RuntimeException) {
+        // Fallback when OEM ROM lacks Settings.Panel.ACTION_WIFI.
+      }
+    }
+    return false
+  }
+
+  private fun findLanWifiNetwork(context: Context): LanWifiInfo? {
+    val connectivity = try {
+      context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+    } catch (_: RuntimeException) {
+      null
+    } ?: return null
+
+    val candidates = try {
+      wifiNetworksOf(connectivity)
+    } catch (_: RuntimeException) {
+      emptyList()
+    }
+
+    var fallback: LanWifiInfo? = null
+    for (network in candidates) {
+      val caps = try {
+        connectivity.getNetworkCapabilities(network)
+      } catch (_: RuntimeException) {
+        null
+      } ?: continue
+      if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) continue
+      if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue
+
+      val props = try {
+        connectivity.getLinkProperties(network)
+      } catch (_: RuntimeException) {
+        null
+      } ?: continue
+
+      var selfIp: String? = null
+      var prefixLength = 24
+      for (linkAddress in props.linkAddresses) {
+        val address = linkAddress.address
+        if (address is Inet4Address) {
+          val host = address.hostAddress
+          if (isRfc1918Ipv4(host)) {
+            selfIp = host
+            prefixLength = linkAddress.prefixLength
+            break
+          }
+        }
+      }
+      if (selfIp == null) continue
+
+      var gatewayIp: String? = null
+      try {
+        for (route in props.routes) {
+          val gw = route.gateway
+          if (gw is Inet4Address) {
+            val gwHost = gw.hostAddress
+            if (isRfc1918Ipv4(gwHost) && gwHost != selfIp) {
+              gatewayIp = gwHost
+              break
+            }
+          }
+        }
+      } catch (_: RuntimeException) {
+      }
+
+      val info = LanWifiInfo(network, selfIp, prefixLength, gatewayIp)
+      val validated = try {
+        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+      } catch (_: RuntimeException) {
+        true
+      }
+      if (!validated) {
+        return info
+      }
+      if (fallback == null) {
+        fallback = info
+      }
+    }
+    return fallback
+  }
+
+  private fun sanitizeSeedHosts(seedHosts: List<String>?, selfIp: String?): List<String> {
+    if (seedHosts.isNullOrEmpty()) return emptyList()
+    val out = LinkedHashSet<String>()
+    for (raw in seedHosts) {
+      val clean = raw.trim()
+      if (clean == selfIp) continue
+      if (isRfc1918Ipv4(clean)) {
+        out.add(clean)
+        if (out.size >= MAX_SEED_HOSTS) break
+      }
+    }
+    return out.toList()
+  }
+
+  private fun buildProbeTargets(lanWifi: LanWifiInfo?, seedHosts: List<String>): List<ProbeTarget> {
+    val targets = ArrayList<ProbeTarget>(260)
+    val seen = HashSet<String>(280)
+    val selfIp = lanWifi?.selfIp
+    if (selfIp != null) seen.add(selfIp)
+
+    // Stage A: remembered seeds + robot hotspot gateway + subnet gateway.
+    for (seed in seedHosts) {
+      if (seen.add(seed)) {
+        targets.add(ProbeTarget(host = seed, source = "recent", isSeed = true))
+      }
+    }
+    if (lanWifi != null) {
+      if (seen.add(ROBOT_HOTSPOT_HOST)) {
+        targets.add(ProbeTarget(host = ROBOT_HOTSPOT_HOST, source = "probe", isSeed = true))
+      }
+      val gw = lanWifi.gatewayIp
+      if (gw != null && seen.add(gw)) {
+        targets.add(ProbeTarget(host = gw, source = "probe", isSeed = true))
+      }
+      // Stage B: real Wi-Fi subnet sweep (prefix clamped 24..30 so hotspot /28 sweeps 14 IPs).
+      for (subnetHost in buildSubnetTargets(lanWifi.selfIp, lanWifi.prefixLength)) {
+        if (seen.add(subnetHost)) {
+          targets.add(ProbeTarget(host = subnetHost, source = "probe", isSeed = false))
+        }
+      }
+      // Stage C: wider /23 or cross-/24 gateway subnets on office routers (bounded to 512 total targets).
+      if (lanWifi.prefixLength in 16..23) {
+        val extraCenters = ArrayList<String>(2)
+        if (gw != null) extraCenters.add(gw)
+        if (lanWifi.prefixLength == 23) {
+          val selfLong = ipv4ToLong(lanWifi.selfIp)
+          if (selfLong != null) {
+            extraCenters.add(longToIpv4(selfLong xor 0x100L))
+          }
+        }
+        for (center in extraCenters) {
+          if (targets.size >= MAX_WIDE_SUBNET_TARGETS) break
+          for (extraHost in buildSubnetTargets(center, 24)) {
+            if (targets.size >= MAX_WIDE_SUBNET_TARGETS) break
+            if (seen.add(extraHost)) {
+              targets.add(ProbeTarget(host = extraHost, source = "probe", isSeed = false))
+            }
+          }
+        }
+      }
+    }
+    return targets
+  }
+
+  private fun ipv4ToLong(host: String): Long? {
+    val parts = host.split('.')
+    if (parts.size != 4) return null
+    var result = 0L
+    for (part in parts) {
+      val octet = part.toIntOrNull() ?: return null
+      if (octet !in 0..255) return null
+      result = (result shl 8) or octet.toLong()
+    }
+    return result
+  }
+
+  private fun longToIpv4(value: Long): String {
+    val a = (value ushr 24) and 0xFF
+    val b = (value ushr 16) and 0xFF
+    val c = (value ushr 8) and 0xFF
+    val d = value and 0xFF
+    return "$a.$b.$c.$d"
+  }
+
+  internal fun buildSubnetTargets(selfIp: String, rawPrefixLength: Int): List<String> {
+    val selfLong = ipv4ToLong(selfIp) ?: return emptyList()
+    val effectivePrefix = if (rawPrefixLength in 1..30) rawPrefixLength.coerceAtLeast(24) else 24
+    val hostBits = 32 - effectivePrefix
+    val mask = ((-1L) shl hostBits) and 0xFFFFFFFFL
+    val network = selfLong and mask
+    val broadcast = network or (mask.inv() and 0xFFFFFFFFL)
+    val count = (broadcast - network - 1L).toInt().coerceIn(0, 254)
+    val out = ArrayList<String>(count)
+    var ip = network + 1L
+    while (ip < broadcast) {
+      if (ip != selfLong) {
+        val candidate = longToIpv4(ip)
+        if (isRfc1918Ipv4(candidate)) {
+          out.add(candidate)
+        }
+      }
+      ip += 1L
+    }
+    return out
+  }
+
+  private fun discoverLanRobots(timeoutMs: Int?, seedHosts: List<String>?, promise: Promise) {
     val context = contextOrNull()
     if (destroyed || context == null) {
       promise.reject("discovery_failed", "discovery_failed", null)
@@ -380,15 +757,24 @@ class RobotWifiModule : Module() {
       promise.reject("wifi_off", "wifi_off", null)
       return
     }
+
+    val lanWifi = findLanWifiNetwork(context)
+    val sanitizedSeeds = sanitizeSeedHosts(seedHosts, lanWifi?.selfIp)
+    val targets = buildProbeTargets(lanWifi, sanitizedSeeds)
+    val hasProbeWork = targets.isNotEmpty()
+
     val nsd = try {
       context.applicationContext.getSystemService(Context.NSD_SERVICE) as? NsdManager
     } catch (_: SecurityException) {
-      promise.reject("permission_denied", "permission_denied", null)
-      return
+      if (!hasProbeWork) {
+        promise.reject("permission_denied", "permission_denied", null)
+        return
+      }
+      null
     } catch (_: RuntimeException) {
       null
     }
-    if (nsd == null) {
+    if (nsd == null && !hasProbeWork) {
       promise.reject("discovery_failed", "discovery_failed", null)
       return
     }
@@ -400,31 +786,55 @@ class RobotWifiModule : Module() {
       .toLong()
 
     var createdLock: WifiManager.MulticastLock? = null
-    val multicastLock = try {
-      wifi.createMulticastLock(MULTICAST_LOCK_TAG).also {
-        createdLock = it
-        it.setReferenceCounted(false)
-        it.acquire()
+    var multicastLock: WifiManager.MulticastLock? = null
+    var canStartNsd = nsd != null
+    if (canStartNsd) {
+      multicastLock = try {
+        wifi.createMulticastLock(MULTICAST_LOCK_TAG).also {
+          createdLock = it
+          it.setReferenceCounted(false)
+          it.acquire()
+        }
+      } catch (_: SecurityException) {
+        releaseMulticastLock(createdLock)
+        if (!hasProbeWork) {
+          promise.reject("permission_denied", "permission_denied", null)
+          return
+        }
+        canStartNsd = false
+        null
+      } catch (_: RuntimeException) {
+        releaseMulticastLock(createdLock)
+        if (!hasProbeWork) {
+          promise.reject("discovery_failed", "discovery_failed", null)
+          return
+        }
+        canStartNsd = false
+        null
       }
-    } catch (_: SecurityException) {
-      releaseMulticastLock(createdLock)
-      promise.reject("permission_denied", "permission_denied", null)
-      return
-    } catch (_: RuntimeException) {
-      releaseMulticastLock(createdLock)
-      promise.reject("discovery_failed", "discovery_failed", null)
-      return
     }
 
-    val session = LanDiscoverySession(nsd, multicastLock, promise)
+    val session = LanDiscoverySession(nsd, multicastLock, promise, hasProbeWork)
     val listener = object : NsdManager.DiscoveryListener {
       override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
-        synchronized(lanLock) { session.discoveryRegistered = false }
-        finishLanSession(session, errorCode = "discovery_failed", timedOut = false, deliver = true)
+        val lockToRelease = synchronized(lanLock) {
+          session.discoveryRegistered = false
+          session.nsdActive = false
+          val held = session.multicastLock
+          session.multicastLock = null
+          held
+        }
+        releaseMulticastLock(lockToRelease)
+        if (!session.hasProbeWork) {
+          finishLanSession(session, errorCode = "discovery_failed", timedOut = false, deliver = true)
+        }
       }
 
       override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {
-        synchronized(lanLock) { session.discoveryRegistered = false }
+        synchronized(lanLock) {
+          session.discoveryRegistered = false
+          session.nsdActive = false
+        }
       }
 
       override fun onDiscoveryStarted(regType: String) {
@@ -432,7 +842,10 @@ class RobotWifiModule : Module() {
       }
 
       override fun onDiscoveryStopped(serviceType: String) {
-        synchronized(lanLock) { session.discoveryRegistered = false }
+        synchronized(lanLock) {
+          session.discoveryRegistered = false
+          session.nsdActive = false
+        }
       }
 
       override fun onServiceFound(serviceInfo: NsdServiceInfo) {
@@ -453,7 +866,7 @@ class RobotWifiModule : Module() {
         session.finished = true
         false
       } else {
-        session.discoveryListener = listener
+        if (canStartNsd) session.discoveryListener = listener
         session.timeoutRunnable = timeout
         activeLanSession = session
         true
@@ -466,20 +879,45 @@ class RobotWifiModule : Module() {
 
     main.postDelayed(timeout, windowMs)
 
-    try {
-      synchronized(lanLock) { session.discoveryRegistered = true }
-      nsd.discoverServices(LAN_SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, listener)
-    } catch (_: SecurityException) {
-      synchronized(lanLock) { session.discoveryRegistered = false }
-      finishLanSession(session, errorCode = "permission_denied", timedOut = false, deliver = true)
-      return
-    } catch (_: RuntimeException) {
-      synchronized(lanLock) { session.discoveryRegistered = false }
-      finishLanSession(session, errorCode = "discovery_failed", timedOut = false, deliver = true)
-      return
+    if (canStartNsd && nsd != null) {
+      try {
+        synchronized(lanLock) {
+          session.discoveryRegistered = true
+          session.nsdActive = true
+        }
+        nsd.discoverServices(LAN_SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, listener)
+      } catch (_: SecurityException) {
+        val lockToRelease = synchronized(lanLock) {
+          session.discoveryRegistered = false
+          session.nsdActive = false
+          val held = session.multicastLock
+          session.multicastLock = null
+          held
+        }
+        releaseMulticastLock(lockToRelease)
+        if (!hasProbeWork) {
+          finishLanSession(session, errorCode = "permission_denied", timedOut = false, deliver = true)
+          return
+        }
+      } catch (_: RuntimeException) {
+        val lockToRelease = synchronized(lanLock) {
+          session.discoveryRegistered = false
+          session.nsdActive = false
+          val held = session.multicastLock
+          session.multicastLock = null
+          held
+        }
+        releaseMulticastLock(lockToRelease)
+        if (!hasProbeWork) {
+          finishLanSession(session, errorCode = "discovery_failed", timedOut = false, deliver = true)
+          return
+        }
+      }
     }
 
-    startLanSubnetProbe(context, session)
+    if (hasProbeWork) {
+      startLanSubnetProbe(lanWifi?.network, targets, session)
+    }
   }
 
   private fun stopLanDiscovery(deliverResult: Boolean) {
@@ -495,14 +933,17 @@ class RobotWifiModule : Module() {
   ) {
     val listenerToStop: NsdManager.DiscoveryListener?
     val timeoutToCancel: Runnable?
+    val earlyFinishToCancel: Runnable?
     val retryToCancel: Runnable?
     val probeToStop: ExecutorService?
+    val lockToRelease: WifiManager.MulticastLock?
     val callbacksToUnregister: List<Any>
     val robots: List<Map<String, Any?>>
 
     synchronized(lanLock) {
       if (session.finished) return
       session.finished = true
+      session.nsdActive = false
       if (activeLanSession === session) {
         activeLanSession = null
       }
@@ -515,10 +956,14 @@ class RobotWifiModule : Module() {
       session.discoveryListener = null
       timeoutToCancel = session.timeoutRunnable
       session.timeoutRunnable = null
+      earlyFinishToCancel = session.earlyFinishRunnable
+      session.earlyFinishRunnable = null
       retryToCancel = session.resolveRetryRunnable
       session.resolveRetryRunnable = null
       probeToStop = session.probeExecutor
       session.probeExecutor = null
+      lockToRelease = session.multicastLock
+      session.multicastLock = null
       session.pendingResolves.clear()
       session.resolveInFlight = false
       callbacksToUnregister = session.serviceInfoCallbacks.toList()
@@ -527,16 +972,17 @@ class RobotWifiModule : Module() {
     }
 
     if (timeoutToCancel != null) main.removeCallbacks(timeoutToCancel)
+    if (earlyFinishToCancel != null) main.removeCallbacks(earlyFinishToCancel)
     if (retryToCancel != null) main.removeCallbacks(retryToCancel)
     if (probeToStop != null) {
       try { probeToStop.shutdownNow() } catch (_: RuntimeException) {}
     }
 
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && session.nsd != null) {
       unregisterServiceInfoCallbacks(session.nsd, callbacksToUnregister)
     }
 
-    if (listenerToStop != null) {
+    if (listenerToStop != null && session.nsd != null) {
       try {
         session.nsd.stopServiceDiscovery(listenerToStop)
       } catch (_: IllegalArgumentException) {
@@ -544,7 +990,7 @@ class RobotWifiModule : Module() {
       }
     }
 
-    releaseMulticastLock(session.multicastLock)
+    releaseMulticastLock(lockToRelease)
 
     if (!deliver || destroyed) return
     if (errorCode != null) {
@@ -591,6 +1037,7 @@ class RobotWifiModule : Module() {
 
   private fun registerApi34ServiceCallback(session: LanDiscoverySession, serviceInfo: NsdServiceInfo) {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return
+    val nsd = session.nsd ?: return
     val callback = object : NsdManager.ServiceInfoCallback {
       override fun onServiceInfoCallbackRegistrationFailed(errorCode: Int) {
         synchronized(lanLock) { session.serviceInfoCallbacks.remove(this) }
@@ -620,7 +1067,7 @@ class RobotWifiModule : Module() {
 
     val executor = Executor { command -> main.post(command) }
     try {
-      session.nsd.registerServiceInfoCallback(serviceInfo, executor, callback)
+      nsd.registerServiceInfoCallback(serviceInfo, executor, callback)
     } catch (_: SecurityException) {
       synchronized(lanLock) { session.serviceInfoCallbacks.remove(callback) }
     } catch (_: RuntimeException) {
@@ -641,6 +1088,7 @@ class RobotWifiModule : Module() {
   }
 
   private fun pumpNextResolve(session: LanDiscoverySession) {
+    val nsd = session.nsd ?: return
     while (true) {
       val next = synchronized(lanLock) {
         if (session.finished || session.resolveInFlight) return
@@ -656,7 +1104,7 @@ class RobotWifiModule : Module() {
 
       try {
         @Suppress("DEPRECATION")
-        session.nsd.resolveService(next.serviceInfo, object : NsdManager.ResolveListener {
+        nsd.resolveService(next.serviceInfo, object : NsdManager.ResolveListener {
           override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
             if (!callbackSeen.compareAndSet(false, true)) return
             val scheduledRetry = handleLegacyResolveFailure(session, next, errorCode)
@@ -726,56 +1174,366 @@ class RobotWifiModule : Module() {
     return false
   }
 
-  private fun activeWifiIpv4(context: Context): String? {
-    val connectivity = try {
-      context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+  private fun openBoundSocket(
+    network: Network?,
+    host: String,
+    port: Int,
+    connectTimeoutMs: Int,
+    readTimeoutMs: Int = 0,
+  ): Socket {
+    val socket = try {
+      network?.socketFactory?.createSocket() ?: Socket()
+    } catch (_: Throwable) {
+      Socket()
+    }
+    try {
+      socket.connect(InetSocketAddress(host, port), connectTimeoutMs)
+      if (readTimeoutMs > 0) {
+        socket.soTimeout = readTimeoutMs
+      }
+      return socket
+    } catch (e: Throwable) {
+      try { socket.close() } catch (_: IOException) {}
+      throw e
+    }
+  }
+
+  private fun tryTcpConnect(network: Network?, host: String, port: Int, timeoutMs: Int): TcpProbeResult {
+    return try {
+      openBoundSocket(network, host, port, timeoutMs).use {
+        TcpProbeResult.OPEN
+      }
+    } catch (_: ConnectException) {
+      TcpProbeResult.REFUSED
+    } catch (_: SocketTimeoutException) {
+      TcpProbeResult.UNREACHABLE
+    } catch (_: IOException) {
+      TcpProbeResult.UNREACHABLE
+    } catch (_: RuntimeException) {
+      TcpProbeResult.UNREACHABLE
+    }
+  }
+
+  private fun readHttpHeaderBlock(input: BufferedInputStream, maxHeaderBytes: Int = 16_384): ByteArray {
+    val out = ByteArrayOutputStream()
+    var matchState = 0
+    while (out.size() < maxHeaderBytes) {
+      val b = input.read()
+      if (b < 0) throw IOException("eof_in_headers")
+      out.write(b)
+      matchState = when (matchState) {
+        0 -> if (b == '\r'.code) 1 else 0
+        1 -> if (b == '\n'.code) 2 else if (b == '\r'.code) 1 else 0
+        2 -> if (b == '\r'.code) 3 else 0
+        3 -> if (b == '\n'.code) 4 else if (b == '\r'.code) 1 else 0
+        else -> 0
+      }
+      if (matchState == 4) return out.toByteArray()
+    }
+    throw IOException("headers_too_large")
+  }
+
+  private fun readAsciiLine(input: BufferedInputStream, maxLen: Int = 512): String {
+    val out = ByteArrayOutputStream()
+    while (out.size() < maxLen) {
+      val b = input.read()
+      if (b < 0) break
+      if (b == '\n'.code) break
+      if (b != '\r'.code) out.write(b)
+    }
+    return out.toString(Charsets.ISO_8859_1.name())
+  }
+
+  private fun readBoundedExact(input: BufferedInputStream, count: Long, out: ByteArrayOutputStream, maxTotal: Int) {
+    val buf = ByteArray(2048)
+    var remaining = count
+    while (remaining > 0L) {
+      val toRead = minOf(buf.size.toLong(), remaining).toInt()
+      val n = input.read(buf, 0, toRead)
+      if (n < 0) break
+      if (n > 0) {
+        val room = maxTotal - out.size()
+        if (room > 0) out.write(buf, 0, minOf(n, room))
+        remaining -= n.toLong()
+      }
+    }
+  }
+
+  private fun httpGetOverBoundSocket(
+    network: Network?,
+    host: String,
+    port: Int,
+    path: String,
+  ): RawHttpResponse? {
+    if (!isRfc1918Ipv4(host) || port !in 1..65535) return null
+    return try {
+      openBoundSocket(network, host, port, LAN_HTTP_CONNECT_TIMEOUT_MS, LAN_HTTP_READ_TIMEOUT_MS).use { socket ->
+        val request = "GET $path HTTP/1.1\r\n" +
+          "Host: $host:$port\r\n" +
+          "Accept: application/json\r\n" +
+          "Accept-Encoding: identity\r\n" +
+          "Connection: close\r\n\r\n"
+        val outStream = socket.getOutputStream()
+        outStream.write(request.toByteArray(Charsets.ISO_8859_1))
+        outStream.flush()
+
+        val inStream = BufferedInputStream(socket.getInputStream(), 4096)
+        val headerText = String(readHttpHeaderBlock(inStream), Charsets.ISO_8859_1)
+        val lines = headerText.split("\r\n").filter { it.isNotEmpty() }
+        val statusCode = lines.firstOrNull()?.split(" ")?.getOrNull(1)?.toIntOrNull() ?: return null
+
+        var contentLength: Long? = null
+        var isChunked = false
+        for (line in lines.drop(1)) {
+          val colon = line.indexOf(':')
+          if (colon <= 0) continue
+          val key = line.substring(0, colon).trim().lowercase()
+          val value = line.substring(colon + 1).trim()
+          if (key == "content-length") {
+            contentLength = value.toLongOrNull()
+          } else if (key == "transfer-encoding" && value.lowercase().contains("chunked")) {
+            isChunked = true
+          }
+        }
+
+        val bodyOut = ByteArrayOutputStream()
+        if (isChunked) {
+          while (bodyOut.size() < MAX_HTTP_BODY_BYTES) {
+            val sizeLine = readAsciiLine(inStream).substringBefore(';').trim()
+            if (sizeLine.isEmpty()) break
+            val chunkSize = sizeLine.toLongOrNull(16) ?: break
+            if (chunkSize <= 0L) break
+            readBoundedExact(inStream, chunkSize, bodyOut, MAX_HTTP_BODY_BYTES)
+            readAsciiLine(inStream)
+          }
+        } else if (contentLength != null) {
+          readBoundedExact(inStream, contentLength, bodyOut, MAX_HTTP_BODY_BYTES)
+        } else {
+          val buf = ByteArray(2048)
+          while (bodyOut.size() < MAX_HTTP_BODY_BYTES) {
+            val n = inStream.read(buf, 0, minOf(buf.size, MAX_HTTP_BODY_BYTES - bodyOut.size()))
+            if (n < 0) break
+            if (n > 0) bodyOut.write(buf, 0, n)
+          }
+        }
+        RawHttpResponse(statusCode, bodyOut.toString(Charsets.UTF_8.name()))
+      }
+    } catch (_: IOException) {
+      null
     } catch (_: RuntimeException) {
       null
-    } ?: return null
-    val networks = try {
-      wifiNetworksOf(connectivity)
-    } catch (_: RuntimeException) {
-      emptyList()
     }
-    for (network in networks) {
-      val props = try {
-        connectivity.getLinkProperties(network)
-      } catch (_: RuntimeException) {
-        null
-      } ?: continue
-      for (linkAddress in props.linkAddresses) {
-        val address = linkAddress.address
-        if (address is Inet4Address) {
-          val host = address.hostAddress
-          if (isRfc1918Ipv4(host)) return host
+  }
+
+  private fun findJsonKeyValueStart(json: String, key: String): Int {
+    val needle = "\"$key\""
+    var idx = 0
+    while (idx < json.length) {
+      val pos = json.indexOf(needle, idx)
+      if (pos < 0) return -1
+      var cursor = pos + needle.length
+      while (cursor < json.length && json[cursor].isWhitespace()) cursor++
+      if (cursor < json.length && json[cursor] == ':') {
+        cursor++
+        while (cursor < json.length && json[cursor].isWhitespace()) cursor++
+        return cursor
+      }
+      idx = pos + needle.length
+    }
+    return -1
+  }
+
+  private fun extractJsonObject(json: String, key: String): String? {
+    val start = findJsonKeyValueStart(json, key)
+    if (start < 0 || start >= json.length || json[start] != '{') return null
+    var depth = 0
+    var inString = false
+    var escaped = false
+    for (i in start until json.length) {
+      val ch = json[i]
+      if (inString) {
+        if (escaped) {
+          escaped = false
+        } else if (ch == '\\') {
+          escaped = true
+        } else if (ch == '"') {
+          inString = false
+        }
+        continue
+      }
+      when (ch) {
+        '"' -> inString = true
+        '{' -> depth++
+        '}' -> {
+          depth--
+          if (depth == 0) return json.substring(start, i + 1)
         }
       }
     }
     return null
   }
 
-  private fun startLanSubnetProbe(context: Context, session: LanDiscoverySession) {
-    val selfIp = activeWifiIpv4(context) ?: return
-    val parts = selfIp.split('.')
-    if (parts.size != 4) return
-    val selfLast = parts[3].toIntOrNull() ?: return
-    val prefix = "${parts[0]}.${parts[1]}.${parts[2]}"
-    val priority = intArrayOf(64, 13, 1, 50, 100)
-    val targets = ArrayList<String>(254)
-    val seen = HashSet<Int>(256)
-    seen.add(selfLast)
-    for (octet in priority) {
-      if (octet in 1..254 && seen.add(octet)) {
-        targets.add("$prefix.$octet")
+  private fun extractJsonString(json: String, key: String): String? {
+    val start = findJsonKeyValueStart(json, key)
+    if (start < 0 || start >= json.length || json[start] != '"') return null
+    val sb = StringBuilder()
+    var i = start + 1
+    while (i < json.length && sb.length < MAX_TXT_CHARS) {
+      val ch = json[i]
+      if (ch == '\\' && i + 1 < json.length) {
+        val next = json[i + 1]
+        when (next) {
+          '"', '\\', '/' -> { sb.append(next); i += 2 }
+          'n', 'r', 't' -> { sb.append(' '); i += 2 }
+          'u' -> {
+            if (i + 5 < json.length) {
+              val code = json.substring(i + 2, i + 6).toIntOrNull(16)
+              if (code != null && code >= 0x20) sb.append(code.toChar())
+              i += 6
+            } else {
+              break
+            }
+          }
+          else -> { sb.append(next); i += 2 }
+        }
+        continue
+      }
+      if (ch == '"') return sanitizeText(sb.toString())
+      sb.append(ch)
+      i++
+    }
+    return null
+  }
+
+  private fun looksLikeUuid(value: String): Boolean {
+    if (value.length != 36) return false
+    for (i in value.indices) {
+      val ch = value[i]
+      val isHyphen = i == 8 || i == 13 || i == 18 || i == 23
+      if (isHyphen) {
+        if (ch != '-') return false
+      } else if (ch !in '0'..'9' && ch !in 'a'..'f' && ch !in 'A'..'F') {
+        return false
       }
     }
-    for (octet in 1..254) {
-      if (seen.add(octet)) {
-        targets.add("$prefix.$octet")
+    return true
+  }
+
+  private fun normalizeVersion(raw: String?): String? {
+    val clean = sanitizeText(raw) ?: return null
+    return clean.removePrefix("v").removePrefix("V").trim().ifEmpty { null }
+  }
+
+  private fun buildDisplayName(robotId: String?, model: String?): String? {
+    if (robotId != null && !looksLikeUuid(robotId)) return robotId
+    if (model != null && robotId != null) {
+      val suffix = robotId.replace("-", "").takeLast(4).uppercase()
+      return sanitizeText("$model-$suffix")
+    }
+    return model
+  }
+
+  private fun enrichProbedRobot(
+    network: Network?,
+    host: String,
+    brainstemOpen: Boolean,
+    otaTcpOpen: Boolean,
+    source: String,
+  ): Map<String, Any?>? {
+    var robotId: String? = null
+    var model: String? = null
+    var firmwareVersion: String? = null
+    var otaConfirmed = false
+    var healthConfirmed = false
+
+    // 1. Query :13147/v1/ota/status via Wi-Fi-bound raw Socket (works even with usesCleartextTraffic=false).
+    val otaStatus = httpGetOverBoundSocket(network, host, LAN_OTA_PORT, "/v1/ota/status")
+    if (otaStatus != null) {
+      if (otaStatus.statusCode == 200) {
+        val profile = extractJsonObject(otaStatus.body, "profile")
+        if (profile != null) {
+          otaConfirmed = true
+          robotId = extractJsonString(profile, "deviceId")
+          model = extractJsonString(profile, "model")
+          firmwareVersion = normalizeVersion(
+            extractJsonString(profile, "currentVersion")
+              ?: extractJsonString(profile, "brainstemVersion"),
+          )
+        }
+      } else if (
+        (otaStatus.statusCode == 401 || otaStatus.statusCode == 403) &&
+        (otaStatus.body.contains("ota", ignoreCase = true) || otaStatus.body.contains("lanDirectOta"))
+      ) {
+        otaConfirmed = true
       }
     }
 
-    val pool = Executors.newFixedThreadPool(LAN_PROBE_CONCURRENCY) { runnable ->
+    // If only :13147 was open and /v1/ota/status didn't confirm, check :13147/health for doso-ota fingerprint.
+    if (otaTcpOpen && !otaConfirmed) {
+      val otaHealth = httpGetOverBoundSocket(network, host, LAN_OTA_PORT, "/health")
+      if (otaHealth != null && otaHealth.statusCode == 200) {
+        val service = extractJsonString(otaHealth.body, "service")
+        if (service.equals("doso-ota", ignoreCase = true) || otaHealth.body.contains("\"lanDirectOta\"")) {
+          otaConfirmed = true
+        }
+      }
+    }
+
+    // 2. Fallback to :5054/health (accepts BOTH HTTP 200 and HTTP 503 JSON from Rust brainstem).
+    if (!otaConfirmed || firmwareVersion == null) {
+      val bsHealth = httpGetOverBoundSocket(network, host, LAN_HEALTH_PORT, "/health")
+      if (bsHealth != null && (bsHealth.statusCode == 200 || bsHealth.statusCode == 503)) {
+        val body = bsHealth.body
+        val isBrainstemHealth = body.contains("\"brainstem_ready\"") ||
+          body.contains("\"cms_state\"") ||
+          body.contains("\"motor_output_enabled\"") ||
+          body.contains("\"boot_id\"")
+        if (isBrainstemHealth) {
+          healthConfirmed = true
+          if (firmwareVersion == null) {
+            firmwareVersion = normalizeVersion(
+              extractJsonString(body, "version")
+                ?: extractJsonString(body, "release_id"),
+            )
+          }
+        }
+      }
+    }
+
+    val brainstemReachable = brainstemOpen || healthConfirmed
+    if (!brainstemReachable && !otaConfirmed) {
+      return null
+    }
+
+    val displayName = buildDisplayName(robotId, model)
+    return mapOf(
+      "host" to host,
+      "port" to LAN_BRAINSTEM_PORT,
+      "serviceName" to "",
+      "robotId" to robotId,
+      "displayName" to displayName,
+      "model" to model,
+      "firmwareVersion" to firmwareVersion,
+      "hotspotSsid" to null,
+      "apSsid" to null,
+      "videoPort" to null,
+      "transport" to null,
+      "version" to firmwareVersion,
+      "brainstemReachable" to brainstemReachable,
+      "otaReachable" to otaConfirmed,
+      "source" to source,
+    )
+  }
+
+  private fun startLanSubnetProbe(
+    network: Network?,
+    targets: List<ProbeTarget>,
+    session: LanDiscoverySession,
+  ) {
+    if (targets.isEmpty()) return
+
+    val poolSize = minOf(LAN_PROBE_CONCURRENCY, targets.size).coerceAtLeast(1)
+    val pool = Executors.newFixedThreadPool(poolSize) { runnable ->
       Thread(runnable, "doso-lan-probe").apply { isDaemon = true }
     }
     val attached = synchronized(lanLock) {
@@ -791,26 +1549,54 @@ class RobotWifiModule : Module() {
       return
     }
 
-    for (candidateHost in targets) {
+    val remaining = AtomicInteger(targets.size)
+
+    fun onOneTargetCompleted() {
+      if (remaining.decrementAndGet() != 0) return
+      val earlyTask = Runnable {
+        finishLanSession(session, errorCode = null, timedOut = false, deliver = true)
+      }
+      val delayMs = synchronized(lanLock) {
+        if (session.finished || destroyed || session.earlyFinishRunnable != null) return
+        session.earlyFinishRunnable = earlyTask
+        if (session.nsdActive) NSD_GRACE_AFTER_PROBE_MS else 0L
+      }
+      main.postDelayed(earlyTask, delayMs)
+    }
+
+    for (target in targets) {
       try {
         pool.execute {
-          if (destroyed || synchronized(lanLock) { session.finished }) return@execute
-          val reachable = try {
-            Socket().use { socket ->
-              socket.connect(InetSocketAddress(candidateHost, LAN_PROBE_PORT), LAN_PROBE_TIMEOUT_MS)
-              true
+          try {
+            if (destroyed || synchronized(lanLock) { session.finished }) return@execute
+            val brainstem = tryTcpConnect(network, target.host, LAN_BRAINSTEM_PORT, LAN_PROBE_TIMEOUT_MS)
+            if (destroyed || synchronized(lanLock) { session.finished }) return@execute
+            val otaOpen = when {
+              brainstem == TcpProbeResult.OPEN -> false // checked & enriched via HTTP /v1/ota/status below
+              brainstem == TcpProbeResult.REFUSED || target.isSeed -> {
+                tryTcpConnect(network, target.host, LAN_OTA_PORT, LAN_PROBE_TIMEOUT_MS) == TcpProbeResult.OPEN
+              }
+              else -> false
             }
-          } catch (_: IOException) {
-            false
-          } catch (_: RuntimeException) {
-            false
-          }
-          if (reachable) {
-            recordProbedLanRobot(session, candidateHost, LAN_PROBE_PORT)
+            if (brainstem == TcpProbeResult.OPEN || otaOpen) {
+              if (destroyed || synchronized(lanLock) { session.finished }) return@execute
+              val enriched = enrichProbedRobot(
+                network = network,
+                host = target.host,
+                brainstemOpen = brainstem == TcpProbeResult.OPEN,
+                otaTcpOpen = otaOpen,
+                source = target.source,
+              )
+              if (enriched != null) {
+                upsertLanRobot(session, "${target.host}:$LAN_BRAINSTEM_PORT", enriched)
+              }
+            }
+          } finally {
+            onOneTargetCompleted()
           }
         }
       } catch (_: RuntimeException) {
-        break
+        onOneTargetCompleted()
       }
     }
     try {
@@ -819,24 +1605,88 @@ class RobotWifiModule : Module() {
     }
   }
 
-  private fun recordProbedLanRobot(session: LanDiscoverySession, host: String, port: Int) {
-    if (!isRfc1918Ipv4(host) || port !in 1..65535) return
-    val key = "$host:$port"
-    val record = mapOf<String, Any?>(
-      "host" to host,
-      "port" to port,
-      "serviceName" to "",
-      "robotId" to null,
-      "displayName" to null,
-      "apSsid" to null,
-      "videoPort" to null,
-      "transport" to null,
-      "version" to null,
+  private fun mergeLanRobotRecord(
+    existing: Map<String, Any?>,
+    incoming: Map<String, Any?>,
+  ): Map<String, Any?> {
+    val preferIncoming = metadataScore(incoming) > metadataScore(existing)
+    val primary = if (preferIncoming) incoming else existing
+    val secondary = if (preferIncoming) existing else incoming
+
+    fun pickString(key: String): String? {
+      val a = (primary[key] as? String)?.takeIf { it.isNotEmpty() }
+      val b = (secondary[key] as? String)?.takeIf { it.isNotEmpty() }
+      return a ?: b
+    }
+
+    fun pickAny(key: String): Any? = primary[key] ?: secondary[key]
+
+    fun pickBoolOr(key: String): Boolean {
+      return (existing[key] == true) || (incoming[key] == true)
+    }
+
+    val apSsid = pickString("hotspotSsid") ?: pickString("apSsid")
+    val existingSource = existing["source"] as? String
+    val incomingSource = incoming["source"] as? String
+    val source = when {
+      existingSource == "recent" || incomingSource == "recent" -> "recent"
+      existingSource == "mdns" || incomingSource == "mdns" -> "mdns"
+      else -> incomingSource ?: existingSource ?: "probe"
+    }
+
+    return mapOf(
+      "host" to primary["host"],
+      "port" to primary["port"],
+      "serviceName" to (pickString("serviceName") ?: ""),
+      "robotId" to pickString("robotId"),
+      "displayName" to pickString("displayName"),
+      "model" to pickString("model"),
+      "firmwareVersion" to pickString("firmwareVersion"),
+      "hotspotSsid" to apSsid,
+      "apSsid" to apSsid,
+      "videoPort" to pickAny("videoPort"),
+      "transport" to pickString("transport"),
+      "version" to pickString("version"),
+      "brainstemReachable" to pickBoolOr("brainstemReachable"),
+      "otaReachable" to pickBoolOr("otaReachable"),
+      "source" to source,
     )
-    synchronized(lanLock) {
-      if (session.finished || session.robotsByKey.size >= MAX_DISCOVERED_SERVICES) return
-      if (!session.robotsByKey.containsKey(key)) {
+  }
+
+  private fun upsertLanRobot(
+    session: LanDiscoverySession,
+    key: String,
+    record: Map<String, Any?>,
+  ) {
+    val host = record["host"] as? String ?: return
+    val port = record["port"] as? Int ?: return
+    if (!isRfc1918Ipv4(host) || port !in 1..65535) return
+
+    val toEmit: Map<String, Any?>? = synchronized(lanLock) {
+      if (session.finished || destroyed) return
+      val existing = session.robotsByKey[key]
+      if (existing == null) {
+        if (session.robotsByKey.size >= MAX_DISCOVERED_SERVICES) return
         session.robotsByKey[key] = record
+        record
+      } else {
+        val merged = mergeLanRobotRecord(existing, record)
+        if (merged == existing) {
+          null
+        } else {
+          session.robotsByKey[key] = merged
+          merged
+        }
+      }
+    }
+
+    if (toEmit != null) {
+      main.post {
+        if (destroyed || synchronized(lanLock) { session.finished }) return@post
+        try {
+          sendEvent("onLanRobotFound", toEmit)
+        } catch (_: RuntimeException) {
+        }
       }
     }
   }
@@ -844,13 +1694,7 @@ class RobotWifiModule : Module() {
   private fun recordLanRobot(session: LanDiscoverySession, info: NsdServiceInfo) {
     val built = buildLanRobot(info) ?: return
     val (key, record) = built
-    synchronized(lanLock) {
-      if (session.finished) return
-      val existing = session.robotsByKey[key]
-      if (existing == null || metadataScore(record) > metadataScore(existing)) {
-        session.robotsByKey[key] = record
-      }
-    }
+    upsertLanRobot(session, key, record)
   }
 
   private fun buildLanRobot(info: NsdServiceInfo): Pair<String, Map<String, Any?>>? {
@@ -866,20 +1710,29 @@ class RobotWifiModule : Module() {
     val version = txtAttr(attrs, "v")
     val robotId = txtAttr(attrs, "id")
     val displayName = txtAttr(attrs, "name")
+    val model = txtAttr(attrs, "model")
+    val firmwareVersion = normalizeVersion(txtAttr(attrs, "ver") ?: txtAttr(attrs, "fw"))
     val apSsid = txtAttr(attrs, "ap")
     val videoPort = txtAttr(attrs, "vport")?.toIntOrNull()?.takeIf { it in 1..65535 }
     val transport = txtAttr(attrs, "transport")
+    val otaAttrPort = txtAttr(attrs, "ota")?.toIntOrNull()?.takeIf { it in 1..65535 }
     val key = "$host:$port"
-    val record = mapOf(
+    val record = mapOf<String, Any?>(
       "host" to host,
       "port" to port,
       "serviceName" to serviceName,
       "robotId" to robotId,
       "displayName" to displayName,
+      "model" to model,
+      "firmwareVersion" to firmwareVersion,
+      "hotspotSsid" to apSsid,
       "apSsid" to apSsid,
       "videoPort" to videoPort,
       "transport" to transport,
       "version" to version,
+      "brainstemReachable" to true,
+      "otaReachable" to (otaAttrPort != null),
+      "source" to "mdns",
     )
     return key to record
   }
@@ -911,11 +1764,14 @@ class RobotWifiModule : Module() {
     var score = 0
     if (record["robotId"] != null) score += 2
     if (record["displayName"] != null) score += 2
-    if (record["apSsid"] != null) score += 1
+    if (record["model"] != null) score += 2
+    if (record["firmwareVersion"] != null) score += 2
+    if (record["hotspotSsid"] != null || record["apSsid"] != null) score += 1
     if (record["videoPort"] != null) score += 1
     if (record["transport"] != null) score += 1
     if (record["version"] != null) score += 1
     if ((record["serviceName"] as? String)?.isNotEmpty() == true) score += 1
+    if (record["otaReachable"] == true) score += 1
     return score
   }
 
@@ -983,16 +1839,28 @@ class RobotWifiModule : Module() {
     private const val LAN_SERVICE_TYPE = "_doso-robot._tcp."
     private const val LAN_SERVICE_TYPE_NORMALIZED = "_doso-robot._tcp"
     private const val MULTICAST_LOCK_TAG = "DOSO:robot-lan-discovery"
-    private const val DEFAULT_LAN_TIMEOUT_MS = 3_000
+    private const val EXTRA_RESULTS_UPDATED_KEY = "resultsUpdated"
+    private const val ROBOT_HOTSPOT_HOST = "192.168.50.1"
+    private const val SCAN_TIMEOUT_MS = 5_000L
+    private const val JOIN_DHCP_WAIT_MS = 4_000L
+    private const val DEFAULT_LAN_TIMEOUT_MS = 5_000
     private const val MIN_LAN_TIMEOUT_MS = 1_500
-    private const val MAX_LAN_TIMEOUT_MS = 6_000
+    private const val MAX_LAN_TIMEOUT_MS = 8_000
+    private const val NSD_GRACE_AFTER_PROBE_MS = 600L
     private const val MAX_TXT_CHARS = 64
     private const val MAX_TXT_RAW_BYTES = 256
+    private const val MAX_HTTP_BODY_BYTES = 32_768
     private const val MAX_DISCOVERED_SERVICES = 32
+    private const val MAX_SEED_HOSTS = 16
+    private const val MAX_WIDE_SUBNET_TARGETS = 512
     private const val MAX_ALREADY_ACTIVE_RETRIES = 2
     private const val RESOLVE_RETRY_DELAY_MS = 150L
-    private const val LAN_PROBE_PORT = 13145
-    private const val LAN_PROBE_TIMEOUT_MS = 280
-    private const val LAN_PROBE_CONCURRENCY = 32
+    private const val LAN_BRAINSTEM_PORT = 13145
+    private const val LAN_OTA_PORT = 13147
+    private const val LAN_HEALTH_PORT = 5054
+    private const val LAN_PROBE_TIMEOUT_MS = 450
+    private const val LAN_HTTP_CONNECT_TIMEOUT_MS = 600
+    private const val LAN_HTTP_READ_TIMEOUT_MS = 800
+    private const val LAN_PROBE_CONCURRENCY = 64
   }
 }

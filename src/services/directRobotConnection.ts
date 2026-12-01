@@ -56,7 +56,7 @@ function validObservation(value: unknown): value is BrainstemGrpcObservation {
     typeof o.observedAt !== 'string' || !Number.isFinite(Date.parse(o.observedAt)) ||
     !o.status || typeof o.status !== 'object') return false;
   const s = o.status as Record<string, unknown>;
-  if (!(typeof s.fsmKind === 'string' && ['zero', 'grounded', 'standing', 'walking', 'transitioning'].includes(s.fsmKind)) ||
+  if (!(typeof s.fsmKind === 'string' && ['zero', 'grounded', 'standing', 'walking', 'transitioning', 'damping'].includes(s.fsmKind)) ||
     !(typeof s.transition === 'string' && ['none', 'stand_up', 'sit_down', 'gesture'].includes(s.transition)) ||
     !(typeof s.owner === 'string' && ['none', 'grpc', 'yunzhuo'].includes(s.owner)) ||
     !['motorOutputEnabled', 'criticalMotorFault', 'grpcLeaseActive', 'readyForWalk'].every(key => typeof s[key] === 'boolean')) return false;

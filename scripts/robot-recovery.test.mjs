@@ -124,6 +124,21 @@ test('one tap enters, enables only while the robot still requires it, then start
   assert.equal(held.enableSequenceVerified, false);
 });
 
+test('fallen recovery allows damping and zero FSM states while blocking transitioning', () => {
+  for (const fsmState of ['damping', 'zero']) {
+    const view = presentRobotRecovery({
+      status: status(), profile,
+      runtimeState: { posture: 'unknown', fsmState, motorState: 'disabled', speed: { linearMps: 0, lateralMps: 0, yawRps: 0, source: 'device' } },
+    });
+    assert.equal(view.actions.begin.enabled, true, `${fsmState} must allow fall recovery`);
+  }
+  const transitioning = presentRobotRecovery({
+    status: status(), profile,
+    runtimeState: { posture: 'unknown', fsmState: 'transitioning', motorState: 'enabled', speed: { linearMps: 0, lateralMps: 0, yawRps: 0, source: 'device' } },
+  });
+  assert.equal(transitioning.actions.begin.enabled, false, 'transitioning must still block recovery');
+});
+
 test('app control wires recovery safely and the panel preserves fixed terminology', () => {
   const app = readFileSync(new URL('../App.tsx', import.meta.url), 'utf8');
   const panel = readFileSync(new URL('../src/components/RobotRecoveryControls.tsx', import.meta.url), 'utf8');

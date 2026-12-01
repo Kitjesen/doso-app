@@ -38,12 +38,20 @@ test('the Wi-Fi permission mutator keeps uncapped fine+coarse location for Andro
   assert.equal(manifest['uses-permission-sdk-23'].some(entry => entry.$['android:name'] === permissions.FINE), false);
   assert.equal(manifest['uses-permission-sdk-23'].some(entry => entry.$['android:name'] === permissions.COARSE), false);
 
-  const plist = { NSLocationAlwaysUsageDescription: 'unwanted', NSMotionUsageDescription: 'unwanted' };
+  const plist = {
+    NSLocationAlwaysUsageDescription: 'unwanted',
+    NSMotionUsageDescription: 'unwanted',
+    NSBonjourServices: ['_existing._tcp', '_doso-robot._tcp'],
+  };
   permissions.applyRobotWifiPlist(plist);
   assert.equal(plist.NSLocationWhenInUseUsageDescription, permissions.WIFI_LOCATION_USAGE);
   assert.equal(plist.NSLocalNetworkUsageDescription, permissions.LOCAL_NETWORK_USAGE);
+  assert.deepEqual(plist.NSBonjourServices, ['_existing._tcp', '_doso-robot._tcp']);
   assert.equal(plist.NSLocationAlwaysUsageDescription, undefined);
   assert.equal(plist.NSMotionUsageDescription, undefined);
+  const freshPlist = {};
+  permissions.applyRobotWifiPlist(freshPlist);
+  assert.deepEqual(freshPlist.NSBonjourServices, ['_doso-robot._tcp']);
   const entitlements = {};
   permissions.applyRobotWifiEntitlements(entitlements);
   assert.equal(entitlements['com.apple.developer.networking.wifi-info'], true);

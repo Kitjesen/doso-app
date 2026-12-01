@@ -12,6 +12,9 @@ import java.util.Map;
 
 /** Bounded projection of RobotRecovery status. Missing fields stay at proto3 defaults. */
 public final class RecoveryStatusParser {
+  public static final class UnsupportedSchemaException extends IOException {
+    UnsupportedSchemaException() { super("Unsupported recovery response"); }
+  }
   public static final int MAX_BYTES = 4096;
   private static final String[] PHASES = {
     "unspecified", "absent", "selected", "enabled", "getting-up", "stable-stand", "exiting"
@@ -57,13 +60,25 @@ public final class RecoveryStatusParser {
         seen |= flag;
       }
       if (field == 1) phase = reader.enumValue(wire, PHASES.length - 1);
-      else if (field == 2) sessionSelected = reader.bool(wire);
-      else if (field == 3) modelConfigured = reader.bool(wire);
-      else if (field == 4) enableSequenceVerified = reader.bool(wire);
-      else if (field == 5) stableStand = reader.bool(wire);
-      else if (field == 6) locomotionAvailable = reader.bool(wire);
-      else if (field == 7) activeModeId = reader.text(wire, 64);
-      else if (field == 8) reason = reader.enumValue(wire, REASONS.length - 1);
+      else if (field == 2) {
+        if (wire != 0) throw invalid();
+        long value = reader.varint();
+        if (value > 1) throw unsupported();
+        sessionSelected = value == 1;
+      } else if (field == 3) {
+        if (wire == 2) throw unsupported();
+        modelConfigured = reader.bool(wire);
+      } else if (field == 4) {
+        if (wire == 2) throw unsupported();
+        enableSequenceVerified = reader.bool(wire);
+      } else if (field == 5) stableStand = reader.bool(wire);
+      else if (field == 6) {
+        if (wire == 2) throw unsupported();
+        locomotionAvailable = reader.bool(wire);
+      } else if (field == 7) {
+        if (wire == 0) throw unsupported();
+        activeModeId = reader.text(wire, 64);
+      } else if (field == 8) reason = reader.enumValue(wire, REASONS.length - 1);
       else if (field == 9) detail = reader.text(wire, 200);
       else reader.skip(wire);
     }
@@ -81,6 +96,7 @@ public final class RecoveryStatusParser {
   }
 
   private static IOException invalid() { return new IOException("Invalid recovery response"); }
+  private static UnsupportedSchemaException unsupported() { return new UnsupportedSchemaException(); }
 
   private static final class Reader {
     private final byte[] bytes;

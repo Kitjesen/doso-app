@@ -13,7 +13,7 @@ const deferred = () => { let resolve, reject; const promise = new Promise((yes, 
 const settle = async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); };
 
 // Real screen handlers with HTTP, native lifecycle and time controlled locally; no robot or gateway calls.
-function mount({ read, allowLocalHttp = false, onUseNavigation, onViewVideo, allowViewerToken = false } = {}) {
+function mount({ read, readCamera, allowLocalHttp = false, onUseNavigation, onViewVideo, allowViewerToken = false } = {}) {
   let at = 1000, cursor = 0, nodes = [], lateUpdates = 0, unmounted = false, timerId = 0, backCalls = 0;
   const slots = [], cleanups = [], listeners = new Set(), timers = new Map(), calls = [];
   const react = {
@@ -43,7 +43,7 @@ function mount({ read, allowLocalHttp = false, onUseNavigation, onViewVideo, all
     '../theme': { useAppTheme: () => ({ colors: { background: '#fff' }, isDark: false }) }, '../typography': { typography: {} },
     '../services/lingtuReadOnly': {
       LingtuReadOnlyError,
-      readCameraDiagnostics: async () => null,
+      readCameraDiagnostics: options => (readCamera ? readCamera(options) : Promise.resolve(null)),
       isLingtuStatusFresh: snapshot => Number.isFinite(snapshot?.observedAt) && at >= snapshot.observedAt && at - snapshot.observedAt < 15000,
       readLingtuStatus: options => { calls.push(options); return read ? read(options) : Promise.resolve(sample()); },
     },
@@ -266,4 +266,31 @@ test('only fixed service errors are displayed and failures never retain previous
   let authorized;
   authorized = mount({ read: async () => { throw new authorized.LingtuReadOnlyError('unauthorized'); } });
   authorized.fill(); await authorized.start(); assert.match(authorized.copy, /导航服务拒绝读取/); authorized.unmount();
+});
+
+test('camera diagnostics localizes sidecar status and hides depth preview until frames exist', async () => {
+  const sidecar = mount({
+    readCamera: async () => ({
+      cameraStatus: 'not_loaded', framesFresh: null, colorFrames: 0, colorFps: 0,
+      depthFrames: 0, depthFps: 0, pipelineReady: true, whepAvailable: true,
+    }),
+  });
+  sidecar.fill(); await sidecar.start();
+  assert.equal(sidecar.element('lingtu-camera-status').props.children[1].props.children, '图传托管');
+  assert.equal(sidecar.element('lingtu-camera-pipeline').props.children[1].props.children, '已准备');
+  assert.equal(sidecar.element('lingtu-camera-whep').props.children[1].props.children, '可用');
+  assert.equal(sidecar.element('lingtu-depth-preview'), undefined);
+  assert.doesNotMatch(sidecar.copy, /not_loaded|WHEP/i);
+  sidecar.unmount();
+
+  const liveDepth = mount({
+    readCamera: async () => ({
+      cameraStatus: 'streaming', framesFresh: true, colorFrames: 120, colorFps: 30,
+      depthFrames: 60, depthFps: 15, pipelineReady: true, whepAvailable: true,
+    }),
+  });
+  liveDepth.fill(); await liveDepth.start();
+  assert.equal(liveDepth.element('lingtu-camera-status').props.children[1].props.children, '采集中');
+  assert.ok(liveDepth.element('lingtu-depth-preview'));
+  liveDepth.unmount();
 });

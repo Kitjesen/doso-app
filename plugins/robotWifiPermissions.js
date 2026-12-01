@@ -6,7 +6,8 @@ const CHANGE_WIFI = 'android.permission.CHANGE_WIFI_STATE';
 const NETWORK_STATE = 'android.permission.ACCESS_NETWORK_STATE';
 
 const WIFI_LOCATION_USAGE = '用于确认手机是否已连上机器狗热点。不会记录位置，也不能列出附近的全部网络。';
-const LOCAL_NETWORK_USAGE = '用于连接已经加入的机器狗热点。不会列出附近的全部网络。';
+const LOCAL_NETWORK_USAGE = '用于发现并连接附近的机器狗。';
+const BONJOUR_SERVICES = ['_doso-robot._tcp'];
 
 const WIFI_PERMISSIONS = new Set([FINE, COARSE, NEARBY, WIFI_STATE, CHANGE_WIFI, NETWORK_STATE]);
 const LOCATION_PERMISSIONS = new Set([FINE, COARSE]);
@@ -38,6 +39,8 @@ function applyRobotWifiManifest(manifest) {
 function applyRobotWifiPlist(plist) {
   plist.NSLocationWhenInUseUsageDescription = WIFI_LOCATION_USAGE;
   plist.NSLocalNetworkUsageDescription = LOCAL_NETWORK_USAGE;
+  const existingBonjour = Array.isArray(plist.NSBonjourServices) ? plist.NSBonjourServices : [];
+  plist.NSBonjourServices = [...new Set([...existingBonjour, ...BONJOUR_SERVICES])];
   delete plist.NSLocationAlwaysAndWhenInUseUsageDescription;
   delete plist.NSLocationAlwaysUsageDescription;
   delete plist.NSMotionUsageDescription;
@@ -52,6 +55,6 @@ function applyRobotWifiEntitlements(entitlements) {
 
 module.exports = {
   FINE, COARSE, NEARBY, WIFI_STATE, CHANGE_WIFI, NETWORK_STATE,
-  WIFI_LOCATION_USAGE, LOCAL_NETWORK_USAGE,
+  WIFI_LOCATION_USAGE, LOCAL_NETWORK_USAGE, BONJOUR_SERVICES,
   applyRobotWifiManifest, applyRobotWifiPlist, applyRobotWifiEntitlements,
 };

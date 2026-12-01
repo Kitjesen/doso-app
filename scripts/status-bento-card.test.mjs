@@ -173,7 +173,7 @@ test('floating StatusBentoCard supports 4-leg switching, 16-joint detail inspect
   assert.match(initialText, /已使能/);
   assert.match(initialText, /最高温/);
   assert.match(initialText, /73°C/);
-  assert.match(initialText, /42–55V/);
+  assert.match(initialText, /42–58\.8V/);
   assert.match(initialText, /有故障/);
   assert.match(initialText, /\+0\.0°/);
 

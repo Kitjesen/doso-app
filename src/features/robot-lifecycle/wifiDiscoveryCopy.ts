@@ -6,6 +6,62 @@ import type {
   WifiPlatformKind,
 } from './wifiDiscoverySession';
 
+export const ROBOT_DISCOVERY_COPY = Object.freeze({
+  searching: '正在搜索…',
+  switchingHotspot: '切换热点…',
+  connecting: '连接中…',
+  nearbyTitle: '附近机器狗',
+  empty: '未发现设备',
+  emptyHint: '请开机并靠近',
+  restored: '已恢复网络',
+  cancelled: '已取消',
+  invalidAddress: '地址无效',
+  connectFailed: '连接失败',
+  noResponse: '设备未响应',
+  offline: '离线',
+  checking: '检测中…',
+  connected: '已连接',
+  sameWifi: '同一 Wi-Fi',
+  hotspot: '机器狗热点',
+  connect: '连接',
+  reconnect: '重连',
+  disconnect: '断开',
+  refresh: '刷新',
+  stop: '停止',
+  openSettings: '去设置',
+  wifiSettings: '系统 Wi-Fi',
+  hotspotPassword: '热点密码',
+  allowHotspotScan: '搜索热点',
+  restoreNetwork: '恢复原网络',
+  manualEntry: '手动输入地址',
+  connectRobot: '连接机器狗',
+});
+
+export function robotDiscoveryChannelLabel(channel: 'wifi' | 'hotspot'): string {
+  return channel === 'hotspot' ? ROBOT_DISCOVERY_COPY.hotspot : ROBOT_DISCOVERY_COPY.sameWifi;
+}
+
+export type RobotDiscoveryStatusInput = Readonly<{
+  switchingHotspot?: boolean;
+  connecting?: boolean;
+  scanning?: boolean;
+  error?: WifiDiscoveryErrorCode | null;
+  restored?: boolean;
+  cancelled?: boolean;
+  candidateCount: number;
+}>;
+
+export function robotDiscoveryStatusText(input: RobotDiscoveryStatusInput): string {
+  if (input.switchingHotspot) return ROBOT_DISCOVERY_COPY.switchingHotspot;
+  if (input.connecting) return ROBOT_DISCOVERY_COPY.connecting;
+  if (input.scanning) return ROBOT_DISCOVERY_COPY.searching;
+  if (input.error) return wifiErrorCopy(input.error);
+  if (input.restored) return ROBOT_DISCOVERY_COPY.restored;
+  if (input.cancelled) return ROBOT_DISCOVERY_COPY.cancelled;
+  if (input.candidateCount === 0) return ROBOT_DISCOVERY_COPY.empty;
+  return ROBOT_DISCOVERY_COPY.nearbyTitle;
+}
+
 function upsertHotspotMatch(
   rule: RobotHotspotRule,
   previous: HotspotSighting | null,
@@ -25,20 +81,21 @@ function upsertHotspotMatch(
 }
 
 export function wifiDiscoveryHint(platform: WifiPlatformKind): string | null {
-  if (platform === 'unsupported') return '请手动输入地址';
+  if (platform === 'unsupported') return ROBOT_DISCOVERY_COPY.manualEntry;
   return null;
 }
 
 const ERROR_COPY: Record<WifiDiscoveryErrorCode, string> = {
-  unsupported: '请手动输入地址',
-  unavailable: '请升级安装包',
-  permission_denied: '需要搜索权限',
+  unsupported: '手动输入地址',
+  unavailable: '请升级应用',
+  permission_denied: '需要定位权限',
   permission_blocked: '权限已关闭',
   location_off: '请开启定位',
   wifi_off: '请开启 Wi-Fi',
   scan_failed: '搜索失败',
   discovery_failed: '搜索失败',
-  join_failed: '加入热点失败',
+  invalid_passphrase: '密码至少8位',
+  join_failed: '切换热点失败',
 };
 
 export function wifiErrorCopy(code: WifiDiscoveryErrorCode): string {
@@ -190,20 +247,20 @@ export function reduceWifiPanel(state: WifiPanelState, event: WifiPanelEvent): W
 
 export function wifiStatusText(state: WifiPanelState): string | null {
   if (state.phase === 'loading') {
-    return state.action === 'join' ? '正在加入热点…' : '正在搜索…';
+    return state.action === 'join' ? ROBOT_DISCOVERY_COPY.switchingHotspot : ROBOT_DISCOVERY_COPY.searching;
   }
   if (state.phase === 'interrupted') return '搜索已停止';
   if (state.phase === 'error' && state.error) return wifiErrorCopy(state.error);
-  if (state.restored) return '已恢复原网络';
-  if (state.joinResult === 'joined') return state.joinedSsid ? `已加入 ${state.joinedSsid}` : '已加入热点';
-  if (state.joinResult === 'already') return state.joinedSsid ? `已连接 ${state.joinedSsid}` : '已连接热点';
-  if (state.joinResult === 'cancelled') return '已取消加入';
-  if (state.appliedEndpoint) return `已填入 ${state.appliedEndpoint.host}:${state.appliedEndpoint.port}`;
+  if (state.restored) return ROBOT_DISCOVERY_COPY.restored;
+  if (state.joinResult === 'joined') return '已切换热点';
+  if (state.joinResult === 'already') return '已连热点';
+  if (state.joinResult === 'cancelled') return ROBOT_DISCOVERY_COPY.cancelled;
+  if (state.appliedEndpoint) return '已选定设备';
   if (state.phase === 'ready') {
     const count = state.lanRobots.length + (state.sighting?.matches.length ?? 0);
-    if (count === 0) return '未发现机器狗';
-    return `发现 ${count} 台设备`;
+    if (count === 0) return ROBOT_DISCOVERY_COPY.empty;
+    return ROBOT_DISCOVERY_COPY.nearbyTitle;
   }
-  if (state.stopped) return '已停止搜索';
+  if (state.stopped) return '已停止';
   return null;
 }

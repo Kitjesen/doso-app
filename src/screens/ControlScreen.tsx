@@ -8,8 +8,10 @@ import { controlLandscapeHud, deriveHudAlertBanner } from '../components/control
 import { GestureDeckPanel } from '../components/ControlHudPanels';
 import { StatusBentoCard } from '../components/StatusBentoCard';
 import { ControlVoiceChatPanel } from '../components/ControlVoiceChatPanel';
+import { LingtuModePanel } from '../components/LingtuModePanel';
 import { useRobotHardwareStatus } from '../features/control/useRobotHardwareStatus';
 import { BatteryAlertMonitor, playBatteryPureTone } from '../features/control/batteryAlertCue';
+import { useLingtuControl } from '../features/control/useLingtuControl';
 import { useRobotVoiceChat } from '../features/control/useRobotVoiceChat';
 import { clampBodyHeightM, clampSpeedLimitPercent, collectHudFaults, DEFAULT_THUNDER_GESTURES, projectHudGestures, scaleControlVector, type HudBodyHeightState, type HudCameraPosition, type HudForwardDirection, type HudGestureCategoryId, type HudGestureInput, type HudHeadlightMode, type HudJointModuleKind, type HudLeftCategory, type HudLegId } from '../components/controlHudModel';
 import { triggerControlHaptic } from '../utils/haptics';
@@ -139,6 +141,7 @@ type Props = {
   voiceEndpoint?: string | null;
   voiceViewerToken?: string;
   allowLocalVoiceHttp?: boolean;
+  lingtuEndpoint?: string | null;
   /** Connected landscape docks start expanded unless this is explicitly false. */
   landscapeDocksExpanded?: boolean;
   /** Optional G20 / web-preview system-bar insets. Combined with useSafeAreaInsets. */
@@ -178,6 +181,7 @@ type Props = {
   onSetBodyHeight?: (heightM: number) => Promise<void>;
   onRefreshBodyHeight?: () => Promise<void>;
   onReconnect?: () => void;
+  reconnecting?: boolean;
   hasDedicatedRearCamera?: boolean;
   workspaceSettings?: Readonly<{
     themePreference: 'light' | 'dark' | null;
@@ -189,10 +193,27 @@ type Props = {
       host: string;
       port: number;
       connected: boolean;
+      connectedRobot?: Readonly<{
+        id?: string;
+        name: string;
+        model?: string;
+        host?: string;
+        channel?: 'wifi' | 'hotspot';
+      }> | null;
       readonlyConnected: boolean;
       lastSyncLabel?: string;
       firmwareVersion?: string;
-      onConnectControl: (host: string, port: number) => Promise<boolean>;
+      onConnectControl: (
+        host: string,
+        port: number,
+        meta?: Readonly<{
+          name?: string;
+          model?: string;
+          channel?: 'wifi' | 'hotspot';
+          hotspotSsid?: string | null;
+          firmwareVersion?: string | null;
+        }>,
+      ) => Promise<boolean>;
       onProbeReadOnly?: (host: string, port: number) => Promise<boolean>;
       onDisconnect: () => Promise<void>;
       onOpenAdvanced?: () => void;
@@ -212,6 +233,18 @@ function useRecoveryOperator(recovery: RecoveryProp, runtimeState: ControlRuntim
   const [confirming, setConfirming] = useState(false);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const clearError = useCallback(() => { setError(null); }, []);
+  useEffect(() => {
+    if (runtimeState?.controlLink !== 'connected') {
+      setError(null);
+      setConfirming(false);
+    }
+  }, [runtimeState?.controlLink]);
+  useEffect(() => {
+    if (!error) return;
+    const timer = setTimeout(() => { setError(null); }, 5_000);
+    return () => { clearTimeout(timer); };
+  }, [error]);
   const view = presentRobotRecovery({ status: recovery?.status ?? null, profile: recovery?.profile, runtimeState });
   const beginEnabled = Boolean(recovery) && view.actions.begin.enabled && !blockedReason && !pending && !confirming;
   const displayReason = !recovery ? null
@@ -247,7 +280,7 @@ function useRecoveryOperator(recovery: RecoveryProp, runtimeState: ControlRuntim
       setError(caught instanceof Error && caught.message ? caught.message : '未能确认摔倒恢复操作');
     }).finally(() => { setPending(false); });
   };
-  return { view, confirming: Boolean(recovery) && confirming, pending, error, beginEnabled, displayReason, requestBegin, dismiss, confirm, followUp };
+  return { view, confirming: Boolean(recovery) && confirming, pending, error, clearError, beginEnabled, displayReason, requestBegin, dismiss, confirm, followUp };
 }
 
 export function ControlScreen({
@@ -262,8 +295,8 @@ export function ControlScreen({
   inputSource, physicalInputAvailable = false, g20Controller, onInputSourceChange, onNotifications,
   stageDimensions, webStageMode, onToggleWebStageMode, speedMode = null, onChangeSpeedMode,
   bodyHeight = null, onSetBodyHeightMode, onSetBodyHeight, onRefreshBodyHeight,
-  onReconnect, hasDedicatedRearCamera, workspaceSettings,
-  voiceEndpoint, voiceViewerToken, allowLocalVoiceHttp,
+  onReconnect, reconnecting = false, hasDedicatedRearCamera, workspaceSettings,
+  voiceEndpoint, voiceViewerToken, allowLocalVoiceHttp, lingtuEndpoint,
 }: Props) {
   const { colors, isDark } = useAppTheme();
   const appearance = getProductAppearance(isDark);
@@ -307,6 +340,7 @@ export function ControlScreen({
   const [hotspotScanPulse, setHotspotScanPulse] = useState(0);
   const [connectionTipsOpen, setConnectionTipsOpen] = useState(false);
   const [appUpdateBusy, setAppUpdateBusy] = useState(false);
+  const [appDownloadBusy, setAppDownloadBusy] = useState(false);
   const [appUpdateStatusLabel, setAppUpdateStatusLabel] = useState<string | null>(null);
   const [availableAppUpdate, setAvailableAppUpdate] = useState<AndroidApkReleaseInfo | null>(null);
   const [firmwareWizardStep, setFirmwareWizardStep] = useState<FirmwareWizardStep>('firmware');
@@ -339,6 +373,9 @@ export function ControlScreen({
   );
   const voiceChatOpenRef = useRef(false);
   const voiceChatEstopRef = useRef<(() => void) | null>(null);
+  const lingtuPanelOpenRef = useRef(false);
+  const lingtuEstopRef = useRef<(() => void) | null>(null);
+  const lingtuTakeoverRef = useRef<(() => void) | null>(null);
   const [bodyHeightPanelOpen, setBodyHeightPanelOpen] = useState(false);
   const [bodyHeightDraftM, setBodyHeightDraftM] = useState<number | null>(null);
   const [bodyHeightBusy, setBodyHeightBusy] = useState(false);
@@ -506,7 +543,7 @@ export function ControlScreen({
   const [settingsCategory, setSettingsCategory] = useState<ControlSettingsCategory>('操控');
   const [settingsSubview, setSettingsSubview] = useState<ControlSettingsSubview>('tabs');
   const returnToSettingsRef = useRef(false);
-  const [hostDraft, setHostDraft] = useState(workspaceSettings?.connection?.host ?? '127.0.0.1');
+  const [hostDraft, setHostDraft] = useState(workspaceSettings?.connection?.host ?? '');
   const [portDraft, setPortDraft] = useState(String(workspaceSettings?.connection?.port ?? 13145));
   const [inlineConnBusy, setInlineConnBusy] = useState(false);
   const [inlineConnMsg, setInlineConnMsg] = useState<string | null>(null);
@@ -515,6 +552,7 @@ export function ControlScreen({
   const [postureMenuOpen, setPostureMenuOpen] = useState(false);
   const g20Gate = useRef(new G20IntentGate());
   const g20MotionGate = useRef(new G20IntentGate());
+  const physicalStickActiveRef = useRef(false);
   const [driveActive, setDriveActive] = useState(false);
   const [turnActive, setTurnActive] = useState(false);
   const [resetKey, setResetKey] = useState(0);
@@ -523,7 +561,10 @@ export function ControlScreen({
   const touchSnapshot = useRef<readonly unknown[] | null>(null);
   const [operationInFlight, setOperationInFlight] = useState<ControlOperation | 'recall' | null>(null);
   const [operationMessage, setOperationMessage] = useState<string | null>(null);
+  const [hudFeedbackDismissed, setHudFeedbackDismissed] = useState(false);
+  const hudFeedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastOperationRef = useRef<ControlOperation | 'recall' | null>(null);
+  const standStartedFromWalkingRef = useRef(false);
   const [localOperationStates, setLocalOperationStates] = useState<Partial<Record<ControlOperation, ControlOperationState>>>({});
   // Portrait retains the full capability and diagnostic surface; landscape is
   // intentionally reduced to the controller essentials below.
@@ -543,8 +584,11 @@ export function ControlScreen({
   const submittedPolicyRef = useRef<string | null>(null);
   const inFlightRef = useRef<object | null>(null);
   const pendingResultsRef = useRef(new Map<ControlOperation | 'recall', { cancel: () => void; expire: () => void }>());
+  const cancelPendingResults = useCallback(() => {
+    for (const pending of [...pendingResultsRef.current.values()]) pending.cancel();
+  }, []);
   const retireOperationResults = useCallback(() => {
-    for (const pending of pendingResultsRef.current.values()) pending.expire();
+    for (const pending of [...pendingResultsRef.current.values()]) pending.expire();
   }, []);
   const mountedRef = useRef(true);
   const orientationRef = useRef(isLandscape);
@@ -582,12 +626,14 @@ export function ControlScreen({
     touchGeneration.current++;
     g20Gate.current.reset();
     g20MotionGate.current.reset();
+    physicalStickActiveRef.current = false;
     interruptInput();
     setDriveActive(false); setTurnActive(false); setResetKey(current => current + 1);
     setLocalInputSource(next);
     onInputSourceChange?.(next);
+    retireOperationResults();
     revokeOperationIntentRef.current?.();
-  }, [onInputSourceChange, physicalAvailable, interruptInput]);
+  }, [onInputSourceChange, physicalAvailable, interruptInput, retireOperationResults]);
   const integration = brainstemIntegration ?? getBrainstemIntegrationReadiness({
     nativeModuleAvailable: false,
     endpointConfigured: Boolean(directConnection?.endpointLabel && directConnection.endpointLabel !== '未连接'),
@@ -662,6 +708,7 @@ export function ControlScreen({
 
   const resetControls = useCallback(() => {
     touchGeneration.current++;
+    physicalStickActiveRef.current = false;
     setDriveActive(false);
     setTurnActive(false);
     setResetKey(current => current + 1);
@@ -681,8 +728,7 @@ export function ControlScreen({
     setConfirmation(null);
     setPolicySelection(null);
     setOperationMessage(null);
-    retireOperationResults();
-  }, [retireOperationResults]);
+  }, []);
   const revokeOperationIntent = useCallback(() => {
     closeSettingsMenu();
     setStatusCardOpen(false);
@@ -704,12 +750,20 @@ export function ControlScreen({
   useEffect(() => {
     if (operationInFlight) return;
     if (runtimeState?.controlLink !== 'connected') { retireOperationResults(); return; }
+    const policyMatched = Boolean(
+      submittedPolicyRef.current && (
+        runtimeState.currentPolicy?.id === submittedPolicyRef.current
+        || (bodyHeight?.modeId === submittedPolicyRef.current && bodyHeight.active)
+      ),
+    );
     const observed: Partial<Record<ControlOperation, boolean>> = {
       stop: runtimeState.controlAuthority === 'not-held',
-      stand: runtimeState.posture === 'standing', sit: runtimeState.posture === 'sitting',
+      stand: runtimeState.posture === 'standing' || (!standStartedFromWalkingRef.current && runtimeState.fsmState === 'walking'),
+      sit: runtimeState.posture === 'sitting',
       enableMotor: runtimeState.motorState === 'enabled', disableMotor: runtimeState.motorState === 'disabled',
-      switchPolicy: Boolean(submittedPolicyRef.current && runtimeState.currentPolicy?.id === submittedPolicyRef.current
-        && (runtimeState.posture === 'standing' || runtimeState.posture === 'sitting')),
+      clearMotorFault: runtimeState.faultStatus === 'clear',
+      switchPolicy: Boolean(policyMatched
+        && (runtimeState.posture === 'standing' || runtimeState.posture === 'sitting' || runtimeState.fsmState === 'walking')),
     };
     const completed = (Object.keys(observed) as ControlOperation[]).filter(action => observed[action]
       && ['accepted', 'executing'].includes(localOperationStates[action]?.status ?? ''));
@@ -724,7 +778,10 @@ export function ControlScreen({
       }
       return next;
     });
-  }, [localOperationStates, operationInFlight, runtimeState, retireOperationResults]);
+    if (lastOperationRef.current && completed.includes(lastOperationRef.current as ControlOperation)) {
+      setOperationMessage(null);
+    }
+  }, [localOperationStates, operationInFlight, runtimeState, bodyHeight?.modeId, bodyHeight?.active, retireOperationResults]);
   useEffect(() => {
     if (inputSource) setLocalInputSource(inputSource);
   }, [inputSource]);
@@ -771,13 +828,17 @@ export function ControlScreen({
         clearTimeout(hudNoticeTimer.current);
         hudNoticeTimer.current = null;
       }
-      retireOperationResults();
+      if (hudFeedbackTimerRef.current) {
+        clearTimeout(hudFeedbackTimerRef.current);
+        hudFeedbackTimerRef.current = null;
+      }
+      cancelPendingResults();
       operationGeneration.current++;
       confirmationRef.current = null;
       policySelectionRef.current = null;
       interruptInput();
     };
-  }, []);
+  }, [cancelPendingResults, interruptInput]);
 
   useEffect(() => {
     if (!((productionInput?.touchReady ?? productionInput?.ready) || developmentInput?.ready)) resetControls();
@@ -915,7 +976,10 @@ export function ControlScreen({
     const previouslyHeld = held.drive || held.turn;
     held[side] = active;
     (side === 'drive' ? setDriveActive : setTurnActive)(active);
-    if (active && touchAllowed.current && !previouslyHeld) productionInputRef.current?.onTouchBegin?.();
+    if (active && touchAllowed.current && !previouslyHeld) {
+      lingtuTakeoverRef.current?.();
+      productionInputRef.current?.onTouchBegin?.();
+    }
     if (!active && previouslyHeld && !held.drive && !held.turn) {
       const input = productionInputRef.current;
       (input?.onTouchEnd ?? input?.onInterrupt)?.();
@@ -954,6 +1018,7 @@ export function ControlScreen({
       settingsMenuRef.current
       || statusCardOpenRef.current
       || voiceChatOpenRef.current
+      || lingtuPanelOpenRef.current
       || leftCategoryRef.current === 'action'
     ) {
       interruptInput();
@@ -1177,15 +1242,29 @@ export function ControlScreen({
   const startOperation = useCallback((action: ControlOperation | 'recall', callback: () => void | Promise<void>) => {
     if (layoutEditingRef.current && action !== 'stop') return;
     if (inFlightRef.current || !mountedRef.current) return;
-    pendingResultsRef.current.get(action)?.cancel();
+    // Cancel any superseded pending operations so a newer action (e.g. sit/disable/stop) never
+    // lets an older pending action fire a stale 10s '结果未确认' timeout.
+    for (const [pendingActionKey, pendingEntry] of Array.from(pendingResultsRef.current.entries())) {
+      if (pendingActionKey === action || action !== 'playGesture') {
+        pendingEntry.cancel();
+      }
+    }
+    if (hudFeedbackTimerRef.current) {
+      clearTimeout(hudFeedbackTimerRef.current);
+      hudFeedbackTimerRef.current = null;
+    }
     const request = {};
     const requestGeneration = ++operationGeneration.current;
     inFlightRef.current = request;
     lastOperationRef.current = action;
+    if (action === 'stand') {
+      standStartedFromWalkingRef.current = operationContextRef.current.runtimeState?.fsmState === 'walking';
+    }
+    setHudFeedbackDismissed(false);
     setOperationInFlight(action);
     setOperationMessage(null);
     resetControls();
-    if (action !== 'recall') setLocalOperationState(action, 'submitted', '正在提交到受保护执行器。');
+    if (action !== 'recall') setLocalOperationState(action, 'submitted', '正在提交');
     // The deadline bounds confirmation only; it cannot cancel device execution.
     const pending = {
       cancel: () => { clearTimeout(timer); pendingResultsRef.current.delete(action); },
@@ -1194,8 +1273,9 @@ export function ControlScreen({
         pending.cancel();
         if (!mountedRef.current) return;
         if (inFlightRef.current === request) { inFlightRef.current = null; setOperationInFlight(null); }
-        if (action !== 'recall') setLocalOperationState(action, 'timeout', '操作结果未确认，请先读取设备状态后再决定是否重试。');
-        if (lastOperationRef.current === action) setOperationMessage('操作结果未确认，请先读取设备状态后再决定是否重试。');
+        setHudFeedbackDismissed(false);
+        if (action !== 'recall') setLocalOperationState(action, 'timeout', '结果未确认');
+        if (lastOperationRef.current === action) setOperationMessage('结果未确认');
       },
     };
     const timer = setTimeout(pending.expire, 10_000);
@@ -1205,15 +1285,28 @@ export function ControlScreen({
       inFlightRef.current = null;
       if (!mountedRef.current) return;
       setOperationInFlight(null);
-      if (!ok || action === 'recall') pending.cancel();
+      const completesOnAck = action === 'playGesture' || action === 'setZero';
+      if (!ok || action === 'recall' || completesOnAck) pending.cancel();
       const rejection = !ok && error && typeof error === 'object' && 'code' in error
         ? error.code === 'precondition' ? '机器人当前状态不允许此操作。'
           : error.code === 'unimplemented' ? '机器人服务未开放此操作。' : null
         : null;
-      if (action !== 'recall') {
-        setLocalOperationState(action, ok ? 'accepted' : 'failed', ok ? '执行器已接受，等待设备终态。' : rejection ?? '执行器未确认本次请求。');
+      if (ok && completesOnAck) {
+        setLocalOperationStates(current => {
+          let state = current[action] ?? { status: 'submitted' as const };
+          if (state.status === 'submitted') state = transitionControlOperationState(state, 'accepted').state;
+          if (state.status === 'accepted') state = transitionControlOperationState(state, 'executing').state;
+          state = transitionControlOperationState(state, 'completed', action === 'setZero' ? '标零已完成' : '动作已执行').state;
+          return { ...current, [action]: state };
+        });
+        if (operationGeneration.current === requestGeneration) setOperationMessage(null);
+        return;
       }
-      if (operationGeneration.current === requestGeneration) setOperationMessage(ok ? '请求已接受，状态待确认' : rejection ?? '未能确认操作结果，请先读取设备状态后再决定是否重试。');
+      if (action !== 'recall') {
+        setLocalOperationState(action, ok ? 'accepted' : 'failed', ok ? '已接受，等待确认' : rejection ?? '操作未确认');
+      }
+      if (!ok) setHudFeedbackDismissed(false);
+      if (operationGeneration.current === requestGeneration) setOperationMessage(ok ? '请求已接受，状态待确认' : rejection ?? '操作未确认');
     };
     try {
       // The production action owns zero/release and dispatch as one serialized
@@ -1225,7 +1318,7 @@ export function ControlScreen({
       settle(false, error);
     }
   }, [resetControls, setLocalOperationState]);
-  const runOperation = useCallback((action: ControlOperation, expectedGeneration: number, policyId?: string, confirmedIntent?: OperationConfirmation) => {
+  const runOperation = useCallback((action: ControlOperation, expectedGeneration: number, policyId?: string, confirmedIntent?: OperationConfirmation, options?: { skipConfirm?: boolean }) => {
     if (!mountedRef.current || expectedGeneration !== operationGeneration.current) return;
     // Emergency stop preempts a pending confirmation or in-flight posture change.
     // The native interrupt is allowed while another RPC is busy.
@@ -1269,7 +1362,9 @@ export function ControlScreen({
       policySelectionRef.current = null;
       setPolicySelection(null);
     }
-    if (action === 'enableMotor' || action === 'disableMotor' || action === 'switchPolicy' || action === 'setZero') {
+    const needsConfirmation = action === 'enableMotor' || action === 'disableMotor' || action === 'setZero'
+      || (action === 'switchPolicy' && !options?.skipConfirm);
+    if (needsConfirmation) {
       if (!confirmedIntent) {
         const intent = { action, policyId, generation: expectedGeneration };
         confirmationRef.current = intent;
@@ -1284,12 +1379,14 @@ export function ControlScreen({
     if (action === 'stop') {
       triggerControlHaptic('estop');
       voiceChatEstopRef.current?.();
+      lingtuEstopRef.current?.();
     } else if (
       action === 'stand'
       || action === 'sit'
       || action === 'enableMotor'
       || action === 'disableMotor'
       || action === 'playGesture'
+      || (action === 'switchPolicy' && options?.skipConfirm)
     ) {
       triggerControlHaptic('confirm');
     }
@@ -1305,13 +1402,14 @@ export function ControlScreen({
           : latest.operationCallbacks?.[action]?.();
     });
   }, [closeSettingsMenu, revokeOperationIntent, startOperation, resetControls]);
-  const physicalContext = useRef({ observing: false, allowed: false, motion: false, offlinePreview: false, generation: renderGeneration, runOperation, productionInput });
+  const physicalContext = useRef({ observing: false, allowed: false, motion: false, offlinePreview: false, controlOwner: runtimeState?.controlOwner, generation: renderGeneration, runOperation, productionInput });
   const observingPhysical = selectedInputSource === 'physical' && physicalAvailable && !inputSettingsOpen && !joystickSettingsOpen && !gestureLibraryOpen && appActive && !leaving;
   physicalContext.current = {
     observing: observingPhysical,
-    allowed: observingPhysical && !settingsMenuOpen && !statusCardOpen && !postureMenuOpen && !operationInFlight && !visibleConfirmation && !selectingPolicy,
+    allowed: observingPhysical && !settingsMenuOpen && !statusCardOpen && !postureMenuOpen && !operationInFlight && !visibleConfirmation && !selectingPolicy && !confirmingHighSpeed,
     motion: controlsEnabled,
     offlinePreview: previewAvailable,
+    controlOwner: runtimeState?.controlOwner,
     generation: renderGeneration, runOperation, productionInput
   };
   g20Gate.current.setEnabled(observingPhysical, g20Controller?.captureFence);
@@ -1321,6 +1419,7 @@ export function ControlScreen({
     return g20Controller.subscribe(({ sample, frame }) => {
       const context = physicalContext.current;
       if (!sample || !frame) {
+        physicalStickActiveRef.current = false;
         g20Gate.current.reset();
         g20MotionGate.current.reset();
         if (selectedSourceRef.current === 'physical') interruptInput();
@@ -1331,12 +1430,19 @@ export function ControlScreen({
       const fresh = g20Controller.isFresh(sample.generation, sample.sequence);
       const intent = g20Gate.current.accept(sample, frame, fresh);
       const motion = g20MotionGate.current.accept(sample, frame, fresh);
-      if (!fresh) { interruptInput(); return; }
+      if (!fresh) { physicalStickActiveRef.current = false; interruptInput(); return; }
       if (intent.action === 'stop') {
         // Software revocation remains available during another action or confirmation.
+        physicalStickActiveRef.current = false;
         triggerControlHaptic('estop');
         voiceChatEstopRef.current?.();
-        g20MotionGate.current.reset(); revokeOperationIntent(); resetControls(); interruptInput(); return;
+        lingtuEstopRef.current?.();
+        g20MotionGate.current.reset(); revokeOperationIntent(); resetControls(); interruptInput();
+        const latestOp = operationContextRef.current;
+        if (latestOp.operationCallbacks?.stop && latestOp.runtimeState?.controlLink === 'connected') {
+          void Promise.resolve(latestOp.operationCallbacks.stop()).catch(() => undefined);
+        }
+        return;
       }
       if (intent.action === 'toggleJointParams') {
         if (!settingsMenuRef.current) {
@@ -1355,16 +1461,32 @@ export function ControlScreen({
       }
       if (!context.allowed) return;
       if (intent.action) { context.runOperation(intent.action, context.generation); return; }
-      if (motion.send && intent.send && context.motion && context.productionInput?.ready && context.productionInput.onSticks) {
+      const prod = context.productionInput;
+      const canSendSticks = Boolean(prod?.onSticks && (prod.ready || prod.touchReady));
+      const remoteOwnsRobot = context.controlOwner === 'robot-remote' || context.controlOwner === 'remote';
+      if (remoteOwnsRobot) {
+        physicalStickActiveRef.current = false;
+      } else if (motion.send && intent.send && context.motion && canSendSticks && prod?.onSticks) {
         const limit = speedLimitRef.current;
         const sens = sensitivityRef.current;
         const rawDrive = applyForwardDirection(applyJoystickSensitivity({ x: frame.vector.leftX, y: frame.vector.leftY }, sens), forwardDirectionRef.current);
         const rawTurn = applyJoystickSensitivity({ x: frame.vector.rightX, y: frame.vector.rightY }, sens);
-        context.productionInput.onSticks(
-          scaleControlVector(rawDrive, limit),
-          scaleControlVector(rawTurn, limit),
-          sample.requestStartedAtMonotonicMs,
-        );
+        const scaledDrive = scaleControlVector(rawDrive, limit);
+        const scaledTurn = scaleControlVector(rawTurn, limit);
+        const sticksMoving = scaledDrive.x !== 0 || scaledDrive.y !== 0 || scaledTurn.x !== 0;
+        if (!sticksMoving) {
+          if (physicalStickActiveRef.current && prod.onTouchEnd) {
+            physicalStickActiveRef.current = false;
+            prod.onTouchEnd();
+          } else if (prod.ready && !prod.onTouchEnd) {
+            prod.onSticks(scaledDrive, scaledTurn, sample.requestStartedAtMonotonicMs);
+          }
+        } else {
+          physicalStickActiveRef.current = true;
+          lingtuTakeoverRef.current?.();
+          if (!prod.ready) prod.onTouchBegin?.();
+          prod.onSticks(scaledDrive, scaledTurn, sample.requestStartedAtMonotonicMs);
+        }
       } else if (context.offlinePreview && fresh && !context.motion) {
         const limit = speedLimitRef.current;
         const sens = sensitivityRef.current;
@@ -1468,14 +1590,44 @@ export function ControlScreen({
     : Object.values(operationStates ?? {}).find(state => state?.status === 'failed' || state?.status === 'timeout');
   const feedbackFailed = feedbackState?.status === 'failed' || feedbackState?.status === 'timeout';
   const feedbackPending = feedbackState?.status === 'submitted' || feedbackState?.status === 'accepted' || feedbackState?.status === 'executing';
+  const feedbackErrorKey = feedbackFailed
+    ? `${lastAction ?? ''}:${feedbackState?.status ?? ''}:${feedbackState?.updatedAt ?? ''}:${operationMessage ?? ''}`
+    : null;
+  useEffect(() => {
+    if (hudFeedbackTimerRef.current) {
+      clearTimeout(hudFeedbackTimerRef.current);
+      hudFeedbackTimerRef.current = null;
+    }
+    if (!landscapeImmersiveStage || !feedbackErrorKey || operationInFlight) {
+      if (!feedbackErrorKey) setHudFeedbackDismissed(false);
+      return;
+    }
+    setHudFeedbackDismissed(false);
+    hudFeedbackTimerRef.current = setTimeout(() => {
+      hudFeedbackTimerRef.current = null;
+      if (mountedRef.current) setHudFeedbackDismissed(true);
+    }, 3500);
+    return () => {
+      if (hudFeedbackTimerRef.current) {
+        clearTimeout(hudFeedbackTimerRef.current);
+        hudFeedbackTimerRef.current = null;
+      }
+    };
+  }, [landscapeImmersiveStage, feedbackErrorKey, operationInFlight]);
+  useEffect(() => {
+    if (anyJoystickActive && feedbackFailed && !hudFeedbackDismissed) {
+      setHudFeedbackDismissed(true);
+    }
+  }, [anyJoystickActive, feedbackFailed, hudFeedbackDismissed]);
+  const visibleFailedFeedback = feedbackFailed && !(landscapeImmersiveStage && hudFeedbackDismissed);
   const faultFeedback = runtimeState?.faultStatus === 'active' ? runtimeState.faultSummary || '设备故障，请检查设备状态' : null;
   const touchBlockedFeedback = selectedInputSource === 'touch' && productionInput?.touchReady === false
     && !operationInFlight && !inputSettingsOpen && !joystickSettingsOpen ? manualControlBlockedReason : null;
   const operationFeedback = controlSession?.error || faultFeedback || touchBlockedFeedback || (operationInFlight
     ? `正在${operationInFlight === 'recall' ? '召回' : controlOperationLabels[operationInFlight]}`
-    : feedbackFailed ? operationMessage || feedbackState?.detail || '操作结果未确认，请检查设备状态'
-      : feedbackPending ? operationMessage || '等待设备状态确认' : null);
-  const operationFeedbackIsError = Boolean(controlSession?.error || faultFeedback || feedbackFailed);
+    : visibleFailedFeedback ? operationMessage || feedbackState?.detail || '结果未确认'
+      : feedbackPending ? operationMessage || '等待确认' : null);
+  const operationFeedbackIsError = Boolean(controlSession?.error || faultFeedback || visibleFailedFeedback);
   const observedMotorState = runtimeState?.controlLink === 'connected' ? runtimeState.motorState ?? 'unknown' : 'unknown';
   const motorTarget: 'enableMotor' | 'disableMotor' | null = observedMotorState === 'enabled'
     ? 'disableMotor' : observedMotorState === 'disabled' ? 'enableMotor' : null;
@@ -1498,7 +1650,7 @@ export function ControlScreen({
   const terrainModeLabel = runtimeState?.recoveryMode?.selected ? '摔倒恢复' : CONTROL_TERRAIN_MODE_OPTIONS.find(option => option.id === terrainModeCurrent)?.label ?? '未同步';
   const terrainModeCatalogReady = terrainMode?.catalogStatus === 'synced';
   const terrainModeBlockedReason = terrainModeCatalogReady
-    ? '站立或趴地时可切换；行走中不可切换。'
+    ? '当前不可切换模式'
     : '暂无可用模式';
   const deviceIdentityLabel = runtimeState?.deviceIdentity === 'verified'
     ? '已验证' : runtimeState?.deviceIdentity === 'bound-unverified'
@@ -1509,7 +1661,7 @@ export function ControlScreen({
   const motorLabel = runtimeState?.motorState === 'enabled' ? '电机已使能' : runtimeState?.motorState === 'disabled' ? '电机已失能' : null;
   const statusItems = [
     { id: 'identity', label: '设备身份', value: deviceIdentityLabel },
-    { id: 'connection', label: '连接状态', value: directConnection ? directConnection.fresh ? '只读已响应' : '需重新检查' : connected ? '已连接' : '未连接' },
+    { id: 'connection', label: '连接状态', value: directConnection ? directConnection.fresh ? '已连接' : '需重新检查' : connected ? '已连接' : '未连接' },
     { id: 'posture', label: '当前姿态', value: postureLabel ?? '未同步' },
     { id: 'fault', label: '故障状态', value: faultLabel },
   ];
@@ -1529,7 +1681,7 @@ export function ControlScreen({
   ) : children;
 
   const immersiveConnectionReady = connected && (!directConnection || runtimeState?.controlLink === 'connected');
-  const immersiveConnectionLabel = immersiveConnectionReady ? '已连接' : directConnection?.fresh ? '只读已响应' : '未连接';
+  const immersiveConnectionLabel = immersiveConnectionReady ? '已连接' : reconnecting ? '连接中…' : '未连接';
   // Media is a separate observation, never a grant of control authority.
   const hudSurface = glass.surface;
   const hudHeaderSurface = settingsMenuOpen ? controlSettingsColors.glass : glass.surface;
@@ -1699,7 +1851,7 @@ export function ControlScreen({
       action: motorTarget, readiness: operationReadiness,
       callbacks: operationCallbacks, runtimeState, foreground: appActive, leaving, inFlight: operationInFlight !== null
     })
-      : { ready: false, blockedReason: '电机状态未知，请先连接并读取设备状态。' };
+      : { ready: false, blockedReason: '电机状态未知' };
     const statusBusy = (['enableMotor', 'disableMotor'] as const).some(action => {
       const status = operationStateFor(action, { ready: true }).status;
       return ['submitted', 'accepted', 'executing'].includes(status)
@@ -1737,12 +1889,14 @@ export function ControlScreen({
   </View>;
 
   const renderImmersiveAuthority = () => {
-    if (runtimeState?.controlOwner !== 'robot-remote') return null;
+    const owner = runtimeState?.controlOwner;
+    if (owner !== 'robot-remote' && owner !== 'remote') return null;
+    const chipLabel = owner === 'robot-remote' ? '遥控器使用中' : '其他设备操控中';
     return <View style={styles.referenceAuthority} testID="control-authority">
       <View style={styles.referenceAuthorityChip}>
         {glass.backdrop()}
-        <Ionicons name="radio-outline" size={16} color={hudHeaderMuted} />
-        <Text style={[styles.referenceAuthorityText, { color: hudHeaderMuted }]}>遥控器使用中</Text>
+        <Ionicons name={owner === 'robot-remote' ? 'radio-outline' : 'laptop-outline'} size={16} color={hudHeaderMuted} />
+        <Text style={[styles.referenceAuthorityText, { color: hudHeaderMuted }]}>{chipLabel}</Text>
       </View>
     </View>;
   };
@@ -1806,10 +1960,23 @@ export function ControlScreen({
   });
   voiceChatOpenRef.current = voiceChat.open;
   voiceChatEstopRef.current = voiceChat.onEstopVoice;
+  const lingtuHost = workspaceSettings?.connection?.host ?? videoProbeHost ?? firmwareUpdateHost ?? null;
+  const lingtuControl = useLingtuControl({
+    appActive: appActive && !leaving,
+    connected: voiceChatConnected,
+    endpoint: lingtuEndpoint,
+    host: lingtuHost,
+    onNotice: showHudNotice,
+  });
+  lingtuPanelOpenRef.current = lingtuControl.panelOpen;
+  lingtuEstopRef.current = lingtuControl.onEstop;
+  lingtuTakeoverRef.current = lingtuControl.onManualTakeover;
   useEffect(() => {
     if (!dismissWorkspaceOverlayRef) return;
     dismissWorkspaceOverlayRef.current = () => {
-      if (statusCardOpen) setStatusCardOpen(false);
+      if (confirmingHighSpeed) setConfirmingHighSpeed(false);
+      else if (statusCardOpen) setStatusCardOpen(false);
+      else if (lingtuControl.panelOpen) lingtuControl.setPanelOpen(false);
       else if (voiceChat.open) voiceChat.setOpen(false);
       else if (bodyHeightPanelOpen) setBodyHeightPanelOpen(false);
       else if (faultPanelOpen) setFaultPanelOpen(false);
@@ -1858,12 +2025,12 @@ export function ControlScreen({
     setBodyHeightPanelOpen(false);
     if (customPolicyCatalog) {
       if (customMotionBlock || !modeReadiness.ready || (!bodyHeight?.active && runtimeState?.currentPolicy?.id === id)) return;
-      runOperation('switchPolicy', renderGeneration, id);
+      runOperation('switchPolicy', renderGeneration, id, undefined, { skipConfirm: true });
       return;
     }
     if ((!bodyHeight?.active && id === terrainModeCurrent) || terrainSwitchBlock) return;
     const profileId = getControlTerrainPolicies(runtimeState).find(mode => mode.id === id)?.profileId;
-    if (profileId) runOperation('switchPolicy', renderGeneration, profileId);
+    if (profileId) runOperation('switchPolicy', renderGeneration, profileId, undefined, { skipConfirm: true });
   };
   const hudMotorReadiness = motorTarget
     ? getControlOperationReadiness({
@@ -1875,7 +2042,7 @@ export function ControlScreen({
       leaving,
       inFlight: operationInFlight !== null,
     })
-    : { ready: false, blockedReason: '电机状态未知，请先连接并读取设备状态。' };
+    : { ready: false, blockedReason: '电机状态未知' };
   const hudMotorBusy = (['enableMotor', 'disableMotor'] as const).some(action => {
     const status = operationStateFor(action, { ready: true }).status;
     return ['submitted', 'accepted', 'executing'].includes(status)
@@ -1922,45 +2089,32 @@ export function ControlScreen({
       setFaultPanelOpen(false);
       setBodyHeightPanelOpen(false);
       voiceChat.setOpen(false);
+      lingtuControl.setPanelOpen(false);
     }
     if (next === 'action' && gestureLinkReady && robotGestures.length === 0 && !gestureListUnimplemented) {
       refreshGestureCatalog();
     }
   };
-  const bodyHeightLeased = Boolean(
-    controlSession?.leaseActive
-    || runtimeState?.controlAuthority === 'held'
-    || anyJoystickActive,
-  );
+  const bodyHeightRemoteBlocked = runtimeState?.controlOwner === 'robot-remote' || runtimeState?.controlOwner === 'remote';
+  const bodyHeightLeased = Boolean(anyJoystickActive);
   const bodyHeightMoving = customMotionBlock !== null;
-  const bodyHeightStanding = runtimeState?.posture === 'standing';
-  const toggleBodyHeightPanel = () => {
-    setBodyHeightPanelOpen(prev => {
-      const next = !prev;
-      if (next) {
-        setStatusCardOpen(false);
-        setLeftCategory('policy');
-        setSpeedLimitExpanded(false);
-        setJointParamsOpen(false);
-        setJointTempOpen(false);
-        setFaultPanelOpen(false);
-        voiceChat.setOpen(false);
-        setBodyHeightError(null);
-        if (immersiveConnectionReady) {
-          void onRefreshBodyHeight?.().catch(() => undefined);
-        }
-      } else {
-        setBodyHeightDraftM(null);
-        setBodyHeightError(null);
-      }
-      return next;
-    });
-  };
+  const bodyHeightStanding = runtimeState?.posture === 'standing' || runtimeState?.fsmState === 'walking';
+  const canAutoEnterBodyHeight = Boolean(
+    immersiveConnectionReady
+    && bodyHeight?.available
+    && !bodyHeight?.active
+    && runtimeState?.faultStatus !== 'active'
+    && !bodyHeightRemoteBlocked
+    && !bodyHeightLeased
+    && !bodyHeightMoving
+    && onSetBodyHeightMode,
+  );
   const handleSetBodyHeightMode = (enabled: boolean) => {
     if (!onSetBodyHeightMode || bodyHeightBusyRef.current || !appActive || leaving) return;
     triggerControlHaptic('confirm');
+    // Production action serializes zero/release + profile switch natively; an independent interrupt here would race it.
+    if (__DEV__) developmentInputRef.current?.onInterrupt();
     resetControls();
-    interruptInput();
     bodyHeightBusyRef.current = true;
     setBodyHeightBusy(true);
     setBodyHeightError(null);
@@ -1968,11 +2122,11 @@ export function ControlScreen({
     void onSetBodyHeightMode(enabled)
       .then(() => {
         if (!mountedRef.current) return;
-        showHudNotice(enabled ? '已开启高度模式' : '已退出高度模式');
+        showHudNotice(enabled ? '已进入升降模式' : '已切换平地模式');
       })
       .catch(caught => {
         if (!mountedRef.current) return;
-        const msg = caught instanceof Error && caught.message ? caught.message : '高度模式切换失败';
+        const msg = caught instanceof Error && caught.message ? caught.message : '模式切换失败';
         setBodyHeightError(msg);
         showHudNotice(msg);
       })
@@ -1981,9 +2135,35 @@ export function ControlScreen({
         if (mountedRef.current) setBodyHeightBusy(false);
       });
   };
+  const toggleBodyHeightPanel = () => {
+    const next = !bodyHeightPanelOpen;
+    if (next) {
+      setStatusCardOpen(false);
+      setLeftCategory('policy');
+      setSpeedLimitExpanded(false);
+      setJointParamsOpen(false);
+      setJointTempOpen(false);
+      setFaultPanelOpen(false);
+      voiceChat.setOpen(false);
+      lingtuControl.setPanelOpen(false);
+      setBodyHeightError(null);
+      setBodyHeightPanelOpen(true);
+      if (canAutoEnterBodyHeight) {
+        handleSetBodyHeightMode(true);
+      } else if (immersiveConnectionReady) {
+        void onRefreshBodyHeight?.().catch(() => undefined);
+      }
+    } else {
+      setBodyHeightPanelOpen(false);
+      setBodyHeightDraftM(null);
+      setBodyHeightError(null);
+    }
+  };
   const handleCommitBodyHeight = (heightM: number) => {
     if (!onSetBodyHeight || bodyHeightBusyRef.current || !appActive || leaving) return;
     triggerControlHaptic('step');
+    if (__DEV__) developmentInputRef.current?.onInterrupt();
+    resetControls();
     const clamped = clampBodyHeightM(heightM, bodyHeight);
     setBodyHeightDraftM(clamped);
     setBodyHeightError(null);
@@ -2081,13 +2261,16 @@ export function ControlScreen({
     || voiceChat.busy
     || (voiceChat.isXiaosuanMode && voiceChat.capabilitiesSupported && voiceChat.capabilities.modules.voice_walk),
   );
-  // Keep E-Stop live whenever robot control is connected or voice motion/audio is active,
+  // Keep E-Stop live whenever robot control is connected or voice/LingTu motion is active,
   // and never lock out repeat E-Stop taps while awaiting an earlier 'accepted'/'executing' poll.
-  const hudStopDisabled = (!stopReadiness.ready && !voiceStopActive) || stopState.status === 'submitted';
+  const lingtuStopActive = lingtuControl.available;
+  const hudStopDisabled = (!stopReadiness.ready && !voiceStopActive && !lingtuStopActive) || stopState.status === 'submitted';
   const handleEmergencyStop = () => {
     dismissHudSettingsForAction();
+    recoveryOperator.clearError();
     setStatusCardOpen(false);
     voiceChat.setOpen(false);
+    lingtuControl.setPanelOpen(false);
     setFaultPanelOpen(false);
     setSpeedLimitExpanded(false);
     setBodyHeightPanelOpen(false);
@@ -2098,9 +2281,10 @@ export function ControlScreen({
     } else {
       triggerControlHaptic('estop');
       voiceChatEstopRef.current?.();
+      lingtuEstopRef.current?.();
       resetControls();
       interruptInput();
-      if (voiceStopActive) showHudNotice('已急停');
+      if (voiceStopActive || lingtuStopActive) showHudNotice('已急停');
     }
   };
   const recoveryPanel = recovery ? RobotRecoveryControls({
@@ -2121,11 +2305,10 @@ export function ControlScreen({
     onFollowUp: recoveryOperator.followUp,
   }) : null;
   const toggleDualCamera = () => {
-    setDualCameraEnabled(prev => {
-      const next = !prev;
-      updateControlPrefs({ dualCameraEnabled: next });
-      return next;
-    });
+    const next = !dualCameraEnabled;
+    setDualCameraEnabled(next);
+    if (!next && depthModeActive) setDepthModeActive(false);
+    updateControlPrefs({ dualCameraEnabled: next });
   };
   const swapCamera = () => setPrimaryCamera(prev => prev === 'front' ? 'rear' : 'front');
   const toggleHeadlight = () => {
@@ -2273,25 +2456,25 @@ export function ControlScreen({
     setSettingsMenuOpen(true);
   }, [openSettingsSignal, handleCancel]);
 
-  const activeHudAlert = useMemo(() => deriveHudAlertBanner({
-    faults: collectHudFaults({ runtimeState, sessionError: controlSession?.error, recoveryError: recoveryOperator.error }),
+  const hudAlertsEnabled = workspaceSettings?.alertsEnabled !== false;
+  const activeHudAlert = useMemo(() => (hudAlertsEnabled ? deriveHudAlertBanner({
+    faults: collectHudFaults({ runtimeState, sessionError: null, recoveryError: recoveryOperator.error }),
     joints: runtimeState?.joints,
     voltageV: runtimeState?.battery?.voltageV ?? null,
     batteryPercent: resolvedBatteryPercent,
-  }), [runtimeState, controlSession?.error, recoveryOperator.error, resolvedBatteryPercent]);
+  }) : null), [hudAlertsEnabled, runtimeState, recoveryOperator.error, resolvedBatteryPercent]);
   const prevHudAlertKeyRef = useRef<string | null>(null);
   useEffect(() => {
     const nextKey = activeHudAlert?.key ?? null;
-    if (nextKey && nextKey !== prevHudAlertKeyRef.current) {
+    if (hudAlertsEnabled && nextKey && nextKey !== prevHudAlertKeyRef.current) {
       triggerControlHaptic('alert');
     }
     prevHudAlertKeyRef.current = nextKey;
-  }, [activeHudAlert?.key]);
+  }, [activeHudAlert?.key, hudAlertsEnabled]);
 
   const batteryAlertMonitorRef = useRef<BatteryAlertMonitor | null>(null);
   const batteryVoltageV = runtimeState?.battery?.voltageV ?? null;
   const batteryMotorsActive = runtimeState?.motorState === 'enabled';
-  const batteryAlertsEnabled = workspaceSettings?.alertsEnabled !== false;
   useEffect(() => {
     if (!immersiveConnectionReady) {
       batteryAlertMonitorRef.current?.reset();
@@ -2305,7 +2488,7 @@ export function ControlScreen({
     }
     const obs = batteryAlertMonitorRef.current.observe(batteryVoltageV, batteryMotorsActive);
     if (!obs.shouldCue || obs.tier === 'normal') return;
-    if (batteryAlertsEnabled) {
+    if (hudAlertsEnabled) {
       playBatteryPureTone(obs.tier, soundVolumePercent, playNativeFeedbackTone);
     }
     showHudNotice(
@@ -2317,7 +2500,7 @@ export function ControlScreen({
     immersiveConnectionReady,
     batteryVoltageV,
     batteryMotorsActive,
-    batteryAlertsEnabled,
+    hudAlertsEnabled,
     soundVolumePercent,
     showHudNotice,
   ]);
@@ -2334,29 +2517,47 @@ export function ControlScreen({
         setFaultPanelOpen(false);
         setBodyHeightPanelOpen(false);
         voiceChat.setOpen(false);
+        lingtuControl.setPanelOpen(false);
       }
       return next;
     });
   };
+  const [sessionErrorDismissed, setSessionErrorDismissed] = useState<string | null>(null);
+  const rawSessionError = controlSession?.error ?? null;
+  const isCriticalSessionError = Boolean(rawSessionError && /停止请求未确认/.test(rawSessionError));
+  useEffect(() => {
+    setSessionErrorDismissed(null);
+    if (!rawSessionError || isCriticalSessionError) return undefined;
+    const timer = setTimeout(() => {
+      if (mountedRef.current) setSessionErrorDismissed(rawSessionError);
+    }, 3000);
+    return () => clearTimeout(timer);
+  }, [rawSessionError, isCriticalSessionError]);
   const passiveFeedbackSuppressed = Boolean(
-    settingsMenuOpen || statusCardOpen || leftCategory === 'action' || voiceChat.open
+    settingsMenuOpen || statusCardOpen || lingtuControl.panelOpen || leftCategory === 'action' || voiceChat.open
     || bodyHeightPanelOpen || speedLimitExpanded || faultPanelOpen || joystickSettingsOpen || inputSettingsOpen,
   );
+  const visibleSessionError = rawSessionError
+    && (isCriticalSessionError || (!reconnecting && sessionErrorDismissed !== rawSessionError))
+    ? rawSessionError
+    : null;
   const activeOperationFeedback = passiveFeedbackSuppressed
     ? null
-    : (controlSession?.error || (operationInFlight
+    : (visibleSessionError || (operationInFlight
       ? `正在${operationInFlight === 'recall' ? '召回' : controlOperationLabels[operationInFlight]}`
-      : feedbackFailed ? operationMessage || feedbackState?.detail || '操作结果未确认，请检查设备状态'
-        : feedbackPending ? operationMessage || '等待设备状态确认' : null));
+      : visibleFailedFeedback ? operationMessage || feedbackState?.detail || '结果未确认'
+        : feedbackPending ? operationMessage || '等待确认' : null));
   const renderCameraHud = () => <View style={[styles.immersiveSurface, { backgroundColor: 'transparent', height: immersiveCanvasHeight }]} testID="control-immersive-surface">
     {controlLandscapeHud({
       robotName: immersiveRobotName,
       connectionLabel: immersiveConnectionLabel,
-      connectionState: immersiveConnectionReady ? 'connected' : directConnection?.fresh ? 'readonly' : 'disconnected',
+      connectionState: immersiveConnectionReady ? 'connected' : reconnecting ? 'connecting' : 'disconnected',
+      reconnecting,
       onBack: handleBack,
       onOpenConnection: workspaceSettings?.connection
         ? () => {
           setStatusCardOpen(false);
+          lingtuControl.setPanelOpen(false);
           setFaultPanelOpen(false);
           setSpeedLimitExpanded(false);
           setBodyHeightPanelOpen(false);
@@ -2378,7 +2579,7 @@ export function ControlScreen({
         <StatusBentoCard
           floating
           connectionLabel={immersiveConnectionLabel}
-          deviceName={immersiveRobotName === 'DOSO 机器狗' ? '机器狗 Wi-Fi' : immersiveRobotName}
+          deviceName={immersiveRobotName}
           joints={runtimeState?.joints}
           hardware={robotHardware}
           videoPhase={videoPresentation?.phase ?? null}
@@ -2409,7 +2610,7 @@ export function ControlScreen({
       showLocalControl: runtimeState?.controlAuthority === 'held',
       showUnlocked: safetyLock === false,
       runtimeState,
-      sessionError: controlSession?.error,
+      sessionError: null,
       recoveryError: recoveryOperator.error,
       policies: hudPolicies,
       onSelectPolicy: handleSelectHudPolicy,
@@ -2556,13 +2757,13 @@ export function ControlScreen({
                 onWizardStepChange={setFirmwareWizardStep}
                 onStepOneReadyChange={setFirmwareStepOneReady}
                 onEnterSafeState={onEnterFirmwareSafeState}
-                onQuickConnectRobot={async (nextHost, nextPort = 13145) => {
+                onQuickConnectRobot={async (nextHost, nextPort = 13145, meta) => {
                   const cleanHost = nextHost.trim();
                   if (!cleanHost) return false;
                   setHostDraft(cleanHost);
                   setPortDraft(String(nextPort));
                   if (!workspaceSettings?.connection) return false;
-                  return await workspaceSettings.connection.onConnectControl(cleanHost, nextPort);
+                  return await workspaceSettings.connection.onConnectControl(cleanHost, nextPort, meta);
                 }}
                 onBack={() => { setFirmwareWizardStep('firmware'); setSettingsSubview('tabs'); }}
               />
@@ -2691,19 +2892,24 @@ export function ControlScreen({
         hotspotScanPulse,
         appVersionLabel: formatInstalledAppVersionLabel(),
         appUpdateBusy,
+        appDownloadBusy,
         appUpdateStatusLabel,
         appUpdateActionLabel: availableAppUpdate ? formatAppUpdateStatus(availableAppUpdate).actionLabel : null,
         onDownloadAppUpdate: availableAppUpdate ? () => {
+          if (appDownloadBusy) return;
+          setAppDownloadBusy(true);
           void openApkDownload(availableAppUpdate, {
             onStatus: label => {
               if (mountedRef.current) setAppUpdateStatusLabel(label);
             },
           }).catch(() => {
             if (mountedRef.current) setAppUpdateStatusLabel('下载失败');
+          }).finally(() => {
+            if (mountedRef.current) setAppDownloadBusy(false);
           });
         } : undefined,
         onCheckAppUpdate: () => {
-          if (appUpdateBusy) return;
+          if (appUpdateBusy || appDownloadBusy) return;
           setAppUpdateBusy(true);
           setAppUpdateStatusLabel(null);
           void checkAndPromptAppUpdate({
@@ -2715,6 +2921,9 @@ export function ControlScreen({
             },
             onDownloadError: () => {
               if (mountedRef.current) setAppUpdateStatusLabel('下载失败');
+            },
+            onDownloadStateChange: downloading => {
+              if (mountedRef.current) setAppDownloadBusy(downloading);
             },
           })
             .catch(() => {
@@ -2791,7 +3000,8 @@ export function ControlScreen({
           onChangeHost: value => { setInlineConnMsg(null); setHostDraft(value); },
           onChangePort: value => { setInlineConnMsg(null); setPortDraft(value); },
           connected: immersiveConnectionReady,
-          readonlyConnected: workspaceSettings.connection.readonlyConnected,
+          connectedRobot: workspaceSettings.connection.connectedRobot,
+          readonlyConnected: false,
           busy: inlineConnBusy,
           statusMessage: inlineConnMsg,
           lastSyncLabel: workspaceSettings.connection.lastSyncLabel,
@@ -2800,7 +3010,7 @@ export function ControlScreen({
             const parsedPort = Number(portDraft.trim());
             const cleanHost = hostDraft.trim();
             if (!cleanHost || !Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
-              setInlineConnMsg('请输入有效的 IP 与端口');
+              setInlineConnMsg('地址无效');
               return;
             }
             setInlineConnBusy(true);
@@ -2808,61 +3018,55 @@ export function ControlScreen({
             void workspaceSettings.connection!.onConnectControl(cleanHost, parsedPort)
               .then(ok => {
                 if (!mountedRef.current) return;
-                setInlineConnMsg(ok ? '已连接控制通道' : '连接未成功，请检查机器狗地址与服务状态');
+                if (ok) {
+                  closeAllHudSettings();
+                  showHudNotice('已连接');
+                } else {
+                  setInlineConnMsg('连接失败');
+                }
               })
-              .catch(caught => {
-                if (mountedRef.current) setInlineConnMsg(caught instanceof Error && caught.message ? caught.message : '连接失败');
+              .catch(() => {
+                if (mountedRef.current) setInlineConnMsg('连接失败');
               })
               .finally(() => { if (mountedRef.current) setInlineConnBusy(false); });
           },
-          onQuickConnect: (nextHost, nextPort) => {
+          onQuickConnect: async (nextHost, nextPort, meta) => {
             const cleanHost = nextHost.trim();
             if (!cleanHost || !Number.isInteger(nextPort) || nextPort < 1 || nextPort > 65535) {
-              setInlineConnMsg('地址格式无效');
-              return;
+              setInlineConnMsg('地址无效');
+              return false;
             }
             setHostDraft(cleanHost);
             setPortDraft(String(nextPort));
             setInlineConnBusy(true);
             setInlineConnMsg(null);
-            void workspaceSettings.connection!.onConnectControl(cleanHost, nextPort)
-              .then(ok => {
-                if (!mountedRef.current) return;
-                setInlineConnMsg(ok ? '已连接控制通道' : '连接未成功，请检查机器狗地址与服务状态');
-              })
-              .catch(caught => {
-                if (mountedRef.current) setInlineConnMsg(caught instanceof Error && caught.message ? caught.message : '连接失败');
-              })
-              .finally(() => { if (mountedRef.current) setInlineConnBusy(false); });
-          },
-          onProbeReadOnly: workspaceSettings.connection.onProbeReadOnly ? () => {
-            const parsedPort = Number(portDraft.trim());
-            const cleanHost = hostDraft.trim();
-            if (!cleanHost || !Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
-              setInlineConnMsg('请输入有效的 IP 与端口');
-              return;
+            try {
+              const ok = await workspaceSettings.connection!.onConnectControl(cleanHost, nextPort, meta);
+              if (!mountedRef.current) return false;
+              if (ok) {
+                closeAllHudSettings();
+                showHudNotice('已连接');
+              } else {
+                setInlineConnMsg('连接失败');
+              }
+              return ok;
+            } catch {
+              if (mountedRef.current) setInlineConnMsg('连接失败');
+              return false;
+            } finally {
+              if (mountedRef.current) setInlineConnBusy(false);
             }
-            setInlineConnBusy(true);
-            setInlineConnMsg(null);
-            void workspaceSettings.connection!.onProbeReadOnly!(cleanHost, parsedPort)
-              .then(ok => {
-                if (!mountedRef.current) return;
-                setInlineConnMsg(ok ? '只读遥测已同步' : '只读读取失败');
-              })
-              .catch(caught => {
-                if (mountedRef.current) setInlineConnMsg(caught instanceof Error && caught.message ? caught.message : '读取失败');
-              })
-              .finally(() => { if (mountedRef.current) setInlineConnBusy(false); });
-          } : undefined,
-          onDisconnect: () => {
-            setInlineConnBusy(true);
-            setInlineConnMsg(null);
-            void workspaceSettings.connection!.onDisconnect()
-              .then(() => { if (mountedRef.current) setInlineConnMsg('已断开连接'); })
-              .finally(() => { if (mountedRef.current) setInlineConnBusy(false); });
           },
-          onOpenAdvanced: workspaceSettings.connection.onOpenAdvanced ? () => openView(workspaceSettings.connection?.onOpenAdvanced) : undefined,
-          onOpenBle: workspaceSettings.connection.onOpenBle ? () => openView(workspaceSettings.connection?.onOpenBle) : undefined,
+          onDisconnect: async () => {
+            setInlineConnBusy(true);
+            setInlineConnMsg(null);
+            try {
+              await workspaceSettings.connection!.onDisconnect();
+              if (mountedRef.current) setInlineConnMsg('已断开');
+            } finally {
+              if (mountedRef.current) setInlineConnBusy(false);
+            }
+          },
         } : undefined,
         onStopNow: handleEmergencyStop,
         stopDisabled: hudStopDisabled,
@@ -2909,7 +3113,9 @@ export function ControlScreen({
           voiceChat.setOpen(false);
           setBodyHeightError(null);
           setBodyHeightPanelOpen(true);
-          if (immersiveConnectionReady) {
+          if (canAutoEnterBodyHeight) {
+            handleSetBodyHeightMode(true);
+          } else if (immersiveConnectionReady) {
             void onRefreshBodyHeight?.().catch(() => undefined);
           }
         },
@@ -2926,11 +3132,9 @@ export function ControlScreen({
       onCapturePhoto: () => { void mediaCapture.capturePhoto(); },
       depthActive: depthModeActive,
       onToggleDepth: () => {
-        setDepthModeActive(prev => {
-          const next = !prev;
-          if (next && !dualCameraEnabled) setDualCameraEnabled(true);
-          return next;
-        });
+        const next = !depthModeActive;
+        setDepthModeActive(next);
+        if (next && !dualCameraEnabled) setDualCameraEnabled(true);
       },
       depthPreview: depthModeActive ? (
         <DepthSnapshotView
@@ -2993,6 +3197,7 @@ export function ControlScreen({
         const next = !voiceChat.open;
         if (next) {
           setStatusCardOpen(false);
+          lingtuControl.setPanelOpen(false);
           setLeftCategory('policy');
           setJointTempOpen(false);
           setJointParamsOpen(false);
@@ -3014,6 +3219,31 @@ export function ControlScreen({
         surfaceTone: 'dark',
         variant: 'wing',
       }) : null,
+      lingtuModeLabel: lingtuControl.available ? lingtuControl.modeLabel : undefined,
+      lingtuModeTone: lingtuControl.available ? lingtuControl.modeTone : undefined,
+      lingtuPanelOpen: lingtuControl.available && lingtuControl.panelOpen,
+      onToggleLingtuPanel: lingtuControl.available ? () => {
+        const next = !lingtuControl.panelOpen;
+        if (next) {
+          setStatusCardOpen(false);
+          setLeftCategory('policy');
+          setJointTempOpen(false);
+          setJointParamsOpen(false);
+          setFaultPanelOpen(false);
+          setSpeedLimitExpanded(false);
+          setBodyHeightPanelOpen(false);
+          voiceChat.setOpen(false);
+        }
+        lingtuControl.setPanelOpen(next);
+      } : undefined,
+      lingtuPanel: lingtuControl.available && lingtuControl.panelOpen ? (
+        <LingtuModePanel
+          accentTone={accentTone}
+          controller={lingtuControl}
+          maxHeight={Math.max(180, effectiveSafeHeight - 110)}
+          onClose={() => lingtuControl.setPanelOpen(false)}
+        />
+      ) : null,
       showVirtualDiscControls,
       onToggleVirtualDiscControls: toggleVirtualDiscControls,
       bodyHeightPanelOpen,
@@ -3033,7 +3263,7 @@ export function ControlScreen({
       joystick: showVirtualDiscControls && configuredJoystickLayout.usable && !joystickSettingsOpen && !inputSettingsOpen ? <ControlJoystickPair
         key={offlinePreview ? 'offline-preview' : 'control'}
         disabled={joystickDisabled}
-        onBlockedPress={selectedInputSource === 'touch' && !offlinePreview && manualControlBlockedReason && !operationInFlight && !passiveFeedbackSuppressed
+        onBlockedPress={selectedInputSource === 'touch' && !offlinePreview && manualControlBlockedReason && !operationInFlight && !passiveFeedbackSuppressed && manualControlBlockedReason !== activeOperationFeedback
           ? () => showHudNotice(manualControlBlockedReason)
           : undefined}
         floating
@@ -3060,6 +3290,7 @@ export function ControlScreen({
       standbyScene,
       standbyPaused: !appActive || leaving,
       accentTone,
+      alertsEnabled: hudAlertsEnabled,
       onStickFrameLayout: handleStickArea,
       video: videoPresentation || videoFrame ? <ControlVideoSurface presentation={videoPresentation} surface={videoFrame} active={appActive && !leaving} onInterrupted={handleCancel}
         backgroundColor="transparent" statusColor="#CFCFCF" /> : null,
@@ -3132,13 +3363,13 @@ export function ControlScreen({
           onWizardStepChange={setFirmwareWizardStep}
           onStepOneReadyChange={setFirmwareStepOneReady}
           onEnterSafeState={onEnterFirmwareSafeState}
-          onQuickConnectRobot={async (nextHost, nextPort = 13145) => {
+          onQuickConnectRobot={async (nextHost, nextPort = 13145, meta) => {
             const cleanHost = nextHost.trim();
             if (!cleanHost) return false;
             setHostDraft(cleanHost);
             setPortDraft(String(nextPort));
             if (!workspaceSettings?.connection) return false;
-            return await workspaceSettings.connection.onConnectControl(cleanHost, nextPort);
+            return await workspaceSettings.connection.onConnectControl(cleanHost, nextPort, meta);
           }}
           onBack={() => { setFirmwareWizardStep('firmware'); setSettingsSubview('tabs'); }}
         />
@@ -3325,9 +3556,9 @@ export function ControlScreen({
               onPress={() => openView(onOpenConnection || onOpenConnectionDiagnostics)}
               style={({ pressed }) => [styles.connection, pressed && styles.pressed]} testID="control-open-connection"
             >
-              <Text style={[styles.label, { color: connected && !directConnection ? colors.successText : colors.muted }]}>{directConnection ? directConnection.fresh ? '状态已读取' : '需重新检查' : connected ? '设备在线' : '设备离线'}</Text>
+              <Text style={[styles.label, { color: connected && !directConnection ? colors.successText : colors.muted }]}>{connected ? '已连接' : reconnecting ? '连接中…' : '未连接'}</Text>
               <Text style={[styles.caption, { color: colors.muted }]}>{batteryLabel}</Text>
-              <Text style={[styles.caption, { color: appearance.blueInk }]}>连接设置</Text>
+              <Text style={[styles.caption, { color: appearance.blueInk }]}>连接机器狗</Text>
             </Pressable>
           </View>
 

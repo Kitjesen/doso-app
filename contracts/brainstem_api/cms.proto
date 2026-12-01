@@ -318,6 +318,7 @@ enum CmsStateKind {
   CMS_STATE_KIND_STANDING = 2;
   CMS_STATE_KIND_WALKING = 3;
   CMS_STATE_KIND_TRANSITIONING = 4;
+  CMS_STATE_KIND_DAMPING = 5;
 }
 
 enum CmsTransitionKind {

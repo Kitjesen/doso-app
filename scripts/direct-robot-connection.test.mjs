@@ -237,7 +237,7 @@ test('snapshots are isolated and deeply frozen and never copy credentials or ext
 });
 
 test('all legitimate FSM/owner values remain observations only, and grounded never means sitting', () => {
-  for (const fsmKind of ['zero', 'grounded', 'standing', 'walking', 'transitioning']) {
+  for (const fsmKind of ['zero', 'grounded', 'standing', 'walking', 'transitioning', 'damping']) {
     for (const owner of ['none', 'grpc', 'yunzhuo']) {
       const input = observation();
       Object.assign(input.status, { fsmKind, owner, motorOutputEnabled: false });

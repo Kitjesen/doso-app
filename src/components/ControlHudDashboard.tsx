@@ -56,8 +56,8 @@ function resolveEnergyState(batteryPercent?: number | null, voltageV?: number | 
     };
   }
   if (typeof voltageV === 'number' && Number.isFinite(voltageV) && voltageV > 0) {
-    // Bus voltage normalized only visually within typical 42V-54.6V range while displaying exact Volts.
-    const ratio = Math.min(1, Math.max(0.12, (voltageV - 42) / 12.6));
+    // 14S pack bus voltage normalized visually across 42V-58.8V while displaying exact Volts.
+    const ratio = Math.min(1, Math.max(0.12, (voltageV - 42) / 16.8));
     return {
       text: `${voltageV.toFixed(1)}V`,
       fillRatio: ratio,

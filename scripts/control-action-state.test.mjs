@@ -14,13 +14,15 @@ test('terrain modes bind exact advertised profile IDs, not similar filenames or 
   assert.ok(getControlTerrainPolicies({ ...state, policyCatalogStatus: 'unknown' }).every(x => x.profileId === null && !x.selected));
 });
 
-test('terrain switching stays available while standing or prone and closes while walking', () => {
+test('terrain switching stays available while standing, prone, or stationary walking and closes while moving', () => {
   const standing = { posture: 'standing', speed: { linearMps: 0, lateralMps: 0, yawRps: 0, source: 'device' } };
   const prone = { posture: 'sitting', speed: { linearMps: 0, lateralMps: 0, yawRps: 0, source: 'device' } };
+  const stationaryWalk = { posture: 'unknown', fsmState: 'walking', speed: { linearMps: 0, lateralMps: 0, yawRps: 0, source: 'device' } };
   assert.equal(controlTerrainSwitchBlock(standing), null);
   assert.equal(controlTerrainSwitchBlock(prone), null);
+  assert.equal(controlTerrainSwitchBlock(stationaryWalk), null);
   assert.match(controlTerrainSwitchBlock({ posture: 'standing', speed: { linearMps: 0.4, lateralMps: 0, yawRps: 0, source: 'device' } }) ?? '', /行走中不可切换/);
-  assert.match(controlTerrainSwitchBlock({ posture: 'unknown', speed: { linearMps: null, lateralMps: null, yawRps: null, source: 'unknown' } }) ?? '', /站立或趴地/);
+  assert.match(controlTerrainSwitchBlock({ posture: 'unknown', speed: { linearMps: null, lateralMps: null, yawRps: null, source: 'unknown' } }) ?? '', /不可切换/);
   assert.equal(controlTerrainMotionBlock({ posture: 'unknown' }), null);
 });
 

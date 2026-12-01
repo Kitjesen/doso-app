@@ -38,7 +38,7 @@ test('native read-only protobuf parser agrees with the real brainstem proto cont
   ]);
   assert.deepEqual(fields('CmsState'), [['CmsStateKind', 'kind', 1], ['CmsTransitionKind', 'transition', 2], ['string', 'gesture_name', 3]]);
   for (const [name, expected] of [
-    ['CmsStateKind', ['ZERO', 'GROUNDED', 'STANDING', 'WALKING', 'TRANSITIONING']],
+    ['CmsStateKind', ['ZERO', 'GROUNDED', 'STANDING', 'WALKING', 'TRANSITIONING', 'DAMPING']],
     ['CmsTransitionKind', ['NONE', 'STAND_UP', 'SIT_DOWN', 'GESTURE']],
     ['ControlOwner', ['NONE', 'GRPC', 'YUNZHUO']],
   ]) {
@@ -138,7 +138,8 @@ test('ListenImu is the existing server stream and omits acceleration when the fi
   assert.match(common, /double w = 1;\s+double x = 2;\s+double y = 3;\s+double z = 4;/);
   const native = await read('android/src/main/java/expo/modules/brainstemgrpc/BrainstemGrpcModule.kt');
   const session = await read('android/src/main/java/expo/modules/brainstemgrpc/ControlSession.kt');
-  assert.match(native, /Events\("onBrainstemImu"\)/);
+  assert.match(native, /Events\([^)]*"onBrainstemImu"[^)]*\)/);
+  assert.match(native, /Events\([^)]*"onBrainstemHistory"[^)]*\)/);
   assert.match(native, /AsyncFunction\("startListenImu"\)/);
   assert.match(native, /AsyncFunction\("stopListenImu"\)/);
   assert.match(session, /MethodType\.SERVER_STREAMING/);

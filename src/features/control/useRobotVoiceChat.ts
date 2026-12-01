@@ -44,6 +44,7 @@ import {
   startTimer,
   stopRobotVoiceReply,
   stopXiaosuanVoice,
+  triggerLingtuMotionStop,
   triggerXiaosuanEstop,
   updateVoiceMemory,
   updateXiaosuanCapabilities,
@@ -381,6 +382,7 @@ export function useRobotVoiceChat(options: {
   const capabilitiesLoadedRef = useRef(false);
   const capabilitiesUnsupportedRef = useRef(false);
   const capabilitiesSyncSeqRef = useRef(0);
+  const estopEpochRef = useRef(0);
   const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const submitRef = useRef<(overrideText?: string) => void>(() => {});
   const autoProbedOriginRef = useRef<string | null>(null);
@@ -632,6 +634,7 @@ export function useRobotVoiceChat(options: {
     autoProbedOriginRef.current = resolvedOrigin;
 
     const controller = new AbortController();
+    const probeEpoch = estopEpochRef.current;
     void (async () => {
       try {
         const probe = await probeLingtuVoiceService({
@@ -640,7 +643,7 @@ export function useRobotVoiceChat(options: {
           allowLocalHttp,
           signal: controller.signal,
         });
-        if (!mountedRef.current || controller.signal.aborted) return;
+        if (!mountedRef.current || controller.signal.aborted || probeEpoch !== estopEpochRef.current) return;
         const targetOrigin = probe.serviceOrigin || resolvedOrigin;
         setActiveServiceOrigin(targetOrigin);
         setServiceMode(probe.mode);
@@ -663,6 +666,7 @@ export function useRobotVoiceChat(options: {
       if (serviceMode === 'xiaosuan' && !seededInitialHistoryRef.current) {
         const targetOrigin = activeServiceOrigin ?? resolvedOrigin;
         const controller = new AbortController();
+        const loadEpoch = estopEpochRef.current;
         void readXiaosuanVoiceTranscript({
           origin: targetOrigin,
           viewerToken,
@@ -670,7 +674,7 @@ export function useRobotVoiceChat(options: {
           signal: controller.signal,
         })
           .then(snap => {
-            if (mountedRef.current && !controller.signal.aborted) {
+            if (mountedRef.current && !controller.signal.aborted && loadEpoch === estopEpochRef.current) {
               applySnapshot(snap, false, true);
             }
           })
@@ -951,6 +955,7 @@ export function useRobotVoiceChat(options: {
     const controller = new AbortController();
     const intervalMs = pollXiaosuanPresenceOnly ? 2_500 : pollXiaosuanTranscript ? 1_200 : 650;
     const timer = setInterval(() => {
+      const pollEpoch = estopEpochRef.current;
       if (pollXiaosuanPresenceOnly) {
         void fetchXiaosuanStatus({
           origin: targetOrigin,
@@ -959,7 +964,7 @@ export function useRobotVoiceChat(options: {
           signal: controller.signal,
         })
           .then(status => {
-            if (!cancelled && mountedRef.current) {
+            if (!cancelled && mountedRef.current && pollEpoch === estopEpochRef.current) {
               applyXiaosuanStatus(status);
             }
           })
@@ -977,7 +982,7 @@ export function useRobotVoiceChat(options: {
           );
       void readTask
         .then(snap => {
-          if (!cancelled && mountedRef.current) {
+          if (!cancelled && mountedRef.current && pollEpoch === estopEpochRef.current) {
             applySnapshot(snap, !pollXiaosuanTranscript, pollXiaosuanTranscript);
           }
         })
@@ -1018,6 +1023,7 @@ export function useRobotVoiceChat(options: {
     let cancelled = false;
     const controller = new AbortController();
     const timer = setInterval(() => {
+      const pollEpoch = estopEpochRef.current;
       void fetchXiaosuanStatus({
         origin: targetOrigin,
         viewerToken,
@@ -1025,7 +1031,7 @@ export function useRobotVoiceChat(options: {
         signal: controller.signal,
       })
         .then(status => {
-          if (!cancelled && mountedRef.current) {
+          if (!cancelled && mountedRef.current && pollEpoch === estopEpochRef.current) {
             applyXiaosuanStatus(status);
           }
         })
@@ -1446,6 +1452,8 @@ export function useRobotVoiceChat(options: {
   }, [activeServiceOrigin, allowLocalHttp, resolvedOrigin, showNotice, viewerToken]);
 
   const onEstopVoice = useCallback(() => {
+    const estopEpoch = ++estopEpochRef.current;
+    capabilitiesSyncSeqRef.current += 1;
     stopListening(true);
     stopRobotVoiceReply();
     setOpenPopoverState('none');
@@ -1465,10 +1473,20 @@ export function useRobotVoiceChat(options: {
       };
     });
     const targetOrigin = activeServiceOrigin ?? resolvedOrigin;
+    if (resolvedOrigin) {
+      void triggerLingtuMotionStop({ origin: resolvedOrigin, viewerToken, allowLocalHttp }).catch(() => false);
+    }
     if (!targetOrigin) return;
+    if (serviceMode === 'conversation' && conversationId && activeTurn) {
+      void cancelLingtuVoiceTurn(
+        { origin: targetOrigin, viewerToken, allowLocalHttp },
+        conversationId,
+        activeTurn.turnId,
+      ).catch(() => undefined);
+    }
     void triggerXiaosuanEstop({ origin: targetOrigin, viewerToken, allowLocalHttp })
       .then(res => {
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || estopEpoch !== estopEpochRef.current) return;
         if (res.capabilities) {
           setCapabilitiesState(prev => mergeCapabilitiesSnapshot(prev, res.capabilities!));
           setXiaosuanStatus(prev => ({ ...prev, capabilities: res.capabilities, activeMove: null, liveState: 'idle' }));
@@ -1477,7 +1495,7 @@ export function useRobotVoiceChat(options: {
       .catch(() => {
         /* Brainstem primary E-Stop already executed; tolerate offline voice service silently. */
       });
-  }, [activeServiceOrigin, allowLocalHttp, resolvedOrigin, stopListening, viewerToken]);
+  }, [activeServiceOrigin, activeTurn, allowLocalHttp, conversationId, resolvedOrigin, serviceMode, stopListening, viewerToken]);
 
   const onRetryConnect = useCallback(() => {
     if (!resolvedOrigin) {

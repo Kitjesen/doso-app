@@ -7,36 +7,119 @@ import ts from 'typescript';
 
 const require = createRequire(import.meta.url);
 
-function load(path, stubs = {}) {
+function load(path, stubs = {}, globals = {}) {
   const source = readFileSync(new URL(`../${path}`, import.meta.url), 'utf8');
-  const code = ts.transpileModule(source, { compilerOptions: {
-    jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022,
-  } }).outputText;
+  const code = ts.transpileModule(source, {
+    fileName: path,
+    compilerOptions: {
+      ...(path.endsWith('.tsx') ? { jsx: ts.JsxEmit.ReactJSX } : {}),
+      module: ts.ModuleKind.CommonJS,
+      target: ts.ScriptTarget.ES2022,
+    },
+  }).outputText;
   const module = { exports: {} };
-  vm.runInNewContext(code, { module, exports: module.exports, require: name => {
-    if (!(name in stubs)) throw new Error(`unexpected dependency ${name}`);
-    return stubs[name];
-  } }, { filename: path });
+  vm.runInNewContext(code, {
+    module,
+    exports: module.exports,
+    setTimeout,
+    clearTimeout,
+    Promise,
+    Date,
+    Object,
+    Array,
+    Map,
+    Set,
+    Number,
+    String,
+    Boolean,
+    Math,
+    JSON,
+    Error,
+    RegExp,
+    ...globals,
+    require: name => {
+      if (!(name in stubs)) throw new Error(`unexpected dependency ${name} in ${path}`);
+      return stubs[name];
+    },
+  }, { filename: path });
   return module.exports;
 }
 
 const rules = load('src/features/robot-lifecycle/robotHotspotRules.ts');
-const session = load('src/features/robot-lifecycle/wifiDiscoverySession.ts', { './robotHotspotRules': rules });
+const session = load('src/features/robot-lifecycle/wifiDiscoverySession.ts', {
+  './robotHotspotRules': rules,
+});
 const copy = load('src/features/robot-lifecycle/wifiDiscoveryCopy.ts', {
   './robotHotspotRules': rules,
   './wifiDiscoverySession': session,
 });
+const recentStoreMod = load('src/features/robot-lifecycle/recentRobotsStore.ts', {
+  'expo-secure-store': {
+    getItemAsync: async () => null,
+    setItemAsync: async () => {},
+    deleteItemAsync: async () => {},
+  },
+  './robotHotspotRules': rules,
+  './wifiDiscoverySession': session,
+});
 
-function mount({ adapter, host = '', port = '13145' } = {}) {
-  const slots = [], cleanups = [];
-  let cursor = 0, unmounted = false;
+function createMemoryRecentStore(initial = []) {
+  let raw = initial.length > 0 ? JSON.stringify({ version: 1, robots: initial }) : null;
+  const store = recentStoreMod.createRecentRobotsStore({
+    async getItem() { return raw; },
+    async setItem(_k, value) { raw = value; },
+    async removeItem() { raw = null; },
+  });
+  return {
+    store,
+    peekRaw: () => {
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : (parsed.robots ?? []);
+    },
+  };
+}
+
+function depsChanged(prev, next) {
+  if (!prev || !next || prev.length !== next.length) return true;
+  for (let i = 0; i < prev.length; i += 1) {
+    if (!Object.is(prev[i], next[i])) return true;
+  }
+  return false;
+}
+
+function mount({
+  adapter,
+  host = '',
+  port = '13145',
+  autoScan = true,
+  scanTrigger = 0,
+  connectedRobot = null,
+  disabled = false,
+  variant = 'settings',
+  initialRecent = [],
+  onQuickConnect,
+  onDisconnect,
+} = {}) {
+  const slots = [];
+  const effectSlots = [];
+  let cursor = 0;
+  let unmounted = false;
   const listeners = new Set();
+  const applied = [];
+  const quickConnects = [];
+  const releaseRef = { current() {} };
+  const mem = createMemoryRecentStore(initialRecent);
+
   const appState = {
     currentState: 'active',
-    addEventListener(_event, callback) { listeners.add(callback); return { remove: () => listeners.delete(callback) }; },
+    addEventListener(_event, callback) {
+      listeners.add(callback);
+      return { remove: () => listeners.delete(callback) };
+    },
   };
-  const applied = [];
-  const releaseRef = { current() {} };
+
+  let pendingEffects = [];
   const react = {
     useState(initial) {
       const i = cursor++;
@@ -46,18 +129,60 @@ function mount({ adapter, host = '', port = '13145' } = {}) {
         slots[i] = typeof value === 'function' ? value(slots[i]) : value;
       }];
     },
-    useRef(initial) { const i = cursor++; if (!(i in slots)) slots[i] = { current: initial }; return slots[i]; },
-    useEffect(effect) { const i = cursor++; if (!(i in slots)) { slots[i] = true; cleanups.push(effect()); } },
+    useRef(initial) {
+      const i = cursor++;
+      if (!(i in slots)) slots[i] = { current: initial };
+      return slots[i];
+    },
+    useMemo(factory, deps) {
+      const i = cursor++;
+      if (!(i in slots) || depsChanged(slots[i].deps, deps)) {
+        slots[i] = { value: factory(), deps };
+      }
+      return slots[i].value;
+    },
+    useCallback(fn, deps) {
+      const i = cursor++;
+      if (!(i in slots) || depsChanged(slots[i].deps, deps)) {
+        slots[i] = { fn, deps };
+      }
+      return slots[i].fn;
+    },
+    useEffect(effect, deps) {
+      const i = cursor++;
+      const prev = effectSlots[i];
+      if (!prev || deps === undefined || depsChanged(prev.deps, deps)) {
+        pendingEffects.push({ index: i, effect, deps });
+      }
+    },
   };
+
+  const rnStub = {
+    Animated: { View: 'View' },
+    Easing: {},
+    AppState: appState,
+    Linking: { openSettings: async () => { applied.push('settings'); } },
+    Pressable: 'Pressable',
+    View: 'View',
+    StyleSheet: { create: value => value },
+  };
+
+  const hookMod = load('src/features/robot-lifecycle/useRobotDiscovery.ts', {
+    react,
+    'react-native': rnStub,
+    './recentRobotsStore': recentStoreMod,
+    './robotHotspotRules': rules,
+    './wifiDiscoveryAdapter': { wifiDiscoveryAdapter: adapter },
+    './wifiDiscoveryCopy': copy,
+    './wifiDiscoverySession': session,
+  });
+
   const panel = load('src/screens/WifiDiscoveryPanel.tsx', {
     react,
     'react/jsx-runtime': require('react/jsx-runtime'),
-    'react-native': {
-      AppState: appState,
-      Linking: { openSettings: async () => { applied.push('settings'); } },
-      Pressable: 'Pressable', View: 'View', StyleSheet: { create: value => value },
-    },
-    '../components/AppText': { Text: 'Text' },
+    '@expo/vector-icons': { Ionicons: 'Ionicons' },
+    'react-native': rnStub,
+    '../components/AppText': { Text: 'Text', TextInput: 'TextInput' },
     '../appearance': {
       getProductAppearance: () => ({
         surface: '#242423', border: '#343432', ink: '#E8E8E6', secondary: '#A0A09B',
@@ -67,31 +192,101 @@ function mount({ adapter, host = '', port = '13145' } = {}) {
     },
     '../theme': { useAppTheme: () => ({ colors: { background: '#1C1C1B', surface: '#242423', line: '#343432' }, isDark: true }) },
     '../typography': { typography: { label: {}, supporting: {} } },
+    '../features/robot-lifecycle/recentRobotsStore': recentStoreMod,
+    '../features/robot-lifecycle/useRobotDiscovery': hookMod,
     '../features/robot-lifecycle/wifiDiscoveryCopy': copy,
     '../features/robot-lifecycle/robotHotspotRules': rules,
     '../features/robot-lifecycle/wifiDiscoveryAdapter': { wifiDiscoveryAdapter: adapter },
     '../features/robot-lifecycle/wifiDiscoverySession': session,
   });
+
   let nodes = [];
-  function render(next = {}) {
-    cursor = 0; nodes = [];
+  let currentProps = {
+    host,
+    port,
+    autoScan,
+    scanTrigger,
+    connectedRobot,
+    disabled,
+    variant,
+  };
+
+  function flushEffects() {
+    const queue = pendingEffects;
+    pendingEffects = [];
+    for (const item of queue) {
+      const prev = effectSlots[item.index];
+      if (prev?.cleanup) prev.cleanup();
+      const cleanup = item.effect();
+      effectSlots[item.index] = {
+        deps: item.deps,
+        cleanup: typeof cleanup === 'function' ? cleanup : null,
+      };
+    }
+  }
+
+  function render(patch = {}) {
+    currentProps = { ...currentProps, ...patch };
+    cursor = 0;
+    nodes = [];
+    pendingEffects = [];
     const walk = node => {
       if (node == null || typeof node === 'boolean') return;
       if (Array.isArray(node)) return node.forEach(walk);
-      if (typeof node !== 'object') { nodes.push({ type: 'copy', value: String(node) }); return; }
-      nodes.push(node); walk(node.props?.children);
+      if (typeof node !== 'object') {
+        nodes.push({ type: 'copy', value: String(node) });
+        return;
+      }
+      nodes.push(node);
+      walk(node.props?.children);
     };
     walk(panel.WifiDiscoveryPanel({
-      currentHost: next.host ?? host, currentPort: next.port ?? port, adapter,
+      adapter,
+      recentStore: mem.store,
+      autoScan: currentProps.autoScan,
+      scanTrigger: currentProps.scanTrigger,
+      connectedRobot: currentProps.connectedRobot,
+      disabled: currentProps.disabled,
+      variant: currentProps.variant,
+      currentHost: currentProps.host,
+      currentPort: currentProps.port,
       onApplyAddress: (nextHost, nextPort) => applied.push([nextHost, nextPort]),
+      onQuickConnect: async (nextHost, nextPort, meta) => {
+        quickConnects.push([nextHost, nextPort, meta]);
+        if (onQuickConnect) return await onQuickConnect(nextHost, nextPort, meta);
+        return true;
+      },
+      onDisconnect,
       releaseRef,
     }));
+    flushEffects();
   }
+
+  async function settle(delayMs = 10) {
+    await new Promise(resolve => setTimeout(resolve, delayMs));
+    render();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    render();
+  }
+
   render();
   return {
-    applied, releaseRef, render, listeners,
-    setAppState(next) { appState.currentState = next; for (const callback of listeners) callback(next); },
-    unmount() { unmounted = true; for (const cleanup of cleanups) cleanup?.(); },
+    panel,
+    applied,
+    quickConnects,
+    releaseRef,
+    recentStore: mem.store,
+    peekRecent: mem.peekRaw,
+    render,
+    settle,
+    setAppState(next) {
+      appState.currentState = next;
+      for (const callback of listeners) callback(next);
+    },
+    unmount() {
+      unmounted = true;
+      for (const slot of effectSlots) slot?.cleanup?.();
+    },
     get copy() { return nodes.filter(node => node.type === 'copy').map(node => node.value).join(' '); },
     element: id => nodes.find(node => node.props?.testID === id),
     elementsByPrefix: prefix => nodes.filter(node => typeof node.props?.testID === 'string' && node.props.testID.startsWith(prefix)),
@@ -99,353 +294,535 @@ function mount({ adapter, host = '', port = '13145' } = {}) {
 }
 
 function deferred() {
-  let resolve, reject;
+  let resolve;
+  let reject;
   const promise = new Promise((yes, no) => { resolve = yes; reject = no; });
   return { promise, resolve, reject };
 }
 
-const singleHotspot = { ssids: ['TopSpeed5GCPE-5525', 'DOSOrobotics'], throttled: false };
+const FORBIDDEN_UI_JARGON = /gRPC|mDNS|Avahi|NsdManager|UDP|\bLAN\b|SSID|13145|13147|只读|控制权|租约|mTLS|\bTLS\b|rssi|信号格|局域网|RFC1918/i;
+
 const lanRobotA = {
   host: '192.168.66.64',
   port: 13145,
   serviceName: 'DOSO-THUNDER-001',
-  robotId: 'THUNDER-DEV-001',
-  displayName: 'DOSO-THUNDER-001',
-  apSsid: 'DOSOrobotics',
+  robotId: 'THUNDER-01',
+  displayName: 'THUNDER-01',
+  model: 'THUNDER 01',
+  apSsid: 'DOSO-AB12CD',
   videoPort: 5050,
   transport: 'lan-dev',
+  brainstemReachable: true,
+  otaReachable: true,
 };
 
-test('Android unified search fills empty host from single hotspot and ignores lab router', async () => {
-  const calls = [];
-  const view = mount({ adapter: {
-    platform: 'android-scan', canJoinKnownHotspot: true, canDiscoverLan: false,
-    async scan() { calls.push('scan'); return singleHotspot; },
-    async currentSsid() { calls.push('current'); return 'TopSpeed5GCPE-5525'; },
-    async joinKnownHotspot() { calls.push('join'); return 'joined'; },
-    async releaseJoinedNetwork() { calls.push('release'); },
-  } });
-  const searchButton = view.element('wifi-discovery-search');
-  assert.equal(searchButton.props.accessibilityRole, 'button');
-  const buttonStyle = Object.assign({}, ...[].concat(searchButton.props.style({ pressed: false })).filter(Boolean));
-  assert.ok(buttonStyle.minHeight >= 48);
-  assert.match(view.copy, /搜索机器狗/);
-  assert.equal(view.element('wifi-discovery-hint'), undefined);
-
-  await searchButton.props.onPress();
-  view.render({ host: '192.168.50.1' });
-  assert.deepEqual(calls, ['scan', 'current']);
-  assert.deepEqual(view.applied, [['192.168.50.1', 13145]]);
-  assert.match(view.copy, /已填入 192\.168\.50\.1:13145/);
-  assert.doesNotMatch(view.copy, /TopSpeed5GCPE-5525|rssi|信号|电量|mDNS|Avahi|NsdManager|gRPC|RFC1918/);
-  assert.equal(view.element('wifi-discovery-join-DOSOrobotics').props.accessibilityRole, 'button');
-  assert.ok(view.element('wifi-discovery-selected-DOSOrobotics'));
-});
-
-test('Android unified search runs hotspot scan and LAN discovery in parallel and renders both sections cleanly', async () => {
-  const calls = [];
+test('exports RobotDiscoveryPanel alias, auto-scans on mount, streams live robots over 0ms recents without fake signal bars or jargon', async () => {
+  const lanDeferred = deferred();
+  let streamCb = null;
   const view = mount({
-    host: '192.168.66.99',
+    initialRecent: [{
+      id: 'THUNDER-01',
+      name: 'THUNDER-01',
+      model: 'THUNDER 01',
+      host: '192.168.66.64',
+      port: 13145,
+      channel: 'wifi',
+      lastConnectedAt: 1_700_000_000_000,
+    }],
     adapter: {
-      platform: 'android-scan', canJoinKnownHotspot: true, canDiscoverLan: true,
-      async scan() { calls.push('scan'); return singleHotspot; },
-      async currentSsid() { calls.push('current'); return 'TopSpeed5GCPE-5525'; },
-      async discoverLanRobots() { calls.push('lan'); return { robots: [lanRobotA], timedOut: false }; },
-      async stopLanDiscovery() { calls.push('stopLan'); },
-      async joinKnownHotspot() { return 'joined'; },
-      async releaseJoinedNetwork() {},
-    },
-  });
-
-  await view.element('wifi-discovery-search').props.onPress();
-  view.render({ host: '192.168.66.99' });
-
-  assert.ok(calls.includes('scan') && calls.includes('lan'));
-  assert.deepEqual(view.applied, []);
-  assert.ok(view.element('wifi-discovery-lan-section'));
-  assert.ok(view.element('wifi-discovery-hotspot-section'));
-  assert.equal(view.element('wifi-discovery-lan-title-192.168.66.64:13145').props.children, 'DOSO-THUNDER-001');
-  assert.equal(view.element('wifi-discovery-lan-id-192.168.66.64:13145').props.children, 'THUNDER-DEV-001');
-  assert.ok(view.element('wifi-discovery-lan-use-192.168.66.64:13145'));
-  assert.equal(view.element('wifi-discovery-lan-selected-192.168.66.64:13145'), undefined);
-
-  // Tapping "选用此设备" fills host & port and updates the badge to "已选".
-  view.element('wifi-discovery-lan-use-192.168.66.64:13145').props.onPress();
-  view.render({ host: '192.168.66.64', port: '13145' });
-  assert.deepEqual(view.applied, [['192.168.66.64', 13145]]);
-  assert.equal(view.element('wifi-discovery-lan-use-192.168.66.64:13145'), undefined);
-  assert.ok(view.element('wifi-discovery-lan-selected-192.168.66.64:13145'));
-  assert.match(view.copy, /已选/);
-});
-
-test('multiple DOSO-* hotspots sort deterministically without silently overwriting host and join exact SSID', async () => {
-  const joined = [];
-  const view = mount({
-    host: '',
-    adapter: {
-      platform: 'android-scan', canJoinKnownHotspot: true, canDiscoverLan: false,
-      async scan() { return { ssids: ['DOSO-XY99', 'DOSO-AB12CD', 'DOSOrobotics'], throttled: false }; },
+      platform: 'android-scan',
+      canJoinKnownHotspot: true,
+      canDiscoverLan: true,
+      async scan() { return { ssids: ['TopSpeed5GCPE-5525'], throttled: false }; },
       async currentSsid() { return 'TopSpeed5GCPE-5525'; },
-      async joinKnownHotspot(ssid) { joined.push(ssid); return 'joined'; },
-      async releaseJoinedNetwork() {},
-    },
-  });
-
-  await view.element('wifi-discovery-search').props.onPress();
-  view.render();
-
-  assert.deepEqual(view.applied, [], 'multiple hotspots must not auto-overwrite host');
-  const cards = view.elementsByPrefix('wifi-discovery-match-');
-  assert.deepEqual(cards.map(card => card.props.testID), [
-    'wifi-discovery-match-DOSO-AB12CD',
-    'wifi-discovery-match-DOSO-XY99',
-    'wifi-discovery-match-DOSOrobotics',
-  ]);
-  assert.equal(view.element('wifi-discovery-title-DOSO-AB12CD').props.children, '机器狗 AB12CD');
-  assert.equal(view.element('wifi-discovery-title-DOSOrobotics').props.children, '机器狗热点');
-
-  // Explicit join targets the exact tapped SSID and marks only that hotspot connected.
-  await view.element('wifi-discovery-join-DOSO-XY99').props.onPress();
-  view.render({ host: '192.168.50.1' });
-  assert.deepEqual(joined, ['DOSO-XY99']);
-  assert.deepEqual(view.applied, [['192.168.50.1', 13145]]);
-  assert.ok(view.element('wifi-discovery-connected-DOSO-XY99'));
-  assert.equal(view.element('wifi-discovery-connected-DOSO-AB12CD'), undefined);
-  assert.equal(view.element('wifi-discovery-selected-DOSO-AB12CD'), undefined);
-});
-
-test('phone connected to robot AP deduplicates LAN 192.168.50.1:13145 onto the hotspot card', async () => {
-  const view = mount({
-    host: '192.168.50.1',
-    adapter: {
-      platform: 'android-scan', canJoinKnownHotspot: true, canDiscoverLan: true,
-      async scan() { return { ssids: ['DOSOrobotics'], throttled: false }; },
-      async currentSsid() { return '"DOSOrobotics"'; },
-      async discoverLanRobots() {
-        return {
-          robots: [{
-            ...lanRobotA,
-            host: '192.168.50.1',
-            port: 13145,
-          }],
-          timedOut: false,
-        };
+      async joinedHotspotSsid() { return null; },
+      onLanRobotFound(cb) {
+        streamCb = cb;
+        return { remove() { streamCb = null; } };
       },
-      async stopLanDiscovery() {},
-      async joinKnownHotspot() { return 'already'; },
-      async releaseJoinedNetwork() {},
-    },
-  });
-
-  await view.element('wifi-discovery-search').props.onPress();
-  view.render({ host: '192.168.50.1' });
-
-  assert.equal(view.element('wifi-discovery-lan-section'), undefined, 'no duplicate LAN card for 192.168.50.1');
-  assert.ok(view.element('wifi-discovery-hotspot-section'));
-  assert.equal(view.element('wifi-discovery-title-DOSOrobotics').props.children, 'DOSO-THUNDER-001');
-  assert.match(view.element('wifi-discovery-ssid-DOSOrobotics').props.children, /DOSOrobotics.*THUNDER-DEV-001/);
-  assert.ok(view.element('wifi-discovery-connected-DOSOrobotics'));
-  assert.ok(view.element('wifi-discovery-selected-DOSOrobotics'));
-});
-
-test('an existing manual address is kept until the user taps 使用此地址', async () => {
-  const view = mount({
-    host: '192.168.66.64',
-    adapter: {
-      platform: 'android-scan', canJoinKnownHotspot: true,
-      async scan() { return singleHotspot; },
-      async currentSsid() { return 'TopSpeed5GCPE-5525'; },
-      async joinKnownHotspot() { throw new Error('join should wait'); },
-      async releaseJoinedNetwork() {},
-    },
-  });
-
-  await view.element('wifi-discovery-search').props.onPress();
-  view.render({ host: '192.168.66.64' });
-  assert.deepEqual(view.applied, []);
-  view.element('wifi-discovery-fill-DOSOrobotics').props.onPress();
-  view.render({ host: '192.168.50.1' });
-  assert.deepEqual(view.applied, [['192.168.50.1', 13145]]);
-});
-
-test('LAN scan failure does not break hotspot scan, and hotspot permission failure still surfaces LAN robots', async () => {
-  const hotspotStillWorks = mount({
-    adapter: {
-      platform: 'android-scan', canJoinKnownHotspot: true, canDiscoverLan: true,
-      async scan() { return singleHotspot; },
-      async currentSsid() { return null; },
-      async discoverLanRobots() { throw Object.assign(new Error('lan failed'), { code: 'discovery_failed' }); },
+      discoverLanRobots: () => lanDeferred.promise,
       async stopLanDiscovery() {},
       async joinKnownHotspot() { return 'joined'; },
       async releaseJoinedNetwork() {},
     },
   });
-  await hotspotStillWorks.element('wifi-discovery-search').props.onPress();
-  hotspotStillWorks.render();
-  assert.ok(hotspotStillWorks.element('wifi-discovery-match-DOSOrobotics'));
-  assert.deepEqual(hotspotStillWorks.applied, [['192.168.50.1', 13145]]);
 
-  const lanStillWorks = mount({
-    host: '192.168.66.99',
+  assert.equal(view.panel.RobotDiscoveryPanel, view.panel.WifiDiscoveryPanel);
+  await view.settle();
+
+  // At 0ms while scanning, recent robot appears immediately in "检测中…" state.
+  assert.ok(view.element('wifi-discovery-item-THUNDER-01'));
+  assert.match(view.copy, /检测中…/);
+  assert.equal(view.elementsByPrefix('wifi-discovery-signal-').length, 0, 'no fake signal bars');
+  assert.doesNotMatch(view.copy, FORBIDDEN_UI_JARGON);
+
+  // Live streaming callback promotes the recent robot to online in-place with zero duplication.
+  streamCb(lanRobotA);
+  view.render();
+  assert.equal(view.elementsByPrefix('wifi-discovery-item-').length, 1);
+  assert.equal(view.element('wifi-discovery-title-THUNDER-01').props.children, 'THUNDER-01');
+  assert.match(view.element('wifi-discovery-meta-THUNDER-01').props.children, /192\.168\.66\.64/);
+  assert.doesNotMatch(view.copy, /检测中…|离线/);
+  assert.ok(view.element('wifi-discovery-connect-THUNDER-01'));
+
+  lanDeferred.resolve({ robots: [lanRobotA], timedOut: false });
+  await view.settle();
+  assert.doesNotMatch(view.copy, FORBIDDEN_UI_JARGON);
+  assert.doesNotMatch(view.copy, /TopSpeed5GCPE-5525/);
+  view.unmount();
+});
+
+test('1-tap hotspot connect auto-joins hotspot, connects 192.168.50.1, exposes restore button, and saves recent robot', async () => {
+  const events = [];
+  let heldSsid = null;
+  const view = mount({
     adapter: {
-      platform: 'android-scan', canJoinKnownHotspot: true, canDiscoverLan: true,
-      async scan() { throw Object.assign(new Error('denied'), { code: 'permission_denied' }); },
-      async currentSsid() { return null; },
+      platform: 'android-scan',
+      canJoinKnownHotspot: true,
+      canDiscoverLan: false,
+      async scan() { return { ssids: ['DOSO-AB12CD'], throttled: false }; },
+      async currentSsid() { return 'HomeWiFi'; },
+      async joinedHotspotSsid() { return heldSsid; },
+      async joinKnownHotspot(ssid) {
+        events.push(['join', ssid]);
+        heldSsid = ssid;
+        return 'joined';
+      },
+      async releaseJoinedNetwork() {
+        events.push(['release']);
+        heldSsid = null;
+      },
+    },
+    onQuickConnect: async (host, port, meta) => {
+      events.push(['connect', host, port, meta.channel, meta.hotspotSsid]);
+      return true;
+    },
+  });
+
+  await view.settle();
+  const btn = view.element('wifi-discovery-connect-hotspot:DOSO-AB12CD');
+  assert.ok(btn);
+
+  await btn.props.onPress();
+  await view.settle(600);
+
+  assert.deepEqual(events, [
+    ['join', 'DOSO-AB12CD'],
+    ['connect', '192.168.50.1', 13145, 'hotspot', 'DOSO-AB12CD'],
+  ]);
+  assert.ok(view.element('wifi-discovery-release'), 'shows 恢复原网络 pill while hotspot is held');
+  assert.equal(view.peekRecent().length, 1);
+  assert.equal(view.peekRecent()[0].channel, 'hotspot');
+  assert.equal(view.peekRecent()[0].hotspotSsid, 'DOSO-AB12CD');
+
+  // Tapping 恢复原网络 releases temporary hotspot binding cleanly.
+  await view.element('wifi-discovery-release').props.onPress();
+  await view.settle();
+  assert.deepEqual(events.at(-1), ['release']);
+  assert.equal(view.element('wifi-discovery-release'), undefined);
+  view.unmount();
+});
+
+test('switching from a held hotspot to a same-Wi-Fi robot releases hotspot before connecting', async () => {
+  const order = [];
+  let heldSsid = 'DOSO-AB12CD';
+  const view = mount({
+    adapter: {
+      platform: 'android-scan',
+      canJoinKnownHotspot: true,
+      canDiscoverLan: true,
+      async scan() { return { ssids: [], throttled: false }; },
+      async currentSsid() { return 'LabWiFi'; },
+      async joinedHotspotSsid() { return heldSsid; },
+      async discoverLanRobots() { return { robots: [lanRobotA], timedOut: false }; },
+      async stopLanDiscovery() {},
+      async joinKnownHotspot() { return 'joined'; },
+      async releaseJoinedNetwork() {
+        order.push('release');
+        heldSsid = null;
+      },
+    },
+    onQuickConnect: async (host) => {
+      order.push(`connect:${host}`);
+      return true;
+    },
+  });
+
+  await view.settle();
+  await view.element('wifi-discovery-connect-THUNDER-01').props.onPress();
+  await view.settle();
+
+  assert.deepEqual(order, ['release', 'connect:192.168.66.64']);
+  view.unmount();
+});
+
+test('pinned connected banner deduplicates the active robot from the list and invokes onDisconnect', async () => {
+  let disconnects = 0;
+  const view = mount({
+    connectedRobot: {
+      id: 'THUNDER-01',
+      name: 'THUNDER-01',
+      model: 'THUNDER 01',
+      host: '192.168.66.64',
+      port: 13145,
+      channel: 'wifi',
+    },
+    onDisconnect: async () => { disconnects += 1; },
+    adapter: {
+      platform: 'android-scan',
+      canJoinKnownHotspot: true,
+      canDiscoverLan: true,
+      async scan() { return { ssids: [], throttled: false }; },
+      async currentSsid() { return 'LabWiFi'; },
+      async joinedHotspotSsid() { return null; },
       async discoverLanRobots() { return { robots: [lanRobotA], timedOut: false }; },
       async stopLanDiscovery() {},
       async joinKnownHotspot() { return 'joined'; },
       async releaseJoinedNetwork() {},
     },
   });
-  await lanStillWorks.element('wifi-discovery-search').props.onPress();
-  lanStillWorks.render({ host: '192.168.66.99' });
-  assert.ok(lanStillWorks.element('wifi-discovery-lan-192.168.66.64:13145'));
+
+  await view.settle();
+  assert.ok(view.element('wifi-discovery-connected-banner'));
+  assert.match(view.copy, /已连接 · 192\.168\.66\.64 · 同一 Wi-Fi/);
+  assert.equal(view.element('wifi-discovery-item-THUNDER-01'), undefined, 'connected robot must not duplicate in list');
+
+  await view.element('wifi-discovery-disconnect').props.onPress();
+  await view.settle();
+  assert.equal(disconnects, 1);
+  view.unmount();
 });
 
-test('permission denial reports concise status and blocked permission exposes settings action', async () => {
-  const denied = mount({ adapter: {
-    platform: 'android-scan', canJoinKnownHotspot: true, canDiscoverLan: false,
-    async scan() { throw Object.assign(new Error('denied'), { code: 'permission_denied' }); },
-    async currentSsid() { return null; },
-    async joinKnownHotspot() { return 'joined'; },
-    async releaseJoinedNetwork() {},
-  } });
-  await denied.element('wifi-discovery-search').props.onPress();
-  denied.render();
-  assert.equal(denied.element('wifi-discovery-status').props.children, '需要搜索权限');
-  assert.equal(denied.element('wifi-discovery-settings'), undefined);
-  assert.deepEqual(denied.applied, []);
-
-  const blocked = mount({ adapter: {
-    platform: 'android-scan', canJoinKnownHotspot: true, canDiscoverLan: false,
-    async scan() { throw Object.assign(new Error('blocked'), { code: 'permission_blocked' }); },
-    async currentSsid() { return null; },
-    async joinKnownHotspot() { return 'cancelled'; },
-    async releaseJoinedNetwork() {},
-  } });
-  await blocked.element('wifi-discovery-search').props.onPress();
-  blocked.render();
-  assert.equal(blocked.element('wifi-discovery-status').props.children, '权限已关闭');
-  await blocked.element('wifi-discovery-settings').props.onPress();
-  assert.deepEqual(blocked.applied, ['settings']);
-});
-
-test('iOS unified search checks current network and optional LAN discovery without preachy disclaimers', async () => {
-  const calls = [];
-  const view = mount({ adapter: {
-    platform: 'ios-current', canJoinKnownHotspot: true, canDiscoverLan: true,
-    async scan() { calls.push('scan'); throw new Error('scan'); },
-    async currentSsid() { calls.push('current'); return null; },
-    async discoverLanRobots() { calls.push('lan'); return { robots: [lanRobotA], timedOut: false }; },
-    async stopLanDiscovery() {},
-    async joinKnownHotspot(ssid) { calls.push(['join', ssid]); return 'cancelled'; },
-    async releaseJoinedNetwork() {},
-  } });
-
-  assert.ok(view.element('wifi-discovery-search'));
-  assert.ok(view.element('wifi-discovery-preset-DOSOrobotics'));
-  await view.element('wifi-discovery-search').props.onPress();
-  view.render();
-  assert.deepEqual(calls, ['current', 'lan']);
-  assert.ok(view.element('wifi-discovery-lan-192.168.66.64:13145'));
-
-  await view.element('wifi-discovery-join-DOSOrobotics').props.onPress();
-  view.render();
-  assert.deepEqual(calls[2], ['join', 'DOSOrobotics']);
-  assert.equal(view.element('wifi-discovery-status').props.children, '已取消加入');
-  assert.deepEqual(view.applied, []);
-});
-
-test('stopping, backgrounding, and unmounting cancel LAN discovery and ignore stale results', async () => {
-  for (const mode of ['stop', 'background', 'unmount']) {
-    const scan = deferred();
-    const lan = deferred();
-    let stopLanCalls = 0;
-    const view = mount({ adapter: {
-      platform: 'android-scan', canJoinKnownHotspot: true, canDiscoverLan: true,
-      scan: () => scan.promise,
+test('manual IP entry is collapsed by default, omits port box, enforces Android non-clipping input style, and validates private IP', async () => {
+  const view = mount({
+    autoScan: false,
+    adapter: {
+      platform: 'android-scan',
+      canJoinKnownHotspot: true,
+      canDiscoverLan: true,
+      async scan() { return { ssids: [], throttled: false }; },
       async currentSsid() { return null; },
-      discoverLanRobots: () => lan.promise,
-      async stopLanDiscovery() { stopLanCalls += 1; },
+      async discoverLanRobots() { return { robots: [], timedOut: false }; },
+      async stopLanDiscovery() {},
       async joinKnownHotspot() { return 'joined'; },
       async releaseJoinedNetwork() {},
-    } });
+    },
+  });
 
-    const searching = view.element('wifi-discovery-search').props.onPress();
-    view.render();
-    assert.match(view.copy, /停止搜索/);
+  assert.equal(view.element('wifi-discovery-manual-input'), undefined, 'manual IP folded by default');
+  assert.doesNotMatch(view.copy, /192\.168\.66\.64|192\.168\.66\.13|192\.168\.66\.190|192\.168\.66\.1/);
+
+  // Expand manual IP disclosure.
+  view.element('wifi-discovery-manual-toggle').props.onPress();
+  view.render();
+  const input = view.element('wifi-discovery-manual-input');
+  assert.ok(input);
+  assert.equal(input.props.value, '', 'no hardcoded IP prefilled');
+  const flatStyle = Object.assign({}, ...[input.props.style].flat(Infinity).filter(Boolean));
+  assert.equal(flatStyle.height, 38);
+  assert.equal(flatStyle.paddingVertical, 0);
+  assert.equal(flatStyle.textAlignVertical, 'center');
+  assert.equal(flatStyle.includeFontPadding, false);
+
+  // Public IP rejected cleanly.
+  input.props.onChangeText('8.8.8.8');
+  view.render();
+  view.element('wifi-discovery-manual-connect').props.onPress();
+  await view.settle();
+  assert.equal(view.quickConnects.length, 0);
+  assert.ok(view.element('wifi-discovery-error'));
+  assert.match(view.copy, /地址无效/);
+
+  // Private IP connects with implicit default port (no exposed port box).
+  view.element('wifi-discovery-manual-input').props.onChangeText('192.168.66.77');
+  view.render();
+  view.element('wifi-discovery-manual-connect').props.onPress();
+  await view.settle();
+  assert.equal(view.quickConnects.length, 1);
+  assert.equal(view.quickConnects[0][0], '192.168.66.77');
+  assert.equal(view.quickConnects[0][1], 13145);
+  assert.doesNotMatch(view.copy, FORBIDDEN_UI_JARGON);
+  view.unmount();
+});
+
+test('offline recent robots show 重连 and support removing from recent list', async () => {
+  const view = mount({
+    initialRecent: [{
+      id: 'THUNDER-02',
+      name: 'THUNDER-02',
+      host: '192.168.66.99',
+      port: 13145,
+      channel: 'wifi',
+      lastConnectedAt: 1_700_000_000_000,
+    }],
+    adapter: {
+      platform: 'android-scan',
+      canJoinKnownHotspot: true,
+      canDiscoverLan: true,
+      async scan() { return { ssids: [], throttled: false }; },
+      async currentSsid() { return null; },
+      async discoverLanRobots() { return { robots: [], timedOut: false }; },
+      async stopLanDiscovery() {},
+      async joinKnownHotspot() { return 'joined'; },
+      async releaseJoinedNetwork() {},
+    },
+  });
+
+  await view.settle();
+  assert.ok(view.element('wifi-discovery-item-THUNDER-02'));
+  assert.match(view.copy, /离线/);
+  assert.match(view.copy, /重连/);
+
+  const removeBtn = view.element('wifi-discovery-remove-THUNDER-02');
+  assert.ok(removeBtn);
+  await removeBtn.props.onPress();
+  await view.settle();
+  assert.equal(view.element('wifi-discovery-item-THUNDER-02'), undefined);
+  assert.equal(view.peekRecent().length, 0);
+  view.unmount();
+});
+
+test('Android missing hotspot permission does not block LAN robots and exposes non-blocking 搜索热点 & 去设置 actions', async () => {
+  let permState = 'permission_denied';
+  let lanAvailable = true;
+  const view = mount({
+    adapter: {
+      platform: 'android-scan',
+      canJoinKnownHotspot: true,
+      canDiscoverLan: true,
+      async hasHotspotScanPermission() { return false; },
+      async scan() {
+        if (permState === 'permission_blocked') throw Object.assign(new Error('blocked'), { code: 'permission_blocked' });
+        return { ssids: ['DOSOrobotics'], throttled: false };
+      },
+      async currentSsid() { return null; },
+      async discoverLanRobots() { return { robots: lanAvailable ? [lanRobotA] : [], timedOut: false }; },
+      async stopLanDiscovery() {},
+      async joinKnownHotspot() { return 'joined'; },
+      async releaseJoinedNetwork() {},
+    },
+  });
+
+  await view.settle();
+  // LAN robot still surfaced despite missing hotspot permission!
+  assert.ok(view.element('wifi-discovery-item-THUNDER-01'));
+  const requestBtn = view.element('wifi-discovery-allow-hotspot');
+  assert.ok(requestBtn, 'non-blocking 搜索热点 action shown');
+
+  permState = 'permission_blocked';
+  lanAvailable = false;
+  requestBtn.props.onPress();
+  await view.settle();
+  const settingsBtn = view.element('wifi-discovery-settings');
+  assert.ok(settingsBtn, '去设置 shown when permission permanently blocked');
+  settingsBtn.props.onPress();
+  await view.settle();
+  assert.deepEqual(view.applied, ['settings']);
+  view.unmount();
+});
+
+test('iOS exposes 机器狗热点 quick connect without preachy disclaimers and scanTrigger refreshes without remount', async () => {
+  let lanCalls = 0;
+  const joined = [];
+  const view = mount({
+    adapter: {
+      platform: 'ios-current',
+      canJoinKnownHotspot: true,
+      canDiscoverLan: true,
+      async scan() { throw new Error('ios cannot scan'); },
+      async currentSsid() { return null; },
+      async discoverLanRobots() { lanCalls += 1; return { robots: [], timedOut: false }; },
+      async stopLanDiscovery() {},
+      async joinKnownHotspot(ssid) { joined.push(ssid); return 'cancelled'; },
+      async releaseJoinedNetwork() {},
+    },
+  });
+
+  await view.settle();
+  assert.equal(lanCalls, 1);
+  assert.ok(view.element('wifi-discovery-ios-hotspot-connect'));
+  assert.doesNotMatch(view.copy, FORBIDDEN_UI_JARGON);
+
+  view.element('wifi-discovery-ios-hotspot-connect').props.onPress();
+  await view.settle();
+  assert.deepEqual(joined, ['DOSOrobotics']);
+  assert.equal(view.quickConnects.length, 0, 'cancelled hotspot join does not connect');
+
+  // Incrementing scanTrigger triggers a fresh scan on the same mounted instance.
+  view.render({ scanTrigger: 1 });
+  await view.settle();
+  assert.equal(lanCalls, 2);
+  view.unmount();
+});
+
+test('stopping, backgrounding, and unmounting cancel active discovery and ignore stale results', async () => {
+  for (const mode of ['stop', 'background', 'unmount']) {
+    const lan = deferred();
+    let stopLanCalls = 0;
+    const view = mount({
+      adapter: {
+        platform: 'android-scan',
+        canJoinKnownHotspot: true,
+        canDiscoverLan: true,
+        async scan() { return { ssids: [], throttled: false }; },
+        async currentSsid() { return null; },
+        discoverLanRobots: () => lan.promise,
+        async stopLanDiscovery() { stopLanCalls += 1; },
+        async joinKnownHotspot() { return 'joined'; },
+        async releaseJoinedNetwork() {},
+      },
+    });
+
+    await view.settle(2);
+    assert.ok(view.element('wifi-discovery-search'));
 
     if (mode === 'stop') {
       view.element('wifi-discovery-search').props.onPress();
       view.render();
-      assert.equal(view.element('wifi-discovery-status').props.children, '已停止搜索');
     } else if (mode === 'background') {
       view.setAppState('background');
       view.render();
-      assert.equal(view.element('wifi-discovery-status').props.children, '搜索已停止');
     } else {
       view.unmount();
     }
 
-    assert.equal(stopLanCalls, 1, `stopLanDiscovery called on ${mode}`);
-    scan.resolve({ ssids: ['DOSOrobotics'], throttled: false });
+    assert.ok(stopLanCalls >= 1, `stopLanDiscovery invoked on ${mode}`);
     lan.resolve({ robots: [lanRobotA], timedOut: false });
-    await searching;
-    if (mode !== 'unmount') view.render();
-    assert.deepEqual(view.applied, [], `no stale apply after ${mode}`);
+    await Promise.resolve();
+    await Promise.resolve();
     if (mode !== 'unmount') {
-      assert.equal(view.element('wifi-discovery-lan-192.168.66.64:13145'), undefined);
+      view.render();
+      assert.equal(view.element('wifi-discovery-item-THUNDER-01'), undefined, `stale result ignored on ${mode}`);
+      view.unmount();
     }
   }
 });
 
-test('inactive sheets and Android join sheet background pause do not cancel or release active work', async () => {
-  const scan = deferred();
+test('Android hotspot join sheet background pause keeps hotspot join alive without releasing network', async () => {
   const join = deferred();
   const releases = [];
-  let stopLanCalls = 0;
-  const view = mount({ adapter: {
-    platform: 'android-scan', canJoinKnownHotspot: true, canDiscoverLan: false,
-    scan: () => scan.promise,
-    async currentSsid() { return null; },
-    async stopLanDiscovery() { stopLanCalls += 1; },
-    joinKnownHotspot: () => join.promise,
-    async releaseJoinedNetwork() { releases.push('release'); },
-  } });
+  const view = mount({
+    adapter: {
+      platform: 'android-scan',
+      canJoinKnownHotspot: true,
+      canDiscoverLan: false,
+      async scan() { return { ssids: ['DOSOrobotics'], throttled: false }; },
+      async currentSsid() { return null; },
+      async joinedHotspotSsid() { return null; },
+      joinKnownHotspot: () => join.promise,
+      async releaseJoinedNetwork() { releases.push('release'); },
+    },
+  });
 
-  const searching = view.element('wifi-discovery-search').props.onPress();
-  view.render();
-  view.setAppState('inactive');
-  view.render();
-  assert.equal(view.element('wifi-discovery-status').props.children, '正在搜索…');
-  assert.equal(stopLanCalls, 0);
-  scan.resolve({ ssids: ['DOSOrobotics'], throttled: false });
-  await searching;
-  view.render();
-  assert.deepEqual(view.applied, [['192.168.50.1', 13145]]);
-
-  view.setAppState('active');
-  const joining = view.element('wifi-discovery-join-DOSOrobotics').props.onPress();
+  await view.settle();
+  const pending = view.element('wifi-discovery-connect-hotspot:DOSOrobotics').props.onPress();
   view.render();
   view.setAppState('background');
   view.render();
-  assert.equal(view.element('wifi-discovery-status').props.children, '正在加入热点…');
   assert.deepEqual(releases, []);
+
   join.resolve('joined');
-  await joining;
-  view.render();
+  await pending;
+  await view.settle(600);
   assert.deepEqual(releases, []);
-  assert.equal(view.element('wifi-discovery-status').props.children, '已加入 DOSOrobotics');
+  assert.equal(view.quickConnects.length, 1);
+  assert.equal(view.quickConnects[0][0], '192.168.50.1');
+  view.unmount();
 });
 
-test('unsupported environments omit search controls cleanly', () => {
-  const view = mount({ adapter: {
-    platform: 'unsupported', canJoinKnownHotspot: false, canDiscoverLan: false,
-    async scan() { throw new Error('scan'); },
-    async currentSsid() { return null; },
-    async joinKnownHotspot() { throw new Error('join'); },
-    async releaseJoinedNetwork() {},
-  } });
-  assert.equal(view.element('wifi-discovery-search'), undefined);
-  assert.equal(view.element('wifi-discovery-hint').props.children, '请手动输入地址');
+test('secured WPA2 hotspot auto-passes default passphrase, reveals inline custom password + system Wi-Fi on failure, and retries with custom passphrase', async () => {
+  const joinCalls = [];
+  let wifiSettingsOpened = 0;
+  const view = mount({
+    adapter: {
+      platform: 'android-scan',
+      canJoinKnownHotspot: true,
+      canDiscoverLan: false,
+      async scan() {
+        return {
+          ssids: ['DOSO-03'],
+          securedSsids: ['DOSO-03'],
+          throttled: false,
+        };
+      },
+      async currentSsid() { return 'OfficeWiFi'; },
+      async joinedHotspotSsid() { return null; },
+      async joinKnownHotspot(ssid, passphrase) {
+        joinCalls.push([ssid, passphrase]);
+        if (passphrase === 'custom10ch') return 'joined';
+        return 'cancelled';
+      },
+      async openWifiSettings() {
+        wifiSettingsOpened += 1;
+        return true;
+      },
+      async releaseJoinedNetwork() {},
+    },
+  });
+
+  await view.settle();
+  const btn = view.element('wifi-discovery-connect-hotspot:DOSO-03');
+  assert.ok(btn);
+
+  // First click tries default WPA2 passphrase 'dosorobotics'; cancelled opens inline password prompt + system Wi-Fi fallback.
+  await btn.props.onPress();
+  await view.settle();
+  assert.deepEqual(joinCalls, [['DOSO-03', 'dosorobotics']]);
+  assert.ok(view.element('wifi-discovery-pass-prompt-hotspot:DOSO-03'));
+  assert.ok(view.element('wifi-discovery-hotspot-open-wifi'));
+  assert.doesNotMatch(view.copy, FORBIDDEN_UI_JARGON);
+
+  // Tapping 系统 Wi-Fi invokes native openWifiSettings.
+  await view.element('wifi-discovery-hotspot-open-wifi').props.onPress();
+  assert.equal(wifiSettingsOpened, 1);
+
+  // Typing custom 10-char password and submitting succeeds and connects 192.168.50.1.
+  view.element('wifi-discovery-hotspot-pass-input').props.onChangeText('custom10ch');
+  view.render();
+  await view.element('wifi-discovery-hotspot-pass-submit').props.onPress();
+  await view.settle(600);
+  assert.deepEqual(joinCalls, [['DOSO-03', 'dosorobotics'], ['DOSO-03', 'custom10ch']]);
+  assert.equal(view.quickConnects.length, 1);
+  assert.equal(view.quickConnects[0][0], '192.168.50.1');
+  view.unmount();
+});
+
+test('returning from background auto-rescans to discover newly joined Wi-Fi robots without flashing away online items on refresh', async () => {
+  let lanCalls = 0;
+  let secondScan = deferred();
+  const view = mount({
+    adapter: {
+      platform: 'android-scan',
+      canJoinKnownHotspot: true,
+      canDiscoverLan: true,
+      async scan() { return { ssids: [], throttled: false }; },
+      async currentSsid() { return 'OfficeWiFi'; },
+      async joinedHotspotSsid() { return null; },
+      discoverLanRobots() {
+        lanCalls += 1;
+        if (lanCalls === 1) return Promise.resolve({ robots: [lanRobotA], timedOut: false });
+        return secondScan.promise;
+      },
+      async stopLanDiscovery() {},
+      async joinKnownHotspot() { return 'joined'; },
+      async releaseJoinedNetwork() {},
+    },
+  });
+
+  await view.settle();
+  assert.equal(lanCalls, 1);
+  assert.ok(view.element('wifi-discovery-item-THUNDER-01'));
+
+  // Background -> Active triggers auto-rescan while keeping previously discovered robot visible (no empty flash).
+  view.setAppState('background');
+  view.render();
+  view.setAppState('active');
+  await view.settle();
+  assert.equal(lanCalls, 2);
+  assert.ok(view.element('wifi-discovery-item-THUNDER-01'), 'keeps online robot visible during refresh');
+
+  secondScan.resolve({ robots: [lanRobotA], timedOut: false });
+  await view.settle();
+  assert.ok(view.element('wifi-discovery-item-THUNDER-01'));
+  view.unmount();
 });

@@ -32,9 +32,12 @@ export interface BrainstemControlTransport {
   acquire(sessionId: string): Promise<BrainstemControlReply>;
   input(sessionId: string, forward: number, lateral: number, yaw: number, sampledAtMonotonicMs?: number): Promise<BrainstemControlReply>;
   interrupt(sessionId: string): Promise<BrainstemControlReply | null>;
+  emergencyStop?(sessionId: string): Promise<BrainstemControlReply | null>;
   close(sessionId: string): Promise<void>;
   /** Optional. Older runtimes keep control and simply never deliver IMU. */
   listenImu?(sessionId: string, onSample: (sample: unknown) => void): () => void;
+  /** Optional. Live Brainstem ListenHistory stream for real-time wheel & walk speed telemetry. */
+  listenHistory?(sessionId: string, onSample: (sample: unknown) => void): () => void;
   readRecovery?(sessionId: string): Promise<RobotRecoveryStatus>;
   recoveryCommand?(sessionId: string, command: RobotRecoveryCommand): Promise<RobotRecoveryStatus>;
   setRecoveryHeartbeat?(sessionId: string, enabled: boolean): void;
@@ -56,12 +59,13 @@ const errorMessages: Record<string, string> = {
   precondition: '机器狗当前状态不允许此操作，请刷新状态后重试。',
   busy: '上一项操作正在处理，请等待机器狗响应。',
   background: '应用已离开前台，输入已暂停。',
-  timeout: '机器狗响应超时，停止状态待确认，请重新连接。',
-  stop_unconfirmed: '停止请求未确认，请检查机器狗状态并使用硬件急停。',
+  timeout: '连接超时',
+  stop_unconfirmed: '停止请求未确认',
   cancelled: '操控已中断，请重试。',
   stale_input: '操控连接已超时，请重试。',
   not_armed: '操控未就绪，请重试。',
   command_rejected: '机器狗未确认控制指令，请检查状态。',
+  preempted: '遥控器使用中',
   unimplemented: '机器狗服务尚不支持此操作。',
   unavailable: '无法连接机器狗，请检查局域网、服务地址及配对证书。',
 };
@@ -159,7 +163,7 @@ export function projectBrainstemControlReply(value: unknown): BrainstemControlRe
   const v = value as Record<string, unknown>;
   if (!v.status || typeof v.status !== 'object') invalid();
   const s = v.status as Record<string, unknown>;
-  if (!['zero', 'grounded', 'standing', 'walking', 'transitioning'].includes(String(s.fsmKind))
+  if (!['zero', 'grounded', 'standing', 'walking', 'transitioning', 'damping'].includes(String(s.fsmKind))
     || !['none', 'stand_up', 'sit_down', 'gesture'].includes(String(s.transition))
     || !['none', 'grpc', 'yunzhuo'].includes(String(s.owner))
     || ['motorOutputEnabled', 'criticalMotorFault', 'grpcLeaseActive', 'readyForWalk'].some(key => typeof s[key] !== 'boolean')
@@ -209,6 +213,7 @@ type NativeControl = {
   sendControlInput(sessionId: string, forward: number, lateral: number, yaw: number): Promise<unknown>;
   sendControlInputAt?(sessionId: string, forward: number, lateral: number, yaw: number, sampledAtMonotonicMs: number): Promise<unknown>;
   interruptControl(sessionId: string): Promise<unknown>;
+  emergencyStopControl?: (sessionId: string) => Promise<unknown>;
   closeControl(sessionId: string): Promise<void>;
   readRecoveryStatus?(sessionId: string): Promise<unknown>;
   recoveryCommand?(sessionId: string, command: string): Promise<unknown>;
@@ -221,6 +226,8 @@ type NativeControl = {
   addListener?(event: string, listener: (payload: unknown) => void): { remove: () => void };
   startListenImu?(sessionId: string): Promise<unknown>;
   stopListenImu?(sessionId: string): Promise<void>;
+  startListenHistory?(sessionId: string): Promise<unknown>;
+  stopListenHistory?(sessionId: string): Promise<void>;
   setKeepScreenOn?(enabled: boolean): Promise<void> | void;
 };
 let native: NativeControl | null = null;
@@ -310,6 +317,15 @@ export const brainstemControlTransport: BrainstemControlTransport = {
   async interrupt(sessionId) {
     try {
       const raw = await client().interruptControl(sessionId);
+      return raw && typeof raw === 'object' && 'status' in raw ? projectBrainstemControlReply(raw) : null;
+    } catch (error) { throw safeBrainstemControlError(error); }
+  },
+  async emergencyStop(sessionId) {
+    try {
+      const bridge = client();
+      const raw = typeof bridge.emergencyStopControl === 'function'
+        ? await bridge.emergencyStopControl(sessionId)
+        : await bridge.interruptControl(sessionId);
       return raw && typeof raw === 'object' && 'status' in raw ? projectBrainstemControlReply(raw) : null;
     } catch (error) { throw safeBrainstemControlError(error); }
   },
@@ -411,6 +427,24 @@ export const brainstemControlTransport: BrainstemControlTransport = {
       stopped = true;
       subscription.remove();
       void bridge.stopListenImu!(sessionId).catch(() => undefined);
+    };
+  },
+  listenHistory(sessionId, onSample) {
+    const bridge = activeControl();
+    if (!bridge || typeof bridge.startListenHistory !== 'function' || typeof bridge.stopListenHistory !== 'function' || typeof bridge.addListener !== 'function') {
+      return () => {};
+    }
+    let stopped = false;
+    const subscription = bridge.addListener('onBrainstemHistory', payload => {
+      if (stopped || !payload || typeof payload !== 'object') return;
+      if ((payload as { sessionId?: unknown }).sessionId !== sessionId) return;
+      onSample(payload);
+    });
+    void bridge.startListenHistory(sessionId).catch(() => undefined);
+    return () => {
+      stopped = true;
+      subscription.remove();
+      void bridge.stopListenHistory!(sessionId).catch(() => undefined);
     };
   },
 };

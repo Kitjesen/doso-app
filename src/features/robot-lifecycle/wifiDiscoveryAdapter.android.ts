@@ -1,28 +1,42 @@
 import { requireOptionalNativeModule } from 'expo';
 import { PermissionsAndroid, Platform } from 'react-native';
 
-import { matchRobotHotspot } from './robotHotspotRules';
+import { isValidWpa2Passphrase, matchRobotHotspot, normalizeSsid } from './robotHotspotRules';
 import {
   androidWifiScanPermission,
   androidWifiScanPermissions,
   clampLanDiscoveryTimeout,
   isWifiJoinResult,
   sanitizeLanDiscoveryPayload,
+  sanitizeLanRobot,
+  sanitizeSeedHosts,
   sanitizeWifiScanPayload,
   wifiErrorFromUnknown,
   WifiDiscoveryError,
+  type DiscoveredLanRobot,
   type LanDiscoveryPayload,
+  type LanRobotFoundSubscription,
+  type NativeLanRobotEvent,
   type WifiDiscoveryAdapter,
   type WifiJoinResult,
+  type WifiScanPayload,
 } from './wifiDiscoverySession';
 
 type NativeRobotWifi = {
   scanSsids(): Promise<unknown>;
-  currentSsid(): Promise<unknown>;
-  joinKnownSsid(ssid: string): Promise<unknown>;
+  cachedSsids?: () => Promise<unknown>;
+  currentSsid?: () => Promise<unknown>;
+  readCurrentSsid?: () => Promise<unknown>;
+  joinedHotspotSsid?: () => Promise<unknown>;
+  joinKnownSsid(ssid: string, passphrase?: string | null): Promise<unknown>;
+  openWifiSettings?: () => Promise<boolean>;
   releaseJoinedNetwork(): Promise<void>;
-  discoverLanRobots?: (timeoutMs?: number) => Promise<unknown>;
+  discoverLanRobots?: (timeoutMs?: number, seedHosts?: string[]) => Promise<unknown>;
   stopLanDiscovery?: () => Promise<void>;
+  addListener?: (
+    eventName: 'onLanRobotFound',
+    listener: (event: NativeLanRobotEvent) => void,
+  ) => { remove: () => void };
 };
 
 function loadNative(): NativeRobotWifi | null {
@@ -34,6 +48,14 @@ function loadNative(): NativeRobotWifi | null {
 }
 
 const nativeModule = loadNative();
+
+export async function checkAndroidWifiScanPermission(apiLevel = Number(Platform.Version)): Promise<boolean> {
+  try {
+    return await PermissionsAndroid.check(androidWifiScanPermission(apiLevel));
+  } catch {
+    return false;
+  }
+}
 
 export async function requestAndroidWifiScanPermission(apiLevel = Number(Platform.Version)): Promise<void> {
   const primary = androidWifiScanPermission(apiLevel);
@@ -52,10 +74,24 @@ function requireNative(module: NativeRobotWifi | null): NativeRobotWifi {
   return module;
 }
 
+function isLegacyArityError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const code = 'code' in error ? String((error as { code: unknown }).code) : '';
+  if (code === 'wifi_off' || code === 'permission_denied' || code === 'discovery_failed') return false;
+  const message = 'message' in error ? String((error as { message: unknown }).message) : '';
+  return /argument|arity|parameter|\bexpected\b/i.test(message) || /ERR_INVALID_ARGUMENT/i.test(code);
+}
+
 async function readSsid(module: NativeRobotWifi | null): Promise<string | null> {
   if (!module) return null;
+  const reader = typeof module.currentSsid === 'function'
+    ? module.currentSsid
+    : typeof module.readCurrentSsid === 'function'
+      ? module.readCurrentSsid
+      : null;
+  if (!reader) return null;
   try {
-    const value = await module.currentSsid();
+    const value = await reader.call(module);
     return typeof value === 'string' ? value : null;
   } catch {
     return null;
@@ -63,9 +99,11 @@ async function readSsid(module: NativeRobotWifi | null): Promise<string | null> 
 }
 
 export function createAndroidWifiDiscoveryAdapter(options?: {
+  checkPermission?: () => Promise<boolean>;
   requestPermission?: () => Promise<void>;
   nativeModule?: NativeRobotWifi | null;
 }): WifiDiscoveryAdapter {
+  const checkPermission = options?.checkPermission ?? (() => checkAndroidWifiScanPermission());
   const requestPermission = options?.requestPermission ?? (() => requestAndroidWifiScanPermission());
   const module = options && 'nativeModule' in options ? options.nativeModule ?? null : nativeModule;
   const hasLanDiscovery = typeof module?.discoverLanRobots === 'function';
@@ -73,7 +111,10 @@ export function createAndroidWifiDiscoveryAdapter(options?: {
     platform: 'android-scan',
     canJoinKnownHotspot: true,
     canDiscoverLan: hasLanDiscovery,
-    async scan() {
+    hasHotspotScanPermission() {
+      return checkPermission();
+    },
+    async scan(): Promise<WifiScanPayload> {
       await requestPermission();
       const native = requireNative(module);
       try {
@@ -82,15 +123,59 @@ export function createAndroidWifiDiscoveryAdapter(options?: {
         throw wifiErrorFromUnknown(error, 'scan_failed');
       }
     },
+    async cachedSsids(): Promise<WifiScanPayload> {
+      if (!module || typeof module.cachedSsids !== 'function') {
+        return { ssids: [], throttled: false };
+      }
+      const permitted = await checkPermission();
+      if (!permitted) return { ssids: [], throttled: false };
+      try {
+        return sanitizeWifiScanPayload(await module.cachedSsids());
+      } catch {
+        return { ssids: [], throttled: false };
+      }
+    },
     currentSsid() {
       return readSsid(module);
     },
-    async discoverLanRobots(timeoutMs?: number): Promise<LanDiscoveryPayload> {
+    async joinedHotspotSsid(): Promise<string | null> {
+      if (!module || typeof module.joinedHotspotSsid !== 'function') return null;
+      try {
+        const value = await module.joinedHotspotSsid();
+        return normalizeSsid(typeof value === 'string' ? value : null);
+      } catch {
+        return null;
+      }
+    },
+    async discoverLanRobots(timeoutMs?: number, seedHosts?: readonly string[]): Promise<LanDiscoveryPayload> {
       if (!module || typeof module.discoverLanRobots !== 'function') {
         return { robots: [], timedOut: false };
       }
+      const clampedTimeout = clampLanDiscoveryTimeout(timeoutMs);
+      const cleanedSeeds = sanitizeSeedHosts(seedHosts);
       try {
-        const payload = await module.discoverLanRobots(clampLanDiscoveryTimeout(timeoutMs));
+        let payload: unknown;
+        if (cleanedSeeds.length > 0) {
+          try {
+            payload = await module.discoverLanRobots(clampedTimeout, [...cleanedSeeds]);
+          } catch (error) {
+            if (isLegacyArityError(error)) {
+              payload = await module.discoverLanRobots(clampedTimeout);
+            } else {
+              throw error;
+            }
+          }
+        } else {
+          try {
+            payload = await module.discoverLanRobots(clampedTimeout);
+          } catch (error) {
+            if (isLegacyArityError(error)) {
+              payload = await module.discoverLanRobots(clampedTimeout, []);
+            } else {
+              throw error;
+            }
+          }
+        }
         return sanitizeLanDiscoveryPayload(payload);
       } catch (error) {
         throw wifiErrorFromUnknown(error, 'discovery_failed');
@@ -104,22 +189,81 @@ export function createAndroidWifiDiscoveryAdapter(options?: {
         /* stopping LAN discovery is best-effort */
       }
     },
-    async joinKnownHotspot(ssid: string): Promise<WifiJoinResult> {
+    onLanRobotFound(listener: (robot: DiscoveredLanRobot) => void): LanRobotFoundSubscription {
+      if (!module || typeof module.addListener !== 'function') {
+        return { remove() {} };
+      }
+      try {
+        const sub = module.addListener('onLanRobotFound', (event: NativeLanRobotEvent) => {
+          const robot = sanitizeLanRobot(event);
+          if (robot) listener(robot);
+        });
+        return {
+          remove() {
+            try {
+              sub?.remove?.();
+            } catch {
+              /* listener cleanup is best-effort */
+            }
+          },
+        };
+      } catch {
+        return { remove() {} };
+      }
+    },
+    async joinKnownHotspot(ssid: string, passphrase?: string): Promise<WifiJoinResult> {
       const matched = matchRobotHotspot(ssid);
       if (!matched) throw new WifiDiscoveryError('join_failed');
-      await requestPermission();
+      const cleanPass = typeof passphrase === 'string' ? passphrase.trim() : '';
+      if (cleanPass.length > 0 && !isValidWpa2Passphrase(cleanPass)) {
+        throw new WifiDiscoveryError('invalid_passphrase');
+      }
+      // Android Q+ WifiNetworkSpecifier does not require location permission.
       const native = requireNative(module);
       try {
-        const result = await native.joinKnownSsid(matched.ssid);
+        let result: unknown;
+        if (cleanPass.length > 0) {
+          try {
+            result = await native.joinKnownSsid(matched.ssid, cleanPass);
+          } catch (error) {
+            if (isLegacyArityError(error)) {
+              result = await native.joinKnownSsid(matched.ssid);
+            } else {
+              throw error;
+            }
+          }
+        } else {
+          try {
+            result = await native.joinKnownSsid(matched.ssid, null);
+          } catch (error) {
+            if (isLegacyArityError(error)) {
+              result = await native.joinKnownSsid(matched.ssid);
+            } else {
+              throw error;
+            }
+          }
+        }
         if (!isWifiJoinResult(result)) throw new WifiDiscoveryError('join_failed');
         return result;
       } catch (error) {
         throw wifiErrorFromUnknown(error, 'join_failed');
       }
     },
+    async openWifiSettings(): Promise<boolean> {
+      if (!module || typeof module.openWifiSettings !== 'function') return false;
+      try {
+        return Boolean(await module.openWifiSettings());
+      } catch {
+        return false;
+      }
+    },
     async releaseJoinedNetwork() {
       if (!module) return;
-      try { await module.releaseJoinedNetwork(); } catch { /* restoring the previous network is best-effort */ }
+      try {
+        await module.releaseJoinedNetwork();
+      } catch {
+        /* restoring the previous network is best-effort */
+      }
     },
   };
 }

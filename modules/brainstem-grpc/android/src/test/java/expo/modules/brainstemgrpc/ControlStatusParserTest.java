@@ -19,10 +19,10 @@ public final class ControlStatusParserTest {
     catch (IOException expected) { /* fixed safe message */ }
   }
   public static void main(String[] args) throws Exception {
-    String[] kinds = {"zero", "grounded", "standing", "walking", "transitioning"};
+    String[] kinds = {"zero", "grounded", "standing", "walking", "transitioning", "damping"};
     String[] transitions = {"none", "stand_up", "sit_down", "gesture"};
     String[] owners = {"none", "grpc", "yunzhuo"};
-    for (int k = 0; k < 5; k++) for (int t = 0; t < 4; t++) for (int o = 0; o < 3; o++) {
+    for (int k = 0; k < 6; k++) for (int t = 0; t < 4; t++) for (int o = 0; o < 3; o++) {
       // Real proto fields: fsm=1(kind=1, transition=2), enabled=2, owner=3,
       // fault=4, lease=5, ready=9, owner_id=10. owner_id must never escape.
       Map<String, Object> result = ControlStatusParser.parse(bytes(10,4,8,k,16,t,16,1,24,o,32,1,40,1,48,123,56,1,64,9,72,1,82,6,115,101,99,114,101,116,88,1,96,1));
@@ -39,7 +39,7 @@ public final class ControlStatusParserTest {
     ControlStatusParser.parse(bytes(56,255,255,255,255,255,255,255,255,255,1)); // uint64 max
     ControlStatusParser.parse(bytes(48,255,255,255,255,15)); // uint32 max
     for (byte[] bad : new byte[][] {
-      bytes(0), bytes(8,0), bytes(10,3,8,1), bytes(10,2,8,5), bytes(10,2,16,4), bytes(24,3),
+      bytes(0), bytes(8,0), bytes(10,3,8,1), bytes(10,2,8,6), bytes(10,2,16,4), bytes(24,3),
       bytes(16,2), bytes(32,2), bytes(40,2), bytes(72,2), bytes(64,10), bytes(16,128),
       bytes(16,255,255,255,255,255,255,255,255,255,2), bytes(16,1,16,0), bytes(10,4,8,1,8,2),
       bytes(82,1,255), bytes(10,3,26,1,255), bytes(48,128,128,128,128,16), bytes(107), bytes(108),

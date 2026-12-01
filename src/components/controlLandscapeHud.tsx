@@ -92,7 +92,8 @@ export type LandscapePostureOption = Readonly<{
 export type ControlLandscapeHudProps = Readonly<{
   robotName: string;
   connectionLabel: string;
-  connectionState?: 'connected' | 'readonly' | 'disconnected';
+  connectionState?: 'connected' | 'connecting' | 'readonly' | 'disconnected';
+  reconnecting?: boolean;
   onBack: () => void;
   onOpenConnection?: () => void;
   onOpenJointStatus?: () => void;
@@ -194,6 +195,11 @@ export type ControlLandscapeHudProps = Readonly<{
   onStopVoice?: () => void;
   onBrakeMove?: () => void;
   voiceChatPanel?: ReactNode;
+  lingtuModeLabel?: string;
+  lingtuModeTone?: 'normal' | 'active' | 'estop';
+  lingtuPanelOpen?: boolean;
+  onToggleLingtuPanel?: () => void;
+  lingtuPanel?: ReactNode;
   showVirtualDiscControls?: boolean;
   onToggleVirtualDiscControls?: () => void;
   bodyHeightPanelOpen?: boolean;
@@ -231,6 +237,7 @@ export type ControlLandscapeHudProps = Readonly<{
   standbyDriveInput?: StandbyDriveInput | null;
   standbyPaused?: boolean;
   accentTone?: ControlAccentTone;
+  alertsEnabled?: boolean;
 }>;
 
 function SafeAreaGuides({ insets }: { insets: LandscapeSafeInsets }) {
@@ -403,17 +410,18 @@ export function deriveHudAlertBanner({
   voltageV?: number | null;
   batteryPercent?: number | null;
 }): HudAlertBanner | null {
-  const nonTempFaults = faults.filter(item => !item.id.startsWith('joint-temp-'));
+  const nonTempFaults = faults.filter(item => !item.id.startsWith('joint-temp-') && item.id !== 'control-session-error');
   if (nonTempFaults.length > 0) {
     const primary = nonTempFaults[0];
     const hasCritical = nonTempFaults.some(item => item.severity === 'critical');
     const shortText = nonTempFaults.length === 1 && primary.title.length <= 10 ? primary.title : '检测到故障';
+    const canClearFault = nonTempFaults.some(item => item.id !== 'recovery-error' && !item.id.startsWith('joint-offline-'));
     return {
       key: `fault:${primary.id}:${nonTempFaults.length}`,
       kind: 'fault',
       severity: hasCritical ? 'critical' : 'warning',
       text: shortText,
-      canClearFault: true,
+      canClearFault,
     };
   }
 
@@ -475,7 +483,7 @@ function resolveBatterySummary(batteryPercent?: number | null, voltageV?: number
     };
   }
   if (typeof voltageV === 'number' && Number.isFinite(voltageV) && voltageV > 0) {
-    const ratio = Math.min(1, Math.max(0.14, (voltageV - 42) / 12.6));
+    const ratio = Math.min(1, Math.max(0.14, (voltageV - 42) / 16.8));
     return {
       text: `${voltageV.toFixed(1)}V`,
       fillRatio: ratio,
@@ -495,6 +503,7 @@ export function controlLandscapeHud({
   robotName,
   connectionLabel,
   connectionState,
+  reconnecting = false,
   onBack,
   onOpenConnection,
   onOpenJointStatus,
@@ -593,6 +602,11 @@ export function controlLandscapeHud({
   onStopVoice,
   onBrakeMove,
   voiceChatPanel,
+  lingtuModeLabel,
+  lingtuModeTone = 'normal',
+  lingtuPanelOpen = false,
+  onToggleLingtuPanel,
+  lingtuPanel,
   bodyHeightPanelOpen = false,
   onToggleBodyHeightPanel,
   bodyHeight = null,
@@ -627,8 +641,11 @@ export function controlLandscapeHud({
   standbyDriveInput = null,
   standbyPaused = false,
   accentTone = 'graphite',
+  alertsEnabled = true,
 }: ControlLandscapeHudProps) {
-  const connection = connectionState ?? (connectionLabel === '已连接' ? 'connected' : connectionLabel.includes('只读') ? 'readonly' : 'disconnected');
+  const rawConnection = connectionState ?? (connectionLabel === '已连接' ? 'connected' : connectionLabel.includes('连接中') ? 'connecting' : connectionLabel.includes('只读') ? 'readonly' : 'disconnected');
+  const connection: 'connected' | 'readonly' | 'disconnected' = rawConnection === 'connected' ? 'connected' : rawConnection === 'readonly' ? 'readonly' : 'disconnected';
+  const isConnecting = rawConnection === 'connecting' || (connection === 'disconnected' && reconnecting);
   const hasFrontVideo = video != null && video !== false;
   const hasRearVideo = rearVideo != null && rearVideo !== false;
   const showMainFront = primaryCamera === 'front';
@@ -736,14 +753,16 @@ export function controlLandscapeHud({
       { id: 'platform', label: '高台', disabled: true, selected: false, hint: '暂无可用模式' },
     ];
   const hasVoiceOverlay = Boolean(voiceChatOpen && voiceChatPanel);
+  const hasLingtuOverlay = Boolean(lingtuPanelOpen && lingtuPanel);
   const anyCenterFloatingPanel = (faultPanelOpen && faults.length > 0) || Boolean(recovery);
   const anyFloatingPanel = anyCenterFloatingPanel || bodyHeightPanelOpen;
-  const centerModalOpen = Boolean(settingsMenu || statusCardOpen || leftCategory === 'action' || anyFloatingPanel);
+  const centerModalOpen = Boolean(settingsMenu || statusCardOpen || hasLingtuOverlay || leftCategory === 'action' || anyFloatingPanel);
   const leftTelemetryVisible = !settingsMenu && !statusCardOpen && leftCategory !== 'action' && !(narrowStage && anyCenterFloatingPanel);
   const pipVisible = dualCameraEnabled && !settingsMenu && !statusCardOpen && leftCategory !== 'action' && !(narrowStage && anyCenterFloatingPanel);
   const hideSticksForOverlay = Boolean(
     settingsMenu
     || statusCardOpen
+    || hasLingtuOverlay
     || leftCategory === 'action'
     || anyCenterFloatingPanel
     || (bodyHeightPanelOpen && effectiveStageH < 560)
@@ -755,8 +774,8 @@ export function controlLandscapeHud({
     Math.max(edgeTop + (shortStage ? 114 : compactStage ? 126 : sp(134)), edgeTop + 108),
     Math.max(edgeTop + 108, effectiveStageH - bottomBarClearance - (shortStage ? 196 : 234)),
   );
-  const suppressEmptyVideo = anyFloatingPanel || hasVoiceOverlay || leftCategory !== 'policy' || Boolean(settingsMenu) || statusCardOpen;
-  const showAlertBanner = Boolean(alertBanner && !centerModalOpen && !confirmation && leftCategory === 'policy');
+  const suppressEmptyVideo = anyFloatingPanel || hasVoiceOverlay || hasLingtuOverlay || leftCategory !== 'policy' || Boolean(settingsMenu) || statusCardOpen;
+  const showAlertBanner = Boolean(alertsEnabled && alertBanner && !centerModalOpen && !confirmation && leftCategory === 'policy');
   const duplicateFaultFeedback = Boolean(
     showAlertBanner
     && alertBanner?.kind === 'fault'
@@ -793,7 +812,8 @@ export function controlLandscapeHud({
     && typeof bodyHeight.currentHeightM === 'number' && Number.isFinite(bodyHeight.currentHeightM) && bodyHeight.currentHeightM > 0
     ? `${bodyHeight.currentHeightM.toFixed(2)}m`
     : null;
-  const remoteControlled = runtimeState?.controlOwner === 'remote' || runtimeState?.controlOwner === 'robot-remote';
+  const remoteControlled = runtimeState?.controlOwner === 'robot-remote';
+  const otherDeviceControlled = runtimeState?.controlOwner === 'remote';
   const battery = resolveBatterySummary(batteryPercent, voltageV);
   const inlineTempText = tempSummary.maxTempC !== null ? `${Math.round(tempSummary.maxTempC)}°C` : null;
   const voltageDisplayText = typeof voltageV === 'number' && Number.isFinite(voltageV) && voltageV > 0
@@ -813,7 +833,7 @@ export function controlLandscapeHud({
     ? 'P'
     : runtimeState?.posture === 'sitting'
       ? 'S'
-      : runtimeState?.posture === 'standing'
+      : runtimeState?.fsmState === 'walking' || runtimeState?.posture === 'standing'
         ? (speedMag > 0.04 ? 'D' : 'N')
         : 'P';
 
@@ -833,13 +853,19 @@ export function controlLandscapeHud({
   };
 
   const showHighSpeedOption = Boolean(onSelectSpeedMode && (speedMode === 'normal' || speedMode === 'high'));
-  const wifiHeaderLabel = connection === 'connected' && robotName && robotName !== 'DOSO 机器狗'
-    ? robotName
-    : '机器狗 Wi-Fi';
+  const cleanRobotName = robotName && !/^\d{1,3}(\.\d{1,3}){3}(:\d+)?$/.test(robotName.trim()) && robotName !== '机器狗 Wi-Fi'
+    ? robotName.trim()
+    : 'DOSO 机器狗';
+  const wifiHeaderLabel = connection === 'connected'
+    ? cleanRobotName
+    : isConnecting
+      ? '连接中…'
+      : '连接机器狗';
 
   const standby3dInteractive = !activeMainFeedReceiving
     && !settingsMenu
     && !statusCardOpen
+    && !hasLingtuOverlay
     && !confirmation
     && !voiceChatOpen
     && !faultPanelOpen
@@ -973,8 +999,8 @@ export function controlLandscapeHud({
             style={[styles.bottomThreeCardRow, { bottom: edgeBottom, gap: ultraNarrowStage ? 4 : narrowStage ? 5 : sp(8), left: edgeX, right: edgeX }]}
             testID="control-hud-left-controls"
           >
-            {/* Left Trigger: Single Unified Living Bot Orb (Tap = Dialogue/Stop, Hold = Speak) + Amber Walk-Lock Badge */}
-            <View style={[styles.voiceOrbDock, { gap: narrowStage ? 5 : 8 }]} testID="control-hud-utility-card">
+            {/* Left Trigger: Living Bot Orb + Settings Dock (diagonal opposite from Top-Right E-Stop) */}
+            <View style={[styles.voiceOrbDock, { gap: narrowStage ? 6 : sp(8) }]} testID="control-hud-utility-card">
               {onToggleVoiceChat ? (() => {
                 const moveActive = Boolean(voiceChatActiveMove?.active);
                 const voiceBusyState = moveActive || voiceChatLiveState === 'listening' || voiceChatLiveState === 'thinking' || voiceChatLiveState === 'speaking' || voiceChatActive;
@@ -1116,6 +1142,41 @@ export function controlLandscapeHud({
                   <Text numberOfLines={1} style={styles.walkUnlockBadgeText}>走动中</Text>
                 </Pressable>
               ) : null}
+
+              {/* Settings Dock Pill — placed bottom-left (diagonal opposite from Top-Right E-Stop to eliminate mis-taps) */}
+              {(() => {
+                const showSettingsLabel = !narrowStage && !(voiceChatWalkUnlocked && compactStage);
+                const btnHeight = shortStage ? 34 : sp(38);
+                return (
+                  <Pressable
+                    accessibilityLabel={settingsLabel}
+                    accessibilityRole="button"
+                    accessibilityState={{ expanded: settingsOpen }}
+                    onPress={onOpenSettings}
+                    style={({ pressed }) => [
+                      styles.dockCard,
+                      styles.settingsDockBtn,
+                      {
+                        gap: sp(5),
+                        minHeight: btnHeight,
+                        minWidth: btnHeight,
+                        paddingHorizontal: showSettingsLabel ? sp(11) : 0,
+                        paddingVertical: shortStage ? 2 : sp(3),
+                      },
+                      settingsOpen && { backgroundColor: activeItemBg, borderColor: activeBadgeBorder },
+                      pressed && styles.pressed,
+                    ]}
+                    testID="control-hud-settings"
+                  >
+                    <Ionicons color={settingsOpen ? activeIconTint : INK} name="settings-outline" size={narrowStage ? 15 : sp(15)} />
+                    {showSettingsLabel ? (
+                      <Text numberOfLines={1} style={[styles.cardItemText, { fontSize: dockFont, lineHeight: dockLine }, settingsOpen && { color: activeIconTint, fontWeight: '600' }]}>
+                        设置
+                      </Text>
+                    ) : null}
+                  </Pressable>
+                );
+              })()}
             </View>
 
             {/* Center Dock: 使能 | 站立 坐下 摔倒恢复 | 姿态 动作 ▾ */}
@@ -1679,6 +1740,7 @@ export function controlLandscapeHud({
               faulted: runtimeState?.faultStatus === 'active',
               leased: bodyHeightLeased,
               remoteControlled,
+              otherDeviceControlled,
               moving: bodyHeightMoving,
               busy: bodyHeightBusy,
               error: bodyHeightError,
@@ -1818,6 +1880,27 @@ export function controlLandscapeHud({
               testID="control-status-overlay"
             >
               {statusCardOverlay}
+            </View>
+          </>
+        ) : null}
+
+        {hasLingtuOverlay && !settingsMenu && !statusCardOpen ? (
+          <>
+            <Pressable
+              accessibilityLabel="关闭导航模式背景"
+              accessibilityRole="button"
+              onPress={event => {
+                if (!event || event.target === event.currentTarget) onToggleLingtuPanel?.();
+              }}
+              style={styles.statusBackdrop}
+              testID="control-lingtu-backdrop"
+            />
+            <View
+              pointerEvents="box-none"
+              style={[styles.lingtuPanelOverlay, { right: edgeX, top: topBarClearance + sp(4) }]}
+              testID="control-lingtu-overlay"
+            >
+              {lingtuPanel}
             </View>
           </>
         ) : null}
@@ -2011,29 +2094,37 @@ export function controlLandscapeHud({
             testID="control-telemetry"
           >
             <Pressable
-              accessibilityLabel={`机器狗 Wi-Fi ${connectionLabel}`}
+              accessibilityLabel={connection === 'connected' ? `${cleanRobotName} 已连接` : isConnecting ? '正在连接机器狗' : '连接机器狗'}
               accessibilityRole="button"
               accessibilityState={{ disabled: !onOpenConnection }}
               disabled={!onOpenConnection}
               onPress={onOpenConnection}
-              style={({ pressed }) => [styles.bareTopItem, { gap: sp(4) }, pressed && styles.pressed]}
+              style={({ pressed }) => [
+                styles.bareTopItem,
+                connection !== 'connected' && [
+                  styles.connectCtaPill,
+                  { borderRadius: sp(14), minHeight: sp(28), paddingHorizontal: ultraNarrowStage ? sp(8) : sp(10), paddingVertical: sp(3) },
+                ],
+                { gap: sp(4) },
+                pressed && styles.pressed,
+              ]}
               testID="control-open-connection"
             >
               <View
                 style={[
                   styles.connectionDot,
                   { borderRadius: sp(4), height: sp(7), width: sp(7) },
-                  connection === 'connected' ? styles.connectedDot : connection === 'readonly' ? styles.readonlyDot : null,
+                  connection === 'connected' ? styles.connectedDot : isConnecting ? styles.readonlyDot : null,
                 ]}
                 testID="control-hud-connection-dot"
               />
               <Ionicons color={connection === 'connected' ? EMERALD_INK : INK} name="wifi-outline" size={sp(13)} />
-              <Text numberOfLines={1} style={[styles.bareTextStrong, { fontSize: fBody, lineHeight: fBodyLine, maxWidth: effectiveStageW < 590 ? 64 : ultraNarrowStage ? 78 : narrowStage ? 84 : compactStage ? 96 : 124 }]}>
+              <Text numberOfLines={1} style={[styles.bareTextStrong, { fontSize: fBody, lineHeight: fBodyLine, maxWidth: effectiveStageW < 590 ? 74 : ultraNarrowStage ? 84 : narrowStage ? 92 : compactStage ? 104 : 132 }]}>
                 {wifiHeaderLabel}
               </Text>
-              {connection !== 'disconnected' && !ultraNarrowStage && !(narrowStage && (recordingActive || faults.length > 0)) ? (
+              {connection === 'connected' && !ultraNarrowStage && !(narrowStage && (recordingActive || faults.length > 0)) ? (
                 <Text numberOfLines={1} style={[styles.bareTextMuted, { fontSize: fMeta, lineHeight: fMetaLine }]}>
-                  {connectionLabel}
+                  已连接
                 </Text>
               ) : null}
             </Pressable>
@@ -2097,6 +2188,57 @@ export function controlLandscapeHud({
               </View>
             ) : null}
 
+            {onToggleLingtuPanel ? (
+              <Pressable
+                accessibilityLabel={`导航模式 ${lingtuModeLabel ?? '避障遥控'}`}
+                accessibilityRole="button"
+                accessibilityState={{ expanded: lingtuPanelOpen }}
+                onPress={onToggleLingtuPanel}
+                style={({ pressed }) => [
+                  styles.statusEntryPill,
+                  {
+                    borderRadius: sp(14),
+                    gap: sp(4),
+                    minHeight: sp(28),
+                    paddingHorizontal: ultraNarrowStage ? sp(7) : sp(9),
+                    paddingVertical: sp(3),
+                  },
+                  lingtuModeTone === 'estop' && styles.lingtuPillEstop,
+                  (lingtuPanelOpen || lingtuModeTone === 'active') && lingtuModeTone !== 'estop' && {
+                    backgroundColor: activeItemBg,
+                    borderColor: activeBadgeBorder,
+                  },
+                  pressed && styles.pressed,
+                ]}
+                testID="control-hud-lingtu-mode"
+              >
+                <View
+                  style={[
+                    styles.statusEntryDot,
+                    {
+                      backgroundColor: lingtuModeTone === 'estop'
+                        ? RED_ESTOP
+                        : lingtuModeTone === 'active'
+                          ? (isBlueAccent ? FSD_BLUE : EMERALD_DOT)
+                          : EMERALD_DOT,
+                    },
+                  ]}
+                />
+                <Text
+                  numberOfLines={1}
+                  style={[
+                    styles.statusEntryLabel,
+                    { fontSize: fMeta, lineHeight: fMetaLine },
+                    lingtuModeTone === 'estop' && { color: '#FCA5A5' },
+                    lingtuPanelOpen && lingtuModeTone !== 'estop' && { color: activeIconTint },
+                  ]}
+                >
+                  {lingtuModeLabel ?? '避障遥控'}
+                </Text>
+                <Ionicons color={lingtuPanelOpen ? activeIconTint : MUTED} name={lingtuPanelOpen ? 'chevron-up' : 'chevron-down'} size={sp(12)} />
+              </Pressable>
+            ) : null}
+
             {/* Prominent Frosted Status Card Trigger (状态 · 55.4V · 36°C ▾) — toggles floating Status Bento Card */}
             <Pressable
               accessibilityLabel={`设备状态 ${statusMetricText}`}
@@ -2149,33 +2291,25 @@ export function controlLandscapeHud({
               <Ionicons color={statusCardOpen ? activeIconTint : MUTED} name={statusCardOpen ? 'chevron-up' : 'chevron-down'} size={sp(12)} />
             </Pressable>
 
-            {/* Bare Floating Settings Trigger */}
-            <Pressable
-              accessibilityLabel={settingsLabel}
-              accessibilityRole="button"
-              accessibilityState={{ expanded: settingsOpen }}
-              onPress={onOpenSettings}
-              style={({ pressed }) => [styles.bareTopItem, { gap: sp(4), minHeight: sp(28) }, pressed && styles.pressed]}
-              testID="control-hud-settings"
-            >
-              <Ionicons color={settingsOpen ? activeIconTint : INK} name="settings-outline" size={sp(14)} />
-              <Text numberOfLines={1} style={[styles.bareText, { fontSize: fBody, lineHeight: fBodyLine }, settingsOpen && { color: activeIconTint, fontWeight: '600' }]}>
-                设置
-              </Text>
-            </Pressable>
-
-            {/* Bare Floating High-Contrast Unobstructed Red E-Stop (NEVER occluded!) */}
+            {/* Isolated High-Contrast Unobstructed Red E-Stop Safety Pill (NEVER occluded, separated from Status/Settings!) */}
             <Pressable
               accessibilityHint={stopHint}
               accessibilityLabel="软件急停"
               accessibilityRole="button"
               accessibilityState={{ disabled: stopDisabled }}
               disabled={stopDisabled}
-              hitSlop={{ top: 8, bottom: 10, left: 10, right: 10 }}
+              hitSlop={{ top: 8, bottom: 10, left: 6, right: 10 }}
               onPress={onStop}
               style={({ pressed }) => [
                 styles.bareEstopBtn,
-                { gap: sp(5), minHeight: sp(34), paddingHorizontal: sp(6), paddingVertical: sp(3) },
+                {
+                  borderRadius: sp(15),
+                  gap: sp(5),
+                  marginLeft: ultraNarrowStage ? 6 : narrowStage ? 8 : sp(14),
+                  minHeight: sp(30),
+                  paddingHorizontal: ultraNarrowStage ? sp(8) : sp(11),
+                  paddingVertical: sp(3),
+                },
                 stopDisabled && styles.bareEstopDisabled,
                 pressed && !stopDisabled && styles.pressed,
               ]}
@@ -2313,19 +2447,30 @@ const styles = StyleSheet.create({
   bareTextMuted: { color: 'rgba(242, 242, 242, 0.72)', fontWeight: '500', ...TEXT_SHADOW },
   bareFaultText: { color: '#FCA5A5', fontVariant: ['tabular-nums'], fontWeight: '700', ...TEXT_SHADOW },
   connectionDot: { backgroundColor: '#6B6B6B', borderRadius: 4, height: 7, width: 7 },
+  connectCtaPill: {
+    backgroundColor: 'rgba(24, 24, 24, 0.84)',
+    borderColor: 'rgba(255, 255, 255, 0.22)',
+    borderWidth: 1,
+  },
   connectedDot: { backgroundColor: EMERALD_DOT },
   readonlyDot: { backgroundColor: '#F59E0B' },
   telemetryItem: { alignItems: 'center', flexDirection: 'row', flexShrink: 0, gap: 3 },
   recordingDot: { backgroundColor: RED_ESTOP, borderRadius: 3, height: 6, width: 6 },
   bareEstopBtn: {
     alignItems: 'center',
+    backgroundColor: 'rgba(185, 28, 28, 0.24)',
+    borderColor: 'rgba(239, 68, 68, 0.60)',
+    borderRadius: 15,
+    borderWidth: 1,
     flexDirection: 'row',
     flexShrink: 0,
     gap: 5,
     justifyContent: 'center',
-    minHeight: 28,
+    minHeight: 30,
   },
   bareEstopDisabled: {
+    backgroundColor: 'rgba(127, 29, 29, 0.14)',
+    borderColor: 'rgba(239, 68, 68, 0.22)',
     opacity: 1,
   },
   stopRing: {
@@ -2398,6 +2543,8 @@ const styles = StyleSheet.create({
   hiddenBehindPopover: { opacity: 0 },
   statusBackdrop: { backgroundColor: 'rgba(12, 12, 12, 0.44)', bottom: 0, elevation: 12, left: 0, position: 'absolute', right: 0, top: 0, zIndex: 12 },
   statusCardOverlay: { alignItems: 'center', elevation: 13, justifyContent: 'center', left: 0, overflow: 'hidden', paddingHorizontal: 12, position: 'absolute', right: 0, zIndex: 13 },
+  lingtuPanelOverlay: { elevation: 13, position: 'absolute', zIndex: 13 },
+  lingtuPillEstop: { backgroundColor: 'rgba(217, 45, 32, 0.24)', borderColor: 'rgba(239, 68, 68, 0.55)' },
   settingsLayer: { ...StyleSheet.absoluteFill, elevation: 15, zIndex: 15 },
   settingsBackdrop: { backgroundColor: 'rgba(12, 12, 12, 0.44)', bottom: 0, elevation: 1, left: 0, position: 'absolute', right: 0, top: 0, zIndex: 1 },
 
@@ -2527,9 +2674,13 @@ const styles = StyleSheet.create({
     zIndex: 10,
   },
   voiceOrbDock: {
-    alignItems: 'center',
+    alignItems: 'flex-end',
     flexDirection: 'row',
     gap: 8,
+  },
+  settingsDockBtn: {
+    flexShrink: 0,
+    justifyContent: 'center',
   },
   botOrbBtn: {
     alignItems: 'center',
