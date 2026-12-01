@@ -22,8 +22,8 @@ export function FontProvider({ children }: PropsWithChildren) {
       .then(() => { if (active) setWebReady(true); }, () => { if (active) setWebReady(false); });
     return () => { active = false; };
   }, [loaded]);
-  if (!error && (!loaded || webReady === null)) return <View style={styles.loading}><ActivityIndicator accessibilityLabel="正在准备界面" color="#9BB5C5" /></View>;
+  if (!error && (!loaded || webReady === null)) return <View style={styles.loading}><ActivityIndicator accessibilityLabel="正在准备界面" color={Platform.OS === 'android' ? '#141414' : '#9BB5C5'} style={Platform.OS === 'android' ? styles.hiddenSpinner : undefined} /></View>;
   return <ProductFontContext.Provider value={Platform.OS !== 'ios' && loaded && webReady === true}><View collapsable={false} testID="app-font-system" style={styles.root}>{children}</View></ProductFontContext.Provider>;
 }
 
-const styles = StyleSheet.create({ root: { flex: 1 }, loading: { flex: 1, backgroundColor: '#1C1C1B', alignItems: 'center', justifyContent: 'center' } });
+const styles = StyleSheet.create({ root: { flex: 1 }, loading: { flex: 1, backgroundColor: '#141414', alignItems: 'center', justifyContent: 'center' }, hiddenSpinner: { opacity: 0 } });

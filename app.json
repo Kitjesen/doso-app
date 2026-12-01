@@ -3,9 +3,9 @@
     "name": "DOSO",
     "slug": "hongsen",
     "scheme": "doso",
-    "version": "0.0.7",
+    "version": "0.0.17",
     "orientation": "landscape",
-    "icon": "./assets/brand/doso-lighthouse-app-icon.png",
+    "icon": "./assets/brand/doso-robot-app-icon.png",
     "userInterfaceStyle": "automatic",
     "ios": {
       "supportsTablet": true,
@@ -18,12 +18,12 @@
     },
     "android": {
       "adaptiveIcon": {
-        "backgroundColor": "#FFFFFF",
-        "foregroundImage": "./assets/brand/doso-lighthouse-adaptive-foreground.png"
+        "backgroundColor": "#F4F9FC",
+        "foregroundImage": "./assets/brand/doso-robot-adaptive-foreground.png"
       },
       "predictiveBackGestureEnabled": false,
       "package": "com.doso.robot",
-      "versionCode": 7,
+      "versionCode": 17,
       "intentFilters": [
         {
           "action": "VIEW",
@@ -84,7 +84,6 @@
           "isAndroidMotionActivityEnabled": false
         }
       ],
-      "expo-splash-screen",
       "./plugins/withLegacyBleLocationPermissions",
       "./plugins/withPinnedWebRtcAndroid",
       "./plugins/withReceiveOnlyWebRtc",

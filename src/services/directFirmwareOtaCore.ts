@@ -3,7 +3,7 @@ import type { CloudOtaRelease } from './firmwareOtaCore';
 export const DEFAULT_OTA_BASE_URL = 'https://api.dosorobotics.com/ota';
 export const DEFAULT_ROBOT_OTA_PORT = 13147;
 export const DEFAULT_ROBOT_MODEL = 'THUNDER 01';
-export const DEFAULT_ROBOT_HW_REV = 'rdk-s100p';
+export const DEFAULT_ROBOT_HW_REV = 'arm64-universal';
 
 const PHASE_LABELS: Record<string, string> = {
   idle: '就绪',
@@ -148,6 +148,16 @@ const SERVICE_LABELS: Record<string, string> = {
   'doso-cloud-link.service': '连云服务',
   'doso-ops-tunnel.service': '运维隧道',
   'doso-voice.service': '语音服务',
+  'lt-stack.target': '导航服务组',
+  'lt-host.service': '导航网关',
+  'lt-driver.service': '运动桥接',
+  'lt-lidar.service': '雷达采集',
+  'lt-slam.service': '定位建图',
+  'lt-maps.service': '地图服务',
+  'lt-nav.service': '自主导航',
+  'lt-terrain.service': '地形感知',
+  'lt-explore.service': '自主探索',
+  'lt-camera.service': '相机采集',
 };
 
 export function describeRobotServiceLabel(unit: string): string {
@@ -273,6 +283,99 @@ export function isUniversalHardwareRevision(hw: string | null | undefined): bool
   return normalized === '*' || normalized === 'any' || normalized === 'arm64-universal';
 }
 
+const BASE64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+
+function decodeBase64UrlToUtf8(input: string): string | null {
+  const clean = input.trim().replace(/-/g, '+').replace(/_/g, '/');
+  if (!clean) return null;
+  const padLen = (4 - (clean.length % 4)) % 4;
+  const padded = clean + '='.repeat(padLen);
+  const bytes: number[] = [];
+  for (let i = 0; i < padded.length; i += 4) {
+    const a = BASE64_ALPHABET.indexOf(padded[i]);
+    const b = BASE64_ALPHABET.indexOf(padded[i + 1]);
+    const c = padded[i + 2] === '=' ? -1 : BASE64_ALPHABET.indexOf(padded[i + 2]);
+    const d = padded[i + 3] === '=' ? -1 : BASE64_ALPHABET.indexOf(padded[i + 3]);
+    if (a < 0 || b < 0 || (padded[i + 2] !== '=' && c < 0) || (padded[i + 3] !== '=' && d < 0)) {
+      return null;
+    }
+    bytes.push((a << 2) | (b >> 4));
+    if (c >= 0) bytes.push(((b & 15) << 4) | (c >> 2));
+    if (d >= 0) bytes.push(((c & 3) << 6) | d);
+  }
+  try {
+    if (typeof TextDecoder === 'function') {
+      return new TextDecoder('utf-8').decode(new Uint8Array(bytes));
+    }
+  } catch {
+    // Fall back to ASCII/UTF-8 decode below.
+  }
+  let out = '';
+  for (let i = 0; i < bytes.length; i += 1) {
+    out += String.fromCharCode(bytes[i]);
+  }
+  try {
+    return decodeURIComponent(escape(out));
+  } catch {
+    return out;
+  }
+}
+
+export function extractSignedManifestHardwareRevision(
+  manifest: Pick<SignedManifestEnvelope, 'payload'> | null | undefined,
+): string | null {
+  if (!manifest?.payload) return null;
+  const decoded = decodeBase64UrlToUtf8(manifest.payload);
+  if (!decoded) return null;
+  try {
+    const parsed = JSON.parse(decoded) as Record<string, unknown>;
+    const raw = typeof parsed.hardwareRevision === 'string'
+      ? parsed.hardwareRevision
+      : typeof parsed.hardware_revision === 'string'
+        ? parsed.hardware_revision
+        : null;
+    const trimmed = raw?.trim();
+    return trimmed ? trimmed : null;
+  } catch {
+    return null;
+  }
+}
+
+export function isHardwareRevisionCompatible(
+  targetHardwareRevision: string | null | undefined,
+  robotHardwareRevision: string | null | undefined,
+): boolean {
+  const target = (targetHardwareRevision ?? '').trim();
+  if (!target) return false;
+  if (isUniversalHardwareRevision(target)) return true;
+  const robot = (robotHardwareRevision ?? '').trim();
+  if (!robot) return false;
+  return target.toLowerCase() === robot.toLowerCase();
+}
+
+export function isSignedManifestCompatibleWithRobot(
+  manifest: Pick<SignedManifestEnvelope, 'payload'> | null | undefined,
+  profile: Pick<RobotLocalOtaProfile, 'hardwareRevision'>,
+): boolean {
+  const manifestHw = extractSignedManifestHardwareRevision(manifest);
+  if (!manifestHw) return true;
+  return isHardwareRevisionCompatible(manifestHw, profile.hardwareRevision);
+}
+
+export function resolveDownloadHardwareRevision(
+  releaseHardwareRevision?: string | null,
+  robotHardwareRevision?: string | null,
+): string {
+  if (isUniversalHardwareRevision(releaseHardwareRevision)) {
+    return DEFAULT_ROBOT_HW_REV;
+  }
+  const robotHw = robotHardwareRevision?.trim();
+  if (robotHw) return robotHw;
+  const releaseHw = releaseHardwareRevision?.trim();
+  if (releaseHw) return releaseHw;
+  return DEFAULT_ROBOT_HW_REV;
+}
+
 export function isCachedPackageExpired(
   pkg: Pick<CachedFirmwarePackage, 'manifestExpiresAtMs'>,
   nowMs = Date.now(),
@@ -284,11 +387,10 @@ export function isCachedPackageCompatibleWithRobot(
   pkg: Pick<CachedFirmwarePackage, 'release'>,
   profile: Pick<RobotLocalOtaProfile, 'model' | 'hardwareRevision'>,
 ): boolean {
-  if (pkg.release.model !== profile.model) return false;
-  return (
-    isUniversalHardwareRevision(pkg.release.hardwareRevision)
-    || pkg.release.hardwareRevision === profile.hardwareRevision
-  );
+  const pkgModel = (pkg.release.model ?? '').trim().toLowerCase();
+  const robotModel = (profile.model ?? '').trim().toLowerCase();
+  if (!pkgModel || pkgModel !== robotModel) return false;
+  return isHardwareRevisionCompatible(pkg.release.hardwareRevision, profile.hardwareRevision);
 }
 
 export function parsePublicFirmwareLatestPayload(raw: unknown): PublicFirmwareLatestPayload {
@@ -754,17 +856,17 @@ export async function runRobotSafePrepSequence(options: {
     return;
   }
 
-  // Never disable motors mid-transition; wait until the active motion completes first.
-  if (snap.fsmKind === 'transitioning') {
+  // Never disable motors mid-transition or soft-damp; wait until settling completes first.
+  if (snap.fsmKind === 'transitioning' || snap.fsmKind === 'damping') {
     options.onStep?.('waiting_transition');
     const deadline = now() + transitionTimeoutMs;
     while (now() < deadline) {
       await sleep(pollIntervalMs);
       snap = options.readSnapshot();
       assertSafePrepControlReady(snap);
-      if (snap.fsmKind !== 'transitioning') break;
+      if (snap.fsmKind !== 'transitioning' && snap.fsmKind !== 'damping') break;
     }
-    if (snap.fsmKind === 'transitioning') {
+    if (snap.fsmKind === 'transitioning' || snap.fsmKind === 'damping') {
       throw new Error('cms_state_not_grounded');
     }
   }

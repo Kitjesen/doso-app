@@ -35,6 +35,7 @@ export function useBrainstemControl({ ownerKey, ready, autoConnectEndpoint, auto
   const callbacks = useMemo(() => ({
     connect: recovery.connect.bind(recovery), action: session.action.bind(session), acquire: session.acquire.bind(session),
     retryNow: () => recovery.retryNow(),
+    manualReconnect: () => recovery.manualReconnect(),
     setImuNotifyEnabled: (enabled: boolean) => session.setImuNotifyEnabled(enabled),
     setSpeedMode: (mode: 'normal' | 'high') => session.setSpeedMode(mode),
     onSetBodyHeightMode: (enabled: boolean) => session.setBodyHeightMode(enabled),
@@ -81,23 +82,27 @@ export function useBrainstemControl({ ownerKey, ready, autoConnectEndpoint, auto
     });
     void session.refreshRecovery();
     let recoveryPollTick = 0;
+    let speedModePollTick = 0;
     const timer = setInterval(() => {
       void recovery.tick();
       void session.refresh().then(async () => {
-        if (session.speedMode === null && session.state.connected) {
+        if (session.state.connected && session.speedMode !== 'unsupported'
+          && (session.speedMode === null || (!session.state.leaseActive && (++speedModePollTick % 10 === 0)))) {
           await session.refreshSpeedMode();
         }
         if (session.state.connected && (session.bodyHeight.active || (session.bodyHeight.available && !session.bodyHeightStatusSynced))) {
           await session.refreshBodyHeight();
         }
-        const urgentRecovery = Boolean(
-          session.recoveryStatus === null
-          || session.recoveryStatus.sessionSelected
-          || session.runtimeState.recoveryMode?.selected
-          || session.runtimeState.faultStatus === 'active',
-        );
-        if (urgentRecovery || (++recoveryPollTick % 3 === 0)) {
-          await session.refreshRecovery();
+        if (session.recoveryStatus?.service !== 'missing') {
+          const urgentRecovery = Boolean(
+            session.recoveryStatus === null
+            || session.recoveryStatus.sessionSelected
+            || session.runtimeState.recoveryMode?.selected
+            || session.runtimeState.faultStatus === 'active',
+          );
+          if (urgentRecovery || (++recoveryPollTick % 10 === 0)) {
+            await session.refreshRecovery();
+          }
         }
       });
     }, 500);

@@ -34,16 +34,20 @@ import {
   isReleaseNewerThanRobot,
   isReleaseSupportedByApp,
   isRestartingOtaPhase,
+  isSignedManifestCompatibleWithRobot,
+  isUniversalHardwareRevision,
   loadCachedFirmwarePackages,
   packagesRequireSafetyGate,
   partitionCatalogForFirmwareScreen,
   pushCachedFirmwareToRobot,
   readRobotLocalOtaStatus,
   releaseCategoryKey,
+  resolveDownloadHardwareRevision,
   retryRobotLocalOtaInstall,
   ROBOT_OTA_SERVICE_UNIT,
   shouldDisplayRobotService,
   totalCachedPackageBytes,
+  updateCachedPackageManifest,
   type CachedFirmwarePackage,
   type PublicFirmwareLatestPayload,
   type RobotLocalOtaJob,
@@ -159,17 +163,10 @@ type Props = {
   onWizardStepChange?: (step: FirmwareWizardStep) => void;
   onStepOneReadyChange?: (ready: boolean) => void;
   onEnterSafeState?: (onStep?: (step: SafePrepStep) => void) => Promise<void>;
-  onQuickConnectRobot?: (host: string, port?: number) => Promise<boolean | void> | void;
+  onQuickConnectRobot?: (host: string, port?: number, meta?: { name?: string; model?: string; channel?: 'wifi' | 'hotspot'; hotspotSsid?: string | null; firmwareVersion?: string | null }) => Promise<boolean | void> | void;
   onOpenConnection?: () => void;
   onBack: () => void;
 };
-
-const QUICK_ROBOT_HOSTS = [
-  { label: '默认 .64', host: '192.168.66.64' },
-  { label: '三号机 .13', host: '192.168.66.13' },
-  { label: '四号机 .190', host: '192.168.66.190' },
-  { label: '热点 .1', host: '192.168.66.1' },
-] as const;
 
 function releasePushOrder(release: Pick<CloudOtaRelease, 'artifactType' | 'component'>): number {
   if (release.artifactType === 'release_bundle') return 0;
@@ -316,15 +313,14 @@ export function FirmwareUpdateScreen({
   // One-time inline verification drawer, inline connect drawer & compact service panel.
   const [firstInitPromptOpen, setFirstInitPromptOpen] = useState(false);
   const [servicesPanelOpen, setServicesPanelOpen] = useState(false);
-  const [connectDrawerOpen, setConnectDrawerOpen] = useState(false);
-  const [hotspotScannerOpen, setHotspotScannerOpen] = useState(false);
+  const [connectDrawerOpen, setConnectDrawerOpen] = useState(!robotHost);
   const [connectingInline, setConnectingInline] = useState(false);
   const [connectedOverrideHost, setConnectedOverrideHost] = useState<string | null>(null);
   const [servicesBusyUnit, setServicesBusyUnit] = useState<string | null>(null);
   const [robotServices, setRobotServices] = useState<RobotServiceStatus[] | null>(null);
   const [serviceInitializing, setServiceInitializing] = useState(false);
   const [serviceInitProgress, setServiceInitProgress] = useState<TransferProgress | null>(null);
-  const [deviceHost, setDeviceHost] = useState(robotHost ?? '192.168.66.64');
+  const [deviceHost, setDeviceHost] = useState(robotHost ?? '');
   const [deviceAccount, setDeviceAccount] = useState('sunrise');
   const [devicePasscode, setDevicePasscode] = useState('');
 
@@ -332,8 +328,15 @@ export function FirmwareUpdateScreen({
     if (robotHost) {
       setDeviceHost(robotHost);
       setConnectedOverrideHost(null);
+      setConnectDrawerOpen(false);
     }
   }, [robotHost]);
+
+  useEffect(() => {
+    if (wizardStep === 'device' && !connectedOverrideHost && !robotHost && !robotStatus && !servicesPanelOpen && !firstInitPromptOpen) {
+      setConnectDrawerOpen(true);
+    }
+  }, [wizardStep, connectedOverrideHost, robotHost, robotStatus, servicesPanelOpen, firstInitPromptOpen]);
 
   const activeRobotHost = connectedOverrideHost || robotHost || deviceHost.trim() || null;
 
@@ -385,30 +388,37 @@ export function FirmwareUpdateScreen({
     }
   }, [connectedOverrideHost, robotHost, setWizardStep]);
 
-  const handleInlineConnect = useCallback(async (rawHost: string, port = 13145) => {
+  const handleInlineConnect = useCallback(async (
+    rawHost: string,
+    port = 13145,
+    meta?: { name?: string; model?: string; channel?: 'wifi' | 'hotspot'; hotspotSsid?: string | null; firmwareVersion?: string | null },
+  ): Promise<boolean> => {
     const cleanHost = rawHost.trim();
     if (!cleanHost) {
-      setRobotError('请输入设备地址');
-      return;
+      setRobotError('地址无效');
+      return false;
     }
     setDeviceHost(cleanHost);
     setConnectedOverrideHost(cleanHost);
     setConnectingInline(true);
     setRobotError(null);
+    let controlConnected = false;
     try {
       if (onQuickConnectRobot) {
         try {
-          await Promise.resolve(onQuickConnectRobot(cleanHost, port));
+          const result = await Promise.resolve(onQuickConnectRobot(cleanHost, port, meta));
+          controlConnected = result === true;
         } catch {
           // Keep probing device upgrade service directly even if control handshake is unavailable.
         }
       }
       const status = await refreshRobot(cleanHost);
-      if (!mountedRef.current) return;
-      if (status) {
+      if (!mountedRef.current) return false;
+      if (status || controlConnected) {
         setConnectDrawerOpen(false);
-        setHotspotScannerOpen(false);
+        return true;
       }
+      return false;
     } finally {
       if (mountedRef.current) setConnectingInline(false);
     }
@@ -435,10 +445,10 @@ export function FirmwareUpdateScreen({
     } catch (err) {
       if (!mountedRef.current) return;
       const msg = formatDirectOtaError(err);
-      setCloudLatest(null);
       if (msg === '当前无外网连接' || msg === '连接超时') {
         setCloudOffline(true);
       } else {
+        setCloudLatest(null);
         setCloudError(msg);
       }
     } finally {
@@ -464,12 +474,14 @@ export function FirmwareUpdateScreen({
     if (!activeRobotHost || !activeJob || isTerminalOtaPhase(activeJob.phase)) {
       return;
     }
+    let missingJobPolls = 0;
     pollRef.current = setInterval(() => {
       void readRobotLocalOtaStatus(activeRobotHost)
         .then((status) => {
           if (!mountedRef.current) return;
           setRobotStatus(status);
           if (status.job) {
+            missingJobPolls = 0;
             setActiveJob(status.job);
             if (isTerminalOtaPhase(status.job.phase)) {
               stopPolling();
@@ -477,6 +489,19 @@ export function FirmwareUpdateScreen({
               if (pending && pending.jobId === status.job.jobId) {
                 pendingBatchRef.current = null;
                 if (status.job.phase === 'succeeded' && pending.remaining.length > 0) {
+                  void runPushBatchRef.current?.(pending.remaining, pending.host);
+                }
+              }
+            }
+          } else {
+            missingJobPolls += 1;
+            if (missingJobPolls >= 2) {
+              stopPolling();
+              setActiveJob(null);
+              const pending = pendingBatchRef.current;
+              if (pending && pending.jobId === activeJob.jobId) {
+                pendingBatchRef.current = null;
+                if (pending.remaining.length > 0) {
                   void runPushBatchRef.current?.(pending.remaining, pending.host);
                 }
               }
@@ -640,8 +665,13 @@ export function FirmwareUpdateScreen({
     setDownloading(true);
     setCloudError(null);
     setCloudOffline(false);
+    const resolveItemBytes = (item: (typeof selectedToDownload)[number]) => (
+      item.artifactType === 'release_bundle' && item.artifactSizeBytes <= 0
+        ? (item.bundleItems ?? []).reduce((sum, it) => sum + Math.max(0, it.artifactSizeBytes ?? 0), 0)
+        : Math.max(0, item.artifactSizeBytes)
+    );
     const totalCount = selectedToDownload.length;
-    const batchTotalBytes = selectedToDownload.reduce((sum, item) => sum + item.artifactSizeBytes, 0);
+    let batchTotalBytes = selectedToDownload.reduce((sum, item) => sum + resolveItemBytes(item), 0);
     let completedBytes = 0;
     setDownloadProgress({ transferredBytes: 0, totalBytes: batchTotalBytes });
     try {
@@ -653,25 +683,44 @@ export function FirmwareUpdateScreen({
           totalCount,
           currentTitle: describeReleaseTitle(item),
         });
-        const payload = cloudLatest && cloudLatest.release.releaseId === item.releaseId
+        const downloadHwRev = resolveDownloadHardwareRevision(
+          item.hardwareRevision,
+          robotStatus?.profile?.hardwareRevision,
+        );
+        const canReuseLatest = Boolean(
+          cloudLatest
+          && cloudLatest.release.releaseId === item.releaseId
+          && (!isUniversalHardwareRevision(item.hardwareRevision)
+            || isSignedManifestCompatibleWithRobot(cloudLatest.manifest, { hardwareRevision: '__universal_probe__' })),
+        );
+        const payload = canReuseLatest && cloudLatest
           ? cloudLatest
           : await fetchPublicStableFirmware({
-              model: robotStatus?.profile?.model,
-              hardwareRevision: robotStatus?.profile?.hardwareRevision,
+              model: robotStatus?.profile?.model ?? item.model,
+              hardwareRevision: downloadHwRev,
               releaseId: item.releaseId,
             });
         if (!payload) {
           throw new Error('云端版本信息异常');
         }
-        const itemBytes = item.artifactSizeBytes;
+        const estimatedItemBytes = resolveItemBytes(item);
+        const payloadBytes = payload.artifacts.reduce((sum, a) => sum + Math.max(0, a.artifactSizeBytes), 0);
+        const itemBytes = estimatedItemBytes > 0 ? estimatedItemBytes : payloadBytes;
+        if (estimatedItemBytes === 0 && itemBytes > 0) {
+          batchTotalBytes += itemBytes;
+        }
         const saved = await downloadFirmwareToPhone(payload, (progress) => {
           if (!mountedRef.current) return;
+          const effectiveTotal = batchTotalBytes > 0 ? batchTotalBytes : progress.totalBytes;
           const itemRatio = progress.totalBytes > 0
             ? Math.min(1, Math.max(0, progress.transferredBytes / progress.totalBytes))
             : 0;
+          const transferred = batchTotalBytes > 0
+            ? Math.min(batchTotalBytes, completedBytes + Math.round(itemRatio * itemBytes))
+            : progress.transferredBytes;
           setDownloadProgress({
-            transferredBytes: Math.min(batchTotalBytes, completedBytes + Math.round(itemRatio * itemBytes)),
-            totalBytes: batchTotalBytes,
+            transferredBytes: transferred,
+            totalBytes: effectiveTotal,
             bytesPerSec: progress.bytesPerSec,
           });
         });
@@ -725,13 +774,35 @@ export function FirmwareUpdateScreen({
     let skippedLatestCount = 0;
     try {
       for (let i = 0; i < ordered.length; i += 1) {
-        const pkg = ordered[i];
+        let pkg = ordered[i];
         if (!mountedRef.current) return;
         setPushBatchInfo(
           ordered.length > 1
             ? { currentIndex: i + 1, totalCount: ordered.length, currentTitle: describeReleaseTitle(pkg.release) }
             : null,
         );
+        const targetProfile = robotStatus?.profile ?? null;
+        if (
+          targetProfile
+          && isUniversalHardwareRevision(pkg.release.hardwareRevision)
+          && !isSignedManifestCompatibleWithRobot(pkg.manifest, targetProfile)
+        ) {
+          const refreshed = await fetchPublicStableFirmware({
+            model: targetProfile.model,
+            hardwareRevision: resolveDownloadHardwareRevision(pkg.release.hardwareRevision, targetProfile.hardwareRevision),
+            releaseId: pkg.release.releaseId,
+          }).catch(() => null);
+          if (!mountedRef.current) return;
+          if (refreshed) {
+            const saved = await updateCachedPackageManifest(
+              pkg.release.releaseId,
+              refreshed.manifest,
+              refreshed.manifestExpiresAtMs,
+            );
+            pkg = saved ?? { ...pkg, manifest: refreshed.manifest, manifestExpiresAtMs: refreshed.manifestExpiresAtMs };
+            setCachedPackages((prev) => ({ ...prev, [pkg.release.releaseId]: pkg }));
+          }
+        }
         const total = totalCachedPackageBytes(pkg);
         setUploadProgress({ transferredBytes: 0, totalBytes: total });
         let job: RobotLocalOtaJob;
@@ -743,18 +814,47 @@ export function FirmwareUpdateScreen({
           });
         } catch (itemErr) {
           const msg = (itemErr instanceof Error ? itemErr.message : String(itemErr ?? '')).toLowerCase();
-          const alreadyInstalledPolicy = pkg.release.artifactType === 'policy_package'
-            && !isCachedPackageExpired(pkg)
-            && (!robotStatus?.profile || isCachedPackageCompatibleWithRobot(pkg, robotStatus.profile))
-            && msg.includes('validate ota manifest');
           if (
-            ordered.length > 1
-            && (msg.includes('version_not_newer') || msg.includes('release_sequence_not_new') || alreadyInstalledPolicy)
+            msg.includes('target_hardware_mismatch')
+            && targetProfile?.hardwareRevision
+            && isUniversalHardwareRevision(pkg.release.hardwareRevision)
           ) {
-            skippedLatestCount += 1;
-            continue;
+            const boardSigned = await fetchPublicStableFirmware({
+              model: targetProfile.model,
+              hardwareRevision: targetProfile.hardwareRevision,
+              releaseId: pkg.release.releaseId,
+            }).catch(() => null);
+            if (!mountedRef.current) return;
+            if (boardSigned) {
+              const saved = await updateCachedPackageManifest(
+                pkg.release.releaseId,
+                boardSigned.manifest,
+                boardSigned.manifestExpiresAtMs,
+              );
+              pkg = saved ?? { ...pkg, manifest: boardSigned.manifest, manifestExpiresAtMs: boardSigned.manifestExpiresAtMs };
+              setCachedPackages((prev) => ({ ...prev, [pkg.release.releaseId]: pkg }));
+              job = await pushCachedFirmwareToRobot(targetHost, pkg, {
+                onUploadProgress: (progress) => {
+                  if (mountedRef.current) setUploadProgress(progress);
+                },
+              });
+            } else {
+              throw itemErr;
+            }
+          } else {
+            const alreadyInstalledPolicy = pkg.release.artifactType === 'policy_package'
+              && !isCachedPackageExpired(pkg)
+              && (!robotStatus?.profile || isCachedPackageCompatibleWithRobot(pkg, robotStatus.profile))
+              && msg.includes('validate ota manifest');
+            if (
+              ordered.length > 1
+              && (msg.includes('version_not_newer') || msg.includes('release_sequence_not_new') || alreadyInstalledPolicy)
+            ) {
+              skippedLatestCount += 1;
+              continue;
+            }
+            throw itemErr;
           }
-          throw itemErr;
         }
         installedCount += 1;
         if (!mountedRef.current) return;
@@ -1136,7 +1236,12 @@ export function FirmwareUpdateScreen({
   }, [downloading, onBack, pushing, serviceInitializing]);
 
   const batchDownloadBytes = useMemo(
-    () => selectedToDownload.reduce((sum, item) => sum + item.artifactSizeBytes, 0),
+    () => selectedToDownload.reduce((sum, item) => {
+      const bytes = item.artifactType === 'release_bundle' && item.artifactSizeBytes <= 0
+        ? (item.bundleItems ?? []).reduce((acc, it) => acc + Math.max(0, it.artifactSizeBytes ?? 0), 0)
+        : Math.max(0, item.artifactSizeBytes);
+      return sum + bytes;
+    }, 0),
     [selectedToDownload],
   );
 
@@ -1783,7 +1888,7 @@ export function FirmwareUpdateScreen({
                       <Text numberOfLines={1} style={st.itemTitle}>
                         {robotProfile
                           ? `${robotProfile.model} · v${robotProfile.currentVersion}`
-                          : connectedOverrideHost || robotHost || (deviceName !== '机器狗 Wi-Fi' ? deviceName : '未连接')}
+                          : connectedOverrideHost || robotHost || (deviceName !== '机器狗 Wi-Fi' && deviceName !== 'DOSO 机器狗' ? deviceName : '未连接')}
                       </Text>
                       {checkingRobot || connectingInline || robotConnected || hasConnectedRobot ? (
                         <Text numberOfLines={1} style={st.itemSub}>
@@ -1840,86 +1945,28 @@ export function FirmwareUpdateScreen({
                   </View>
                 </View>
 
-                {/* In-Place Connect Drawer (Zero page jump!) */}
+                {/* Unified Auto-Scan Discovery Drawer (Zero page jump, zero hardcoded presets) */}
                 {connectDrawerOpen ? (
                   <View style={st.authDrawer} testID="firmware-connect-drawer">
-                    <View style={st.rowBetween}>
-                      <Text style={st.authTitle}>连接目标设备</Text>
-                      <Pressable
-                        disabled={connectingInline}
-                        onPress={() => setHotspotScannerOpen((open) => !open)}
-                        style={({ pressed }) => [st.selectAllBtn, pressed && st.pressed]}
-                        testID="firmware-hotspot-scan-toggle"
-                      >
-                        <Text numberOfLines={1} style={st.selectAllText}>
-                          {hotspotScannerOpen ? '隐藏扫描' : '扫描热点'}
-                        </Text>
-                      </Pressable>
-                    </View>
-
-                    <View style={st.presetRow}>
-                      {QUICK_ROBOT_HOSTS.map((preset) => {
-                        const active = deviceHost.trim() === preset.host;
-                        return (
-                          <Pressable
-                            key={preset.host}
-                            disabled={connectingInline}
-                            onPress={() => { void handleInlineConnect(preset.host); }}
-                            style={({ pressed }) => [
-                              st.presetChip,
-                              active && st.presetChipActive,
-                              pressed && st.pressed,
-                            ]}
-                          >
-                            <Text numberOfLines={1} style={[st.presetChipText, active && st.presetChipTextActive]}>
-                              {preset.label}
-                            </Text>
-                          </Pressable>
-                        );
-                      })}
-                    </View>
-
-                    <View style={st.inputRow}>
-                      <TextInput
-                        autoCapitalize="none"
-                        autoCorrect={false}
-                        editable={!connectingInline}
-                        onChangeText={setDeviceHost}
-                        placeholder="输入机器狗 IP"
-                        placeholderTextColor="#6B6B6B"
-                        style={[st.inputField, { flex: 1 }]}
-                        value={deviceHost}
-                      />
-                      <Pressable
-                        disabled={connectingInline || !deviceHost.trim()}
-                        onPress={() => { void handleInlineConnect(deviceHost); }}
-                        style={({ pressed }) => [
-                          st.confirmMiniBtn,
-                          (connectingInline || !deviceHost.trim()) && st.disabled,
-                          pressed && st.pressed,
-                        ]}
-                        testID="firmware-inline-connect-submit"
-                      >
-                        <Text numberOfLines={1} style={st.confirmMiniBtnText}>
-                          {connectingInline ? '连接中…' : '直连'}
-                        </Text>
-                      </Pressable>
-                    </View>
-
-                    {hotspotScannerOpen ? (
-                      <View style={st.inlineDiscoveryWrap}>
-                        <WifiDiscoveryPanel
-                          currentHost={deviceHost}
-                          currentPort="13145"
-                          disabled={connectingInline}
-                          embedded
-                          onApplyAddress={(host) => setDeviceHost(host)}
-                          onQuickConnect={(host, port) => { void handleInlineConnect(host, port); }}
-                          surfaceTone="dark"
-                          testID="firmware-wifi-discovery"
-                        />
-                      </View>
-                    ) : null}
+                    <WifiDiscoveryPanel
+                      connectedRobot={activeRobotHost && (robotConnected || hasConnectedRobot) ? {
+                        id: robotProfile?.deviceId ?? undefined,
+                        name: robotProfile?.deviceId || robotProfile?.model || deviceName,
+                        model: robotProfile?.model ?? undefined,
+                        host: activeRobotHost,
+                        port: 13145,
+                        channel: activeRobotHost === '192.168.50.1' ? 'hotspot' : 'wifi',
+                      } : null}
+                      currentHost={deviceHost}
+                      currentPort="13145"
+                      disabled={connectingInline}
+                      embedded
+                      onApplyAddress={(host) => setDeviceHost(host)}
+                      onQuickConnect={(host, port, meta) => handleInlineConnect(host, port, meta)}
+                      surfaceTone="dark"
+                      testID="firmware-wifi-discovery"
+                      variant="compact"
+                    />
                   </View>
                 ) : null}
 
@@ -1986,36 +2033,12 @@ export function FirmwareUpdateScreen({
                         autoCorrect={false}
                         editable={!servicesBusyUnit}
                         onChangeText={setDeviceHost}
-                        placeholder="机器狗 IP"
+                        placeholder="机器狗地址"
                         placeholderTextColor="#6B6B6B"
                         style={[st.inputField, { flex: 1.4 }]}
                         value={deviceHost}
                       />
                     </View>
-
-                    {!robotHost ? (
-                      <View style={st.presetRow}>
-                        {QUICK_ROBOT_HOSTS.map((preset) => {
-                          const active = deviceHost.trim() === preset.host;
-                          return (
-                            <Pressable
-                              key={preset.host}
-                              disabled={Boolean(servicesBusyUnit)}
-                              onPress={() => setDeviceHost(preset.host)}
-                              style={({ pressed }) => [
-                                st.presetChip,
-                                active && st.presetChipActive,
-                                pressed && st.pressed,
-                              ]}
-                            >
-                              <Text numberOfLines={1} style={[st.presetChipText, active && st.presetChipTextActive]}>
-                                {preset.label}
-                              </Text>
-                            </Pressable>
-                          );
-                        })}
-                      </View>
-                    ) : null}
 
                     <View style={st.inputRow}>
                       <TextInput
@@ -2181,34 +2204,12 @@ export function FirmwareUpdateScreen({
                             autoCorrect={false}
                             editable={!serviceInitializing}
                             onChangeText={setDeviceHost}
-                            placeholder="机器狗 IP"
+                            placeholder="机器狗地址"
                             placeholderTextColor="#6B6B6B"
                             style={[st.inputField, { flex: 1.4 }]}
                             testID="firmware-init-host"
                             value={deviceHost}
                           />
-                        </View>
-
-                        <View style={st.presetRow}>
-                          {QUICK_ROBOT_HOSTS.map((preset) => {
-                            const active = deviceHost.trim() === preset.host;
-                            return (
-                              <Pressable
-                                key={preset.host}
-                                disabled={serviceInitializing}
-                                onPress={() => setDeviceHost(preset.host)}
-                                style={({ pressed }) => [
-                                  st.presetChip,
-                                  active && st.presetChipActive,
-                                  pressed && st.pressed,
-                                ]}
-                              >
-                                <Text numberOfLines={1} style={[st.presetChipText, active && st.presetChipTextActive]}>
-                                  {preset.label}
-                                </Text>
-                              </Pressable>
-                            );
-                          })}
                         </View>
 
                         <View style={st.inputRow}>

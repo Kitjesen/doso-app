@@ -28,13 +28,16 @@ internal class ControlSession(
   private val closed = AtomicBoolean(false)
   private val armed = AtomicBoolean(false)
   private val stopping = AtomicBoolean(false)
+  private val releasing = AtomicBoolean(false)
   private val motionIntent = AtomicBoolean(false)
   private val cancellationEpoch = AtomicLong(0)
   private val dispatchLock = Any()
   private val watchdog = Executors.newSingleThreadScheduledExecutor()
   @Volatile private var call: ClientCall<ByteArray, ByteArray>? = null
   @Volatile private var imuCall: ClientCall<ByteArray, ByteArray>? = null
-  private var imuGeneration = 0L
+  @Volatile private var imuGeneration = 0L
+  @Volatile private var historyCall: ClientCall<ByteArray, ByteArray>? = null
+  @Volatile private var historyGeneration = 0L
   private var recoveryHeartbeat: ScheduledFuture<*>? = null
   private val recoveryHeartbeatBusy = AtomicBoolean(false)
   @Volatile private var lastRecoveryHeartbeatAt = 0L
@@ -70,11 +73,14 @@ internal class ControlSession(
     if (armed.get() && (!value.boolean("grpcLeaseActive") || value["owner"] != "grpc"
         || value.boolean("criticalMotorFault") || !value.boolean("motorOutputEnabled")
         || runCatching { ControlWire.requireLeaseOwner(bytes, principal, sequence) }.isFailure)) {
-      haltImmediately()
-      // There is no local authority after the server revokes or another controller takes over.
+      // Server revoked lease or another controller (e.g. YunZhuo) took over.
+      // Disarm local lease state without bumping cancellationEpoch so this status() read succeeds
+      // cleanly instead of rejecting with "cancelled" and tearing down the entire gRPC session.
+      armed.set(false)
       token = ""
       sequence = 0
       sequenceCertain = true
+      leaseOwnerMatched = false
       motionIntent.set(false)
       stopping.set(false)
     }
@@ -126,6 +132,7 @@ internal class ControlSession(
       val isGesture = before["fsmKind"] == "transitioning" && before["transition"] == "gesture"
       val allowDuringGesture = isGesture && (action == "stand-up" || action == "sit-down")
       if (before["owner"] == "yunzhuo" || before.boolean("criticalMotorFault")
+          || before["fsmKind"] == "damping"
           || (before["fsmKind"] == "transitioning" && !allowDuringGesture)) throw Failure("precondition")
       if (action == "stand-up" || action == "sit-down") {
         if (!before.boolean("motorOutputEnabled")) throw Failure("precondition")
@@ -140,7 +147,7 @@ internal class ControlSession(
     var motionSlotRequest = false
     val request = when (action) {
       "switch-profile" -> {
-        if (before["fsmKind"] !in listOf("grounded", "standing")
+        if (before["fsmKind"] !in listOf("grounded", "standing", "walking")
             || before.boolean("grpcLeaseActive")) throw Failure("precondition")
         if (profileName.isNullOrBlank() || profileName.length > 256) throw Failure("config")
         val profile = ProfileInfoParser.parse(rpc("GetProfile", EMPTY, epoch = epoch))
@@ -176,17 +183,57 @@ internal class ControlSession(
       }
       else -> EMPTY
     }
-    val response = rpc(method, request, epoch = epoch)
+    val response = try {
+      rpc(method, request, epoch = epoch)
+    } catch (error: Failure) {
+      if (action == "switch-profile" && error.code == "precondition"
+          && before["fsmKind"] == "walking" && before.boolean("motorOutputEnabled")) {
+        recoverStandingForProfileSwitch(epoch)
+        rpc(method, request, epoch = epoch)
+      } else {
+        throw error
+      }
+    }
     principalVerified = !lanDev
     val result = status().toMutableMap()
     if (action == "switch-profile") {
       val profile = ProfileInfoParser.parse(response)
+      @Suppress("UNCHECKED_CAST")
+      val afterStatus = result["status"] as? Map<String, Any>
+      // Modern brainstem accepts online profile switch from low body-height or stationary walking by entering
+      // Transitioning (smoothly rising to standing height & blending) before activeModeId flips.
+      val switchingInProgress = afterStatus?.get("fsmKind") == "transitioning"
       if (motionSlotRequest) {
-        if (profile["activeModeId"] != profileName) throw Failure("action_failed")
-      } else if (profile["current"] != profileName) throw Failure("invalid_response")
+        if (profile["activeModeId"] != profileName && !switchingInProgress) throw Failure("action_failed")
+      } else if (profile["current"] != profileName && !switchingInProgress) {
+        throw Failure("invalid_response")
+      }
       result["profile"] = profile
     }
     return result
+  }
+
+  private fun recoverStandingForProfileSwitch(epoch: Long) {
+    requireEpoch(epoch)
+    rpc("StandUp", EMPTY, epoch = epoch)
+    val deadline = SystemClock.elapsedRealtime() + STAND_RECOVERY_TIMEOUT_MS
+    while (true) {
+      requireEpoch(epoch)
+      val current = ControlStatusParser.parse(rpc("GetControlStatus", EMPTY, epoch = epoch))
+      if (current["owner"] == "yunzhuo" || current.boolean("criticalMotorFault") || current.boolean("grpcLeaseActive")) {
+        throw Failure("precondition")
+      }
+      val fsm = current["fsmKind"]
+      if (fsm == "standing") return
+      if (fsm != "transitioning" && fsm != "walking") throw Failure("precondition")
+      if (SystemClock.elapsedRealtime() >= deadline) throw Failure("precondition")
+      try {
+        Thread.sleep(STAND_RECOVERY_POLL_MS)
+      } catch (_: InterruptedException) {
+        Thread.currentThread().interrupt()
+        throw Failure("cancelled")
+      }
+    }
   }
 
   fun acquire(epoch: Long = captureEpoch()): Map<String, Any> {
@@ -195,12 +242,16 @@ internal class ControlSession(
     if (armed.get() || token.isNotEmpty() || stopping.get()) throw Failure("busy")
     val before = ControlStatusParser.parse(rpc("GetControlStatus", EMPTY, epoch = epoch))
     val isGesture = before["fsmKind"] == "transitioning" && before["transition"] == "gesture"
+    if (before["owner"] == "yunzhuo") throw Failure("preempted")
     if (!before.boolean("motorOutputEnabled") || before.boolean("criticalMotorFault")
-        || before["owner"] == "yunzhuo" || (before["fsmKind"] !in listOf("standing", "walking") && !isGesture)
+        || (before["fsmKind"] !in listOf("standing", "walking") && !isGesture)
         || before.boolean("grpcLeaseActive")) throw Failure("precondition")
     val leaseBytes = rpc("AcquireControl", ControlWire.stringRequest(principal), epoch = epoch)
     val lease = ControlWire.lease(leaseBytes)
-    if (!lease.accepted) throw Failure("precondition")
+    if (!lease.accepted) {
+      if (lease.status["owner"] == "yunzhuo") throw Failure("preempted")
+      throw Failure("precondition")
+    }
     token = lease.token
     try {
       synchronized(dispatchLock) {
@@ -220,6 +271,10 @@ internal class ControlSession(
       principalVerified = !lanDev
       return zero + mapOf("principalVerified" to principalVerified)
     } catch (error: Exception) {
+      if (error is Failure && error.code == "preempted") {
+        retirePreemptedLease()
+        throw error
+      }
       haltImmediately()
       runCatching { interrupt() }
       throw error
@@ -240,6 +295,10 @@ internal class ControlSession(
       haltImmediately(); runCatching { interrupt() }; throw Failure("stale_input")
     }
     return try { walk(x, y, yaw, receivedAt, epoch) } catch (error: Exception) {
+      if (error is Failure && error.code == "preempted") {
+        retirePreemptedLease()
+        throw error
+      }
       haltImmediately(); runCatching { interrupt() }; throw error
     }
   }
@@ -259,6 +318,10 @@ internal class ControlSession(
     sequenceCertain = false
     val response = rpc("WalkChecked", ControlWire.walk(token, next, x, y, yaw), MOTION_DEADLINE_MS, epoch, receivedAt)
     val ack = ControlWire.ack(response)
+    if (ack.status["owner"] == "yunzhuo" && !ack.status.boolean("grpcLeaseActive")
+        && !ack.status.boolean("criticalMotorFault")) {
+      throw Failure("preempted")
+    }
     if (!ack.accepted || ack.sequence != next || ack.reason != 0) throw Failure("command_rejected")
     ControlWire.requireLeaseOwner(ControlWire.nestedStatus(response, 4), principal, next)
     if (!ack.status.boolean("grpcLeaseActive") || ack.status["owner"] != "grpc"
@@ -273,6 +336,21 @@ internal class ControlSession(
     return envelope(ack.status) + mapOf("sequence" to sequence)
   }
 
+  /** Hardware remote already revoked our gRPC lease on the robot; retire local lease cleanly while keeping channel open. */
+  private fun retirePreemptedLease() {
+    synchronized(dispatchLock) {
+      cancellationEpoch.incrementAndGet()
+      armed.set(false)
+      token = ""
+      leaseOwnerMatched = false
+      sequence = 0
+      sequenceCertain = true
+      motionIntent.set(false)
+      stopUnconfirmed = false
+      stopping.set(false)
+    }
+  }
+
   /** Cancels in-flight control immediately before queued cleanup; future input cannot resurrect it. */
   fun haltImmediately() {
     synchronized(dispatchLock) {
@@ -280,7 +358,10 @@ internal class ControlSession(
       armed.set(false)
       leaseOwnerMatched = false
       stopping.set(true)
-      call?.cancel("Control interrupted", null)
+      // Never sabotage an already in-flight ReleaseControl safety RPC with Status.CANCELLED.
+      if (!releasing.get()) {
+        call?.cancel("Control interrupted", null)
+      }
     }
   }
 
@@ -298,12 +379,22 @@ internal class ControlSession(
           val ack = ControlWire.ack(rpc("WalkChecked", ControlWire.walk(held, sequence + 1, 0.0, 0.0, 0.0), MOTION_DEADLINE_MS))
           if (ack.accepted && ack.reason == 0 && ack.sequence == sequence + 1) projected = ack.status
         }
-        runCatching {
-          val released = ControlStatusParser.parse(rpc("ReleaseControl", ControlWire.stringRequest(held), MOTION_DEADLINE_MS))
-          if (!released.boolean("grpcLeaseActive") && released["owner"] != "grpc") {
-            projected = released
-            releaseConfirmed = true
+        releasing.set(true)
+        try {
+          for (attempt in 0..1) {
+            var serverReplied = false
+            runCatching {
+              val released = ControlStatusParser.parse(rpc("ReleaseControl", ControlWire.stringRequest(held), RELEASE_DEADLINE_MS))
+              serverReplied = true
+              if (!released.boolean("grpcLeaseActive") && released["owner"] != "grpc") {
+                projected = released
+                releaseConfirmed = true
+              }
+            }
+            if (releaseConfirmed || serverReplied || channel.isShutdown || closed.get()) break
           }
+        } finally {
+          releasing.set(false)
         }
       }
     } finally {
@@ -321,32 +412,103 @@ internal class ControlSession(
       (projected?.let { mapOf("status" to it) } ?: emptyMap())
   }
 
+  /**
+   * Explicit user E-Stop: stops App's own lease cleanly via WalkChecked(0)+ReleaseControl,
+   * or halts external motion/motors (LingTu, AskMe, YunZhuo) on Brainstem when App holds no lease.
+   */
+  fun emergencyStop(): Map<String, Any> {
+    val hadLocalHold = token.isNotEmpty() || stopUnconfirmed
+    var interruptFailure: Failure? = null
+    var result = try {
+      interrupt()
+    } catch (error: Failure) {
+      interruptFailure = error
+      null
+    }
+    if (!channel.isShutdown && !closed.get()) {
+      if (interruptFailure != null) {
+        runCatching { rpc("Disable", EMPTY, MOTION_DEADLINE_MS) }
+      } else if (!hadLocalHold) {
+        val current = runCatching {
+          ControlStatusParser.parse(rpc("GetControlStatus", EMPTY, RELEASE_DEADLINE_MS))
+        }.getOrNull()
+        if (current != null) {
+          val fsm = current["fsmKind"] as? String
+          val active = current.boolean("motorOutputEnabled") || current["owner"] != "none"
+            || fsm == "standing" || fsm == "walking" || fsm == "transitioning" || fsm == "damping"
+          if (active) {
+            var halted = false
+            if (current["owner"] != "yunzhuo" && fsm != "damping") {
+              halted = runCatching { rpc("Damp", EMPTY, MOTION_DEADLINE_MS); true }.getOrDefault(false)
+            }
+            if (!halted) {
+              rpc("Disable", EMPTY, MOTION_DEADLINE_MS)
+            }
+            val refreshed = runCatching {
+              ControlStatusParser.parse(rpc("GetControlStatus", EMPTY, RELEASE_DEADLINE_MS))
+            }.getOrNull() ?: current
+            result = mapOf(
+              "sessionId" to id, "leaseActive" to false, "principalVerified" to principalVerified,
+              "leaseOwnerMatched" to false, "status" to refreshed
+            )
+          } else {
+            result = mapOf(
+              "sessionId" to id, "leaseActive" to false, "principalVerified" to principalVerified,
+              "leaseOwnerMatched" to false, "status" to current
+            )
+          }
+        }
+      }
+    }
+    if (interruptFailure != null) throw interruptFailure
+    return result ?: mapOf("sessionId" to id, "leaseActive" to false, "principalVerified" to principalVerified, "leaseOwnerMatched" to false)
+  }
+
   fun startImu(onSample: (Map<String, Any>) -> Unit) {
-    val next = channel.newCall(LISTEN_IMU, CallOptions.DEFAULT)
-    synchronized(dispatchLock) {
+    val generation = synchronized(dispatchLock) {
       checkOpen()
       imuCall?.cancel("replaced", null)
-      val generation = ++imuGeneration
-      imuCall = next
-      next.start(object : ClientCall.Listener<ByteArray>() {
-        private var lastAt = 0L
-        override fun onMessage(message: ByteArray) {
-          next.request(1)
-          if (generation != imuGeneration) return
-          val now = SystemClock.elapsedRealtime()
-          if (now - lastAt < 100L) return
-          val parsed = runCatching { ImuParser.parse(message) }.getOrNull() ?: return
-          lastAt = now
-          onSample(parsed)
-        }
-        override fun onClose(status: Status, trailers: Metadata) {
-          if (generation == imuGeneration) imuCall = null
-        }
-      }, Metadata().apply { if (lanDev) put(DEV_CLIENT, principal) })
-      next.request(1)
-      next.sendMessage(EMPTY)
-      next.halfClose()
+      imuCall = null
+      ++imuGeneration
     }
+    openImuStream(generation, onSample)
+  }
+
+  private fun openImuStream(generation: Long, onSample: (Map<String, Any>) -> Unit) {
+    val next = synchronized(dispatchLock) {
+      if (closed.get() || channel.isShutdown || generation != imuGeneration) return
+      channel.newCall(LISTEN_IMU, CallOptions.DEFAULT).also { imuCall = it }
+    }
+    next.start(object : ClientCall.Listener<ByteArray>() {
+      private var lastAt = -100L
+      override fun onMessage(message: ByteArray) {
+        next.request(1)
+        if (generation != imuGeneration) return
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastAt < 100L) return
+        val parsed = runCatching { ImuParser.parse(message) }.getOrNull() ?: return
+        lastAt = now
+        onSample(parsed)
+      }
+      override fun onClose(status: Status, trailers: Metadata) {
+        val shouldRetry = synchronized(dispatchLock) {
+          if (generation == imuGeneration && imuCall === next) {
+            imuCall = null
+            !closed.get() && !channel.isShutdown && isRetryableStreamStatus(status)
+          } else {
+            false
+          }
+        }
+        if (shouldRetry) {
+          runCatching {
+            watchdog.schedule({ openImuStream(generation, onSample) }, STREAM_RETRY_MS, TimeUnit.MILLISECONDS)
+          }
+        }
+      }
+    }, Metadata().apply { if (lanDev) put(DEV_CLIENT, principal) })
+    next.request(1)
+    next.sendMessage(EMPTY)
+    next.halfClose()
   }
 
   fun stopImu() {
@@ -355,6 +517,66 @@ internal class ControlSession(
       imuCall?.cancel("stopped", null)
       imuCall = null
     }
+  }
+
+  fun startHistory(onSample: (Map<String, Any>) -> Unit) {
+    val generation = synchronized(dispatchLock) {
+      checkOpen()
+      historyCall?.cancel("replaced", null)
+      historyCall = null
+      ++historyGeneration
+    }
+    openHistoryStream(generation, onSample)
+  }
+
+  private fun openHistoryStream(generation: Long, onSample: (Map<String, Any>) -> Unit) {
+    val next = synchronized(dispatchLock) {
+      if (closed.get() || channel.isShutdown || generation != historyGeneration) return
+      channel.newCall(LISTEN_HISTORY, CallOptions.DEFAULT).also { historyCall = it }
+    }
+    next.start(object : ClientCall.Listener<ByteArray>() {
+      private var lastAt = -100L
+      override fun onMessage(message: ByteArray) {
+        next.request(1)
+        if (generation != historyGeneration) return
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastAt < 100L) return
+        val parsed = runCatching { HistoryTelemetryParser.parse(message) }.getOrNull() ?: return
+        lastAt = now
+        onSample(parsed)
+      }
+      override fun onClose(status: Status, trailers: Metadata) {
+        val shouldRetry = synchronized(dispatchLock) {
+          if (generation == historyGeneration && historyCall === next) {
+            historyCall = null
+            !closed.get() && !channel.isShutdown && isRetryableStreamStatus(status)
+          } else {
+            false
+          }
+        }
+        if (shouldRetry) {
+          runCatching {
+            watchdog.schedule({ openHistoryStream(generation, onSample) }, STREAM_RETRY_MS, TimeUnit.MILLISECONDS)
+          }
+        }
+      }
+    }, Metadata().apply { if (lanDev) put(DEV_CLIENT, principal) })
+    next.request(1)
+    next.sendMessage(EMPTY)
+    next.halfClose()
+  }
+
+  fun stopHistory() {
+    synchronized(dispatchLock) {
+      historyGeneration++
+      historyCall?.cancel("stopped", null)
+      historyCall = null
+    }
+  }
+
+  private fun isRetryableStreamStatus(status: Status): Boolean = when (status.code) {
+    Status.Code.UNIMPLEMENTED, Status.Code.PERMISSION_DENIED, Status.Code.UNAUTHENTICATED -> false
+    else -> true
   }
 
   fun listGestures(): Map<String, Any> {
@@ -395,7 +617,7 @@ internal class ControlSession(
     interrupt()
     val before = ControlStatusParser.parse(rpc("GetControlStatus", EMPTY, epoch = epoch))
     if (before["owner"] == "yunzhuo" || before.boolean("criticalMotorFault")
-        || before["fsmKind"] == "transitioning") throw Failure("precondition")
+        || before["fsmKind"] == "transitioning" || before["fsmKind"] == "damping") throw Failure("precondition")
     rpc("SetSpeedMode", payload, epoch = epoch)
     principalVerified = !lanDev
     return status() + mapOf("speedMode" to normalized)
@@ -416,7 +638,7 @@ internal class ControlSession(
     interrupt()
     val before = ControlStatusParser.parse(rpc("GetControlStatus", EMPTY, epoch = epoch))
     if (before["owner"] == "yunzhuo" || before.boolean("criticalMotorFault")
-        || before["fsmKind"] == "transitioning" || before.boolean("grpcLeaseActive")) throw Failure("precondition")
+        || before["fsmKind"] == "transitioning" || before["fsmKind"] == "damping" || before.boolean("grpcLeaseActive")) throw Failure("precondition")
     val response = rpc("SetBodyHeight", payload, epoch = epoch)
     val bodyHeight = try { BodyHeightStatusParser.parse(response) } catch (_: Exception) { throw Failure("invalid_response") }
     principalVerified = !lanDev
@@ -434,7 +656,12 @@ internal class ControlSession(
       else -> throw Failure("config")
     }
     @Suppress("UNCHECKED_CAST")
-    val parsed = RecoveryStatusParser.parse(recoveryRpc(name, 3000)) as Map<String, Any>
+    val deadlineMs = if (action == "status") 1200L else 3000L
+    val parsed = try {
+      RecoveryStatusParser.parse(recoveryRpc(name, deadlineMs)) as Map<String, Any>
+    } catch (_: RecoveryStatusParser.UnsupportedSchemaException) {
+      throw Failure("unimplemented")
+    }
     return recoveryEnvelope(parsed)
   }
 
@@ -468,6 +695,7 @@ internal class ControlSession(
   fun close() {
     setRecoveryHeartbeat(false)
     stopImu()
+    stopHistory()
     haltImmediately()
     runCatching { interrupt() }
     closed.set(true)
@@ -595,7 +823,11 @@ internal class ControlSession(
   companion object {
     const val INPUT_MAX_AGE_MS = 150L
     const val MIN_WIRE_INTERVAL_MS = 20L
-    const val MOTION_DEADLINE_MS = 100L
+    const val MOTION_DEADLINE_MS = 220L
+    const val RELEASE_DEADLINE_MS = 600L
+    private const val STREAM_RETRY_MS = 1_500L
+    private const val STAND_RECOVERY_POLL_MS = 100L
+    private const val STAND_RECOVERY_TIMEOUT_MS = 4_000L
     private val DEV_CLIENT = Metadata.Key.of("x-doso-dev-client", Metadata.ASCII_STRING_MARSHALLER)
     private val EMPTY = byteArrayOf()
     private val RAW_REQUEST_MARSHALLER = object : MethodDescriptor.Marshaller<ByteArray> {
@@ -622,8 +854,16 @@ internal class ControlSession(
         override fun stream(value: ByteArray): InputStream = throw UnsupportedOperationException()
         override fun parse(stream: InputStream): ByteArray = ImuParser.readBounded(stream)
       }).build()
+    private val LISTEN_HISTORY: MethodDescriptor<ByteArray, ByteArray> = MethodDescriptor.newBuilder<ByteArray, ByteArray>()
+      .setType(MethodDescriptor.MethodType.SERVER_STREAMING)
+      .setFullMethodName("brainstem.api.v1.RobotControl/ListenHistory")
+      .setRequestMarshaller(RAW_REQUEST_MARSHALLER)
+      .setResponseMarshaller(object : MethodDescriptor.Marshaller<ByteArray> {
+        override fun stream(value: ByteArray): InputStream = throw UnsupportedOperationException()
+        override fun parse(stream: InputStream): ByteArray = HistoryTelemetryParser.readBounded(stream)
+      }).build()
     private val allowedMethods = setOf("GetControlStatus", "GetProfile", "AcquireControl", "RenewControlLease",
-      "ReleaseControl", "WalkChecked", "Enable", "Disable", "StandUp", "SitDown", "SwitchProfile",
+      "ReleaseControl", "WalkChecked", "Enable", "Disable", "Damp", "StandUp", "SitDown", "SwitchProfile",
       "SetZero", "ClearMotorFault", "PlayGesture", "ListGestures", "SetSpeedMode", "GetSpeedMode",
       "GetBodyHeightStatus", "SetBodyHeight")
     // Pre-built static descriptors avoid allocating MethodDescriptor + Marshallers on every 50Hz WalkChecked RPC.

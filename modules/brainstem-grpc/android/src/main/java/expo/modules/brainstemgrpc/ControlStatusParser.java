@@ -17,7 +17,7 @@ import java.util.Map;
  */
 public final class ControlStatusParser {
   public static final int MAX_BYTES = 64 * 1024;
-  private static final String[] KINDS = {"zero", "grounded", "standing", "walking", "transitioning"};
+  private static final String[] KINDS = {"zero", "grounded", "standing", "walking", "transitioning", "damping"};
   private static final String[] TRANSITIONS = {"none", "stand_up", "sit_down", "gesture"};
   private static final String[] OWNERS = {"none", "grpc", "yunzhuo"};
 

@@ -46,6 +46,7 @@ async function loadWebAppServices({ devMode, origin }) {
   ]);
   const controlSessionUrl = await transpile('../src/features/control/brainstemControlSession.ts', [
     ["from '../../services/brainstemImu.ts'", `from '${new URL('../src/services/brainstemImu.ts', import.meta.url).href}'`],
+    ["from '../../services/brainstemHistory.ts'", `from '${new URL('../src/services/brainstemHistory.ts', import.meta.url).href}'`],
     ["from './robotRecovery.ts'", `from '${recoveryUrl}'`],
     ["from '../../services/directRobotConnection.ts'", `from '${await transpile('../src/services/directRobotConnection.ts', [
       ["from '../features/control/robotModeCapabilities.ts'", `from '${new URL('../src/features/control/robotModeCapabilities.ts', import.meta.url).href}'`],
@@ -108,10 +109,12 @@ test('__DEV__ web bridge completes real BrainstemControlSession lifecycle agains
     imuIntervalMs: 30,
   });
   const bridge = await createDevLanBridge({ listenPort: 0 });
-  const env = await loadWebAppServices({ devMode: true, origin: bridge.origin });
-  const session = new env.sessionApi.BrainstemControlSession(env.controlApi.brainstemControlTransport, () => true);
+  let env = null;
+  let session = null;
 
   try {
+    env = await loadWebAppServices({ devMode: true, origin: bridge.origin });
+    session = new env.sessionApi.BrainstemControlSession(env.controlApi.brainstemControlTransport, () => true);
     assert.equal(env.grpcApi.isBrainstemGrpcAvailable(), true);
     assert.equal(env.grpcApi.isBrainstemLanAvailable(), true);
     assert.equal(env.grpcApi.isBrainstemLocalIdentityAvailable(), false);
@@ -156,8 +159,8 @@ test('__DEV__ web bridge completes real BrainstemControlSession lifecycle agains
     await session.disconnect();
     assert.equal(session.state.connected, false);
   } finally {
-    session.dispose();
-    env.cleanup();
+    session?.dispose();
+    env?.cleanup();
     await bridge.close();
     await sim.close();
   }

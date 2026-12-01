@@ -2,7 +2,18 @@ package android.content
 
 import android.content.pm.PackageManager
 
-class Intent(val action: String? = null)
+class Intent(val action: String? = null) {
+  var flags: Int = 0
+
+  fun addFlags(flags: Int): Intent {
+    this.flags = this.flags or flags
+    return this
+  }
+
+  companion object {
+    const val FLAG_ACTIVITY_NEW_TASK = 0x10000000
+  }
+}
 class IntentFilter(val action: String)
 
 abstract class BroadcastReceiver {
@@ -23,6 +34,16 @@ open class Context {
     android.Manifest.permission.ACCESS_FINE_LOCATION,
   )
   var registeredReceiver: BroadcastReceiver? = null
+  val startedIntents = mutableListOf<Intent>()
+  var failStartActivityActions = mutableSetOf<String>()
+
+  fun startActivity(intent: Intent) {
+    val action = intent.action
+    if (action != null && action in failStartActivityActions) {
+      throw RuntimeException("activity_not_found:$action")
+    }
+    startedIntents.add(intent)
+  }
 
   fun checkSelfPermission(permission: String): Int {
     return if (permission in grantedPermissions) PackageManager.PERMISSION_GRANTED

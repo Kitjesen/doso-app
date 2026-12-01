@@ -723,6 +723,7 @@ export function BodyHeightPanel({
   faulted,
   leased,
   remoteControlled = false,
+  otherDeviceControlled = false,
   moving,
   busy = false,
   error = null,
@@ -740,6 +741,7 @@ export function BodyHeightPanel({
   faulted: boolean;
   leased: boolean;
   remoteControlled?: boolean;
+  otherDeviceControlled?: boolean;
   moving: boolean;
   busy?: boolean;
   error?: string | null;
@@ -758,6 +760,7 @@ export function BodyHeightPanel({
     faulted,
     leased,
     remoteControlled,
+    otherDeviceControlled,
     moving,
     busy,
     hasModeCallback: typeof onToggleMode === 'function',

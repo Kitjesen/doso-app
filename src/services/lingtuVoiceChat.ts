@@ -926,7 +926,7 @@ export function parseXiaosuanStatusPayload(data: Record<string, unknown> | null)
 
   const rawCaps = data.capabilities && typeof data.capabilities === 'object' && !Array.isArray(data.capabilities)
     ? data.capabilities
-    : ('profile' in data ? { profile: data.profile, profile_name: data.profile_name } : null);
+    : null;
   const capabilities = rawCaps ? parseRobotCapabilitiesPayload(rawCaps, data.profile, data.profile_name) : null;
   const profile = capabilities ? capabilities.profile : normalizeDutyProfileId(data.profile);
   const profileName = capabilities
@@ -1378,6 +1378,13 @@ export async function triggerXiaosuanEstop(
     ? parseRobotCapabilitiesPayload(res.data.capabilities)
     : null;
   return { ok: true, message: '已急停', capabilities };
+}
+
+export async function triggerLingtuMotionStop(
+  target: VoiceTargetOptions,
+): Promise<boolean> {
+  const res = await requestVoiceJson(target, 'POST', '/api/v1/motion/stop', { client_id: 'doso-app' }, 2_500);
+  return res.status >= 200 && res.status < 300;
 }
 
 export async function wakeXiaosuanVoice(
@@ -1974,19 +1981,7 @@ export async function probeLingtuVoiceService(target: VoiceTargetOptions): Promi
   serviceOrigin: string;
   initialStatus?: XiaosuanStatusSnapshot;
 }>> {
-  let optionsRes: { status: number; data: Record<string, unknown> | null } | null = null;
-  try {
-    optionsRes = await requestVoiceJson(target, 'GET', '/api/v1/agent/options', undefined, 3_500);
-    if (optionsRes.status >= 200 && optionsRes.status < 300 && optionsRes.data?.available === true) {
-      const defaultModel = typeof optionsRes.data.default_model === 'string' && optionsRes.data.default_model.trim()
-        ? optionsRes.data.default_model.trim()
-        : null;
-      return { mode: 'conversation', defaultModel, serviceOrigin: target.origin };
-    }
-  } catch (err) {
-    if (err instanceof LingtuVoiceChatError && err.code === 'cancelled') throw err;
-  }
-
+  // Prefer dedicated voice host (:8770) when both :8770 and gateway (:5050/agent) are live.
   const xiaosuanOrigin = deriveXiaosuanVoiceOrigin(target.origin, target.allowLocalHttp === true);
   if (xiaosuanOrigin) {
     try {
@@ -2008,6 +2003,19 @@ export async function probeLingtuVoiceService(target: VoiceTargetOptions): Promi
     } catch (err) {
       if (err instanceof LingtuVoiceChatError && err.code === 'cancelled') throw err;
     }
+  }
+
+  let optionsRes: { status: number; data: Record<string, unknown> | null } | null = null;
+  try {
+    optionsRes = await requestVoiceJson(target, 'GET', '/api/v1/agent/options', undefined, 3_500);
+    if (optionsRes.status >= 200 && optionsRes.status < 300 && optionsRes.data?.available === true) {
+      const defaultModel = typeof optionsRes.data.default_model === 'string' && optionsRes.data.default_model.trim()
+        ? optionsRes.data.default_model.trim()
+        : null;
+      return { mode: 'conversation', defaultModel, serviceOrigin: target.origin };
+    }
+  } catch (err) {
+    if (err instanceof LingtuVoiceChatError && err.code === 'cancelled') throw err;
   }
 
   if (optionsRes && (optionsRes.status === 404 || optionsRes.status === 503)) {

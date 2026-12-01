@@ -18,6 +18,7 @@ export type WifiDiscoveryErrorCode =
   | 'wifi_off'
   | 'scan_failed'
   | 'discovery_failed'
+  | 'invalid_passphrase'
   | 'join_failed';
 
 const ERROR_CODES = new Set<WifiDiscoveryErrorCode>([
@@ -29,6 +30,7 @@ const ERROR_CODES = new Set<WifiDiscoveryErrorCode>([
   'wifi_off',
   'scan_failed',
   'discovery_failed',
+  'invalid_passphrase',
   'join_failed',
 ]);
 
@@ -53,17 +55,23 @@ export type WifiJoinResult = 'joined' | 'already' | 'cancelled';
 
 export type WifiScanPayload = Readonly<{
   ssids: readonly string[];
+  securedSsids?: readonly string[];
   throttled: boolean;
 }>;
 
-/** Keep SSID strings only. Signal strength and other radio fields are discarded. */
+/** Keep SSID strings (and optional secured-SSID list) only. Signal strength and other radio fields are discarded. */
 export function sanitizeWifiScanPayload(value: unknown): WifiScanPayload {
   if (!value || typeof value !== 'object') return { ssids: [], throttled: false };
   const record = value as Record<string, unknown>;
   const ssids = Array.isArray(record.ssids)
     ? record.ssids.filter((item): item is string => typeof item === 'string')
     : [];
-  return { ssids, throttled: record.throttled === true };
+  const securedSsids = Array.isArray(record.securedSsids)
+    ? record.securedSsids.filter((item): item is string => typeof item === 'string')
+    : undefined;
+  return securedSsids
+    ? { ssids, securedSsids, throttled: record.throttled === true }
+    : { ssids, throttled: record.throttled === true };
 }
 
 export type AndroidWifiScanPermission =
@@ -92,15 +100,38 @@ export function androidWifiScanPermissions(apiLevel: number): readonly AndroidWi
   return ['android.permission.ACCESS_FINE_LOCATION'];
 }
 
+export type NativeLanRobotEvent = Readonly<{
+  host: string;
+  port: number;
+  displayName?: string | null;
+  robotId?: string | null;
+  model?: string | null;
+  firmwareVersion?: string | null;
+  hotspotSsid?: string | null;
+  apSsid?: string | null;
+  serviceName?: string | null;
+  videoPort?: number | null;
+  transport?: 'lan-dev' | 'tls' | string | null;
+  brainstemReachable?: boolean | null;
+  otaReachable?: boolean | null;
+  source?: string | null;
+}>;
+
 export type RawLanRobot = Readonly<{
   host?: unknown;
   port?: unknown;
   serviceName?: unknown;
   robotId?: unknown;
   displayName?: unknown;
+  model?: unknown;
+  firmwareVersion?: unknown;
+  hotspotSsid?: unknown;
   apSsid?: unknown;
   videoPort?: unknown;
   transport?: unknown;
+  brainstemReachable?: unknown;
+  otaReachable?: unknown;
+  source?: unknown;
 }>;
 
 export type DiscoveredLanRobot = Readonly<{
@@ -109,9 +140,15 @@ export type DiscoveredLanRobot = Readonly<{
   serviceName: string | null;
   robotId: string | null;
   displayName: string;
+  model: string | null;
+  firmwareVersion: string | null;
+  hotspotSsid: string | null;
   apSsid: string | null;
   videoPort: number | null;
   transport: 'lan-dev' | 'tls' | null;
+  brainstemReachable: boolean | null;
+  otaReachable: boolean | null;
+  source: string | null;
 }>;
 
 export type LanDiscoveryPayload = Readonly<{
@@ -119,9 +156,14 @@ export type LanDiscoveryPayload = Readonly<{
   timedOut: boolean;
 }>;
 
-export const DEFAULT_LAN_DISCOVERY_TIMEOUT_MS = 3000;
+export type LanRobotFoundSubscription = Readonly<{
+  remove(): void;
+}>;
+
+export const DEFAULT_LAN_DISCOVERY_TIMEOUT_MS = 5000;
 const MIN_LAN_DISCOVERY_TIMEOUT_MS = 1500;
-const MAX_LAN_DISCOVERY_TIMEOUT_MS = 6000;
+const MAX_LAN_DISCOVERY_TIMEOUT_MS = 8000;
+const MAX_SEED_HOSTS = 16;
 
 export function clampLanDiscoveryTimeout(timeoutMs?: number): number {
   if (typeof timeoutMs !== 'number' || !Number.isFinite(timeoutMs)) return DEFAULT_LAN_DISCOVERY_TIMEOUT_MS;
@@ -150,6 +192,21 @@ export function isPrivateIpv4(value: unknown): value is string {
   return false;
 }
 
+export function sanitizeSeedHosts(seedHosts?: readonly string[] | null): readonly string[] {
+  if (!Array.isArray(seedHosts) || seedHosts.length === 0) return [];
+  const seen = new Set<string>();
+  const cleaned: string[] = [];
+  for (const item of seedHosts) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim();
+    if (!isPrivateIpv4(trimmed) || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    cleaned.push(trimmed);
+    if (cleaned.length >= MAX_SEED_HOSTS) break;
+  }
+  return cleaned;
+}
+
 export function parseValidPort(value: unknown): number | null {
   if (typeof value === 'number') {
     if (!Number.isInteger(value) || value < 1 || value > 65535) return null;
@@ -176,6 +233,10 @@ function sanitizeTransport(value: unknown): 'lan-dev' | 'tls' | null {
   return null;
 }
 
+function sanitizeBoolean(value: unknown): boolean | null {
+  return typeof value === 'boolean' ? value : null;
+}
+
 export function sanitizeLanRobot(value: unknown): DiscoveredLanRobot | null {
   if (!value || typeof value !== 'object') return null;
   const raw = value as RawLanRobot;
@@ -187,11 +248,16 @@ export function sanitizeLanRobot(value: unknown): DiscoveredLanRobot | null {
   const serviceName = sanitizeBoundedText(raw.serviceName, 64);
   const robotId = sanitizeBoundedText(raw.robotId, 64);
   const explicitDisplayName = sanitizeBoundedText(raw.displayName, 64);
-  const rawApSsid = sanitizeBoundedText(raw.apSsid, 32);
-  const apSsid = normalizeSsid(rawApSsid);
+  const model = sanitizeBoundedText(raw.model, 48);
+  const firmwareVersion = sanitizeBoundedText(raw.firmwareVersion, 32);
+  const rawHotspot = sanitizeBoundedText(raw.hotspotSsid, 32) ?? sanitizeBoundedText(raw.apSsid, 32);
+  const hotspotSsid = normalizeSsid(rawHotspot);
   const videoPort = parseValidPort(raw.videoPort);
   const transport = sanitizeTransport(raw.transport);
-  const displayName = explicitDisplayName ?? robotId ?? serviceName ?? rawHost;
+  const brainstemReachable = sanitizeBoolean(raw.brainstemReachable);
+  const otaReachable = sanitizeBoolean(raw.otaReachable);
+  const source = sanitizeBoundedText(raw.source, 32);
+  const displayName = explicitDisplayName ?? robotId ?? serviceName ?? model ?? rawHost;
 
   return Object.freeze({
     host: rawHost,
@@ -199,25 +265,54 @@ export function sanitizeLanRobot(value: unknown): DiscoveredLanRobot | null {
     serviceName,
     robotId,
     displayName,
-    apSsid,
+    model,
+    firmwareVersion,
+    hotspotSsid,
+    apSsid: hotspotSsid,
     videoPort,
     transport,
+    brainstemReachable,
+    otaReachable,
+    source,
   });
 }
 
-function mergeLanRobot(existing: DiscoveredLanRobot, incoming: DiscoveredLanRobot): DiscoveredLanRobot {
-  const displayName = existing.displayName !== existing.host
-    ? existing.displayName
-    : incoming.displayName;
+function mergeReachable(existing: boolean | null, incoming: boolean | null): boolean | null {
+  if (existing === true || incoming === true) return true;
+  return existing ?? incoming;
+}
+
+export function mergeLanRobot(existing: DiscoveredLanRobot, incoming: DiscoveredLanRobot): DiscoveredLanRobot {
+  const existingIsHostFallback = existing.displayName === existing.host;
+  const existingIsModelFallback = existing.model !== null && existing.displayName === existing.model;
+  const incomingIsRich = incoming.displayName !== incoming.host
+    && (incoming.model === null || incoming.displayName !== incoming.model);
+  const displayName = existingIsHostFallback
+    ? incoming.displayName
+    : existingIsModelFallback && incomingIsRich
+      ? incoming.displayName
+      : existing.displayName;
+  const hotspotSsid = existing.hotspotSsid ?? incoming.hotspotSsid ?? existing.apSsid ?? incoming.apSsid;
+  const existingSourceIsBare = existing.source === 'tcp' || existing.source === 'probe';
+  const source = existingSourceIsBare && incoming.source && incoming.source !== existing.source
+    ? incoming.source
+    : (existing.source ?? incoming.source);
+
   return Object.freeze({
     host: existing.host,
     port: existing.port,
     serviceName: existing.serviceName ?? incoming.serviceName,
     robotId: existing.robotId ?? incoming.robotId,
     displayName,
-    apSsid: existing.apSsid ?? incoming.apSsid,
+    model: existing.model ?? incoming.model,
+    firmwareVersion: existing.firmwareVersion ?? incoming.firmwareVersion,
+    hotspotSsid,
+    apSsid: hotspotSsid,
     videoPort: existing.videoPort ?? incoming.videoPort,
     transport: existing.transport ?? incoming.transport,
+    brainstemReachable: mergeReachable(existing.brainstemReachable, incoming.brainstemReachable),
+    otaReachable: mergeReachable(existing.otaReachable, incoming.otaReachable),
+    source,
   });
 }
 
@@ -354,8 +449,9 @@ export function reconcileDiscoveryResults(
       continue;
     }
     if (isApEndpoint) {
-      const matchedByAp = robot.apSsid
-        ? sighting.matches.find(rule => rule.ssid === robot.apSsid)
+      const robotHotspot = robot.hotspotSsid ?? robot.apSsid;
+      const matchedByAp = robotHotspot
+        ? sighting.matches.find(rule => rule.ssid === robotHotspot)
         : undefined;
       const targetRule = matchedByAp ?? (sighting.matches.length === 1 ? sighting.matches[0] : undefined);
       if (targetRule) {
@@ -391,9 +487,14 @@ export type WifiDiscoveryAdapter = Readonly<{
   canJoinKnownHotspot: boolean;
   canDiscoverLan?: boolean;
   scan(): Promise<WifiScanPayload>;
+  cachedSsids?(): Promise<WifiScanPayload>;
   currentSsid(): Promise<string | null>;
-  discoverLanRobots?(timeoutMs?: number): Promise<LanDiscoveryPayload>;
+  joinedHotspotSsid?(): Promise<string | null>;
+  hasHotspotScanPermission?(): Promise<boolean>;
+  discoverLanRobots?(timeoutMs?: number, seedHosts?: readonly string[]): Promise<LanDiscoveryPayload>;
   stopLanDiscovery?(): Promise<void>;
-  joinKnownHotspot(ssid: string): Promise<WifiJoinResult>;
+  onLanRobotFound?(listener: (robot: DiscoveredLanRobot) => void): LanRobotFoundSubscription;
+  joinKnownHotspot(ssid: string, passphrase?: string): Promise<WifiJoinResult>;
+  openWifiSettings?(): Promise<boolean>;
   releaseJoinedNetwork(): Promise<void>;
 }>;

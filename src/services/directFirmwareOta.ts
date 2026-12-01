@@ -34,6 +34,7 @@ type NativeFirmwareCacheModule = {
   readMetadata(): Promise<string | null>;
   writeMetadata(json: string): Promise<boolean>;
   hasFile(cacheKey: string, expectedSize: number): Promise<boolean>;
+  hasVerifiedFile?: (cacheKey: string, expectedSize: number, expectedSha256: string) => Promise<boolean>;
   deleteFile?: (cacheKey: string) => Promise<boolean>;
   clearCache(): Promise<boolean>;
   lanRequest?: (
@@ -236,6 +237,28 @@ export async function loadCachedFirmwarePackage(): Promise<CachedFirmwarePackage
   return all[0];
 }
 
+export async function updateCachedPackageManifest(
+  releaseId: string,
+  manifest: CachedFirmwarePackage['manifest'],
+  manifestExpiresAtMs: number,
+): Promise<CachedFirmwarePackage | null> {
+  const existing = await loadCachedFirmwarePackages();
+  const current = existing[releaseId];
+  if (!current) return null;
+  const updated: CachedFirmwarePackage = {
+    ...current,
+    manifest,
+    manifestExpiresAtMs,
+  };
+  if (nativeCache) {
+    existing[releaseId] = updated;
+    await nativeCache.writeMetadata(serializeCacheMetadata(existing));
+  } else {
+    memoryPackages.set(releaseId, updated);
+  }
+  return updated;
+}
+
 export async function clearCachedFirmwarePackage(releaseId?: string): Promise<void> {
   if (!releaseId) {
     memoryPackages.clear();
@@ -297,7 +320,11 @@ export async function downloadFirmwareToPhone(
     const agent = payload.bootstrapAgent ?? null;
     const agentKey = agent ? makeBootstrapAgentCacheKey(agent.sha256) : null;
     const agentAlreadyCached = Boolean(
-      agent && agentKey && await nativeCache.hasFile(agentKey, agent.sizeBytes).catch(() => false),
+      agent && agentKey && await (
+        nativeCache.hasVerifiedFile
+          ? nativeCache.hasVerifiedFile(agentKey, agent.sizeBytes, agent.sha256)
+          : nativeCache.hasFile(agentKey, agent.sizeBytes)
+      ).catch(() => false),
     );
     const totalBytes = artifactOnlyBytes + (agent && !agentAlreadyCached ? agent.sizeBytes : 0);
     let completedBytes = 0;
@@ -324,7 +351,9 @@ export async function downloadFirmwareToPhone(
       for (const item of payload.artifacts) {
         const cacheKey = makeArtifactCacheKey(payload.release.releaseId, item.component);
         currentKey = cacheKey;
-        const alreadyCached = await nativeCache.hasFile(cacheKey, item.artifactSizeBytes);
+        const alreadyCached = nativeCache.hasVerifiedFile
+          ? await nativeCache.hasVerifiedFile(cacheKey, item.artifactSizeBytes, item.artifactSha256).catch(() => false)
+          : await nativeCache.hasFile(cacheKey, item.artifactSizeBytes).catch(() => false);
         if (!alreadyCached) {
           await nativeCache.downloadFile(
             item.downloadUrl,

@@ -77,18 +77,28 @@ test('native Wi-Fi discovery returns SSIDs only and joins only from the explicit
   const manifest = read('modules/robot-wifi/android/src/main/AndroidManifest.xml');
   assert.match(kotlin, /Name\("RobotWifi"\)/);
   assert.doesNotMatch(kotlin, /rssi|RSSI|\.level|BSSID|signalLevel|StandUp|Walk\(/);
-  assert.match(kotlin, /mapOf\("ssids" to names\.toList\(\), "throttled" to throttled\)/);
+  assert.match(kotlin, /mapOf\("ssids" to names, "securedSsids" to securedNames, "throttled" to throttled\)/);
   const scan = kotlin.slice(kotlin.indexOf('private fun scan'), kotlin.indexOf('private fun release'));
   assert.doesNotMatch(scan, /requestNetwork|bindProcessToNetwork|WifiNetworkSpecifier/);
   const join = kotlin.slice(kotlin.indexOf('private fun join'));
   assert.match(join, /WifiNetworkSpecifier\.Builder\(\)\.setSsid\(clean\)/);
+  assert.match(join, /setWpa2Passphrase\(cleanPass\)/);
   assert.match(join, /bindProcessToNetwork\(network\)/);
   assert.match(join, /promise\.resolve\("already"\)/);
+  assert.match(kotlin, /AsyncFunction\("openWifiSettings"\)/);
+  assert.match(kotlin, /Events\("onLanRobotFound"\)/);
+  assert.match(kotlin, /AsyncFunction\("cachedSsids"\)/);
+  assert.match(kotlin, /AsyncFunction\("joinedHotspotSsid"\)/);
   assert.match(kotlin, /AsyncFunction\("discoverLanRobots"\)/);
   assert.match(kotlin, /AsyncFunction\("stopLanDiscovery"\)/);
   assert.match(kotlin, /"_doso-robot\._tcp\."/);
   assert.match(kotlin, /setReferenceCounted\(false\)/);
   assert.match(kotlin, /connectivity\.allNetworks/);
+  assert.match(kotlin, /TRANSPORT_VPN/);
+  assert.match(kotlin, /socketFactory/);
+  assert.match(kotlin, /prefixLength/);
+  assert.match(kotlin, /13147/);
+  assert.match(kotlin, /5054/);
   const canRead = kotlin.slice(kotlin.indexOf('private fun canReadSsid'), kotlin.indexOf('private fun locationEnabled'));
   assert.match(canRead, /ACCESS_FINE_LOCATION/);
   assert.match(canRead, /locationEnabled\(context\)/);
@@ -99,9 +109,19 @@ test('native Wi-Fi discovery returns SSIDs only and joins only from the explicit
   assert.doesNotMatch(problem, /NEARBY_WIFI_DEVICES/);
   assert.match(manifest, /android\.permission\.CHANGE_WIFI_MULTICAST_STATE/);
   assert.doesNotMatch(swift, /scanSsids|CNCopySupportedInterfaces|rssi|BSSID/);
+  assert.match(swift, /Events\("onLanRobotFound"\)/);
+  assert.match(swift, /AsyncFunction\("joinedHotspotSsid"\)/);
+  assert.match(swift, /AsyncFunction\("discoverLanRobots"\)/);
+  assert.match(swift, /AsyncFunction\("stopLanDiscovery"\)/);
+  assert.match(swift, /NWBrowser/);
+  assert.match(swift, /_doso-robot\._tcp/);
+  assert.match(swift, /getifaddrs/);
+  assert.match(swift, /13147/);
+  assert.match(swift, /5054/);
   assert.match(swift, /NEHotspotNetwork\.fetchCurrent/);
   assert.match(swift, /configuration\.joinOnce = true/);
   assert.match(swift, /NEHotspotConfiguration\(ssid: clean\)/);
+  assert.match(swift, /NEHotspotConfiguration\(ssid: clean, passphrase: pass, isWEP: false\)/);
 });
 
 test('Android RobotWifiModule compiles against real SDK/Expo and passes behavioral unit tests', async t => {
@@ -145,6 +165,9 @@ test('Android RobotWifiModule compiles against real SDK/Expo and passes behavior
       'PASS: lan-discovery-serialized-resolve-rfc1918-txt-dedup',
       'PASS: lan-discovery-api34-mixed-ipv6-clamping-stop',
       'PASS: lan-discovery-errors-and-ondestroy-lock-release',
+      'PASS: lan-wifi-selection-vpn-filter-and-subnet-prefix',
+      'PASS: lan-probe-bound-socket-http-enrichment-and-streaming',
+      'PASS: lan-nsd-failure-degrades-gracefully-with-wifi-probe',
       'PASS: all RobotWifiModule native tests',
     ]) {
       assert.ok(testOutput.includes(marker), testOutput);
@@ -198,13 +221,13 @@ test('platform adapters keep the hotspot rule and do not invent an iOS scan', ()
   assert.match(web, /platform: 'unsupported'/);
 });
 
-test('the connection screen keeps manual entry, Bluetooth honesty, and releases a joined hotspot on edit or leave', () => {
+test('the connection screen delegates to RobotDiscoveryPanel without hardcoded lab IPs or legacy dead-ends', () => {
   const screen = read('src/screens/RobotConnectionScreen.tsx');
-  assert.match(screen, /WifiDiscoveryPanel/);
-  assert.match(screen, /releaseWifi\.current\(\)/);
-  assert.match(screen, /仅支持蓝牙发现/);
-  assert.match(screen, /查找蓝牙设备/);
+  assert.match(screen, /RobotDiscoveryPanel/);
   assert.match(screen, /连接机器狗/);
-  assert.match(screen, /视频与诊断/);
-  assert.doesNotMatch(screen, /192\.168\.66\.64|5050|5052|云端状态已通|账号设备/);
+  assert.match(screen, /onQuickConnect/);
+  assert.doesNotMatch(
+    screen,
+    /192\.168\.66\.64|192\.168\.100\.13|192\.168\.50\.190|5050|5052|云端状态已通|账号设备|仅支持蓝牙发现|查找蓝牙设备|视频与诊断|局域网直连|mDNS/,
+  );
 });

@@ -298,6 +298,17 @@ test('fetchXiaosuanStatus parses v0.0.1 live fields and degrades gracefully for 
   assert.equal(estopRes.ok, true);
   assert.equal(estopRes.capabilities.modules.voice_walk, false);
 
+  const navStopOk = await voiceService.triggerLingtuMotionStop({
+    origin: 'http://192.168.66.64:5050',
+    allowLocalHttp: true,
+    fetchImpl: async (url, init = {}) => {
+      assert.equal(url, 'http://192.168.66.64:5050/api/v1/motion/stop');
+      assert.equal(init.method, 'POST');
+      return { status: 200, json: async () => ({ accepted: true }) };
+    },
+  });
+  assert.equal(navStopOk, true);
+
   // Older firmware returning only { ok: true } degrades with safe defaults.
   const legacy = await voiceService.fetchXiaosuanStatus({
     origin: 'http://192.168.66.64:8770',
@@ -1840,4 +1851,41 @@ test('voice_walk safety lock UI renders under 语音控狗, toggles 已锁定/�
   assert.doesNotMatch(ui.copy, /暂未接入|仅作预览|暂不可用|清空上下文|AskMe|MemPalace|8770|8780|ONNX|Opus|TTS|ASR|EOT|ACL|（|）|\(|\)/);
   ui.unmount();
   assert.equal(ui.activeIntervals, 0);
+});
+
+test('probeLingtuVoiceService prefers :8770 voice service when both :8770 and :5050 agent options respond', async () => {
+  const seen = [];
+  const bothUp = await voiceService.probeLingtuVoiceService({
+    origin: 'http://192.168.66.13:5050',
+    allowLocalHttp: true,
+    fetchImpl: async (url) => {
+      seen.push(url);
+      if (url.endsWith(':8770/api/status')) {
+        return { status: 200, json: async () => ({ ok: true, connected: true, voice_online: true, role: 'xiaosuan' }) };
+      }
+      if (url.endsWith(':5050/api/v1/agent/options')) {
+        return { status: 200, json: async () => ({ available: true, default_model: 'kimi-k3.1-pro' }) };
+      }
+      return { status: 404, json: async () => ({}) };
+    },
+  });
+  assert.equal(bothUp.mode, 'xiaosuan');
+  assert.equal(bothUp.serviceOrigin, 'http://192.168.66.13:8770');
+  assert.deepEqual(seen, ['http://192.168.66.13:8770/api/status']);
+
+  // Falls back cleanly to :5050 conversation when :8770 is unreachable.
+  const fallback = await voiceService.probeLingtuVoiceService({
+    origin: 'http://192.168.66.13:5050',
+    allowLocalHttp: true,
+    fetchImpl: async (url) => {
+      if (url.endsWith(':8770/api/status')) throw new Error('ECONNREFUSED');
+      if (url.endsWith(':5050/api/v1/agent/options')) {
+        return { status: 200, json: async () => ({ available: true, default_model: 'kimi-k3.1-pro' }) };
+      }
+      return { status: 404, json: async () => ({}) };
+    },
+  });
+  assert.equal(fallback.mode, 'conversation');
+  assert.equal(fallback.serviceOrigin, 'http://192.168.66.13:5050');
+  assert.equal(fallback.defaultModel, 'kimi-k3.1-pro');
 });

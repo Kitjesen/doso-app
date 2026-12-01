@@ -7,6 +7,7 @@ import {
   formatApkSize,
   formatAppUpdateStatus,
   resolveOtaBaseUrl,
+  resolveOtaChannel,
   validateApkDownloadUrl,
 } from '../src/features/app-update/androidApkUpdater.ts';
 import {
@@ -102,4 +103,29 @@ test('checkAndroidApkUpdate returns null on 404 and formats up-to-date status', 
     canDownload: false,
     isMandatory: false,
   });
+});
+
+test('resolveOtaChannel automatically selects qa for .qa/.dev Android packages and prod otherwise', () => {
+  assert.equal(resolveOtaChannel(undefined, 'com.doso.robot.qa'), 'qa');
+  assert.equal(resolveOtaChannel('', 'com.doso.robot.dev'), 'qa');
+  assert.equal(resolveOtaChannel(undefined, 'com.doso.robot'), 'prod');
+  assert.equal(resolveOtaChannel(undefined, undefined), 'prod');
+  assert.equal(resolveOtaChannel('beta', 'com.doso.robot.qa'), 'beta');
+});
+
+test('checkAndroidApkUpdate sends no-store cache control and passes an abort signal', async () => {
+  let receivedInit = null;
+  await checkAndroidApkUpdate({
+    channel: 'qa',
+    currentVersionCode: 9,
+    timeoutMs: 3000,
+    fetchImpl: async (_input, init) => {
+      receivedInit = init ?? null;
+      return new Response('{"error":{"code":"app_release_not_found"}}', { status: 404 });
+    },
+  });
+  assert.ok(receivedInit);
+  assert.equal(receivedInit.cache, 'no-store');
+  assert.equal(receivedInit.headers['Cache-Control'], 'no-cache');
+  assert.ok(receivedInit.signal);
 });

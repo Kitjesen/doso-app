@@ -228,3 +228,25 @@ test('retryNow reopens after bounded retry exhaustion on Wi-Fi return without ov
   await f.recovery.disconnect();
   await auth.recovery.disconnect();
 });
+
+test('manualReconnect recovers cleanly after stop_unconfirmed while automatic retry stays blocked', async t => {
+  t.mock.method(console, 'info', () => {});
+  const f = fixture();
+  await f.recovery.connect(endpoint, '');
+  await dispatchOnce(f);
+  f.transport.read = async () => { throw { code: 'unavailable' }; };
+  f.transport.interrupt = async () => { throw { code: 'stop_unconfirmed' }; };
+  await f.session.refresh();
+  assert.equal(f.session.state.failureCode, 'stop_unconfirmed');
+  f.recovery.retryNow();
+  await tick();
+  assert.equal(f.session.state.connected, false, 'retryNow must keep automatic recovery blocked after stop_unconfirmed');
+
+  f.transport.read = async () => f.reply();
+  f.transport.interrupt = async () => f.reply();
+  const reconnected = await f.recovery.manualReconnect();
+  assert.equal(reconnected, true);
+  assert.equal(f.session.state.connected, true);
+  assert.equal(f.session.state.failureCode, null);
+  await f.recovery.disconnect();
+});

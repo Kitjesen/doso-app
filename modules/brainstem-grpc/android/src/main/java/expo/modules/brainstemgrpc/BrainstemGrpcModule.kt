@@ -116,7 +116,7 @@ class BrainstemGrpcModule : Module() {
 
   override fun definition() = ModuleDefinition {
     Name("DosoBrainstemGrpc")
-    Events("onBrainstemImu")
+    Events("onBrainstemImu", "onBrainstemHistory")
     Constants { mapOf("lanDevAvailable" to isLocalControlBuild()) }
 
     AsyncFunction("readWifiRssi") {
@@ -368,6 +368,11 @@ class BrainstemGrpcModule : Module() {
       // An interrupt is queued even when a normal RPC is in flight; authority is already retired.
       runControl(sessionId, promise, allowBusy = true) { session, _ -> session.interrupt() }
     }.runOnQueue(Queues.MAIN)
+    AsyncFunction("emergencyStopControl") { sessionId: String, promise: Promise ->
+      val selected = synchronized(lock) { control?.takeIf { it.id == sessionId } }
+      selected?.haltImmediately()
+      runControl(sessionId, promise, allowBusy = true) { session, _ -> session.emergencyStop() }
+    }.runOnQueue(Queues.MAIN)
     AsyncFunction("readRecoveryStatus") { sessionId: String, promise: Promise ->
       runControl(sessionId, promise) { session, _ -> session.recovery("status") }
     }.runOnQueue(Queues.MAIN)
@@ -394,6 +399,24 @@ class BrainstemGrpcModule : Module() {
     }.runOnQueue(Queues.MAIN)
     AsyncFunction("stopListenImu") { sessionId: String ->
       synchronized(lock) { control?.takeIf { it.id == sessionId }?.stopImu() }
+    }.runOnQueue(Queues.MAIN)
+    AsyncFunction("startListenHistory") { sessionId: String, promise: Promise ->
+      val selected = synchronized(lock) {
+        control?.takeIf { it.id == sessionId && !destroyed && !paused && isForeground() }
+      }
+      if (selected == null) { reject(promise, "cancelled"); return@AsyncFunction }
+      try {
+        selected.startHistory { sample ->
+          if (synchronized(lock) { destroyed || control !== selected }) return@startHistory
+          historyEvent(sessionId, sample)?.let { sendEvent("onBrainstemHistory", it) }
+        }
+        promise.resolve(null)
+      } catch (error: Exception) {
+        reject(promise, (error as? ControlSession.Failure)?.code ?: "unavailable")
+      }
+    }.runOnQueue(Queues.MAIN)
+    AsyncFunction("stopListenHistory") { sessionId: String ->
+      synchronized(lock) { control?.takeIf { it.id == sessionId }?.stopHistory() }
     }.runOnQueue(Queues.MAIN)
     AsyncFunction("closeControl") { sessionId: String ->
       synchronized(lock) {
@@ -648,15 +671,74 @@ class BrainstemGrpcModule : Module() {
   private fun isForeground(): Boolean =
     (appContext.currentActivity as? LifecycleOwner)?.lifecycle?.currentState?.isAtLeast(Lifecycle.State.RESUMED) == true
 
-  private fun findWifiNetwork(connectivity: ConnectivityManager): Network? {
+  private fun isValidatedNetwork(caps: NetworkCapabilities): Boolean? {
+    return runCatching {
+      val method = caps.javaClass.getMethod("hasCapability", Int::class.javaPrimitiveType)
+      method.invoke(caps, NET_CAPABILITY_VALIDATED_COMPAT) as? Boolean
+    }.getOrNull()
+  }
+
+  private fun ipv4ToLong(host: String): Long? {
+    val parts = host.trim().split('.')
+    if (parts.size != 4) return null
+    var out = 0L
+    for (p in parts) {
+      val v = p.toIntOrNull() ?: return null
+      if (v !in 0..255) return null
+      out = (out shl 8) or v.toLong()
+    }
+    return out
+  }
+
+  private fun networkContainsIpv4(connectivity: ConnectivityManager, network: Network, targetHost: String?): Boolean {
+    if (targetHost == null) return false
+    val targetLong = ipv4ToLong(targetHost) ?: return false
+    return runCatching {
+      val getProps = connectivity.javaClass.getMethod("getLinkProperties", Network::class.java)
+      val props = getProps.invoke(connectivity, network) ?: return@runCatching false
+      val getAddrs = props.javaClass.getMethod("getLinkAddresses")
+      val addrs = getAddrs.invoke(props) as? Iterable<*> ?: return@runCatching false
+      for (linkAddr in addrs) {
+        if (linkAddr == null) continue
+        val inet = linkAddr.javaClass.getMethod("getAddress").invoke(linkAddr) as? InetAddress ?: continue
+        if (inet is Inet6Address) continue
+        val selfLong = ipv4ToLong(inet.hostAddress ?: "") ?: continue
+        val prefix = (linkAddr.javaClass.getMethod("getPrefixLength").invoke(linkAddr) as? Int)?.coerceIn(1, 32) ?: 24
+        val mask = ((-1L) shl (32 - prefix)) and 0xFFFFFFFFL
+        if ((targetLong and mask) == (selfLong and mask)) return@runCatching true
+      }
+      false
+    }.getOrDefault(false)
+  }
+
+  private fun findWifiNetwork(connectivity: ConnectivityManager, targetHost: String? = null): Network? {
+    val candidates = ArrayList<Network>()
     val active = connectivity.activeNetwork
-    if (active != null && connectivity.getNetworkCapabilities(active)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true) {
-      return active
-    }
+    if (active != null) candidates.add(active)
     @Suppress("DEPRECATION")
-    return connectivity.allNetworks.firstOrNull { candidate ->
-      connectivity.getNetworkCapabilities(candidate)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+    for (network in connectivity.allNetworks) {
+      if (network != active) candidates.add(network)
     }
+    val wifiCandidates = ArrayList<Network>()
+    for (network in candidates) {
+      val caps = connectivity.getNetworkCapabilities(network) ?: continue
+      if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) continue
+      if (caps.hasTransport(TRANSPORT_VPN_COMPAT)) continue
+      wifiCandidates.add(network)
+    }
+    if (targetHost != null) {
+      for (network in wifiCandidates) {
+        if (networkContainsIpv4(connectivity, network, targetHost)) return network
+      }
+    }
+    // Exclude VPN transports and prefer an unvalidated local Wi-Fi/hotspot network when present.
+    var fallbackWifi: Network? = null
+    for (network in wifiCandidates) {
+      val caps = connectivity.getNetworkCapabilities(network) ?: continue
+      if (isValidatedNetwork(caps) == false) return network
+      if (fallbackWifi == null) fallbackWifi = network
+    }
+    return fallbackWifi
   }
 
   private fun isPrivateWifiTarget(host: String): Boolean {
@@ -689,7 +771,7 @@ class BrainstemGrpcModule : Module() {
       if (!isPrivateWifiTarget(host)) return@runCatching SocketFactory.getDefault()
       val context = appContext.reactContext ?: return@runCatching SocketFactory.getDefault()
       val connectivity = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-      findWifiNetwork(connectivity)?.socketFactory ?: SocketFactory.getDefault()
+      findWifiNetwork(connectivity, host)?.socketFactory ?: SocketFactory.getDefault()
     }.getOrDefault(SocketFactory.getDefault())
     return LowLatencySocketFactory(base)
   }
@@ -1036,9 +1118,39 @@ class BrainstemGrpcModule : Module() {
     return event
   }
 
+  private fun historyEvent(sessionId: String, sample: Map<String, Any>): Map<String, Any>? {
+    val commandKind = sample["commandKind"] as? String ?: return null
+    val walkX = sample["walkX"] as? Number ?: return null
+    val walkY = sample["walkY"] as? Number ?: return null
+    val walkZ = sample["walkZ"] as? Number ?: return null
+    val event = linkedMapOf<String, Any>(
+      "sessionId" to sessionId,
+      "commandKind" to commandKind,
+      "walkX" to walkX.toDouble(),
+      "walkY" to walkY.toDouble(),
+      "walkZ" to walkZ.toDouble(),
+    )
+    val fr = sample["wheelFr"] as? Number
+    val fl = sample["wheelFl"] as? Number
+    val rr = sample["wheelRr"] as? Number
+    val rl = sample["wheelRl"] as? Number
+    if (fr != null && fl != null && rr != null && rl != null) {
+      event["wheelFr"] = fr.toDouble()
+      event["wheelFl"] = fl.toDouble()
+      event["wheelRr"] = rr.toDouble()
+      event["wheelRl"] = rl.toDouble()
+    }
+    (sample["gyroZ"] as? Number)?.let { event["gyroZ"] = it.toDouble() }
+    (sample["timestampMs"] as? Number)?.let { event["timestampMs"] = it.toLong() }
+    return event
+  }
+
   companion object {
     private const val DEADLINE_MS = 3000L
     private const val VOICE_SPEECH_REQUEST_CODE = 13149
+    // NetworkCapabilities.TRANSPORT_VPN (4) and NET_CAPABILITY_VALIDATED (16).
+    private const val TRANSPORT_VPN_COMPAT = 4
+    private const val NET_CAPABILITY_VALIDATED_COMPAT = 16
     // DSCP EF (46 << 2 = 0xB8) maps to WMM AC_VO hardware queue matching the robot AP EDCA policy.
     private const val DSCP_EF_TOS = 0xB8
     private val STATUS_METHOD: MethodDescriptor<ByteArray, ByteArray> = MethodDescriptor.newBuilder<ByteArray, ByteArray>()

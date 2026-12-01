@@ -808,7 +808,7 @@ export function StatusBentoCard({
                 {voltageLive ? `${body!.voltageV!.toFixed(1)} V` : '-- V'}
               </Text>
               <Text numberOfLines={1} style={[styles.voltageSub, { color: subtleCol }]}>
-                42–55V
+                42–58.8V
               </Text>
             </View>
             <View style={[styles.voltageTrack, { backgroundColor: recessedBg }]}>

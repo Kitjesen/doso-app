@@ -7,18 +7,24 @@ class WifiSsid(private val value: String) {
 class ScanResult(
   var SSID: String? = null,
   var wifiSsid: WifiSsid? = null,
+  var capabilities: String? = null,
 )
 
 class WifiInfo(var ssid: String? = null)
 
-class WifiNetworkSpecifier(val ssid: String) {
+class WifiNetworkSpecifier(val ssid: String, val wpa2Passphrase: String? = null) {
   class Builder {
     private var ssid: String = ""
+    private var wpa2Passphrase: String? = null
     fun setSsid(ssid: String): Builder {
       this.ssid = ssid
       return this
     }
-    fun build(): WifiNetworkSpecifier = WifiNetworkSpecifier(ssid)
+    fun setWpa2Passphrase(passphrase: String): Builder {
+      this.wpa2Passphrase = passphrase
+      return this
+    }
+    fun build(): WifiNetworkSpecifier = WifiNetworkSpecifier(ssid, wpa2Passphrase)
   }
 }
 

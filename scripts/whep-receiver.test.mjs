@@ -364,7 +364,7 @@ test('the browser adapter calls global timers without binding the runtime as the
   };
   vm.runInNewContext(ts.transpileModule(readFileSync(new URL('../src/features/video/whepPlatform.tsx', import.meta.url), 'utf8'), {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
-  }).outputText, { module: result, exports: result.exports, require: () => ({}), window: browser,
+  }).outputText, { module: result, exports: result.exports, require: name => name === 'react' ? { memo: fn => fn } : ({}), window: browser,
     setTimeout: browser.setTimeout, clearTimeout: browser.clearTimeout, RTCPeerConnection: class {}, performance: { now: () => 0 } });
   const runtime = result.exports.videoRuntime();
   const timer = runtime.setTimeout(callback, 5000);
@@ -381,7 +381,7 @@ test('the native adapter uses strict Expo fetch and safely handles an older bina
   vm.runInNewContext(ts.transpileModule(native, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText, {
     module: nativeModule, exports: nativeModule.exports,
     require: name => {
-      if (name === 'react') return {};
+      if (name === 'react') return { memo: fn => fn };
       if (name === 'expo/fetch') return { fetch };
       if (name === 'react-native') return { NativeModules: {}, StyleSheet: {} };
       throw new Error('An older binary must not import the missing RTC module');
@@ -395,7 +395,9 @@ function hookHarness() {
   let cursor = 0, pending = [], result;
   const hookModule = { exports: {} };
   const react = {
+    memo: fn => fn,
     createElement: (type, props) => ({ type, props }),
+    useMemo(fn) { cursor++; return fn(); },
     useState(value) { const slot = cursor++; slots[slot] ??= { value }; return [slots[slot].value, next => { slots[slot].value = typeof next === 'function' ? next(slots[slot].value) : next; }]; },
     useRef(value) { const slot = cursor++; return slots[slot] ??= { current: value }; },
     useCallback(fn) { cursor++; return fn; },

@@ -151,6 +151,14 @@ export class BrainstemConnectionRecovery {
     void this.tick();
   }
 
+  /** Explicit operator-confirmed manual reconnect (permitted after stop_unconfirmed once the operator checks the robot). */
+  manualReconnect(): Promise<boolean> {
+    if (!this.target || !this.active || !this.available || this.session.state.connected || this.running) {
+      return Promise.resolve(false);
+    }
+    return this.connect(this.target.endpoint, this.target.principal);
+  }
+
   disconnect(): Promise<void> {
     this.generation++; this.target = null; this.initialAttempt = false; this.nextAt = null;
     this.retryOpenBusy = false;

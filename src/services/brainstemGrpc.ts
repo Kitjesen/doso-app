@@ -25,7 +25,7 @@ export type BrainstemLocalClientIdentity = LocalClientIdentityFields & (
   | Readonly<{ status: 'ready'; principal: string; clientCertificateSha256: string; caCertificateSha256: string }>
 );
 export type BrainstemGrpcStatus = {
-  fsmKind: 'zero' | 'grounded' | 'standing' | 'walking' | 'transitioning';
+  fsmKind: 'zero' | 'grounded' | 'standing' | 'walking' | 'transitioning' | 'damping';
   transition: 'none' | 'stand_up' | 'sit_down' | 'gesture';
   motorOutputEnabled: boolean;
   owner: 'none' | 'grpc' | 'yunzhuo';
@@ -408,7 +408,7 @@ function projectedStatus(value: unknown, requestId: string): BrainstemGrpcStatus
   const status = value.status;
   if (!status || typeof status !== 'object') throw new BrainstemGrpcError('invalid_response');
   const s = status as Record<string, unknown>;
-  if (!['zero', 'grounded', 'standing', 'walking', 'transitioning'].includes(s.fsmKind as string) ||
+  if (!['zero', 'grounded', 'standing', 'walking', 'transitioning', 'damping'].includes(s.fsmKind as string) ||
     !['none', 'stand_up', 'sit_down', 'gesture'].includes(s.transition as string) ||
     !['none', 'grpc', 'yunzhuo'].includes(s.owner as string) ||
     ['motorOutputEnabled', 'criticalMotorFault', 'grpcLeaseActive', 'readyForWalk'].some(key => typeof s[key] !== 'boolean')) {

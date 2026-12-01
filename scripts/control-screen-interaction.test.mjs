@@ -537,6 +537,32 @@ function mount({ dev = true, initialAppState = 'active', dimensions = { fontScal
   dependencies['../features/control/useRobotHardwareStatus'] = {
     useRobotHardwareStatus: () => overrides.hardwareStatus ?? null,
   };
+  dependencies['../features/control/useLingtuControl'] = {
+    useLingtuControl: () => overrides.lingtuControl ?? {
+      available: false,
+      origin: null,
+      state: null,
+      modeLabel: '避障遥控',
+      modeTone: 'normal',
+      panelOpen: false,
+      setPanelOpen() { },
+      busy: false,
+      maps: [],
+      mapsLoading: false,
+      pickingMap: false,
+      setPickingMap() { },
+      refreshMaps: async () => [],
+      switchMode: async () => { },
+      toggleAvoid: async () => { },
+      stopMode: async () => { },
+      onEstop() { },
+      resetEstop: async () => { },
+      onManualTakeover() { },
+    },
+  };
+  dependencies['../components/LingtuModePanel'] = {
+    LingtuModePanel: 'LingtuModePanel',
+  };
 
   const statusBentoModule = { exports: {} };
   vm.runInNewContext(compiledStatusBento, {
@@ -966,7 +992,7 @@ test('all five FSD settings pages show distinct content without granting control
   screen.find('control-open-more').props.onPress(); screen.render();
   const pages = [
     ['操控', '摇杆设置'], ['图传与音频', '待机场景'],
-    ['连接与设备', '热点扫描'], ['机器狗维护', '机器人状态'], ['关于与隐私', '应用与版本'],
+    ['连接与设备', '附近机器狗'], ['机器狗维护', '机器人状态'], ['关于与隐私', '应用与版本'],
   ];
   for (const [page, heading] of pages) {
     screen.find(`control-settings-tab-${page}`).props.onPress(); screen.render();
@@ -1228,12 +1254,12 @@ test('direct IP status is labelled as one read and cannot be mistaken for cloud-
     directConnection: { endpointLabel: 'robot.example.test:13145', fresh: false, summary: '状态已过期 · 请重新检查' },
     runtimeState: { controlLink: 'unknown', controlAuthority: 'not-held', posture: 'unknown', motorState: 'unknown' }
   });
-  assert.match(screen.copy, /需重新检查/); assert.doesNotMatch(screen.copy, /当前站立|电机已使能/);
+  assert.match(screen.copy, /未连接/); assert.match(screen.copy, /状态已过期/); assert.doesNotMatch(screen.copy, /当前站立|电机已使能/);
 });
 
 test('production control center exposes truthful status and offline preview sticks', () => {
   const screen = mount({ dev: false });
-  for (const copy of ['THUNDER 01', '室外四足机器人', '设备离线', '电量未知', '本地试用', '地图未接入']) {
+  for (const copy of ['THUNDER 01', '室外四足机器人', '未连接', '电量未知', '本地试用', '地图未接入']) {
     assert.ok(screen.copy.includes(copy), copy);
   }
   assert.equal(screen.pair.disabled, false);
@@ -1619,7 +1645,7 @@ test('return action retains a 48 point touch target alongside robot identity', (
 test('production hard gate defeats preview and every legacy capability prop', () => {
   const screen = mount({ dev: false, ...capableProps(), allowInteractionPreview: true });
   assert.equal(screen.pair.disabled, true);
-  assert.ok(screen.copy.includes('设备在线'));
+  assert.ok(screen.copy.includes('已连接'));
   assert.ok(screen.copy.includes('88%'));
   assert.ok(screen.copy.includes('手动控制未开放'));
   assert.equal(screen.copy.includes('本地操作演示'), false);
@@ -1785,7 +1811,8 @@ test('a rejected stop is displayed as unconfirmed instead of accepted or complet
   });
   screen.find('control-action-stop').props.onPress();
   await new Promise(resolve => setImmediate(resolve)); screen.render();
-  assert.match(screen.copy, /未能确认操作结果/);
+  assert.match(screen.copy, /操作未确认/);
+  assert.doesNotMatch(screen.copy, /请先读取设备状态/);
   assert.match(screen.find('control-action-status-stop').props.children.join(''), /失败/);
   assert.doesNotMatch(screen.copy, /请求已接受|设备状态已确认/);
   screen.unmount();
@@ -2395,8 +2422,8 @@ test('a rejected motor operation keeps observed off and exposes failure after re
   assert.equal(screen.find('control-policy-strip'), undefined);
   assert.equal(motorToggle(screen).props.accessibilityState.checked, false);
   assert.ok(screen.find('control-operation-feedback'));
-  assert.match(screen.copy, /未能确认操作结果/);
-  assert.doesNotMatch(screen.copy, /fixture denied|已使能/);
+  assert.match(screen.copy, /操作未确认/);
+  assert.doesNotMatch(screen.copy, /fixture denied|已使能|请先读取设备状态/);
   screen.unmount();
 });
 
@@ -2426,8 +2453,8 @@ test('other motor errors keep generic failure copy even when their text claims a
   });
   motorToggle(screen).props.onPress(); screen.render();
   screen.find('control-immersive-confirm').props.onPress(); await screen.settle();
-  assert.match(screen.copy, /未能确认操作结果/);
-  assert.doesNotMatch(screen.copy, /private server details|机器人当前状态不允许此操作/);
+  assert.match(screen.copy, /操作未确认/);
+  assert.doesNotMatch(screen.copy, /private server details|机器人当前状态不允许此操作|请先读取设备状态/);
   screen.unmount();
 });
 
@@ -2751,11 +2778,9 @@ test('receiving landscape video renders G20 HUD controls and confirms eligible t
   screen.render({ safetyLock: false, runtimeState: terrainRuntime });
   selectLeftCategory(screen, 'policy');
   screen.find('control-hud-terrain-capsule-stairs').props.onPress();
-  screen.render();
-  assert.deepEqual(policies, [], 'changing terrain still requires confirmation');
-  screen.find('control-immersive-confirm').props.onPress();
   await screen.settle();
-  assert.deepEqual(policies, ['stairs']);
+  assert.deepEqual(policies, ['stairs'], 'Row 3 HUD terrain capsules switch immediately on 1 tap without modal confirmation');
+  assert.equal(screen.find('control-immersive-confirm'), undefined);
   screen.unmount();
 });
 
@@ -3658,28 +3683,27 @@ test('body height panel enforces safety guards, dynamic robot range, mutual excl
     },
   });
   assert.equal(screen.find('control-hud-height-panel'), undefined, 'connection transition closes stale offline panel');
+  // Tapping 升降 while connected & inactive opens the rail AND immediately enters 升降 mode in 1 tap.
   screen.find('control-hud-terrain-capsule-height').props.onPress();
-  screen.render();
+  await screen.settle();
   assert.ok(screen.find('control-hud-height-panel'));
-  assert.equal(refreshes, 1);
-  screen.find('control-hud-terrain-capsule-height').props.onPress();
-  screen.render();
-  assert.equal(screen.find('control-hud-height-panel'), undefined);
-  screen.find('control-hud-terrain-capsule-height').props.onPress();
-  screen.render();
-  assert.ok(screen.find('control-hud-height-panel'));
-  assert.equal(refreshes, 2);
+  assert.deepEqual(modeCalls, [true], '1-tap 升降 enters body-height mode immediately without a second tap');
 
-  // 3. Connected with height_v2 bounds (0.25–0.50 m) while mode inactive: slider disabled, hint '请先开启升降模式', mode toggle enabled even when grounded.
+  // 3. Connected with height_v2 bounds (0.25–0.50 m) while mode still inactive (e.g. before ack): slider disabled, hint '请先开启升降模式', mode toggle enabled even when grounded.
   assert.equal(screen.find('control-hud-height-range').props.children.props.children, '0.25–0.50 m');
   assert.equal(screen.find('control-hud-height-current').props.children, '--');
   assert.equal(screen.find('control-hud-height-hint').props.children, '请先开启升降模式');
   assert.equal(screen.find('control-hud-height-slider').props.disabled, true);
   assert.equal(screen.find('control-hud-height-mode-toggle').props.disabled, false);
 
-  screen.find('control-hud-height-mode-toggle').props.onPress();
+  // Tapping 升降 again while open closes the rail cleanly; manual toggle inside rail still works.
+  screen.find('control-hud-terrain-capsule-height').props.onPress();
+  screen.render();
+  assert.equal(screen.find('control-hud-height-panel'), undefined);
+  screen.find('control-hud-terrain-capsule-height').props.onPress();
   await screen.settle();
-  assert.deepEqual(modeCalls, [true]);
+  assert.ok(screen.find('control-hud-height-panel'));
+  assert.deepEqual(modeCalls, [true, true]);
 
   // 3b. Active 升降 mode while still grounded (sitting): slider stays locked with '请先站立' until robot stands up.
   screen.render({
@@ -3758,10 +3782,57 @@ test('body height panel enforces safety guards, dynamic robot range, mutual excl
   await screen.settle();
   assert.deepEqual(heightCalls.slice(-3), [0.25, 0.375, 0.5]);
 
-  // 5. Safety guards: leased & faulted disable adjustments cleanly.
-  screen.render({ runtimeState: { controlLink: 'connected', controlAuthority: 'held', posture: 'standing', motorState: 'enabled' } });
+  // 5. Own idle lease & stationary walking keep height + 平地 switch unlocked; remote controller, other device & fault still block cleanly.
+  const switchedPolicies = [];
+  screen.render({
+    operationReadiness: { switchPolicy: { ready: true } },
+    operationCallbacks: { switchPolicy: async id => { switchedPolicies.push(id); } },
+    runtimeState: {
+      controlLink: 'connected',
+      controlAuthority: 'held',
+      controlOwner: 'this-device',
+      fsmState: 'walking',
+      posture: 'unknown',
+      motorState: 'enabled',
+      policyCatalogStatus: 'synced',
+      terrainMode: {
+        current: 'flat',
+        catalogStatus: 'synced',
+        source: 'device',
+        options: [
+          { id: 'flat', label: '平地模式' },
+          { id: 'stairs', label: '楼梯模式' },
+          { id: 'platform', label: '高台模式' },
+        ],
+      },
+      policyOptions: [
+        { id: 'flat', label: '平地模式', terrainModeId: 'flat' },
+        { id: 'stairs', label: '楼梯模式', terrainModeId: 'stairs' },
+        { id: 'platform', label: '高台模式', terrainModeId: 'platform' },
+      ],
+    },
+  });
+  assert.equal(screen.find('control-hud-height-slider').props.disabled, false, 'own idle lease in stationary walking does not lock height');
+  assert.equal(screen.find('control-hud-height-mode-toggle').props.disabled, false);
+  assert.equal(screen.find('control-hud-terrain-capsule-flat').props.disabled, false, 'switching from 升降 to 平地 stays enabled under own idle lease');
+  screen.find('control-hud-terrain-capsule-flat').props.onPress();
+  await screen.settle();
+  assert.deepEqual(switchedPolicies, ['flat'], '1-tap 平地 from 升降 switches immediately without modal confirmation');
+  assert.equal(screen.find('control-hud-height-panel'), undefined, 'switching to 平地 closes height rail');
+  assert.equal(screen.find('control-immersive-confirm'), undefined);
+
+  // Re-open rail to verify external-remote, other-device, and fault guards still block cleanly.
+  screen.find('control-hud-terrain-capsule-height').props.onPress();
+  screen.render();
+
+  screen.render({ runtimeState: { controlLink: 'connected', controlAuthority: 'not-held', controlOwner: 'remote', posture: 'standing', motorState: 'enabled' } });
   assert.equal(screen.find('control-hud-height-slider').props.disabled, true);
-  assert.equal(screen.find('control-hud-height-hint').props.children, '请先停止移动');
+  assert.equal(screen.find('control-hud-height-mode-toggle').props.disabled, true);
+  assert.equal(screen.find('control-hud-height-hint').props.children, '其他设备操控中');
+
+  screen.render({ runtimeState: { controlLink: 'connected', controlAuthority: 'not-held', controlOwner: 'robot-remote', posture: 'standing', motorState: 'enabled' } });
+  assert.equal(screen.find('control-hud-height-slider').props.disabled, true);
+  assert.equal(screen.find('control-hud-height-hint').props.children, '遥控器使用中');
 
   screen.render({ runtimeState: { controlLink: 'connected', controlAuthority: 'not-held', posture: 'standing', motorState: 'enabled', faultStatus: 'active' } });
   assert.equal(screen.find('control-hud-height-slider').props.disabled, true);
@@ -4446,7 +4517,7 @@ test('real FsdDetentSlider yields vertical scroll swipes to Android ScrollView w
   assert.deepEqual(completes, [80, 20]);
 });
 
-test('Settings ScrollView exposes Android scroll props, non-flexGrow content, E-Stop elevation precedence, and 三号机 .13 IP preset', async () => {
+test('Settings ScrollView exposes Android scroll props, unified discovery panel without hardcoded IP presets, and E-Stop elevation precedence', async () => {
   const screen = mount({
     landscapeDocksExpanded: false,
     dev: false,
@@ -4458,7 +4529,7 @@ test('Settings ScrollView exposes Android scroll props, non-flexGrow content, E-
       alertsEnabled: true,
       onToggleAlerts() { },
       connection: {
-        host: '192.168.66.64',
+        host: '',
         port: 13145,
         connected: false,
         readonlyConnected: false,
@@ -4468,6 +4539,9 @@ test('Settings ScrollView exposes Android scroll props, non-flexGrow content, E-
     },
   });
   await screen.settle();
+
+  // Disconnected HUD CTA displays concise 连接机器狗 pill.
+  assert.match(screen.copy, /连接机器狗/);
 
   screen.find('control-open-connection').props.onPress();
   screen.render();
@@ -4480,20 +4554,28 @@ test('Settings ScrollView exposes Android scroll props, non-flexGrow content, E-
   assert.equal(scroll.props.style.minHeight, 0);
   assert.equal(scroll.props.contentContainerStyle.flexGrow, undefined);
 
-  // 三号机 .13 preset chip fills 192.168.66.13:13145 cleanly.
-  const dog3Chip = screen.find('control-settings-host-dog3');
-  assert.ok(dog3Chip);
-  dog3Chip.props.onPress();
-  screen.render();
-  assert.equal(screen.find('control-settings-host-input').props.value, '192.168.66.13');
-  assert.equal(screen.find('control-settings-port-input').props.value, '13145');
+  // Unified discovery panel replaces legacy dual-card manual IP / hardcoded .13 presets / port inputs.
+  const discovery = screen.find('control-settings-wifi-discovery');
+  assert.ok(discovery);
+  assert.equal(discovery.props.embedded, true);
+  assert.equal(discovery.props.variant, 'settings');
+  assert.equal(discovery.props.autoScan, true);
+  assert.equal(typeof discovery.props.scanTrigger, 'number');
+  assert.equal(typeof discovery.props.onQuickConnect, 'function');
+  assert.equal(typeof discovery.props.onDisconnect, 'function');
+  assert.equal(discovery.key, null, 'WifiDiscoveryPanel must refresh via scanTrigger without remounting');
 
-  // TextInput styling prevents Android vertical clipping.
-  const hostStyle = screen.find('control-settings-host-input').props.style;
-  assert.equal(hostStyle.height, 38);
-  assert.equal(hostStyle.paddingVertical, 0);
-  assert.equal(hostStyle.textAlignVertical, 'center');
-  assert.equal(hostStyle.includeFontPadding, false);
+  for (const legacyId of [
+    'control-settings-host-dog3',
+    'control-settings-host-lab',
+    'control-settings-host-local',
+    'control-settings-host-input',
+    'control-settings-port-input',
+    'control-settings-probe-readonly',
+    'control-settings-open-ble',
+  ]) {
+    assert.equal(screen.find(legacyId), undefined, `legacy control ${legacyId} must be removed`);
+  }
 
   // E-Stop remains mounted & unobstructed above Settings layer.
   assert.ok(screen.find('control-hud-stop'));
@@ -4565,12 +4647,28 @@ test('Multi-size phone screens adapt cleanly without overflow and enforce monoto
     });
     await screen.settle();
 
-    // 1. Top status bar band is height-bounded (not full-screen) and keeps E-Stop at zIndex 24 / elevation 24.
-    const statusBarStyle = flat(screen.find('control-hud-status-bar').props.style);
+    // 1. Top status bar band is height-bounded (not full-screen) and keeps E-Stop isolated at zIndex 24 / elevation 24.
+    const statusBar = screen.find('control-hud-status-bar');
+    const statusBarStyle = flat(statusBar.props.style);
     assert.equal(statusBarStyle.zIndex, 24, `${vp.name}: status bar zIndex`);
     assert.equal(statusBarStyle.elevation, 24, `${vp.name}: status bar elevation`);
     assert.equal(statusBarStyle.bottom, undefined, `${vp.name}: status bar must NOT span bottom: 0`);
     assert.ok(statusBarStyle.height > 0 && statusBarStyle.height < effH * 0.35, `${vp.name}: status bar height bounded`);
+    const collectTestIds = node => {
+      if (!node || typeof node !== 'object') return [];
+      const own = node.props?.testID ? [node.props.testID] : [];
+      const kids = node.props?.children;
+      if (Array.isArray(kids)) return own.concat(...kids.flat(Infinity).map(collectTestIds));
+      return kids ? own.concat(collectTestIds(kids)) : own;
+    };
+    const topBarIds = collectTestIds(statusBar);
+    const utilityIds = collectTestIds(screen.find('control-hud-utility-card'));
+    assert.ok(topBarIds.includes('control-hud-stop'), `${vp.name}: E-Stop stays inside top status bar`);
+    assert.ok(!topBarIds.includes('control-hud-settings'), `${vp.name}: Settings must NOT sit beside E-Stop in top status bar`);
+    assert.ok(utilityIds.includes('control-hud-settings'), `${vp.name}: Settings sits in bottom-left utility dock opposite E-Stop`);
+    const stopStyleProp = screen.find('control-hud-stop').props.style;
+    const stopStyle = flat(typeof stopStyleProp === 'function' ? stopStyleProp({ pressed: false }) : stopStyleProp);
+    assert.ok(stopStyle.marginLeft >= 6, `${vp.name}: E-Stop keeps separation margin from status pill`);
 
     // 2. Bottom docks stay mounted across every phone width and compact camera rail hides text only on ultra-narrow (<640dp).
     assert.ok(screen.find('control-hud-primary-card'), `${vp.name}: primary dock`);
@@ -5141,6 +5239,313 @@ test('G20 fullscreen, prominent status pill, zeroing tutorial, G20 switch, Andro
   discovery.props.onQuickConnect('192.168.66.64', 13145);
   await screen.settle();
   assert.deepEqual(quickConnectCalls, [['192.168.66.64', 13145]]);
+
+  screen.unmount();
+});
+
+test('G20 physical sticks auto-prepare via touchReady on live movement, release cleanly via onTouchEnd, and yield when robot-remote owns arbiter', () => {
+  const hardware = physicalFixture();
+  let begins = 0, ends = 0;
+  const sent = [];
+  const baseInput = {
+    ready: false,
+    touchReady: true,
+    onTouchBegin() { begins++; },
+    onTouchEnd() { ends++; },
+    onDrive() { },
+    onTurn() { },
+    onSticks(drive, turn, sampledAt) { sent.push([drive, turn, sampledAt]); },
+    onInterrupt() { },
+  };
+  const screen = mount({
+    dev: false,
+    ...capableProps(),
+    connected: true,
+    canUseManualControl: false,
+    runtimeState: {
+      controlLink: 'connected',
+      controlAuthority: 'not-held',
+      controlOwner: 'none',
+      motorState: 'enabled',
+      posture: 'standing',
+      faultStatus: 'clear',
+    },
+    g20Controller: hardware.controller,
+    inputSource: 'physical',
+    productionInput: baseInput,
+  });
+
+  // 1. Neutral frames pass neutral fence without auto-preparing or squatting on lease.
+  hardware.sample();
+  hardware.sample();
+  assert.equal(begins, 0);
+  assert.equal(sent.length, 0);
+
+  // 2. First live deflection past fence auto-prepares and sends stick sample (no hidden acquire button required).
+  hardware.sample({ moving: true });
+  assert.equal(begins, 1);
+  assert.equal(sent.length, 1);
+
+  // 3. Armed motion continues forwarding, and releasing stick back to neutral calls onTouchEnd cleanly without spamming idle zeros.
+  screen.render({ productionInput: { ...baseInput, ready: true } });
+  hardware.sample({ moving: true });
+  assert.equal(sent.length, 2);
+  hardware.sample();
+  assert.equal(ends, 1);
+  hardware.sample();
+  assert.equal(ends, 1);
+  assert.equal(sent.length, 2, 'idle neutral G20 frames must not spam 50Hz zeros');
+
+  // 4. When hardware YunZhuo RF or another gRPC client owns robot, G20 SDK forwarding pauses silently.
+  for (const owner of ['robot-remote', 'remote']) {
+    screen.render({
+      runtimeState: {
+        controlLink: 'connected',
+        controlAuthority: 'not-held',
+        controlOwner: owner,
+        motorState: 'enabled',
+        posture: 'standing',
+        faultStatus: 'clear',
+      },
+      productionInput: { ...baseInput, ready: true },
+    });
+    const beforeRemote = sent.length;
+    hardware.sample({ moving: true });
+    assert.equal(sent.length, beforeRemote, `G20 SDK sticks yield silently while ${owner} drives the robot`);
+  }
+
+  screen.unmount();
+});
+
+test('gestures, policy switches in stationary walking, clearMotorFault, and normal UI cancels never trigger false 10s unconfirmed timeouts; real HUD errors auto-dismiss', async () => {
+  const calls = [];
+  const baseRuntime = {
+    controlLink: 'connected',
+    controlAuthority: 'not-held',
+    controlOwner: 'none',
+    motorState: 'enabled',
+    posture: 'standing',
+    fsmState: 'standing',
+    faultStatus: 'clear',
+    policyCatalogStatus: 'synced',
+    currentPolicy: { id: 'flat', label: '平地模式' },
+    policyOptions: [
+      { id: 'flat', label: '平地模式', terrainModeId: 'flat' },
+      { id: 'stairs', label: '楼梯模式', terrainModeId: 'stairs' },
+    ],
+    terrainMode: {
+      current: 'flat',
+      catalogStatus: 'synced',
+      source: 'device',
+      options: [
+        { id: 'flat', label: '平地模式' },
+        { id: 'stairs', label: '楼梯模式' },
+      ],
+    },
+  };
+  const screen = mount({
+    dev: false,
+    landscapeDocksExpanded: true,
+    dimensions: { width: 844, height: 390, fontScale: 1 },
+    connected: true,
+    runtimeState: baseRuntime,
+    operationReadiness: {
+      stand: { ready: true },
+      sit: { ready: true },
+      switchPolicy: { ready: true },
+      playGesture: { ready: true },
+      clearMotorFault: { ready: true },
+      stop: { ready: true },
+    },
+    operationCallbacks: {
+      stand: async () => { calls.push('stand'); },
+      sit: async () => { calls.push('sit'); },
+      switchPolicy: async id => { calls.push(`switch:${id}`); },
+      playGesture: async name => { calls.push(`gesture:${name}`); },
+      clearMotorFault: async () => { calls.push('clearFault'); },
+      stop: async () => { calls.push('stop'); },
+    },
+    onListGestures: async () => [{ name: 'lie_down', description: '趴下', durationMs: 2000 }],
+  });
+  await screen.settle();
+
+  // 1. playGesture (趴下) completes cleanly on ACK — advancing past 10s never fires a false timeout banner.
+  screen.find('control-hud-posture-prone').props.onPress();
+  await screen.settle();
+  assert.deepEqual(calls, ['gesture:lie_down']);
+  screen.advance(11_000);
+  assert.equal(screen.find('control-operation-feedback'), undefined, 'completed gesture must not expire after 10s');
+  assert.doesNotMatch(screen.copy, /结果未确认|请先读取设备状态/);
+
+  // 2. switchPolicy while stationary in walking (posture='unknown', fsmState='walking') confirms cleanly.
+  screen.render({
+    runtimeState: {
+      ...baseRuntime,
+      posture: 'unknown',
+      fsmState: 'walking',
+      speed: { linearMps: 0, lateralMps: 0, yawRps: 0, source: 'device' },
+    },
+  });
+  screen.find('control-hud-terrain-capsule-stairs').props.onPress();
+  await screen.settle();
+  screen.render({
+    runtimeState: {
+      ...baseRuntime,
+      posture: 'unknown',
+      fsmState: 'walking',
+      currentPolicy: { id: 'stairs', label: '楼梯模式' },
+      terrainMode: { ...baseRuntime.terrainMode, current: 'stairs' },
+      speed: { linearMps: 0, lateralMps: 0, yawRps: 0, source: 'device' },
+    },
+  });
+  screen.advance(11_000);
+  assert.equal(screen.find('control-operation-feedback'), undefined, 'policy switch in stationary walking confirms cleanly');
+
+  // 3. Normal UI cancellations (onTouchCancel, opening/closing Settings, video stutter) while stand is transitioning do NOT explode into timeout.
+  screen.render({ runtimeState: { ...baseRuntime, posture: 'sitting', fsmState: 'grounded' } });
+  screen.find('control-hud-quick-stand').props.onPress();
+  await screen.settle();
+  screen.find('control-surface').props.onTouchCancel();
+  screen.render();
+  screen.find('control-hud-settings').props.onPress();
+  screen.render();
+  screen.find('control-close-settings').props.onPress();
+  screen.render();
+  assert.doesNotMatch(screen.copy, /结果未确认/, 'normal UI cancellation must not fabricate timeout');
+  // Standing from grounded followed directly by walking confirms stand cleanly.
+  screen.render({ runtimeState: { ...baseRuntime, posture: 'unknown', fsmState: 'walking' } });
+  screen.advance(11_000);
+  assert.equal(screen.find('control-operation-feedback'), undefined, 'standing into walking confirms without false 10s timeout');
+
+  // 4. clearMotorFault confirms when faultStatus becomes 'clear'.
+  screen.render({ runtimeState: { ...baseRuntime, faultStatus: 'active', faultSummary: '电机告警' } });
+  screen.find('control-hud-alert-clear').props.onPress();
+  await screen.settle();
+  screen.render({ runtimeState: { ...baseRuntime, faultStatus: 'clear' } });
+  screen.advance(11_000);
+  assert.equal(screen.find('control-operation-feedback'), undefined, 'clearMotorFault confirms on faultStatus=clear');
+
+  // 5. A real timeout in landscape HUD shows crisp 5-char copy and auto-dismisses after 3.5s instead of sticking forever.
+  screen.render({ runtimeState: { ...baseRuntime, posture: 'standing', fsmState: 'standing' } });
+  screen.find('control-hud-quick-sit').props.onPress();
+  await screen.settle();
+  screen.advance(10_000);
+  assert.ok(screen.find('control-operation-feedback'), 'real timeout still surfaces briefly on HUD');
+  assert.match(screen.copy, /结果未确认/);
+  assert.doesNotMatch(screen.copy, /请先读取设备状态/);
+  screen.advance(3_500);
+  assert.equal(screen.find('control-operation-feedback'), undefined, 'HUD timeout pill auto-dismisses instead of lingering forever');
+
+  screen.unmount();
+});
+
+test('landscape HUD displays live walking speed and illuminates 行 gear while fsmState is walking', async () => {
+  const flat = style => Object.assign({}, ...(Array.isArray(style) ? style : [style]));
+  const screen = mount({
+    landscapeDocksExpanded: false,
+    dev: false,
+    dimensions: { width: 960, height: 600, fontScale: 1 },
+    connected: true,
+    runtimeState: {
+      controlLink: 'connected',
+      controlAuthority: 'not-held',
+      controlOwner: 'robot-remote',
+      motorState: 'enabled',
+      posture: 'unknown',
+      fsmState: 'walking',
+      faultStatus: 'clear',
+      speed: { linearMps: 1.42, lateralMps: 0, yawRps: 0, source: 'device' },
+    },
+  });
+  await screen.settle();
+
+  const speedNode = screen.find('control-hud-hero-speed');
+  assert.ok(speedNode);
+  assert.equal(speedNode.props.children[0].props.children, '1.4');
+
+  const railItems = screen.find('control-hud-posture-rail').props.children;
+  const activeLabels = Array.from(railItems)
+    .filter(item => flat(item.props.style).fontWeight === '700')
+    .map(item => item.props.children);
+  assert.deepEqual(activeLabels, ['行'], 'walking with live speed > 0.04 m/s highlights 行 instead of 停');
+
+  // Stationary walking highlights 站 rather than 停.
+  screen.render({
+    runtimeState: {
+      controlLink: 'connected',
+      controlAuthority: 'not-held',
+      controlOwner: 'robot-remote',
+      motorState: 'enabled',
+      posture: 'unknown',
+      fsmState: 'walking',
+      faultStatus: 'clear',
+      speed: { linearMps: 0, lateralMps: 0, yawRps: 0, source: 'device' },
+    },
+  });
+  assert.equal(screen.find('control-hud-hero-speed').props.children[0].props.children, '0.0');
+  const stationaryLabels = Array.from(screen.find('control-hud-posture-rail').props.children)
+    .filter(item => flat(item.props.style).fontWeight === '700')
+    .map(item => item.props.children);
+  assert.deepEqual(stationaryLabels, ['站'], 'stationary walking highlights 站 instead of 停');
+
+  screen.unmount();
+});
+
+test('G20 physical stop triggers Brainstem emergency stop without local lease, dual-camera off clears depth, and alertsEnabled=false suppresses alert banner', async () => {
+  const hardware = physicalFixture();
+  let interrupted = 0, stops = 0, sent = 0;
+  const screen = mount({
+    dev: false,
+    dimensions: { width: 960, height: 600, fontScale: 1 },
+    connected: true,
+    g20Controller: hardware.controller,
+    inputSource: 'physical',
+    workspaceSettings: { alertsEnabled: false },
+    runtimeState: {
+      controlLink: 'connected',
+      controlAuthority: 'not-held',
+      controlOwner: 'robot-remote',
+      motorState: 'enabled',
+      posture: 'standing',
+      fsmState: 'walking',
+      faultStatus: 'active',
+      faultSummary: '电机告警',
+    },
+    operationCallbacks: {
+      stop: async () => { stops++; },
+      stand: async () => { },
+      sit: async () => { },
+    },
+    productionInput: {
+      ready: true,
+      onDrive() { sent++; },
+      onTurn() { sent++; },
+      onSticks() { sent++; },
+      onInterrupt() { interrupted++; },
+    },
+  });
+  await screen.settle();
+
+  // alertsEnabled=false suppresses proactive alert banner even with active motor fault.
+  assert.equal(screen.find('control-hud-alert'), undefined, 'alertsEnabled=false must hide HUD alert banner');
+
+  // Physical G20 E-Stop button must invoke operationCallbacks.stop even when App holds no local lease.
+  hardware.sample({ pressed: ['stop'] });
+  await screen.settle();
+  assert.ok(interrupted >= 1, 'physical stop still interrupts local input');
+  assert.equal(stops, 1, 'physical stop must invoke Brainstem emergency stop even without local lease');
+
+  // Dual-camera off automatically turns off depth mode.
+  const depthToggle = screen.find('control-hud-depth-toggle');
+  const dualToggle = screen.find('control-hud-dual-camera-toggle');
+  if (depthToggle && dualToggle) {
+    depthToggle.props.onPress();
+    screen.render();
+    assert.equal(screen.find('control-hud-depth-toggle').props.accessibilityState?.selected, true);
+    dualToggle.props.onPress();
+    screen.render();
+    assert.equal(screen.find('control-hud-depth-toggle').props.accessibilityState?.selected, false);
+  }
 
   screen.unmount();
 });

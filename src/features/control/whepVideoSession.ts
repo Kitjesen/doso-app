@@ -151,7 +151,7 @@ class WhepSession {
   private iceListener: (() => void) | null = null;
   private readonly trackListener: (event?: { streams?: VideoProbeStream[] }) => void;
   private readonly stateListener: () => void;
-  readonly done: Promise<void>;
+  done: Promise<void>;
 
   constructor(
     private readonly requestUrl: string,
@@ -188,7 +188,12 @@ class WhepSession {
     this.peer.addEventListener('connectionstatechange', this.stateListener);
     this.peer.addEventListener('iceconnectionstatechange', this.stateListener);
     this.peer.addTransceiver('video', { direction: 'recvonly' });
+    this.done = Promise.resolve();
+  }
+
+  start(): Promise<void> {
     this.done = this.negotiate();
+    return this.done;
   }
 
   private peerUp(): boolean {
@@ -345,6 +350,9 @@ class WhepSession {
   }
 }
 
+let nextVideoProbeViewSerial = 0;
+const VIDEO_PROBE_STATUS_BUDGET_MS = 5_000;
+
 class VideoProbeController {
   private readonly runtime: VideoProbeRuntime;
   private readonly iceGatheringTimeoutMs: number;
@@ -357,7 +365,6 @@ class VideoProbeController {
   private generation = 0;
   private active = false;
   private pending: Promise<void> = Promise.resolve();
-  private viewSerial = 0;
   private rotationDegrees = 0;
   private statusAbort: AbortController | null = null;
 
@@ -400,7 +407,7 @@ class VideoProbeController {
     this.pending = this.pending.then(() => work, () => work);
   }
 
-  private emit(phase: VideoProbeView['phase'], stream: VideoProbeStream | null, id = `video-probe-${++this.viewSerial}`): void {
+  private emit(phase: VideoProbeView['phase'], stream: VideoProbeStream | null, id = `video-probe-${++nextVideoProbeViewSerial}`): void {
     this.options.onView({ id, phase, stream: phase === 'receiving' ? stream : null, rotationDegrees: this.rotationDegrees });
   }
 
@@ -415,7 +422,7 @@ class VideoProbeController {
 
   private async attempt(generation: number): Promise<void> {
     if (!this.active || generation !== this.generation) return;
-    const id = `video-probe-${++this.viewSerial}`;
+    const id = `video-probe-${++nextVideoProbeViewSerial}`;
     this.emit('connecting', null, id);
     try {
       await this.attemptOnce(generation, id);
@@ -431,6 +438,11 @@ class VideoProbeController {
     if (!this.active || generation !== this.generation) return;
     const statusAbort = new AbortController();
     this.statusAbort = statusAbort;
+    let statusTimedOut = false;
+    const statusTimer = this.runtime.setTimeout(() => {
+      statusTimedOut = true;
+      statusAbort.abort();
+    }, VIDEO_PROBE_STATUS_BUDGET_MS);
     let status: { iceServers: VideoProbeIceServer[]; rotationDegrees: number } | null = null;
     try {
       const response = await this.runtime.fetch(`${this.options.baseUrl}/api/v1/webrtc/status`, {
@@ -446,8 +458,10 @@ class VideoProbeController {
         }
       }
     } catch (error) {
-      if (!this.active || generation !== this.generation || (error as { name?: string }).name === 'AbortError') return;
+      if (!this.active || generation !== this.generation) return;
+      if (!statusTimedOut && (error as { name?: string }).name === 'AbortError') return;
     } finally {
+      this.runtime.clearTimeout(statusTimer);
       if (this.statusAbort === statusAbort) this.statusAbort = null;
     }
     if (!this.active || generation !== this.generation) return;
@@ -504,7 +518,7 @@ class VideoProbeController {
       token,
     );
     this.session = session;
-    await session.done;
+    await session.start();
   }
 
   private isCurrent(generation: number): boolean {

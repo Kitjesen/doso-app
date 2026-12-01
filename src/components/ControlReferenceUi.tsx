@@ -12,7 +12,7 @@ import {
 } from './FsdMotionPrimitives';
 import { STANDBY_SCENES, normalizeStandbyScene } from './standbyScenes';
 import type { HudForwardDirection, HudGestureCategoryId, HudGestureInput } from './controlHudModel';
-import { Text, TextInput } from './AppText';
+import { Text } from './AppText';
 import type { ControlInputSource, ControlRuntimeState } from '../features/control/controlOperations';
 import type { ControlAccentTone, StandbySceneId, VideoQualityPreset } from '../features/control/controlPreferences';
 import { WifiDiscoveryPanel } from '../screens/WifiDiscoveryPanel';
@@ -107,15 +107,32 @@ export type InlineConnectionSettingsProps = Readonly<{
   onChangeHost: (value: string) => void;
   onChangePort: (value: string) => void;
   connected: boolean;
+  connectedRobot?: Readonly<{
+    id?: string;
+    name: string;
+    model?: string;
+    host?: string;
+    channel?: 'wifi' | 'hotspot';
+  }> | null;
   readonlyConnected?: boolean;
   busy?: boolean;
   statusMessage?: string | null;
   lastSyncLabel?: string;
   firmwareVersion?: string;
   onConnectControl: () => void;
-  onQuickConnect?: (host: string, port: number) => void;
+  onQuickConnect?: (
+    host: string,
+    port: number,
+    meta?: Readonly<{
+      name?: string;
+      model?: string;
+      channel?: 'wifi' | 'hotspot';
+      hotspotSsid?: string | null;
+      firmwareVersion?: string | null;
+    }>,
+  ) => Promise<boolean | void> | boolean | void;
   onProbeReadOnly?: () => void;
-  onDisconnect: () => void;
+  onDisconnect: () => Promise<void> | void;
   onOpenAdvanced?: () => void;
   onOpenBle?: () => void;
 }>;
@@ -321,6 +338,7 @@ type SettingsProps = {
   onClearMotorFault?: () => void;
   appVersionLabel?: string;
   appUpdateBusy?: boolean;
+  appDownloadBusy?: boolean;
   appUpdateStatusLabel?: string | null;
   appUpdateActionLabel?: string | null;
   onCheckAppUpdate?: () => void;
@@ -334,8 +352,8 @@ type SettingsProps = {
 const PRIVACY_ITEMS = [
   {
     icon: 'wifi-outline' as const,
-    title: '设备直连与地址记录',
-    body: '操控与状态数据仅在本机与机器狗间直接传输。本机仅保存最近连接地址，断开即清除。',
+    title: '设备直连与最近记录',
+    body: '操控与状态数据仅在本机与机器狗间直接传输。本机保存最近连接的设备记录，可随时移除。',
   },
   {
     icon: 'videocam-outline' as const,
@@ -345,14 +363,8 @@ const PRIVACY_ITEMS = [
   {
     icon: 'shield-checkmark-outline' as const,
     title: '设备发现与本机偏好',
-    body: '热点扫描与近场发现仅在手动触发时运行；摇杆布局、场景与音量设置仅保存在本机。',
+    body: '附近设备搜索仅在打开连接页面时运行；摇杆布局、场景与音量设置仅保存在本机。',
   },
-] as const;
-
-const CONNECTION_TIPS = [
-  '1. 开启机器狗电源，手机或掌机连接机器狗热点或同一局域网。',
-  '2. 在「连接与设备」点击热点扫描，自动填入可用地址并连接。',
-  '3. 若手动输入地址，请确认设备已就绪且未被其他终端占用。',
 ] as const;
 
 const FSD_CATEGORIES: readonly [ControlSettingsTab, keyof typeof Ionicons.glyphMap][] = [
@@ -507,9 +519,9 @@ export function renderControlSettings(p: SettingsProps) {
     </Pressable>
   );
 
-  const group = (title: string, children: ReactNode) => (
+  const group = (title: string | null, children: ReactNode) => (
     <View style={st.groupSection}>
-      <Text accessibilityRole="header" style={st.groupHeading}>{title}</Text>
+      {title ? <Text accessibilityRole="header" style={st.groupHeading}>{title}</Text> : null}
       <View style={st.well}>{children}</View>
     </View>
   );
@@ -626,7 +638,7 @@ export function renderControlSettings(p: SettingsProps) {
 
   const layoutLink = () => link('control-open-joystick-layout', '摇杆布局', p.onLayout);
   const inputLink = () => link('control-open-input', '手柄校准', p.onInput, inputLabel);
-  const connectionLink = () => link('control-settings-connection', '连接配置', p.onConnection, p.connected ? '已连接' : '未连接');
+  const connectionLink = () => link('control-settings-connection', '连接机器狗', p.onConnection, p.connected ? '已连接' : '未连接');
   const modeLink = () => link('control-open-policy', '地形模式', p.onPolicy, policyLabel);
   const postureLink = () => link('control-open-gestures', '姿态控制', p.onPostures, postureLabel);
   const overlayRow = () => row('画面叠加信息', toggle('control-setting-overlay', p.overlay, p.onOverlay));
@@ -1175,18 +1187,24 @@ export function renderControlSettings(p: SettingsProps) {
 
       case '连接与设备': {
         const ic = p.inlineConnection;
-        const connStatusText = p.connected ? '已连接' : ic?.readonlyConnected ? '只读在线' : '未连接';
-        const cleanEndpoint = p.endpointLabel?.trim();
-        const showEndpointSuffix = Boolean(cleanEndpoint && cleanEndpoint !== connStatusText);
-        const provisionHost = p.robotWifiHost ?? (p.connected ? ic?.hostDraft : null);
+        const connectedSummary = ic?.connectedRobot
+          ?? (p.connected
+            ? {
+                name: p.robotName && !/^\d{1,3}(\.\d{1,3}){3}(:\d+)?$/.test(p.robotName.trim()) && p.robotName !== '机器狗 Wi-Fi'
+                  ? p.robotName
+                  : 'DOSO 机器狗',
+                host: ic?.hostDraft || undefined,
+              }
+            : null);
+        const provisionHost = p.robotWifiHost ?? ic?.connectedRobot?.host ?? (p.connected ? ic?.hostDraft : null);
         content = (
           <View style={st.paneStack} testID="control-settings-page-连接与设备">
-            {/* Dual-Channel Hotspot Radar Card wired to real WifiDiscoveryPanel */}
-            {group('热点扫描', (
+            {group(null, (
               <View style={ic ? st.radarSectionEmbedded : st.radarSection} testID="control-settings-hotspot-radar">
                 {ic ? (
                   <WifiDiscoveryPanel
-                    key={`settings-wifi-${p.hotspotScanPulse ?? 0}`}
+                    autoScan
+                    connectedRobot={connectedSummary}
                     currentHost={ic.hostDraft}
                     currentPort={ic.portDraft}
                     disabled={Boolean(ic.busy)}
@@ -1195,9 +1213,12 @@ export function renderControlSettings(p: SettingsProps) {
                       ic.onChangeHost(host);
                       ic.onChangePort(String(port));
                     }}
+                    onDisconnect={ic.onDisconnect}
                     onQuickConnect={ic.onQuickConnect}
+                    scanTrigger={p.hotspotScanPulse}
                     surfaceTone="dark"
                     testID="control-settings-wifi-discovery"
+                    variant="settings"
                   />
                 ) : (
                   <>
@@ -1206,9 +1227,9 @@ export function renderControlSettings(p: SettingsProps) {
                         <Ionicons color={accent.ink} name="wifi" size={18} />
                       </FsdRadarPulse>
                       <View style={st.radarHeaderCopy}>
-                        <Text numberOfLines={1} style={text}>局域网与机器狗热点</Text>
+                        <Text numberOfLines={1} style={text}>附近机器狗</Text>
                         <Text numberOfLines={1} style={small}>
-                          {p.connected ? `已连接 ${p.robotName}` : '扫描附近可用设备并自动填入'}
+                          {p.connected ? `已连接 ${p.robotName}` : '自动发现附近设备'}
                         </Text>
                       </View>
                     </View>
@@ -1222,139 +1243,15 @@ export function renderControlSettings(p: SettingsProps) {
                 connected={p.connected}
                 host={provisionHost}
                 onNotice={p.onRobotWifiNotice}
+                onRobotNetworkSwitched={(info) => {
+                  if (info.mode === 'single') {
+                    p.onRobotWifiNotice?.(`已切换 ${info.ssid}`);
+                  }
+                }}
                 surfaceTone="dark"
                 testID="control-settings-robot-wifi"
               />
             ) : null}
-
-            {group('机器狗连接', <>
-              <View style={st.heroDeviceRow}>
-                <View style={st.heroDeviceLeft}>
-                  <View style={[st.statusDot, p.connected && st.statusDotLive]} />
-                  <View style={{ minWidth: 0, flex: 1 }}>
-                    <Text numberOfLines={1} style={[text, { fontWeight: '600' }]}>{p.robotName}</Text>
-                    <Text numberOfLines={1} style={small}>
-                      {connStatusText}
-                      {showEndpointSuffix ? ` · ${cleanEndpoint}` : ''}
-                    </Text>
-                  </View>
-                </View>
-                {ic ? (
-                  <Pressable
-                    accessibilityLabel={p.connected || ic.readonlyConnected ? '断开连接' : '连接机器狗控制'}
-                    accessibilityRole="button"
-                    disabled={Boolean(ic.busy)}
-                    onPress={p.connected || ic.readonlyConnected ? ic.onDisconnect : ic.onConnectControl}
-                    style={[
-                      st.inlineActionBtn,
-                      !(p.connected || ic.readonlyConnected) && { backgroundColor: accent.solidBg, borderColor: accent.pillBorder },
-                      ic.busy && st.disabled,
-                    ]}
-                    testID={p.connected || ic.readonlyConnected ? 'control-settings-disconnect-submit' : 'control-settings-connect-submit'}
-                  >
-                    <Text
-                      numberOfLines={1}
-                      style={[
-                        st.inlineActionText,
-                        p.connected || ic.readonlyConnected
-                          ? { color: '#FCA5A5', fontWeight: '600' }
-                          : { color: accent.solidInk, fontWeight: '600' },
-                      ]}
-                    >
-                      {ic.busy ? '处理中…' : p.connected || ic.readonlyConnected ? '断开' : '连接控制'}
-                    </Text>
-                  </Pressable>
-                ) : null}
-              </View>
-
-              {ic ? (
-                <View style={st.manualConnWrap} testID="control-settings-inline-connection">
-                  <View style={st.inputRow}>
-                    <View style={{ flex: 2 }}>
-                      <Text style={[small, { marginBottom: 4 }]}>机器狗 IP</Text>
-                      <TextInput
-                        accessibilityLabel="机器狗 IP 地址"
-                        autoCapitalize="none"
-                        autoCorrect={false}
-                        editable={!ic.busy}
-                        onChangeText={ic.onChangeHost}
-                        placeholder="192.168.66.64"
-                        placeholderTextColor="#6B6B6B"
-                        style={st.inputField}
-                        testID="control-settings-host-input"
-                        value={ic.hostDraft}
-                      />
-                    </View>
-                    <View style={{ flex: 1 }}>
-                      <Text style={[small, { marginBottom: 4 }]}>端口</Text>
-                      <TextInput
-                        accessibilityLabel="机器狗端口"
-                        editable={!ic.busy}
-                        keyboardType="number-pad"
-                        onChangeText={ic.onChangePort}
-                        placeholder="13145"
-                        placeholderTextColor="#6B6B6B"
-                        style={st.inputField}
-                        testID="control-settings-port-input"
-                        value={ic.portDraft}
-                      />
-                    </View>
-                  </View>
-                  <View style={st.presetRow}>
-                    <Pressable
-                      accessibilityLabel="填入本机地址 127.0.0.1"
-                      accessibilityRole="button"
-                      disabled={ic.busy}
-                      onPress={() => { ic.onChangeHost('127.0.0.1'); ic.onChangePort('13145'); }}
-                      style={st.presetChip}
-                      testID="control-settings-host-sim"
-                    >
-                      <Text numberOfLines={1} style={st.presetChipText}>127.0.0.1</Text>
-                    </Pressable>
-                    <Pressable
-                      accessibilityLabel="填入机器狗默认地址 192.168.66.64"
-                      accessibilityRole="button"
-                      disabled={ic.busy}
-                      onPress={() => { ic.onChangeHost('192.168.66.64'); ic.onChangePort('13145'); }}
-                      style={st.presetChip}
-                      testID="control-settings-host-robot"
-                    >
-                      <Text numberOfLines={1} style={st.presetChipText}>192.168.66.64</Text>
-                    </Pressable>
-                    <Pressable
-                      accessibilityLabel="填入三号机地址 192.168.66.13"
-                      accessibilityRole="button"
-                      disabled={ic.busy}
-                      onPress={() => { ic.onChangeHost('192.168.66.13'); ic.onChangePort('13145'); }}
-                      style={st.presetChip}
-                      testID="control-settings-host-dog3"
-                    >
-                      <Text numberOfLines={1} style={st.presetChipText}>三号机 .13</Text>
-                    </Pressable>
-                    {ic.onProbeReadOnly ? (
-                      <Pressable
-                        accessibilityLabel="只读状态检查"
-                        accessibilityRole="button"
-                        disabled={Boolean(ic.busy)}
-                        onPress={ic.onProbeReadOnly}
-                        style={[st.presetChip, ic.busy && st.disabled]}
-                        testID="control-settings-probe-submit"
-                      >
-                        <Text numberOfLines={1} style={[st.presetChipText, { color: accent.ink }]}>只读检查</Text>
-                      </Pressable>
-                    ) : null}
-                  </View>
-                  {ic.statusMessage ? <Text style={small} testID="control-settings-connection-msg">{ic.statusMessage}</Text> : null}
-                  {ic.onOpenAdvanced ? link('control-settings-connection-advanced', '高级连接配置', ic.onOpenAdvanced) : null}
-                  {ic.onOpenBle ? link('control-settings-open-ble', '蓝牙扫描', ic.onOpenBle) : null}
-                </View>
-              ) : (
-                <>
-                  {row('设备地址', value(p.endpointLabel ?? '未读取'))}
-                  {connectionLink()}
-                </>
-              )}
-            </>)}
           </View>
         );
         break;
@@ -1651,9 +1548,9 @@ export function renderControlSettings(p: SettingsProps) {
                       <Pressable
                         accessibilityLabel="检查应用更新"
                         accessibilityRole="button"
-                        disabled={Boolean(p.appUpdateBusy)}
+                        disabled={Boolean(p.appUpdateBusy || p.appDownloadBusy)}
                         onPress={p.onCheckAppUpdate}
-                        style={({ pressed }) => [st.inlineActionBtn, p.appUpdateBusy && st.disabled, pressed && st.pressed]}
+                        style={({ pressed }) => [st.inlineActionBtn, (p.appUpdateBusy || p.appDownloadBusy) && st.disabled, pressed && st.pressed]}
                         testID="control-setting-check-update"
                       >
                         <Ionicons color={accent.ink} name="cloud-download-outline" size={14} />
@@ -1665,17 +1562,19 @@ export function renderControlSettings(p: SettingsProps) {
                         <Pressable
                           accessibilityLabel="下载应用更新"
                           accessibilityRole="button"
+                          disabled={Boolean(p.appDownloadBusy)}
                           onPress={p.onDownloadAppUpdate}
                           style={({ pressed }) => [
                             st.inlineActionBtn,
                             { backgroundColor: accent.solidBg, borderColor: accent.pillBorder },
+                            p.appDownloadBusy && st.disabled,
                             pressed && st.pressed,
                           ]}
                           testID="control-setting-download-update"
                         >
                           <Ionicons color={accent.solidInk} name="download-outline" size={14} />
                           <Text numberOfLines={1} style={[st.inlineActionText, { color: accent.solidInk, fontWeight: '600' }]}>
-                            {p.appUpdateActionLabel}
+                            {p.appDownloadBusy ? '下载中…' : p.appUpdateActionLabel}
                           </Text>
                         </Pressable>
                       ) : null}
@@ -1695,31 +1594,9 @@ export function renderControlSettings(p: SettingsProps) {
               {row('显示字库', value('MiSans'))}
             </>)}
 
-            {group('隐私与指引', <>
-              {p.onOpenPrivacySubview ? link('control-about-open-privacy', '数据与隐私说明', p.onOpenPrivacySubview) : null}
-              {p.onToggleConnectionTips ? (
-                <>
-                  <Pressable
-                    accessibilityLabel="展开或收起连接指引"
-                    accessibilityRole="button"
-                    accessibilityState={{ expanded: Boolean(p.connectionTipsOpen) }}
-                    onPress={p.onToggleConnectionTips}
-                    style={({ pressed }) => [st.row, pressed && st.pressed]}
-                    testID="control-about-tips-toggle"
-                  >
-                    <Text numberOfLines={1} style={[text, { flex: 1 }]}>快速连接指引</Text>
-                    {icon(p.connectionTipsOpen ? 'chevron-up' : 'chevron-down', 15, c.muted)}
-                  </Pressable>
-                  {p.connectionTipsOpen ? (
-                    <View style={st.tipsBox} testID="control-about-tips-body">
-                      {CONNECTION_TIPS.map(tip => (
-                        <Text key={tip} style={small}>{tip}</Text>
-                      ))}
-                    </View>
-                  ) : null}
-                </>
-              ) : null}
-            </>)}
+            {p.onOpenPrivacySubview ? group('隐私', <>
+              {link('control-about-open-privacy', '数据与隐私说明', p.onOpenPrivacySubview)}
+            </>) : null}
           </View>
         );
         break;

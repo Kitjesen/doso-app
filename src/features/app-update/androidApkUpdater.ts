@@ -25,6 +25,8 @@ export interface CheckAndroidApkOptions {
   currentVersionCode: number;
   /** Optional custom fetch implementation for unit tests. */
   fetchImpl?: typeof fetch;
+  /** Optional request timeout in ms (defaults to 12000ms). */
+  timeoutMs?: number;
 }
 
 export interface AppUpdateStatusPresentation {
@@ -62,6 +64,18 @@ export function resolveOtaBaseUrl(raw?: string | null): string {
     return DEFAULT_OTA_BASE_URL;
   }
   return validateOtaHttpUrl(trimmed, false).replace(/\/+$/, '');
+}
+
+export function resolveOtaChannel(envChannel?: string | null, packageName?: string | null): string {
+  const explicit = envChannel?.trim();
+  if (explicit) {
+    return explicit;
+  }
+  const pkg = packageName?.trim().toLowerCase() ?? '';
+  if (pkg.endsWith('.qa') || pkg.endsWith('.dev')) {
+    return 'qa';
+  }
+  return DEFAULT_OTA_CHANNEL;
 }
 
 export function validateApkDownloadUrl(raw: string): string {
@@ -104,10 +118,20 @@ export async function checkAndroidApkUpdate(
   const base = resolveOtaBaseUrl(options.baseUrl);
   const url = `${base}/v1/apps/android/latest?channel=${channel}&version_code=${code}`;
 
-  const response = await fetchFn(url, {
-    method: 'GET',
-    headers: { Accept: 'application/json' },
-  });
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  const timeoutMs = Math.max(1_000, Math.floor(options.timeoutMs ?? 12_000));
+  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+  let response: Response;
+  try {
+    response = await fetchFn(url, {
+      method: 'GET',
+      headers: { Accept: 'application/json', 'Cache-Control': 'no-cache' },
+      cache: 'no-store',
+      ...(controller ? { signal: controller.signal } : {}),
+    });
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
   if (response.status === 404) {
     return null;
   }

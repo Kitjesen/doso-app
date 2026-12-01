@@ -88,6 +88,7 @@ export type ControlRuntimeState = Readonly<{
   controlLink?: 'unknown' | 'disconnected' | 'connected';
   controlAuthority?: 'unknown' | 'not-held' | 'held';
   controlOwner?: ControlOwner;
+  fsmState?: 'grounded' | 'standing' | 'walking' | 'transitioning' | 'damping' | 'zero' | 'unknown';
   posture?: 'unknown' | 'standing' | 'sitting';
   motorState?: 'unknown' | 'enabled' | 'disabled';
   deviceIdentity?: 'unknown' | 'unbound' | 'bound-unverified' | 'verified';
@@ -160,20 +161,20 @@ export function controlTerrainMotionBlock(state?: ControlRuntimeState): string |
   if (speed?.source === 'device') {
     const moving = [speed.linearMps, speed.lateralMps, speed.yawRps].some(value =>
       typeof value === 'number' && Number.isFinite(value) && Math.abs(value) > TERRAIN_MOTION_MPS);
-    if (moving) return '行走中不可切换运动模式。';
+    if (moving) return '行走中不可切换';
   }
   return null;
 }
 
 /**
- * Landscape terrain controls: standing or prone (runtime `sitting` is grounded),
- * and not while a device speed says the robot is walking.
+ * Landscape terrain controls: standing, prone (grounded), or stationary walking
+ * (robot settles / stands automatically before switching), never while actively moving.
  */
 export function controlTerrainSwitchBlock(state?: ControlRuntimeState): string | null {
   const moving = controlTerrainMotionBlock(state);
   if (moving) return moving;
-  if (state?.posture !== 'standing' && state?.posture !== 'sitting') {
-    return '站立或趴地时可切换；行走中不可切换。';
+  if (state?.posture !== 'standing' && state?.posture !== 'sitting' && state?.fsmState !== 'walking') {
+    return '当前不可切换模式';
   }
   return null;
 }

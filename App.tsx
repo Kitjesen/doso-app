@@ -8,12 +8,14 @@ import { images } from './src/assets';
 import { AppToast, ToastNotice } from './src/components/AppToast';
 import { RobotMainNav, ROBOT_MAIN_NAV_LANDSCAPE_SPACE, type RobotMainTab } from './src/components/BottomNav';
 import { LandscapeGuard } from './src/components/LandscapeGuard';
-import { checkAndPromptAppUpdate } from './src/features/app-update/promptAppUpdate';
+import { checkAndPromptAppUpdate, resumePendingApkInstall } from './src/features/app-update/promptAppUpdate';
 import { useBrainstemControl } from './src/features/control/useBrainstemControl';
 import { useBrainstemTelemetry } from './src/features/control/useBrainstemTelemetry';
 import { useG20Input } from './src/features/control/useG20Input';
 import { useRememberedBrainstemConnection } from './src/features/control/useRememberedBrainstemConnection';
 import { useRobotHardwareStatus } from './src/features/control/useRobotHardwareStatus';
+import { pickAutoReacquireTarget } from './src/features/robot-lifecycle/autoReacquireRobot';
+import { saveRecentRobot } from './src/features/robot-lifecycle/recentRobotsStore';
 import { createRobotDiagnosticsGateway } from './src/features/robot-lifecycle/robotDiagnosticsGateway';
 import { useDirectRobotConnection } from './src/features/robot-lifecycle/useDirectRobotConnection';
 import { wifiDiscoveryAdapter } from './src/features/robot-lifecycle/wifiDiscoveryAdapter';
@@ -28,19 +30,24 @@ import { JointStatusScreen } from './src/screens/JointStatusScreen';
 import { ProfileHub as ProfileScreen } from './src/screens/ProfileScreen';
 import { RobotConnectionScreen } from './src/screens/RobotConnectionScreen';
 import { VideoViewerScreen } from './src/screens/VideoViewerScreen';
+import type { ConnectedRobotSummary, RobotDiscoveryConnectMeta } from './src/screens/WifiDiscoveryPanel';
 import {
   isBrainstemGrpcAvailable,
   isBrainstemLanAvailable,
-  readBrainstemGrpcMotorStatus,
-  readBrainstemGrpcProfile,
-  readBrainstemGrpcStatus,
-  readBrainstemGrpcVoltage,
   validateBrainstemEndpoint,
   type BrainstemGrpcEndpoint,
 } from './src/services/brainstemGrpc';
 import { getBrainstemIntegrationReadiness } from './src/services/brainstemIntegrationReadiness';
-import { createDirectRobotConnectionSnapshot, describeDirectRobotConnection } from './src/services/directRobotConnection';
-import { compareFirmwareVersions, fetchPublicStableFirmware, runRobotSafePrepSequence, type SafePrepStep } from './src/services/directFirmwareOta';
+import { describeDirectRobotConnection } from './src/services/directRobotConnection';
+import {
+  compareFirmwareVersions,
+  fetchPublicStableFirmware,
+  isReleaseNewerThanRobot,
+  readRobotLocalOtaStatus,
+  runRobotSafePrepSequence,
+  type RobotLocalOtaProfile,
+  type SafePrepStep,
+} from './src/services/directFirmwareOta';
 import { validateLingtuOrigin } from './src/services/lingtuReadOnly';
 import { AppearanceControlContext, ThemePreferenceContext, useAppTheme } from './src/theme';
 import type { AppStage } from './src/types';
@@ -55,6 +62,7 @@ const FSM_LABELS = {
   standing: '站立',
   walking: '行走',
   transitioning: '姿态切换中',
+  damping: '软停中',
 } as const;
 
 function lastSeenLabel(value?: string | null) {
@@ -83,6 +91,15 @@ export default function App() {
   const webHasLetterbox = Boolean(useWebTargetStage && (Math.abs(viewportWidth - webStageWidth) > 8 || Math.abs(viewportHeight - webStageHeight) > 8));
   const effectiveIsLandscape = webTargetStage ? webTargetStage.width > webTargetStage.height : isLandscape;
   const portraitGuardActive = viewportWidth > 0 && viewportHeight > 0 && !effectiveIsLandscape;
+  const [androidPortraitSettled, setAndroidPortraitSettled] = useState(false);
+  useEffect(() => {
+    if (Platform.OS !== 'android' || !portraitGuardActive) {
+      setAndroidPortraitSettled(false);
+      return undefined;
+    }
+    const timer = setTimeout(() => setAndroidPortraitSettled(true), 700);
+    return () => clearTimeout(timer);
+  }, [portraitGuardActive]);
 
   const [stage, setStage] = useState<AppStage>('control');
   const [openSettingsSignal, setOpenSettingsSignal] = useState(0);
@@ -98,6 +115,8 @@ export default function App() {
   }, []);
   const [notice, setNotice] = useState<ToastNotice | null>(null);
   const [firmwareUpdateBadge, setFirmwareUpdateBadge] = useState<string | null>(null);
+  const [connectedRobotMeta, setConnectedRobotMeta] = useState<ConnectedRobotSummary | null>(null);
+  const [robotOtaProfile, setRobotOtaProfile] = useState<RobotLocalOtaProfile | null>(null);
   const noticeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const appUpdateCheckBusy = useRef(false);
   const autoUpdatePromptedCodeRef = useRef<number | null>(null);
@@ -123,7 +142,7 @@ export default function App() {
     appUpdateCheckBusy.current = true;
     void checkAndPromptAppUpdate({
       onStatus: label => {
-        if (label.startsWith('下载中') || label === '请允许安装后重试' || label === '正在安装') {
+        if (label.startsWith('下载中') || label === '请允许安装后返回' || label === '正在安装') {
           notify('应用更新', label, 'info', label.startsWith('下载中') ? null : 3200);
         }
       },
@@ -155,7 +174,7 @@ export default function App() {
       void checkAndPromptAppUpdate({
         shouldPrompt: (info) => Boolean(info.forceUpdate || autoUpdatePromptedCodeRef.current !== info.versionCode),
         onStatus: label => {
-          if (!cancelled && (label.startsWith('下载中') || label === '请允许安装后重试' || label === '正在安装')) {
+          if (!cancelled && (label.startsWith('下载中') || label === '请允许安装后返回' || label === '正在安装')) {
             notify('应用更新', label, 'info', label.startsWith('下载中') ? null : 3200);
           }
         },
@@ -180,7 +199,19 @@ export default function App() {
     const subscription = AppState.addEventListener('change', (nextState) => {
       const resumed = prevAppState !== 'active' && nextState === 'active';
       prevAppState = nextState;
-      if (resumed) runSilentCheck();
+      if (!resumed) return;
+      void resumePendingApkInstall({
+        onStatus: label => {
+          if (!cancelled && (label.startsWith('下载中') || label === '请允许安装后返回' || label === '正在安装')) {
+            notify('应用更新', label, 'info', label.startsWith('下载中') ? null : 3200);
+          }
+        },
+        onDownloadError: () => {
+          if (!cancelled) notify('应用更新', '下载失败', 'error');
+        },
+      }).then(res => {
+        if (!res) runSilentCheck();
+      });
     });
     return () => {
       cancelled = true;
@@ -397,14 +428,45 @@ export default function App() {
   const shareSingleCameraPip = Boolean(videoConfig && rearCameraActive && !hasDedicatedRearStream);
   const g20Controller = useG20Input(stage === 'control' && !robotConnectionVisible);
 
+  const directEndpointLabel = directEndpoint
+    ? `${directEndpoint.host.includes(':') ? `[${directEndpoint.host}]` : directEndpoint.host}:${directEndpoint.port}`
+    : 'DOSO 机器狗';
+
+  const recordConnectedRobot = useCallback((endpoint: BrainstemGrpcEndpoint, meta?: RobotDiscoveryConnectMeta) => {
+    const channel: 'wifi' | 'hotspot' = meta?.channel
+      ?? (endpoint.host === '192.168.50.1' ? 'hotspot' : 'wifi');
+    const cleanName = meta?.name?.trim()
+      || (channel === 'hotspot' ? '机器狗热点' : 'DOSO 机器狗');
+    const summary: ConnectedRobotSummary = {
+      ...(meta?.id ? { id: meta.id } : {}),
+      name: cleanName,
+      ...(meta?.model ? { model: meta.model } : {}),
+      host: endpoint.host,
+      port: endpoint.port,
+      channel,
+    };
+    setConnectedRobotMeta(summary);
+    void saveRecentRobot({
+      id: meta?.id,
+      name: cleanName,
+      model: meta?.model,
+      host: endpoint.host,
+      port: endpoint.port,
+      channel,
+      hotspotSsid: meta?.hotspotSsid ?? undefined,
+      firmwareVersion: meta?.firmwareVersion ?? undefined,
+    }).catch(() => undefined);
+  }, []);
+
   useEffect(() => {
     if (Platform.OS !== 'android' || !controlEndpoint || brainstemControl.state.connected || robotConnectionVisible) {
       return undefined;
     }
     let cancelled = false;
     let lastSsid: string | null | undefined;
+    let reacquireInFlight = false;
     const checkSsid = async () => {
-      if (cancelled || AppState.currentState !== 'active') return;
+      if (cancelled || reacquireInFlight || AppState.currentState !== 'active') return;
       const ssid = await wifiDiscoveryAdapter.currentSsid().catch(() => null);
       if (cancelled) return;
       if (lastSsid === undefined) {
@@ -413,8 +475,52 @@ export default function App() {
       }
       if (ssid && ssid !== lastSsid) {
         lastSsid = ssid;
-        brainstemControl.retryNow();
-        controlVideo.reconnect();
+        reacquireInFlight = true;
+        try {
+          let target = pickAutoReacquireTarget({
+            currentSsid: ssid,
+            previousHost: controlEndpoint.host,
+            previousRobotId: connectedRobotMeta?.id ?? robotOtaProfile?.deviceId ?? null,
+          });
+          if (!target && typeof wifiDiscoveryAdapter.discoverLanRobots === 'function') {
+            const payload = await wifiDiscoveryAdapter.discoverLanRobots(3000, [controlEndpoint.host]).catch(() => null);
+            if (!cancelled && payload) {
+              target = pickAutoReacquireTarget({
+                currentSsid: ssid,
+                discoveredRobots: payload.robots,
+                previousHost: controlEndpoint.host,
+                previousRobotId: connectedRobotMeta?.id ?? robotOtaProfile?.deviceId ?? null,
+              });
+            }
+          }
+          if (cancelled) return;
+          if (target && target.host !== controlEndpoint.host) {
+            const wireTransport: 'lan-dev' | 'tls' = isBrainstemLanAvailable() ? 'lan-dev' : 'tls';
+            const nextEp = validateBrainstemEndpoint(target.host, String(target.port), wireTransport);
+            const resolvedEp: BrainstemGrpcEndpoint = wireTransport === 'lan-dev' ? { ...nextEp, transport: 'lan-dev' } : nextEp;
+            const ok = await brainstemControl.connect(resolvedEp, '');
+            if (!cancelled && ok) {
+              rememberedControl.remember(resolvedEp, '');
+              setControlEndpoint(resolvedEp);
+              recordConnectedRobot(resolvedEp, {
+                id: target.id,
+                name: target.name,
+                model: target.model,
+                channel: target.channel,
+                hotspotSsid: target.hotspotSsid,
+                firmwareVersion: target.firmwareVersion,
+              });
+              controlVideo.reconnect();
+              return;
+            }
+          }
+          if (!cancelled) {
+            brainstemControl.retryNow();
+            controlVideo.reconnect();
+          }
+        } finally {
+          reacquireInFlight = false;
+        }
       } else {
         lastSsid = ssid;
       }
@@ -425,11 +531,19 @@ export default function App() {
       cancelled = true;
       clearInterval(timer);
     };
-  }, [controlEndpoint, brainstemControl.state.connected, brainstemControl.retryNow, controlVideo.reconnect, robotConnectionVisible]);
-
-  const directEndpointLabel = directEndpoint
-    ? `${directEndpoint.host.includes(':') ? `[${directEndpoint.host}]` : directEndpoint.host}:${directEndpoint.port}`
-    : '机器狗 Wi-Fi';
+  }, [
+    controlEndpoint,
+    brainstemControl.state.connected,
+    brainstemControl.connect,
+    brainstemControl.retryNow,
+    connectedRobotMeta?.id,
+    controlVideo.reconnect,
+    recordConnectedRobot,
+    rememberedControl,
+    robotOtaProfile?.deviceId,
+    robotConnectionVisible,
+    setControlEndpoint,
+  ]);
 
   const diagnosticNavigation = useRef({
     ownerKey: WORKSPACE_OWNER_KEY,
@@ -510,11 +624,14 @@ export default function App() {
         await brainstemControl.operationCallbacks.stop();
       }
       await brainstemControl.disconnect();
+      await wifiDiscoveryAdapter.releaseJoinedNetwork().catch(() => undefined);
       rememberedControl.forget();
       directConnection.clear();
       setControlEndpoint(null);
+      setConnectedRobotMeta(null);
+      setRobotOtaProfile(null);
       setNavigationBinding(null);
-      notify('已断开连接', '连接与自动重连记录已清除', 'info');
+      notify('已断开', '已断开机器狗', 'info');
     } catch {
       notify('停止未确认', '请确认设备安全后再断开', 'error');
     }
@@ -565,22 +682,106 @@ export default function App() {
   const navigationVideoGeneration = videoTargetGeneration.current.generation;
 
   const workspaceConnected = brainstemControl.state.connected || Boolean(statusObservation);
-  const workspaceDeviceName = directEndpoint ? directEndpointLabel : '机器狗 Wi-Fi';
+  const activeConnectedRobot: ConnectedRobotSummary | null = brainstemControl.state.connected && directEndpoint
+    ? (connectedRobotMeta && connectedRobotMeta.host === directEndpoint.host
+      ? {
+        ...connectedRobotMeta,
+        ...(robotOtaProfile?.deviceId && !connectedRobotMeta.id ? { id: robotOtaProfile.deviceId } : {}),
+        ...(robotOtaProfile?.model && !connectedRobotMeta.model ? { model: robotOtaProfile.model } : {}),
+      }
+      : {
+        ...(robotOtaProfile?.deviceId ? { id: robotOtaProfile.deviceId } : {}),
+        name: robotOtaProfile?.deviceId?.trim()
+          || robotOtaProfile?.model?.trim()
+          || (directEndpoint.host === '192.168.50.1' ? '机器狗热点' : 'DOSO 机器狗'),
+        ...(robotOtaProfile?.model ? { model: robotOtaProfile.model } : {}),
+        host: directEndpoint.host,
+        port: directEndpoint.port,
+        channel: directEndpoint.host === '192.168.50.1' ? 'hotspot' : 'wifi',
+      })
+    : null;
+  const workspaceDeviceName = activeConnectedRobot?.name
+    || connectedRobotMeta?.name
+    || robotOtaProfile?.deviceId?.trim()
+    || robotOtaProfile?.model?.trim()
+    || 'DOSO 机器狗';
   const workspaceDeviceType = brainstemControl.state.connected
     ? '已连接'
-    : statusObservation
-      ? '只读连接'
-      : '未连接';
-  const workspaceRobotVersion = brainstemControl.state.profile?.current
+    : brainstemControl.reconnecting
+      ? '连接中…'
+      : statusObservation
+        ? '已连接'
+        : '未连接';
+  const workspaceRobotVersion = robotOtaProfile?.currentVersion
+    || brainstemControl.state.profile?.current
     || statusObservation?.profile?.current
     || '待同步';
   const workspaceLastSync = statusObservation?.observedAt ? lastSeenLabel(statusObservation.observedAt) : '尚未同步';
 
   useEffect(() => {
+    const host = directEndpoint?.host?.trim();
+    const port = directEndpoint?.port ?? 13145;
+    if (!host || !workspaceConnected) {
+      setRobotOtaProfile(null);
+      return undefined;
+    }
     let cancelled = false;
-    void fetchPublicStableFirmware({ model: 'THUNDER 01' })
+    void readRobotLocalOtaStatus(host)
+      .then((status) => {
+        if (cancelled) return;
+        const profile = status.profile;
+        setRobotOtaProfile(profile);
+        const channel: 'wifi' | 'hotspot' = host === '192.168.50.1' ? 'hotspot' : 'wifi';
+        const resolvedName = profile.deviceId?.trim() || profile.model?.trim() || (channel === 'hotspot' ? '机器狗热点' : 'DOSO 机器狗');
+        setConnectedRobotMeta((prev) => {
+          const keepExistingName = prev && prev.host === host && prev.name && prev.name !== 'DOSO 机器狗' && prev.name !== '机器狗热点' && prev.name !== '机器狗';
+          return {
+            id: profile.deviceId?.trim() || prev?.id,
+            name: keepExistingName ? prev.name : resolvedName,
+            model: profile.model?.trim() || prev?.model,
+            host,
+            port,
+            channel: prev?.host === host && prev.channel ? prev.channel : channel,
+          };
+        });
+        void saveRecentRobot({
+          id: profile.deviceId?.trim() || undefined,
+          name: resolvedName,
+          model: profile.model?.trim() || undefined,
+          host,
+          port,
+          channel,
+          firmwareVersion: profile.currentVersion?.trim() || undefined,
+        }).catch(() => undefined);
+      })
+      .catch(() => undefined);
+    return () => { cancelled = true; };
+  }, [directEndpoint?.host, directEndpoint?.port, workspaceConnected]);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!directEndpoint?.host) {
+      setFirmwareUpdateBadge(null);
+      return undefined;
+    }
+    void fetchPublicStableFirmware({
+      model: robotOtaProfile?.model ?? 'THUNDER 01',
+      hardwareRevision: robotOtaProfile?.hardwareRevision,
+    })
       .then((latest) => {
         if (cancelled || !latest) return;
+        if (robotOtaProfile) {
+          setFirmwareUpdateBadge(
+            isReleaseNewerThanRobot(latest.release, robotOtaProfile)
+              ? `有新版本 v${latest.release.version}`
+              : null,
+          );
+          return;
+        }
+        if (latest.release.artifactType === 'release_bundle') {
+          setFirmwareUpdateBadge(null);
+          return;
+        }
         const robotVer = workspaceRobotVersion !== '待同步' ? workspaceRobotVersion : null;
         if (robotVer && (compareFirmwareVersions(latest.release.version, robotVer) ?? 0) > 0) {
           setFirmwareUpdateBadge(`有新版本 v${latest.release.version}`);
@@ -590,7 +791,7 @@ export default function App() {
       })
       .catch(() => undefined);
     return () => { cancelled = true; };
-  }, [workspaceRobotVersion]);
+  }, [directEndpoint?.host, robotOtaProfile, workspaceRobotVersion]);
 
   const handleEnterFirmwareSafeState = useCallback(async (onStep?: (step: SafePrepStep) => void) => {
     await runRobotSafePrepSequence({
@@ -616,7 +817,11 @@ export default function App() {
     return (
       <SafeAreaProvider>
         <StatusBar style="light" />
-        <LandscapeGuard />
+        {Platform.OS === 'android' && !androidPortraitSettled ? (
+          <View style={[styles.screen, { backgroundColor: FSD_CHARCOAL_BG }]} />
+        ) : (
+          <LandscapeGuard />
+        )}
       </SafeAreaProvider>
     );
   }
@@ -640,6 +845,8 @@ export default function App() {
       <SafeAreaProvider>
         <RobotConnectionScreen
           initialEndpoint={connectionVideoDraft.current?.endpoint ?? controlEndpoint ?? directConnection.snapshot?.endpoint}
+          connectedRobot={activeConnectedRobot}
+          onDisconnect={handleDisconnectRobot}
           onBack={() => setRobotConnectionVisible(false)}
           navigationUseLabel="用于控制台视频"
           allowViewerToken={Boolean(canViewReadOnlyVideo || controlEndpoint)}
@@ -681,7 +888,7 @@ export default function App() {
             setRobotConnectionVisible(false);
             return true;
           }}
-          onOpenControl={async (endpoint, principal, signal) => {
+          onOpenControl={async (endpoint, principal, signal, meta) => {
             if (signal.aborted) return false;
             let committed = false;
             const cancelConnection = () => { if (!committed) void brainstemControl.disconnect(); };
@@ -691,16 +898,13 @@ export default function App() {
               committed = true;
               rememberedControl.remember(endpoint, principal);
               setControlEndpoint(endpoint);
+              if (typeof recordConnectedRobot === 'function') recordConnectedRobot(endpoint, meta);
               setStage('control');
               setRobotConnectionVisible(false);
               return true;
             } finally {
               signal.removeEventListener('abort', cancelConnection);
             }
-          }}
-          onOpenBleDiscovery={() => {
-            setRobotConnectionVisible(false);
-            setStage('ble-discovery');
           }}
         />
       </SafeAreaProvider>
@@ -732,6 +936,17 @@ export default function App() {
             deviceName={workspaceDeviceName}
             robotHost={directEndpoint?.host ?? null}
             onEnterSafeState={brainstemControl.state.connected ? handleEnterFirmwareSafeState : undefined}
+            onQuickConnectRobot={async (nextHost, nextPort = 13145, meta) => {
+              const ep = validateBrainstemEndpoint(nextHost, String(nextPort), isBrainstemLanAvailable() ? 'lan-dev' : 'tls');
+              const endpoint: BrainstemGrpcEndpoint = isBrainstemLanAvailable() ? { ...ep, transport: 'lan-dev' } : ep;
+              const ok = await brainstemControl.connect(endpoint, '');
+              if (ok) {
+                rememberedControl.remember(endpoint, '');
+                setControlEndpoint(endpoint);
+                recordConnectedRobot(endpoint, meta);
+              }
+              return ok;
+            }}
             onOpenConnection={() => setRobotConnectionVisible(true)}
             onBack={returnToDeviceSettings}
           />
@@ -750,7 +965,7 @@ export default function App() {
                   {stage === 'joint-status' ? (
                     <JointStatusScreen
                       isWorkspace
-                      connectionLabel={liveControlState ? '已连接' : statusObservation ? '只读连接' : '未连接'}
+                      connectionLabel={liveControlState ? '已连接' : statusObservation ? '已连接' : '未连接'}
                       deviceName={workspaceDeviceName}
                       robotDiagram={images.thunderJointDiagram}
                       studioDiagram={THUNDER_R44_TOP_STUDIO}
@@ -839,6 +1054,7 @@ export default function App() {
                     canUseTaskMode={false}
                     brainstemIntegration={brainstemIntegration}
                     connected={brainstemControl.state.connected}
+                    reconnecting={brainstemControl.reconnecting || brainstemControl.state.phase === 'connecting'}
                     safetyLock={null}
                     diagnosticsDeviceClass="physical"
                     diagnosticsGateway={robotDiagnosticsGateway}
@@ -859,7 +1075,7 @@ export default function App() {
                       : directConnection.presentation ?? describeDirectRobotConnection(null)}
                     runtimeState={controlEndpoint
                       ? (brainstemControl.state.connected
-                        ? { ...brainstemControl.runtimeState, battery: directTelemetry.presentation?.runtimeState.battery, joints: directTelemetry.presentation?.runtimeState.joints, robotLinkLatencyMs: brainstemControl.latencyMs ?? directTelemetry.presentation?.runtimeState.robotLinkLatencyMs }
+                        ? { ...brainstemControl.runtimeState, battery: directTelemetry.presentation?.runtimeState.battery, joints: directTelemetry.presentation?.runtimeState.joints, robotLinkLatencyMs: brainstemControl.latencyMs }
                         : describeDirectRobotConnection(null).runtimeState)
                       : (directConnection.presentation?.runtimeState ?? describeDirectRobotConnection(null).runtimeState)}
                     speedMode={brainstemControl.speedMode}
@@ -869,9 +1085,9 @@ export default function App() {
                     onSetBodyHeight={brainstemControl.onSetBodyHeight}
                     onRefreshBodyHeight={brainstemControl.onRefreshBodyHeight}
                     hasDedicatedRearCamera={hasDedicatedRearStream}
-                    onReconnect={!brainstemControl.state.connected && controlEndpoint && brainstemControl.state.failureCode !== 'stop_unconfirmed'
+                    onReconnect={!brainstemControl.state.connected && controlEndpoint
                       ? () => {
-                        brainstemControl.retryNow();
+                        void brainstemControl.manualReconnect();
                         controlVideo.reconnect();
                       }
                       : undefined}
@@ -882,45 +1098,25 @@ export default function App() {
                       onToggleAlerts: () => setAlertsEnabled(current => !current),
                       onLowLatencyChange: handleLowLatencyChange,
                       connection: {
-                        host: directEndpoint?.host ?? (Platform.OS === 'web' && typeof window !== 'undefined' && ['localhost', '127.0.0.1'].includes(window.location?.hostname ?? '') ? '127.0.0.1' : '192.168.66.64'),
+                        host: directEndpoint?.host ?? '',
                         port: directEndpoint?.port ?? 13145,
                         connected: brainstemControl.state.connected,
                         readonlyConnected: Boolean(statusObservation),
+                        connectedRobot: activeConnectedRobot,
                         lastSyncLabel: workspaceLastSync,
                         firmwareVersion: workspaceRobotVersion,
-                        onConnectControl: async (nextHost, nextPort) => {
+                        onConnectControl: async (nextHost, nextPort, meta) => {
                           const ep = validateBrainstemEndpoint(nextHost, String(nextPort), isBrainstemLanAvailable() ? 'lan-dev' : 'tls');
                           const endpoint: BrainstemGrpcEndpoint = isBrainstemLanAvailable() ? { ...ep, transport: 'lan-dev' } : ep;
                           const ok = await brainstemControl.connect(endpoint, '');
                           if (ok) {
                             rememberedControl.remember(endpoint, '');
                             setControlEndpoint(endpoint);
+                            recordConnectedRobot(endpoint, meta);
                           }
                           return ok;
                         },
-                        onProbeReadOnly: async (nextHost, nextPort) => {
-                          const ep = validateBrainstemEndpoint(nextHost, String(nextPort), isBrainstemLanAvailable() ? 'lan-dev' : 'tls');
-                          const endpoint: BrainstemGrpcEndpoint = isBrainstemLanAvailable() ? { ...ep, transport: 'lan-dev' } : ep;
-                          const stamp = Date.now().toString(36);
-                          const statusObs = await readBrainstemGrpcStatus({ endpoint, requestId: `probe_s_${stamp}` });
-                          const [profileRes, voltageRes, motorsRes] = await Promise.allSettled([
-                            readBrainstemGrpcProfile({ endpoint, requestId: `probe_p_${stamp}` }),
-                            readBrainstemGrpcVoltage({ endpoint, requestId: `probe_v_${stamp}` }),
-                            readBrainstemGrpcMotorStatus({ endpoint, requestId: `probe_m_${stamp}` }),
-                          ]);
-                          const snapshot = createDirectRobotConnectionSnapshot(endpoint, {
-                            ...statusObs,
-                            ...(profileRes.status === 'fulfilled' ? { profile: profileRes.value.profile } : {}),
-                            ...(voltageRes.status === 'fulfilled' ? { voltage: voltageRes.value.voltage } : {}),
-                            ...(motorsRes.status === 'fulfilled' ? { motors: motorsRes.value.motors } : {}),
-                          });
-                          if (!directConnection.select(snapshot)) return false;
-                          setControlEndpoint(snapshot.endpoint);
-                          return true;
-                        },
                         onDisconnect: handleDisconnectRobot,
-                        onOpenAdvanced: () => { void brainstemControl.suspend(); setRobotConnectionVisible(true); },
-                        onOpenBle: () => setStage('ble-discovery'),
                       },
                     }}
                     operationCallbacks={brainstemControl.operationCallbacks}
@@ -929,9 +1125,9 @@ export default function App() {
                     manualControlBlockedReason={brainstemControl.touchBlockedReason ?? undefined}
                     onNotifications={() => notify('状态提醒', '设备异常将在界面实时提示', 'info')}
                     robotName={workspaceDeviceName}
-                    robotType={brainstemControl.state.connected ? '已连接' : statusObservation ? '只读连接' : '未连接'}
+                    robotType={brainstemControl.state.connected ? '已连接' : brainstemControl.reconnecting ? '连接中…' : '未连接'}
                     videoProbeHost={lanVideoOrigin && isBrainstemLanAvailable() ? directEndpoint?.host ?? null : null}
-                    voiceEndpoint={navigationBinding?.endpoint ?? null}
+                    voiceEndpoint={navigationBinding?.endpoint ?? (isBrainstemLanAvailable() && lanVideoOrigin ? lanVideoOrigin : null)}
                     voiceViewerToken={navigationBinding?.viewerToken}
                     allowLocalVoiceHttp={isBrainstemLanAvailable()}
                     stageDimensions={webTargetStage}

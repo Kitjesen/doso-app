@@ -30,6 +30,13 @@ const reasons: Readonly<Record<string, string>> = {
   localization_not_ready: '定位未就绪', navigation_not_ready: '导航未就绪',
   product_not_started: '服务尚未启动', session_missing: '运行会话未同步',
 };
+const cameraStates: Readonly<Record<string, string>> = {
+  streaming: '采集中', idle: '待机', stale: '画面停滞', error: '异常', not_loaded: '未加载',
+};
+const cameraStatusLabel = (diag: CameraDiagnosticsSnapshot): string => {
+  if (diag.cameraStatus === 'not_loaded' && diag.whepAvailable === true) return '图传托管';
+  return labelFor(cameraStates, diag.cameraStatus, '未知');
+};
 const readinessLabel = (value: boolean | null) => value === null ? '未知' : value ? '就绪' : '未就绪';
 const fpsLabel = (value: number | null) => value !== null ? `${value.toFixed(1)} FPS` : '未知';
 const labelFor = (labels: Readonly<Record<string, string>>, value: string | null, fallback: string) =>
@@ -181,22 +188,20 @@ export function LingtuStatusScreen({ onBack, allowLocalHttp = false, onUseNaviga
       </View> : null}
       {snapshot && cameraDiagnostics ? <View style={[styles.panel, { backgroundColor: appearance.surface }]} testID="lingtu-camera-diagnostics">
         <Text style={[typography.label, { color: appearance.ink }]}>相机与视频链路</Text>
-        {row('camera-status', '相机源', cameraDiagnostics.cameraStatus === 'streaming' ? '采集中' : cameraDiagnostics.cameraStatus ?? '未知')}
+        {row('camera-status', '相机源', cameraStatusLabel(cameraDiagnostics))}
         {row('camera-color', '彩色帧', `${cameraDiagnostics.colorFrames ?? '未知'} · ${fpsLabel(cameraDiagnostics.colorFps)}`)}
         {row('camera-depth', '深度帧', `${cameraDiagnostics.depthFrames ?? '未知'} · ${fpsLabel(cameraDiagnostics.depthFps)} · 机器狗本机`)}
         {row('camera-pipeline', '视频管线', cameraDiagnostics.pipelineReady === true ? '已准备' : cameraDiagnostics.pipelineReady === false ? '未准备' : '未知')}
-        {row('camera-whep', 'WHEP 推流', cameraDiagnostics.whepAvailable === true ? 'cam 可用' : cameraDiagnostics.whepAvailable === false ? '不可用' : '未知')}
-        <Text style={[typography.supporting, { color: appearance.secondary }]}>深度帧表示机器狗本机采集状态，不代表已通过当前 WHEP 传到 G20。</Text>
-        {cameraDiagnostics.depthFrames !== null ? <View style={styles.depthPreview} testID="lingtu-depth-preview">
-          <Text style={[typography.label, { color: appearance.ink }]}>深度预览（JPEG）</Text>
-          {depthPreviewError ? <Text style={[typography.supporting, { color: appearance.secondary }]}>深度预览接口暂不可用，原始深度矩阵仍未通过此页面传输。</Text> : <Image
+        {row('camera-whep', '实时图传', cameraDiagnostics.whepAvailable === true ? '可用' : cameraDiagnostics.whepAvailable === false ? '不可用' : '未知')}
+        {cameraDiagnostics.depthFrames !== null && cameraDiagnostics.depthFrames > 0 ? <View style={styles.depthPreview} testID="lingtu-depth-preview">
+          <Text style={[typography.label, { color: appearance.ink }]}>深度预览</Text>
+          {depthPreviewError ? <Text style={[typography.supporting, { color: appearance.secondary }]}>深度预览暂不可用</Text> : <Image
             accessibilityLabel="机器狗深度预览"
             onError={() => setDepthPreviewError(true)}
             resizeMode="contain"
             source={{ uri: `${snapshot.endpoint}/api/v1/camera/depth/snapshot?ts=${depthPreviewNonce}` }}
             style={styles.depthImage}
           />}
-          <Text style={[typography.supporting, { color: appearance.secondary }]}>这是机器狗生成的深度彩色预览，不是原始深度矩阵或独立 WebRTC 深度轨道。</Text>
         </View> : null}
       </View> : null}
     </ScrollView>
