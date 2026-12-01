@@ -246,12 +246,31 @@ export function StatusBentoCard({
   const selectedJoint = selectedMotor ? validJoints.find(joint => joint.id === selectedMotor.id) : undefined;
 
   const voltageLive = typeof body?.voltageV === 'number' && Number.isFinite(body.voltageV) && body.voltageV > 0;
-  const voltageRatio = voltageLive ? Math.min(1, Math.max(0.10, ((body?.voltageV ?? 0) - 42) / 13)) : 0;
-  const voltageLow = voltageLive && (body?.voltageV ?? 0) < 44;
-  const voltageBarColor = !voltageLive ? 'rgba(255, 255, 255, 0.14)' : voltageLow ? STATUS_NEUTRAL.amber : STATUS_NEUTRAL.emerald;
-  const powerBadgeLabel = !voltageLive ? '未连接' : voltageLow ? '偏低' : '正常';
-  const powerBadgeBg = !voltageLive ? recessedBg : voltageLow ? STATUS_NEUTRAL.amberSoft : STATUS_NEUTRAL.emeraldSoft;
-  const powerBadgeInk = !voltageLive ? mutedCol : voltageLow ? STATUS_NEUTRAL.amber : STATUS_NEUTRAL.emerald;
+  const voltageRatio = voltageLive ? Math.min(1, Math.max(0.10, ((body?.voltageV ?? 0) - 42) / 16.8)) : 0;
+  const voltageCritical = voltageLive && (body?.voltageV ?? 0) < 43.0;
+  const voltageLow = voltageLive && !voltageCritical && (body?.voltageV ?? 0) < 44.5;
+  const voltageBarColor = !voltageLive
+    ? 'rgba(255, 255, 255, 0.14)'
+    : voltageCritical
+      ? STATUS_NEUTRAL.red
+      : voltageLow
+        ? STATUS_NEUTRAL.amber
+        : STATUS_NEUTRAL.emerald;
+  const powerBadgeLabel = !voltageLive ? '未连接' : voltageCritical ? '极低' : voltageLow ? '偏低' : '正常';
+  const powerBadgeBg = !voltageLive
+    ? recessedBg
+    : voltageCritical
+      ? STATUS_NEUTRAL.redSoft
+      : voltageLow
+        ? STATUS_NEUTRAL.amberSoft
+        : STATUS_NEUTRAL.emeraldSoft;
+  const powerBadgeInk = !voltageLive
+    ? mutedCol
+    : voltageCritical
+      ? STATUS_NEUTRAL.red
+      : voltageLow
+        ? STATUS_NEUTRAL.amber
+        : STATUS_NEUTRAL.emerald;
 
   const euler = deriveEulerDeg(imu?.quaternion);
   const gyroShort = compactAxisLabel(imu?.gyroscope);

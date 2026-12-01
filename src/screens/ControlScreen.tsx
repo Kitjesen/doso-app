@@ -9,6 +9,7 @@ import { GestureDeckPanel } from '../components/ControlHudPanels';
 import { StatusBentoCard } from '../components/StatusBentoCard';
 import { ControlVoiceChatPanel } from '../components/ControlVoiceChatPanel';
 import { useRobotHardwareStatus } from '../features/control/useRobotHardwareStatus';
+import { BatteryAlertMonitor, playBatteryPureTone } from '../features/control/batteryAlertCue';
 import { useRobotVoiceChat } from '../features/control/useRobotVoiceChat';
 import { clampBodyHeightM, clampSpeedLimitPercent, collectHudFaults, DEFAULT_THUNDER_GESTURES, projectHudGestures, scaleControlVector, type HudBodyHeightState, type HudCameraPosition, type HudForwardDirection, type HudGestureCategoryId, type HudGestureInput, type HudHeadlightMode, type HudJointModuleKind, type HudLeftCategory, type HudLegId } from '../components/controlHudModel';
 import { triggerControlHaptic } from '../utils/haptics';
@@ -2287,6 +2288,40 @@ export function ControlScreen({
     prevHudAlertKeyRef.current = nextKey;
   }, [activeHudAlert?.key]);
 
+  const batteryAlertMonitorRef = useRef<BatteryAlertMonitor | null>(null);
+  const batteryVoltageV = runtimeState?.battery?.voltageV ?? null;
+  const batteryMotorsActive = runtimeState?.motorState === 'enabled';
+  const batteryAlertsEnabled = workspaceSettings?.alertsEnabled !== false;
+  useEffect(() => {
+    if (!immersiveConnectionReady) {
+      batteryAlertMonitorRef.current?.reset();
+      return;
+    }
+    if (typeof batteryVoltageV !== 'number' || !Number.isFinite(batteryVoltageV) || batteryVoltageV <= 0) {
+      return;
+    }
+    if (!batteryAlertMonitorRef.current) {
+      batteryAlertMonitorRef.current = new BatteryAlertMonitor();
+    }
+    const obs = batteryAlertMonitorRef.current.observe(batteryVoltageV, batteryMotorsActive);
+    if (!obs.shouldCue || obs.tier === 'normal') return;
+    if (batteryAlertsEnabled) {
+      playBatteryPureTone(obs.tier, soundVolumePercent, playNativeFeedbackTone);
+    }
+    showHudNotice(
+      obs.tier === 'critical'
+        ? `电量极低 ${batteryVoltageV.toFixed(1)}V`
+        : `电量偏低 ${batteryVoltageV.toFixed(1)}V`,
+    );
+  }, [
+    immersiveConnectionReady,
+    batteryVoltageV,
+    batteryMotorsActive,
+    batteryAlertsEnabled,
+    soundVolumePercent,
+    showHudNotice,
+  ]);
+
   const toggleStatusCard = () => {
     setStatusCardOpen(prev => {
       const next = !prev;
@@ -2748,6 +2783,8 @@ export function ControlScreen({
           setBodyHeightPanelOpen(false);
           voiceChat.setOpen(true);
         },
+        robotWifiHost: firmwareUpdateHost ?? videoProbeHost ?? null,
+        onRobotWifiNotice: showHudNotice,
         inlineConnection: workspaceSettings?.connection ? {
           hostDraft,
           portDraft,

@@ -16,6 +16,7 @@ import { Text, TextInput } from './AppText';
 import type { ControlInputSource, ControlRuntimeState } from '../features/control/controlOperations';
 import type { ControlAccentTone, StandbySceneId, VideoQualityPreset } from '../features/control/controlPreferences';
 import { WifiDiscoveryPanel } from '../screens/WifiDiscoveryPanel';
+import { RobotWifiProvisionCard } from './RobotWifiProvisionCard';
 
 export const controlHudColors = {
   ink: '#F2F2F2',
@@ -284,6 +285,8 @@ type SettingsProps = {
   voiceChatStatusLabel?: string;
   onOpenVoiceChat?: () => void;
   inlineConnection?: InlineConnectionSettingsProps;
+  robotWifiHost?: string | null;
+  onRobotWifiNotice?: (message: string) => void;
   hotspotScanPulse?: number;
   onStopNow?: () => void;
   stopDisabled?: boolean;
@@ -1175,6 +1178,7 @@ export function renderControlSettings(p: SettingsProps) {
         const connStatusText = p.connected ? '已连接' : ic?.readonlyConnected ? '只读在线' : '未连接';
         const cleanEndpoint = p.endpointLabel?.trim();
         const showEndpointSuffix = Boolean(cleanEndpoint && cleanEndpoint !== connStatusText);
+        const provisionHost = p.robotWifiHost ?? (p.connected ? ic?.hostDraft : null);
         content = (
           <View style={st.paneStack} testID="control-settings-page-连接与设备">
             {/* Dual-Channel Hotspot Radar Card wired to real WifiDiscoveryPanel */}
@@ -1213,6 +1217,15 @@ export function renderControlSettings(p: SettingsProps) {
                 )}
               </View>
             ))}
+            {provisionHost ? (
+              <RobotWifiProvisionCard
+                connected={p.connected}
+                host={provisionHost}
+                onNotice={p.onRobotWifiNotice}
+                surfaceTone="dark"
+                testID="control-settings-robot-wifi"
+              />
+            ) : null}
 
             {group('机器狗连接', <>
               <View style={st.heroDeviceRow}>

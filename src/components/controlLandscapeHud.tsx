@@ -450,13 +450,13 @@ export function deriveHudAlertBanner({
   }
 
   const voltLive = typeof voltageV === 'number' && Number.isFinite(voltageV) && voltageV > 0;
-  if (voltLive && voltageV < 44) {
-    const severity = voltageV < 42.5 ? 'critical' : 'warning';
+  if (voltLive && voltageV < 44.5) {
+    const severity = voltageV < 43.0 ? 'critical' : 'warning';
     return {
       key: `low-battery:volt:${severity}`,
       kind: 'low-battery',
       severity,
-      text: `电量偏低 ${voltageV.toFixed(1)}V`,
+      text: severity === 'critical' ? `电量极低 ${voltageV.toFixed(1)}V` : `电量偏低 ${voltageV.toFixed(1)}V`,
       canClearFault: false,
     };
   }
@@ -480,7 +480,7 @@ function resolveBatterySummary(batteryPercent?: number | null, voltageV?: number
       text: `${voltageV.toFixed(1)}V`,
       fillRatio: ratio,
       live: true,
-      fillColor: voltageV < 44 ? '#F59E0B' : '#34D399',
+      fillColor: voltageV < 43.0 ? '#EF4444' : voltageV < 44.5 ? '#F59E0B' : '#34D399',
     };
   }
   return {

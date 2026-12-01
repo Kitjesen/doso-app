@@ -196,6 +196,15 @@ const compiledStatusBento = ts.transpileModule(readFileSync(new URL('../src/comp
 const compiledHardwareCore = ts.transpileModule(readFileSync(new URL('../src/services/robotHardwareStatusCore.ts', import.meta.url), 'utf8'), {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
 }).outputText;
+const batteryAlertCueModule = { exports: {} };
+vm.runInNewContext(ts.transpileModule(readFileSync(new URL('../src/features/control/batteryAlertCue.ts', import.meta.url), 'utf8'), {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+}).outputText, {
+  module: batteryAlertCueModule,
+  exports: batteryAlertCueModule.exports,
+  setTimeout,
+  clearTimeout,
+});
 
 // Executes the real ControlScreen state, handlers and lifecycle effects. The joystick
 // responder math and native layout have their own focused tests; this harness invokes
@@ -298,6 +307,7 @@ function mount({ dev = true, initialAppState = 'active', dimensions = { fontScal
   const dependencies = {
     '../components/standby3d/standbyDriveBus': standbyDriveBusStub,
     '../features/control/useControlRobotVideo': { useControlRobotVideo: () => ({}) },
+    '../features/control/batteryAlertCue': batteryAlertCueModule.exports,
     '../features/app-update/androidApkUpdater': {
       checkAndroidApkUpdate: async () => null,
       formatAppUpdateStatus: () => ({ statusLabel: '已是最新', actionLabel: '下载更新' }),
@@ -391,6 +401,8 @@ function mount({ dev = true, initialAppState = 'active', dimensions = { fontScal
               ? { FsdSegmentedControl: 'FsdSegmentedControl', FsdSwitch: 'FsdSwitch', FsdDetentSlider: 'FsdDetentSlider', FsdSheetMotion: 'FsdSheetMotion', FsdTabReveal: 'FsdTabReveal', FsdRadarPulse: 'FsdRadarPulse', triggerFsdLayoutSpring() { } }
               : name === '../screens/WifiDiscoveryPanel'
                 ? { WifiDiscoveryPanel: 'WifiDiscoveryPanel' }
+                : name === './RobotWifiProvisionCard'
+                  ? { RobotWifiProvisionCard: 'RobotWifiProvisionCard' }
                 : name === '../../assets/robot/thunder-v4-zero-sit-line.png'
                   ? { uri: 'asset://robot/thunder-v4-zero-sit-line.png' }
                   : dependencies[name],
