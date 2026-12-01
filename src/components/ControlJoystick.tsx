@@ -277,7 +277,7 @@ function JoystickVisual({
         accessible
         accessibilityRole="adjustable"
         accessibilityLabel={label}
-        accessibilityHint={robotControl ? '取得控制权后操作机器狗，松手归零' : axis === 'xy' ? '本地演示移动方向，不向设备发送指令' : '本地演示左右转向，不向设备发送指令'}
+        accessibilityHint={robotControl ? '拖动控制机器狗，松手归零' : axis === 'xy' ? '本地演示移动方向，不向设备发送指令' : '本地演示左右转向，不向设备发送指令'}
         accessibilityState={{ disabled }}
         aria-disabled={disabled}
         accessibilityActions={[...accessibilityActionsForAxis(axis)]}

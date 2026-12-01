@@ -1,4 +1,4 @@
-import { type ReactNode, useEffect, useRef, useState } from 'react';
+import { type ComponentType, type ReactNode, useEffect, useRef, useState } from 'react';
 import { Animated, Platform, Pressable, ScrollView, StyleSheet, View, type LayoutChangeEvent, type ViewStyle } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 
@@ -8,8 +8,7 @@ import type {
   ControlRuntimeState,
 } from '../features/control/controlOperations';
 import type { ControlAccentTone, StandbySceneId } from '../features/control/controlPreferences';
-import { ControlHudDashboard } from './ControlHudDashboard';
-import { BodyHeightPanel, FaultListPanel, GestureDeckPanel, JointParametersPanel, JointTemperaturePanel } from './ControlHudPanels';
+import { BodyHeightPanel, FaultListPanel, GestureDeckPanel } from './ControlHudPanels';
 import { normalizeStandbyScene } from './standbyScenes';
 import { StandbyScene3D, type StandbyDriveInput } from './StandbyScene3D';
 import {
@@ -28,6 +27,25 @@ import {
   type HudLeftCategory,
   type HudLegId,
 } from './controlHudModel';
+
+type LinearGradientComponent = ComponentType<{
+  colors: readonly [string, string, ...string[]];
+  locations?: readonly [number, number, ...number[]];
+  pointerEvents?: 'none' | 'auto' | 'box-none' | 'box-only';
+  style?: unknown;
+}>;
+
+let cachedLinearGradient: LinearGradientComponent | null | undefined;
+function getLinearGradient(): LinearGradientComponent | null {
+  if (cachedLinearGradient !== undefined) return cachedLinearGradient;
+  try {
+    const mod = require('expo-linear-gradient') as { LinearGradient?: LinearGradientComponent };
+    cachedLinearGradient = mod.LinearGradient ?? null;
+  } catch {
+    cachedLinearGradient = null;
+  }
+  return cachedLinearGradient;
+}
 
 const FSD_BLUE = '#3E6AE1';
 const FSD_BLUE_BG = 'rgba(62, 106, 225, 0.28)';
@@ -186,6 +204,7 @@ export type ControlLandscapeHudProps = Readonly<{
   bodyHeightError?: string | null;
   bodyHeightMoving?: boolean;
   bodyHeightLeased?: boolean;
+  bodyHeightStanding?: boolean;
   onSetBodyHeightMode?: (enabled: boolean) => void;
   onPreviewBodyHeight?: (heightM: number) => void;
   onCommitBodyHeight?: (heightM: number) => void;
@@ -431,13 +450,13 @@ export function deriveHudAlertBanner({
   }
 
   const voltLive = typeof voltageV === 'number' && Number.isFinite(voltageV) && voltageV > 0;
-  if (voltLive && voltageV < 44) {
-    const severity = voltageV < 42.5 ? 'critical' : 'warning';
+  if (voltLive && voltageV < 44.5) {
+    const severity = voltageV < 43.0 ? 'critical' : 'warning';
     return {
       key: `low-battery:volt:${severity}`,
       kind: 'low-battery',
       severity,
-      text: `电量偏低 ${voltageV.toFixed(1)}V`,
+      text: severity === 'critical' ? `电量极低 ${voltageV.toFixed(1)}V` : `电量偏低 ${voltageV.toFixed(1)}V`,
       canClearFault: false,
     };
   }
@@ -461,7 +480,7 @@ function resolveBatterySummary(batteryPercent?: number | null, voltageV?: number
       text: `${voltageV.toFixed(1)}V`,
       fillRatio: ratio,
       live: true,
-      fillColor: voltageV < 44 ? '#F59E0B' : '#34D399',
+      fillColor: voltageV < 43.0 ? '#EF4444' : voltageV < 44.5 ? '#F59E0B' : '#34D399',
     };
   }
   return {
@@ -582,6 +601,7 @@ export function controlLandscapeHud({
   bodyHeightError = null,
   bodyHeightMoving = false,
   bodyHeightLeased = false,
+  bodyHeightStanding = true,
   onSetBodyHeightMode,
   onPreviewBodyHeight,
   onCommitBodyHeight,
@@ -647,6 +667,8 @@ export function controlLandscapeHud({
   const topBarClearance = edgeTop + sp(36);
   const orbSize = effectiveStageW < 590 ? 34 : ultraNarrowStage ? 36 : narrowStage ? 38 : compactStage ? 40 : sp(46);
   const bottomBarClearance = edgeBottom + Math.max(orbSize, sp(38)) + sp(8);
+  const statusOverlayTop = topBarClearance + sp(12);
+  const statusOverlayBottom = bottomBarClearance + sp(6);
 
   const isBlueAccent = accentTone === 'fsdBlue';
   const activeItemBg = isBlueAccent ? FSD_BLUE_BG : GRAPHITE_ACTIVE_BG;
@@ -702,8 +724,8 @@ export function controlLandscapeHud({
   const tempSummary = projectJointTemperatures('motor', joints);
   const standOption = postures.find(item => item.id === 'stand');
   const sitOption = postures.find(item => item.id === 'sit');
+  const proneOption = postures.find(item => item.id === 'prone');
   const recoverOption = postures.find(item => item.id === 'recover');
-  const drawerPostures = postures.filter(item => item.id === 'prone');
   const recoveryModeSelected = runtimeState?.recoveryMode?.selected === true;
   const speedLimitClamped = Math.min(100, Math.max(10, Math.round(speedLimitPercent)));
   const visiblePolicies = policies.length > 0
@@ -714,11 +736,25 @@ export function controlLandscapeHud({
       { id: 'platform', label: '高台', disabled: true, selected: false, hint: '暂无可用模式' },
     ];
   const hasVoiceOverlay = Boolean(voiceChatOpen && voiceChatPanel);
-  const anyFloatingPanel = (faultPanelOpen && faults.length > 0) || jointParamsOpen || jointTempOpen || bodyHeightPanelOpen || Boolean(recovery);
+  const anyCenterFloatingPanel = (faultPanelOpen && faults.length > 0) || Boolean(recovery);
+  const anyFloatingPanel = anyCenterFloatingPanel || bodyHeightPanelOpen;
   const centerModalOpen = Boolean(settingsMenu || statusCardOpen || leftCategory === 'action' || anyFloatingPanel);
-  const leftTelemetryVisible = !settingsMenu && !statusCardOpen && leftCategory !== 'action' && !(narrowStage && anyFloatingPanel);
-  const pipVisible = dualCameraEnabled && !settingsMenu && !statusCardOpen && leftCategory !== 'action' && !(narrowStage && anyFloatingPanel);
-  const hideSticksForOverlay = Boolean(centerModalOpen || hasVoiceOverlay || !joystick);
+  const leftTelemetryVisible = !settingsMenu && !statusCardOpen && leftCategory !== 'action' && !(narrowStage && anyCenterFloatingPanel);
+  const pipVisible = dualCameraEnabled && !settingsMenu && !statusCardOpen && leftCategory !== 'action' && !(narrowStage && anyCenterFloatingPanel);
+  const hideSticksForOverlay = Boolean(
+    settingsMenu
+    || statusCardOpen
+    || leftCategory === 'action'
+    || anyCenterFloatingPanel
+    || (bodyHeightPanelOpen && effectiveStageH < 560)
+    || hasVoiceOverlay
+    || !joystick,
+  );
+  const heightRailW = shortStage ? 156 : 168;
+  const heightRailTop = Math.min(
+    Math.max(edgeTop + (shortStage ? 114 : compactStage ? 126 : sp(134)), edgeTop + 108),
+    Math.max(edgeTop + 108, effectiveStageH - bottomBarClearance - (shortStage ? 196 : 234)),
+  );
   const suppressEmptyVideo = anyFloatingPanel || hasVoiceOverlay || leftCategory !== 'policy' || Boolean(settingsMenu) || statusCardOpen;
   const showAlertBanner = Boolean(alertBanner && !centerModalOpen && !confirmation && leftCategory === 'policy');
   const duplicateFaultFeedback = Boolean(
@@ -785,7 +821,7 @@ export function controlLandscapeHud({
     ? (speedLimitClamped < 100 ? `${speedLimitClamped}%` : '2.5')
     : (speedLimitClamped < 100 ? `${speedLimitClamped}%` : '1.0');
   const activeModeLabel = bodyHeight?.active
-    ? `高度${activeHeightBadgeText ? ` ${activeHeightBadgeText}` : ''}`
+    ? `升降${activeHeightBadgeText ? ` ${activeHeightBadgeText}` : ''}`
     : recoveryModeSelected
       ? '恢复'
       : '常规';
@@ -808,11 +844,9 @@ export function controlLandscapeHud({
     && !voiceChatOpen
     && !faultPanelOpen
     && !bodyHeightPanelOpen
-    && !jointParamsOpen
-    && !jointTempOpen
     && !speedLimitExpanded
     && leftCategory !== 'action';
-  const standby3dPaused = Boolean(standbyPaused || !standby3dInteractive);
+  const standby3dPaused = Boolean(standbyPaused || (!standby3dInteractive && !bodyHeightPanelOpen));
   const standbyBodyHeightM = bodyHeightDraftM ?? bodyHeight?.currentHeightM ?? null;
 
   return (
@@ -840,10 +874,27 @@ export function controlLandscapeHud({
         </View>
       ) : null}
 
-      {/* Soft borderless edge scrims for crisp readability without heavy bars */}
-      <View pointerEvents="none" style={[styles.topScrimSoft, { height: sp(74) }]} />
-      <View pointerEvents="none" style={[styles.topScrimEdge, { height: sp(34) }]} />
-      <View pointerEvents="none" style={[styles.bottomScrimSoft, { height: sp(72) }]} />
+      {/* Smooth transparent-edge gradients (no hard dark bar seams) */}
+      {(() => {
+        const EdgeGradient = getLinearGradient();
+        if (!EdgeGradient) return null;
+        return (
+          <>
+            <EdgeGradient
+              colors={['rgba(0, 0, 0, 0.10)', 'rgba(0, 0, 0, 0.02)', 'rgba(0, 0, 0, 0)']}
+              locations={[0, 0.45, 1]}
+              pointerEvents="none"
+              style={[styles.topScrimGradient, { height: sp(64) }]}
+            />
+            <EdgeGradient
+              colors={['rgba(0, 0, 0, 0)', 'rgba(0, 0, 0, 0.10)']}
+              locations={[0, 1]}
+              pointerEvents="none"
+              style={[styles.bottomScrimGradient, { height: sp(56) }]}
+            />
+          </>
+        );
+      })()}
       {previewSafeAreaGuides ? <SafeAreaGuides insets={insets} /> : null}
 
       <View
@@ -1143,6 +1194,31 @@ export function controlLandscapeHud({
                   <Text numberOfLines={1} style={[styles.cardItemText, { fontSize: dockFont, lineHeight: dockLine }, sitOption?.selected && styles.cardItemTextActive]}>坐下</Text>
                 </Pressable>
 
+                {proneOption ? (
+                  <Pressable
+                    accessibilityHint={proneOption.hint}
+                    accessibilityLabel={proneOption.label}
+                    accessibilityRole="button"
+                    accessibilityState={{ disabled: proneOption.disabled || proneOption.selected, selected: proneOption.selected }}
+                    disabled={proneOption.disabled || proneOption.selected}
+                    onPress={() => {
+                      if (!proneOption.disabled && !proneOption.selected) proneOption.onPress();
+                    }}
+                    style={({ pressed }) => [
+                      styles.cardItemBtn,
+                      { minHeight: shortStage ? 26 : sp(30), paddingHorizontal: dockPadX },
+                      proneOption.selected && styles.dockItemBtnActive,
+                      proneOption.disabled && !proneOption.selected && styles.disabled,
+                      pressed && styles.pressed,
+                    ]}
+                    testID={(proneOption.selected ? 'control-hud-posture-selected-' : 'control-hud-posture-') + 'prone'}
+                  >
+                    <Text numberOfLines={1} style={[styles.cardItemText, { fontSize: dockFont, lineHeight: dockLine }, proneOption.selected && styles.cardItemTextActive]}>
+                      {proneOption.label}
+                    </Text>
+                  </Pressable>
+                ) : null}
+
                 {recoverOption ? (
                   <Pressable
                     accessibilityHint={recoverOption.hint}
@@ -1172,23 +1248,6 @@ export function controlLandscapeHud({
               <View style={[styles.dockDivider, { height: sp(15) }]} />
 
               <View style={[styles.dockCategories, { gap: narrowStage ? 1 : sp(2) }]} testID="control-hud-left-category-tabs">
-                <Pressable
-                  accessibilityLabel="姿态"
-                  accessibilityRole="tab"
-                  accessibilityState={{ selected: leftCategory === 'posture' }}
-                  onPress={() => onLeftCategoryChange(leftCategory === 'posture' ? 'policy' : 'posture')}
-                  style={({ pressed }) => [
-                    styles.cardItemBtn,
-                    { minHeight: shortStage ? 26 : sp(30), paddingHorizontal: dockPadX },
-                    (leftCategory === 'posture' || bodyHeightPanelOpen || Boolean(bodyHeight?.active)) && { backgroundColor: activeItemBg },
-                    pressed && styles.pressed,
-                  ]}
-                  testID="control-hud-category-posture"
-                >
-                  <Text numberOfLines={1} style={[styles.cardItemText, { fontSize: dockFont, lineHeight: dockLine }, (leftCategory === 'posture' || bodyHeightPanelOpen || Boolean(bodyHeight?.active)) && styles.cardItemTextActive]}>
-                    {activeHeightBadgeText ?? '姿态'}
-                  </Text>
-                </Pressable>
                 <Pressable
                   accessibilityLabel="动作"
                   accessibilityRole="tab"
@@ -1300,36 +1359,6 @@ export function controlLandscapeHud({
               >
                 <Ionicons color={!showMainFront ? activeIconTint : '#D4D4D4'} name="camera-reverse-outline" size={narrowStage ? 13 : sp(14)} />
               </Pressable>
-
-              {!docksExpanded ? (
-                <>
-                  <View style={[styles.dockDivider, { height: sp(16), marginHorizontal: sp(2) }]} />
-                  {ControlHudDashboard({
-                    expanded: false,
-                    inlineCollapsed: true,
-                    compactInline: compactStage,
-                    scale: hudScale,
-                    onToggleExpanded: onToggleDocks,
-                    headlightMode,
-                    frontVideoReceiving: videoReceiving,
-                    rearVideoReceiving,
-                    remainingRangeKm,
-                    batteryPercent,
-                    voltageV,
-                    minTempC: tempSummary.minTempC,
-                    maxTempC: tempSummary.maxTempC,
-                    minTempSeverity: tempSummary.minSeverity,
-                    maxTempSeverity: tempSummary.maxSeverity,
-                    forwardDirection,
-                    jointTempOpen,
-                    jointParamsOpen,
-                    onToggleJointTemp,
-                    onToggleJointParams,
-                    onChargePress,
-                    onReverseDirection,
-                  })}
-                </>
-              ) : null}
             </View>
           </View>
         ) : null}
@@ -1401,12 +1430,12 @@ export function controlLandscapeHud({
               <Text style={[styles.heroSpeedUnit, { fontSize: Math.max(10, sp(11.5)), lineHeight: sp(15) }]}>m/s</Text>
             </View>
 
-            {/* Row 3: FSD-Style Active Mode Pill + Borderless Terrain Switcher */}
+            {/* Row 3: FSD-Style Active Mode Pill + Peer Motion Modes (平地 / 楼梯 / 高台 / 升降) */}
             <View style={[styles.modeTerrainRow, { gap: sp(6) }]}>
               <Pressable
                 accessibilityLabel={recoveryModeSelected ? '恢复模式' : `当前模式 ${activeModeLabel}`}
                 accessibilityRole="button"
-                onPress={cycleLeftCategory}
+                onPress={bodyHeight?.active && onToggleBodyHeightPanel ? onToggleBodyHeightPanel : cycleLeftCategory}
                 style={({ pressed }) => [
                   styles.fsdModeBadge,
                   { paddingHorizontal: sp(7), paddingVertical: sp(2) },
@@ -1456,6 +1485,32 @@ export function controlLandscapeHud({
                     </Text>
                   </Pressable>
                 ))}
+                {onToggleBodyHeightPanel ? (
+                  <Pressable
+                    accessibilityLabel={bodyHeight?.active ? '运动模式升降，已开启' : '运动模式升降'}
+                    accessibilityRole="button"
+                    accessibilityState={{ expanded: bodyHeightPanelOpen, selected: Boolean(bodyHeight?.active) || bodyHeightPanelOpen }}
+                    onPress={onToggleBodyHeightPanel}
+                    style={({ pressed }) => [
+                      styles.terrainGhostBtn,
+                      { paddingHorizontal: sp(6), paddingVertical: sp(2) },
+                      (Boolean(bodyHeight?.active) || bodyHeightPanelOpen) && styles.terrainGhostBtnSelected,
+                      pressed && styles.pressed,
+                    ]}
+                    testID="control-hud-terrain-capsule-height"
+                  >
+                    <Text
+                      numberOfLines={1}
+                      style={[
+                        styles.terrainGhostText,
+                        { fontSize: fMeta, lineHeight: fMetaLine },
+                        (Boolean(bodyHeight?.active) || bodyHeightPanelOpen) && styles.terrainGhostTextSelected,
+                      ]}
+                    >
+                      升降
+                    </Text>
+                  </Pressable>
+                ) : null}
               </View>
             </View>
 
@@ -1515,93 +1570,6 @@ export function controlLandscapeHud({
                 </View>
               </View>
             ) : null}
-          </View>
-        ) : null}
-
-        {/* Expanded 1-Row Diagnostics Bar Floating Cleanly Above Bottom 3-Card Dock */}
-        {docksExpanded && !settingsMenu && !statusCardOpen ? (
-          <View
-            pointerEvents={leftCategory !== 'policy' || anyFloatingPanel || hasVoiceOverlay ? 'none' : 'box-none'}
-            style={[styles.dashboardOverlay, (leftCategory !== 'policy' || anyFloatingPanel || hasVoiceOverlay) ? styles.hiddenBehindPopover : null]}
-          >
-            {ControlHudDashboard({
-              expanded: true,
-              scale: hudScale,
-              maxWidth: Math.max(280, effectiveStageW - edgeX * 2),
-              bottomOffset: bottomBarClearance,
-              onToggleExpanded: onToggleDocks,
-              headlightMode,
-              frontVideoReceiving: videoReceiving,
-              rearVideoReceiving,
-              remainingRangeKm,
-              batteryPercent,
-              voltageV,
-              minTempC: tempSummary.minTempC,
-              maxTempC: tempSummary.maxTempC,
-              minTempSeverity: tempSummary.minSeverity,
-              maxTempSeverity: tempSummary.maxSeverity,
-              forwardDirection,
-              jointTempOpen,
-              jointParamsOpen,
-              onToggleJointTemp,
-              onToggleJointParams,
-              onChargePress,
-              onReverseDirection,
-            })}
-          </View>
-        ) : null}
-
-        {/* Centered Borderless Frosted Charcoal 2-Column Action Studio Modal (and fallback posture popover) */}
-        {!settingsMenu && !statusCardOpen && !hasVoiceOverlay && !anyFloatingPanel && leftCategory === 'posture' ? (
-          <View pointerEvents="box-none" style={[styles.popoverOverlay, { bottom: bottomBarClearance }]}>
-            <View style={[styles.drawerPopover, { borderRadius: sp(12), maxWidth: Math.min(sp(420), effectiveStageW - edgeX * 2), paddingHorizontal: sp(10), paddingVertical: sp(8) }]}>
-              <View style={[styles.drawerWrap, { gap: sp(6) }]} testID="control-hud-posture-dock">
-                {drawerPostures.map(option => (
-                  <Pressable
-                    key={option.id}
-                    accessibilityHint={option.hint}
-                    accessibilityLabel={option.label}
-                    accessibilityRole="button"
-                    accessibilityState={{ disabled: option.disabled || option.selected, selected: option.selected }}
-                    disabled={option.disabled || option.selected}
-                    onPress={() => {
-                      if (!option.disabled && !option.selected) option.onPress();
-                    }}
-                    style={({ pressed }) => [
-                      styles.drawerPillBtn,
-                      { gap: sp(4), minHeight: sp(32), paddingHorizontal: sp(13), paddingVertical: sp(4) },
-                      option.selected && { backgroundColor: activeSolidBg, borderColor: activeBadgeBorder },
-                      option.disabled && !option.selected && styles.disabled,
-                      pressed && styles.pressed,
-                    ]}
-                    testID={(option.selected ? 'control-hud-posture-selected-' : 'control-hud-posture-') + option.id}
-                  >
-                    <Text numberOfLines={1} style={[styles.drawerPillText, { fontSize: fBody, lineHeight: fBodyLine }, option.selected && styles.drawerPillTextActive]}>
-                      {option.label}
-                    </Text>
-                  </Pressable>
-                ))}
-                {onToggleBodyHeightPanel ? (
-                  <Pressable
-                    accessibilityLabel="机身高度"
-                    accessibilityRole="button"
-                    accessibilityState={{ expanded: bodyHeightPanelOpen, selected: bodyHeightPanelOpen || Boolean(bodyHeight?.active) }}
-                    onPress={onToggleBodyHeightPanel}
-                    style={({ pressed }) => [
-                      styles.drawerPillBtn,
-                      { gap: sp(4), minHeight: sp(32), paddingHorizontal: sp(13), paddingVertical: sp(4) },
-                      (bodyHeightPanelOpen || bodyHeight?.active) && { backgroundColor: activeSolidBg, borderColor: activeBadgeBorder },
-                      pressed && styles.pressed,
-                    ]}
-                    testID="control-hud-posture-height"
-                  >
-                    <Text numberOfLines={1} style={[styles.drawerPillText, { fontSize: fBody, lineHeight: fBodyLine }, (bodyHeightPanelOpen || bodyHeight?.active) && styles.drawerPillTextActive]}>
-                      机身高度
-                    </Text>
-                  </Pressable>
-                ) : null}
-              </View>
-            </View>
           </View>
         ) : null}
 
@@ -1688,8 +1656,44 @@ export function controlLandscapeHud({
           </View>
         ) : null}
 
-        {/* Floating Joint Params / Joint Temp / Body Height / Faults / Recovery */}
-        {anyFloatingPanel && !settingsMenu && !statusCardOpen ? (
+        {/* Left-Edge Vertical Body Height Rail (tucked strictly below Row 4 speed sign, clear of center stage & tall-screen left stick) */}
+        {bodyHeightPanelOpen && onToggleBodyHeightPanel && !settingsMenu && !statusCardOpen ? (
+          <View
+            pointerEvents="box-none"
+            style={[
+              styles.heightRailOverlay,
+              {
+                bottom: bottomBarClearance,
+                left: edgeX,
+                top: heightRailTop,
+                width: heightRailW,
+              },
+            ]}
+            testID="control-hud-overlay-stack"
+          >
+            {BodyHeightPanel({
+              bodyHeight,
+              draftHeightM: bodyHeightDraftM,
+              connected: connection === 'connected',
+              standing: bodyHeightStanding,
+              faulted: runtimeState?.faultStatus === 'active',
+              leased: bodyHeightLeased,
+              remoteControlled,
+              moving: bodyHeightMoving,
+              busy: bodyHeightBusy,
+              error: bodyHeightError,
+              compact: shortStage,
+              onToggleMode: onSetBodyHeightMode,
+              onPreviewHeight: onPreviewBodyHeight,
+              onCommitHeight: onCommitBodyHeight,
+              onClose: onToggleBodyHeightPanel,
+              accentTone,
+            })}
+          </View>
+        ) : null}
+
+        {/* Floating Joint Params / Joint Temp / Faults / Recovery */}
+        {anyCenterFloatingPanel && !settingsMenu && !statusCardOpen ? (
           <View pointerEvents="box-none" style={[styles.floatingPanelsOverlay, { bottom: bottomBarClearance, top: topBarClearance + sp(4), transform: [{ translateX: -Math.round(overlayW / 2) }], width: overlayW }]} testID="control-hud-overlay-stack">
             <ScrollView
               showsVerticalScrollIndicator={false}
@@ -1703,36 +1707,6 @@ export function controlLandscapeHud({
                 onOpenJointStatus,
                 onStop,
                 stopDisabled,
-              }) : null}
-              {jointParamsOpen ? JointParametersPanel({
-                selectedLegId,
-                onSelectLeg: onSelectLegId,
-                joints,
-                onClose: onToggleJointParams,
-                accentTone,
-              }) : null}
-              {jointTempOpen ? JointTemperaturePanel({
-                moduleKind: tempModuleKind,
-                onSelectModule: onTempModuleKindChange,
-                joints,
-                onClose: onToggleJointTemp,
-                accentTone,
-              }) : null}
-              {bodyHeightPanelOpen && onToggleBodyHeightPanel ? BodyHeightPanel({
-                bodyHeight,
-                draftHeightM: bodyHeightDraftM,
-                connected: connection === 'connected',
-                faulted: runtimeState?.faultStatus === 'active',
-                leased: bodyHeightLeased,
-                remoteControlled,
-                moving: bodyHeightMoving,
-                busy: bodyHeightBusy,
-                error: bodyHeightError,
-                onToggleMode: onSetBodyHeightMode,
-                onPreviewHeight: onPreviewBodyHeight,
-                onCommitHeight: onCommitBodyHeight,
-                onClose: onToggleBodyHeightPanel,
-                accentTone,
               }) : null}
             </ScrollView>
           </View>
@@ -1840,7 +1814,7 @@ export function controlLandscapeHud({
             />
             <View
               pointerEvents="box-none"
-              style={[styles.statusCardOverlay, { bottom: bottomBarClearance, top: topBarClearance + sp(4) }]}
+              style={[styles.statusCardOverlay, { bottom: statusOverlayBottom, top: statusOverlayTop }]}
               testID="control-status-overlay"
             >
               {statusCardOverlay}
@@ -2228,9 +2202,8 @@ const styles = StyleSheet.create({
   standbySceneLayer: { ...StyleSheet.absoluteFill, backgroundColor: '#121212', overflow: 'hidden' },
   media: { ...StyleSheet.absoluteFill },
   mediaBuffering: { opacity: 0 },
-  topScrimSoft: { backgroundColor: 'rgba(12, 12, 12, 0.16)', left: 0, position: 'absolute', right: 0, top: 0, zIndex: 1 },
-  topScrimEdge: { backgroundColor: 'rgba(12, 12, 12, 0.28)', left: 0, position: 'absolute', right: 0, top: 0, zIndex: 1 },
-  bottomScrimSoft: { backgroundColor: 'rgba(12, 12, 12, 0.24)', bottom: 0, left: 0, position: 'absolute', right: 0, zIndex: 1 },
+  topScrimGradient: { left: 0, position: 'absolute', right: 0, top: 0, zIndex: 1 },
+  bottomScrimGradient: { bottom: 0, left: 0, position: 'absolute', right: 0, zIndex: 1 },
   safeChrome: { position: 'absolute', zIndex: 2 },
   guideBar: { backgroundColor: 'rgba(0, 0, 0, 0.58)', position: 'absolute', zIndex: 25 },
   guideTop: { left: 0, right: 0, top: 0, borderBottomWidth: 1, borderBottomColor: DOCK_BORDER },
@@ -2245,7 +2218,7 @@ const styles = StyleSheet.create({
   leftTelemetryCol: { alignItems: 'flex-start', elevation: 7, left: 16, position: 'absolute', top: 12, zIndex: 7 },
   gearBatteryRow: { alignItems: 'center', flexDirection: 'row', gap: 10 },
   gearRail: { alignItems: 'center', flexDirection: 'row', gap: 7 },
-  gearChar: { color: 'rgba(255, 255, 255, 0.34)', fontWeight: '500', ...TEXT_SHADOW },
+  gearChar: { color: 'rgba(255, 255, 255, 0.50)', fontWeight: '500', ...TEXT_SHADOW },
   gearCharActive: { color: '#FFFFFF', fontWeight: '700' },
   batteryInline: { alignItems: 'center', flexDirection: 'row', gap: 5 },
   batteryShellWrap: { alignItems: 'center', flexDirection: 'row' },
@@ -2424,7 +2397,7 @@ const styles = StyleSheet.create({
   dashboardOverlay: { ...StyleSheet.absoluteFill, elevation: 7, zIndex: 7 },
   hiddenBehindPopover: { opacity: 0 },
   statusBackdrop: { backgroundColor: 'rgba(12, 12, 12, 0.44)', bottom: 0, elevation: 12, left: 0, position: 'absolute', right: 0, top: 0, zIndex: 12 },
-  statusCardOverlay: { alignItems: 'center', elevation: 13, justifyContent: 'center', left: 0, paddingHorizontal: 12, position: 'absolute', right: 0, zIndex: 13 },
+  statusCardOverlay: { alignItems: 'center', elevation: 13, justifyContent: 'center', left: 0, overflow: 'hidden', paddingHorizontal: 12, position: 'absolute', right: 0, zIndex: 13 },
   settingsLayer: { ...StyleSheet.absoluteFill, elevation: 15, zIndex: 15 },
   settingsBackdrop: { backgroundColor: 'rgba(12, 12, 12, 0.44)', bottom: 0, elevation: 1, left: 0, position: 'absolute', right: 0, top: 0, zIndex: 1 },
 
@@ -2541,10 +2514,15 @@ const styles = StyleSheet.create({
   voiceReminderBadge: { alignItems: 'center', backgroundColor: '#343434', borderRadius: 7, height: 14, justifyContent: 'center', minWidth: 14, paddingHorizontal: 3 },
   voiceReminderBadgeText: { color: '#FFFFFF', fontSize: 9.5, fontWeight: '700', lineHeight: 12 },
 
-  /* Flush-Left Voice Wing & Single Living Bot Trigger */
+  /* Flush-Left Voice Wing & Vertical Height Rail */
   voiceLeftWingOverlay: {
     elevation: 10,
     left: 0,
+    position: 'absolute',
+    zIndex: 10,
+  },
+  heightRailOverlay: {
+    elevation: 10,
     position: 'absolute',
     zIndex: 10,
   },

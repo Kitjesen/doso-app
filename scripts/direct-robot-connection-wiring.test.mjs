@@ -267,6 +267,7 @@ test('auto-connect options carry remembered target and pause while editing conne
     WORKSPACE_OWNER_KEY: 'local-workspace',
     isRobotWorkspace: true,
     robotConnectionVisible: false,
+    stage: 'control',
     rememberedControl: { connection: { endpoint, principal: 'doso-g20@robot' } },
     ...patch,
   });
@@ -278,6 +279,7 @@ test('auto-connect options carry remembered target and pause while editing conne
   assert.equal(options.autoReconnectEnabled, true);
   assert.deepEqual(Object.keys(options).sort(), ['autoConnectEndpoint', 'autoConnectPrincipal', 'autoReconnectEnabled', 'ownerKey', 'ready']);
   assert.equal(evaluate({ isRobotWorkspace: false }).ready, false);
+  assert.equal(evaluate({ isRobotWorkspace: false, stage: 'firmware-update' }).ready, true);
   assert.equal(evaluate({ robotConnectionVisible: true }).autoConnectEndpoint, null);
   assert.equal(evaluate({ robotConnectionVisible: true }).autoReconnectEnabled, false, 'editing IP cannot revive the old desired target');
   assert.equal(evaluate({ rememberedControl: { connection: null } }).autoConnectEndpoint, undefined);

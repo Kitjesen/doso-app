@@ -65,7 +65,9 @@ test('HUD and Portrait ControlScreen expose flush-left voice wing, single living
   assert.ok(hudSource.includes('testID="control-hud-voice-wing"'));
   assert.ok(hudSource.includes('testID="control-hud-voice-walk-lock"'));
   assert.ok(!hudSource.includes('testID="control-hud-virtual-disc-toggle"'), '圆盘 must stay in Settings, not bottom-left dock');
-  assert.ok(!hudSource.includes('testID="control-hud-height-toggle"'), '高度 must stay in 姿态 drawer, not bottom-left dock');
+  assert.ok(!hudSource.includes('testID="control-hud-height-toggle"'), '升降 must not sit in bottom-left voice orb dock');
+  assert.ok(!hudSource.includes('testID="control-hud-posture-height"'), '升降 must live in Row 3 motion modes, not bottom posture dock');
+  assert.ok(hudSource.includes('testID="control-hud-terrain-capsule-height"'), '升降 sits alongside 平地/楼梯/高台 in Row 3');
   assert.ok(panelSource.includes('testID="control-hud-voice-panel"'));
   assert.ok(panelSource.includes('testID="control-voice-presence-pill"'));
   assert.ok(panelSource.includes('testID="control-voice-role-popover"'));

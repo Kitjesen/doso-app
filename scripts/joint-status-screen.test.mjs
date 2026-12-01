@@ -7,6 +7,7 @@ import ts from 'typescript';
 
 const source = readFileSync(new URL('../src/screens/JointStatusScreen.tsx', import.meta.url), 'utf8');
 const bentoSource = readFileSync(new URL('../src/components/StatusBentoCard.tsx', import.meta.url), 'utf8');
+const hardwareCoreSource = readFileSync(new URL('../src/services/robotHardwareStatusCore.ts', import.meta.url), 'utf8');
 const require = createRequire(import.meta.url);
 const compiled = ts.transpileModule(source, {
   compilerOptions: { jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
@@ -14,6 +15,23 @@ const compiled = ts.transpileModule(source, {
 const bentoCompiled = ts.transpileModule(bentoSource, {
   compilerOptions: { jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
 }).outputText;
+const hardwareCoreCompiled = ts.transpileModule(hardwareCoreSource, {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+}).outputText;
+const hardwareCoreModule = { exports: {} };
+vm.runInNewContext(hardwareCoreCompiled, {
+  module: hardwareCoreModule,
+  exports: hardwareCoreModule.exports,
+  require(name) {
+    if (name === './directFirmwareOtaCore') {
+      return {
+        DEFAULT_ROBOT_OTA_PORT: 13147,
+        buildRobotOtaOrigin: (host, port = 13147) => `http://${host}:${port}`,
+      };
+    }
+    throw new Error(`Unexpected hardwareCore require: ${name}`);
+  },
+});
 
 function mount(joints, props = {}, options = {}) {
   const palette = { canvas: '#FFFFFF', surface: '#F4F7FA', ink: '#202020', secondary: '#666666', blueInk: '#214F71' };
@@ -49,6 +67,7 @@ function mount(joints, props = {}, options = {}) {
     '../appearance': { getProductAppearance: () => palette },
     '../theme': { useAppTheme: () => ({ isDark: false }) },
     '../services/brainstemGrpc': { setControlNavigationHidden: value => { navigationCalls.push(value); return Promise.resolve(0); } },
+    '../services/robotHardwareStatusCore': hardwareCoreModule.exports,
     '../typography': { typography: { compactTitle: {}, caption: {}, label: {}, supporting: {} } },
   };
   const bentoModule = { exports: {} };

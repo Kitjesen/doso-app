@@ -117,9 +117,9 @@ const THEME_PALETTES: Record<Standby3dSceneId, ThemePalette> = {
     showHangarRibs: false,
   },
   charcoal: {
-    bgHex: 0x06090d,
-    fogDensity: 0.165,
-    floorHex: 0x0e131b,
+    bgHex: 0x2c3440,
+    fogDensity: 0.095,
+    floorHex: 0x1c232d,
     floorRoughness: 0.76,
     floorMetalness: 0.10,
     floorGridColor: 'rgba(148, 190, 228, 0.095)',
@@ -133,19 +133,19 @@ const THEME_PALETTES: Record<Standby3dSceneId, ThemePalette> = {
     rimColor: 0x82bfff,
     rimIntensity: 1.65,
     fillColor: 0x8498b2,
-    fillIntensity: 0.42,
-    hemiSky: 0x546880,
-    hemiGround: 0x06090d,
-    hemiIntensity: 0.20,
-    envIntensity: 0.50,
-    exposure: 1.04,
+    fillIntensity: 0.52,
+    hemiSky: 0x7c92ac,
+    hemiGround: 0x1e2530,
+    hemiIntensity: 0.44,
+    envIntensity: 0.54,
+    exposure: 1.05,
     showGalleryWalls: false,
     showHangarRibs: false,
   },
   gallery: {
-    bgHex: 0x141920,
-    fogDensity: 0.105,
-    floorHex: 0x262d36,
+    bgHex: 0x45505e,
+    fogDensity: 0.088,
+    floorHex: 0x343e4a,
     floorRoughness: 0.62,
     floorMetalness: 0.08,
     floorGridColor: 'rgba(205, 222, 242, 0.14)',
@@ -159,38 +159,38 @@ const THEME_PALETTES: Record<Standby3dSceneId, ThemePalette> = {
     rimColor: 0xc2dcfa,
     rimIntensity: 1.45,
     fillColor: 0xb6c4d4,
-    fillIntensity: 0.72,
-    hemiSky: 0x92a2b4,
-    hemiGround: 0x161b22,
-    hemiIntensity: 0.48,
-    envIntensity: 0.64,
+    fillIntensity: 0.74,
+    hemiSky: 0xaabac9,
+    hemiGround: 0x2c3540,
+    hemiIntensity: 0.62,
+    envIntensity: 0.66,
     exposure: 1.10,
     showGalleryWalls: true,
     showHangarRibs: false,
   },
   hangar: {
-    bgHex: 0x050a10,
-    fogDensity: 0.12,
-    floorHex: 0x111a26,
-    floorRoughness: 0.48,
-    floorMetalness: 0.28,
-    floorGridColor: 'rgba(92, 216, 255, 0.16)',
-    floorFineColor: 'rgba(72, 184, 226, 0.06)',
-    ringPrimary: 'rgba(156, 240, 255, 0.98)',
-    ringSecondary: 'rgba(80, 198, 238, 0.68)',
-    ringGlowHex: 0x4ee0ff,
+    bgHex: 0x566c7a,
+    fogDensity: 0.092,
+    floorHex: 0x263644,
+    floorRoughness: 0.50,
+    floorMetalness: 0.22,
+    floorGridColor: 'rgba(130, 224, 255, 0.15)',
+    floorFineColor: 'rgba(92, 192, 232, 0.06)',
+    ringPrimary: 'rgba(178, 244, 255, 0.98)',
+    ringSecondary: 'rgba(96, 206, 242, 0.68)',
+    ringGlowHex: 0x5ee4ff,
     accentEmissiveHex: 0x52e0ff,
-    spotColor: 0xdcf4ff,
+    spotColor: 0xe6f7ff,
     spotIntensity: 36.0,
     rimColor: 0x44d2ff,
-    rimIntensity: 2.35,
-    fillColor: 0x6c9ab8,
-    fillIntensity: 0.56,
-    hemiSky: 0x4c88ae,
-    hemiGround: 0x060d15,
-    hemiIntensity: 0.34,
-    envIntensity: 0.58,
-    exposure: 1.05,
+    rimIntensity: 2.15,
+    fillColor: 0x82b0ce,
+    fillIntensity: 0.68,
+    hemiSky: 0x88bddc,
+    hemiGround: 0x2a3b49,
+    hemiIntensity: 0.62,
+    envIntensity: 0.62,
+    exposure: 1.06,
     showGalleryWalls: false,
     showHangarRibs: true,
   },
@@ -437,7 +437,7 @@ function createFloorGridTexture(gridColor: string, fineColor: string): THREE.Can
   tex.colorSpace = THREE.SRGBColorSpace;
   tex.wrapS = THREE.RepeatWrapping;
   tex.wrapT = THREE.RepeatWrapping;
-  tex.repeat.set(22, 22);
+  tex.repeat.set(76, 76);
   tex.anisotropy = 4;
   tex.needsUpdate = true;
   return tex;
@@ -582,9 +582,10 @@ function createStudioSkyTexture(topHex: string, midHex: string, horizonHex: stri
   if (ctx) {
     const grad = ctx.createLinearGradient(0, 0, 0, 256);
     grad.addColorStop(0.0, topHex);
-    grad.addColorStop(0.46, midHex);
-    grad.addColorStop(0.60, horizonHex);
-    grad.addColorStop(1.0, topHex);
+    grad.addColorStop(0.36, midHex);
+    grad.addColorStop(0.50, horizonHex);
+    grad.addColorStop(0.64, horizonHex);
+    grad.addColorStop(1.0, midHex);
     ctx.fillStyle = grad;
     ctx.fillRect(0, 0, 4, 256);
   }
@@ -715,7 +716,7 @@ function buildProvingGroundProps(): {
 
   // 5. Distant Gallery architectural walls & light slits (for gallery theme)
   const galleryGroup = new THREE.Group();
-  const wallMat = new THREE.MeshStandardMaterial({ color: 0x20262f, roughness: 0.88, metalness: 0.05 });
+  const wallMat = new THREE.MeshStandardMaterial({ color: 0x35404d, roughness: 0.86, metalness: 0.04 });
   const slitMat = new THREE.MeshBasicMaterial({ color: 0xdbeafe, transparent: true, opacity: 0.68 });
   const wallRadius = 8.4;
   for (let i = 0; i < 10; i += 1) {
@@ -733,11 +734,17 @@ function buildProvingGroundProps(): {
   }
   galleryGroup.visible = false;
 
-  // 6. Distant Hangar bay ribs & cyan strips (for hangar theme)
+  // 6. Distant Hangar bay ribs & cyan strips (soft atmospheric silhouette far beyond hero framing)
   const hangarGroup = new THREE.Group();
-  const ribMat = new THREE.MeshStandardMaterial({ color: 0x0c131d, roughness: 0.62, metalness: 0.36 });
-  const cyanStripMat = new THREE.MeshBasicMaterial({ color: 0x6ce4ff, transparent: true, opacity: 0.78 });
-  const hangarRadius = 8.2;
+  const ribMat = new THREE.MeshStandardMaterial({
+    color: 0x4e6474,
+    roughness: 0.80,
+    metalness: 0.14,
+    transparent: true,
+    opacity: 0.34,
+  });
+  const cyanStripMat = new THREE.MeshBasicMaterial({ color: 0x7ce8ff, transparent: true, opacity: 0.46 });
+  const hangarRadius = 12.6;
   for (let i = 0; i < 10; i += 1) {
     const angle = ((i + 0.35) / 10) * Math.PI * 2;
     const pillar = new THREE.Mesh(new THREE.BoxGeometry(0.36, 4.4, 0.42), ribMat);
@@ -845,8 +852,8 @@ export function mountStandby3dScene(
   const skyDome = new THREE.Mesh(skyGeo, skyMat);
   scene.add(skyDome);
 
-  // Seamless proving ground matte studio floor (low envMapIntensity preserves dark spotlight pool drama!)
-  const floorGeo = new THREE.CircleGeometry(14, 72);
+  // Seamless infinite cyclorama studio floor (radius 48m melts completely into exponential fog with zero horizon seam)
+  const floorGeo = new THREE.CircleGeometry(48, 72);
   const floorMat = new THREE.MeshStandardMaterial({
     color: initialPalette.floorHex,
     roughness: initialPalette.floorRoughness,
@@ -1062,10 +1069,10 @@ export function mountStandby3dScene(
     const nextSky = isForest
       ? (realForestSkyTex ?? createForestSkyTexture())
       : sceneId === 'gallery'
-        ? createStudioSkyTexture('#0c1016', '#171d26', '#212934')
+        ? createStudioSkyTexture('#3b4552', '#414c5a', '#45505e')
         : sceneId === 'hangar'
-          ? createStudioSkyTexture('#03060a', '#070f19', '#0d1b2a')
-          : createStudioSkyTexture('#040609', '#090d14', '#101721');
+          ? createStudioSkyTexture('#465b69', '#4f6473', '#566c7a')
+          : createStudioSkyTexture('#232a34', '#28303b', '#2c3440');
     if (currentSkyTex && currentSkyTex !== realForestSkyTex) currentSkyTex.dispose();
     currentSkyTex = nextSky;
     skyMat.map = nextSky;

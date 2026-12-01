@@ -62,7 +62,7 @@ function resolveEnergyState(batteryPercent?: number | null, voltageV?: number | 
       text: `${voltageV.toFixed(1)}V`,
       fillRatio: ratio,
       live: true,
-      fillColor: voltageV < 44 ? '#F59E0B' : '#34D399',
+      fillColor: voltageV < 43.0 ? '#EF4444' : voltageV < 44.5 ? '#F59E0B' : '#34D399',
     };
   }
   return {

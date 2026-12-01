@@ -8,6 +8,8 @@ import { controlLandscapeHud, deriveHudAlertBanner } from '../components/control
 import { GestureDeckPanel } from '../components/ControlHudPanels';
 import { StatusBentoCard } from '../components/StatusBentoCard';
 import { ControlVoiceChatPanel } from '../components/ControlVoiceChatPanel';
+import { useRobotHardwareStatus } from '../features/control/useRobotHardwareStatus';
+import { BatteryAlertMonitor, playBatteryPureTone } from '../features/control/batteryAlertCue';
 import { useRobotVoiceChat } from '../features/control/useRobotVoiceChat';
 import { clampBodyHeightM, clampSpeedLimitPercent, collectHudFaults, DEFAULT_THUNDER_GESTURES, projectHudGestures, scaleControlVector, type HudBodyHeightState, type HudCameraPosition, type HudForwardDirection, type HudGestureCategoryId, type HudGestureInput, type HudHeadlightMode, type HudJointModuleKind, type HudLeftCategory, type HudLegId } from '../components/controlHudModel';
 import { triggerControlHaptic } from '../utils/haptics';
@@ -50,6 +52,8 @@ import { ControlSetupPage, controlSetupAppearance } from '../components/ControlS
 import { JoystickLayoutSettings } from '../components/JoystickLayoutSettings';
 import { createDefaultJoystickLayoutPreferences, loadJoystickLayoutPreferences, resetJoystickLayout, resolveJoystickLayout, saveJoystickLayoutPreferences, updateJoystickPlacement, type JoystickPlacement, type JoystickSide } from '../features/control/joystickLayoutPreferences';
 import { G20InputPanel } from '../components/G20InputPanel';
+import { FirmwareHeaderSteps, FirmwareUpdateScreen, type FirmwareWizardStep } from './FirmwareUpdateScreen';
+import type { SafePrepStep } from '../services/directFirmwareOta';
 import { G20IntentGate } from '../features/control/g20InputModel';
 import type { G20InputController } from '../features/control/useG20Input';
 import { Text } from '../components/AppText';
@@ -114,6 +118,10 @@ type Props = {
   onStatusCardOpenChange?: (open: boolean) => void;
   openSettingsSignal?: number;
   onOpenWorkspaceSettings?: () => void;
+  onOpenFirmwareUpdate?: () => void;
+  firmwareUpdateHost?: string | null;
+  onEnterFirmwareSafeState?: (onStep?: (step: SafePrepStep) => void) => Promise<void>;
+  firmwareUpdateBadge?: string | null;
   mapContent?: ReactNode;
   video?: ControlVideoPresentation;
   videoSurface?: ReactNode;
@@ -248,7 +256,7 @@ export function ControlScreen({
   batteryPercent, connected, directConnection, robotName, robotType, canUseManualControl,
   canUseRouteMode, canUseTaskMode, manualControlBlockedReason,
   routeModeBlockedReason, taskModeBlockedReason, mapContent, video, videoSurface, videoStream, videoRotation, rearVideo, rearVideoSurface, rearVideoStream, rearVideoRotation, mediaCaptureAdapter, onRearCameraActiveChange, defaultDualCameraEnabled = false, settingsSnapshot, safetyLock, videoProbeHost, landscapeDocksExpanded, previewSafeInsets, previewSafeAreaGuides, recovery,
-  onOpenMap, onOpenTasks, onOpenRoutes, onOpenJointStatus, onStatusCardOpenChange, openSettingsSignal, onOpenWorkspaceSettings, onOpenConnection, onOpenConnectionDiagnostics,
+  onOpenMap, onOpenTasks, onOpenRoutes, onOpenJointStatus, onStatusCardOpenChange, openSettingsSignal, onOpenWorkspaceSettings, onOpenFirmwareUpdate, firmwareUpdateHost, onEnterFirmwareSafeState, firmwareUpdateBadge, onOpenConnection, onOpenConnectionDiagnostics,
   canRecall, recallBlockedReason, onRecall,
   runtimeState, operationReadiness, operationCallbacks, onListGestures, operationStates, operationTargetKey, brainstemIntegration,
   inputSource, physicalInputAvailable = false, g20Controller, onInputSourceChange, onNotifications,
@@ -301,6 +309,8 @@ export function ControlScreen({
   const [appUpdateBusy, setAppUpdateBusy] = useState(false);
   const [appUpdateStatusLabel, setAppUpdateStatusLabel] = useState<string | null>(null);
   const [availableAppUpdate, setAvailableAppUpdate] = useState<AndroidApkReleaseInfo | null>(null);
+  const [firmwareWizardStep, setFirmwareWizardStep] = useState<FirmwareWizardStep>('firmware');
+  const [firmwareStepOneReady, setFirmwareStepOneReady] = useState(false);
   const [autoRecord, setAutoRecord] = useState(false);
   const [soundVolumePercent, setSoundVolumePercent] = useState(80);
   const [voiceBroadcastEnabled, setVoiceBroadcastEnabled] = useState(true);
@@ -319,8 +329,14 @@ export function ControlScreen({
   const [tempModuleKind, setTempModuleKind] = useState<HudJointModuleKind>('motor');
   const [faultPanelOpen, setFaultPanelOpen] = useState(false);
   const [statusCardOpen, setStatusCardOpen] = useState(false);
+  const [hardwareRefreshSignal, setHardwareRefreshSignal] = useState(0);
   const statusCardOpenRef = useRef(false);
   statusCardOpenRef.current = statusCardOpen;
+  const robotHardware = useRobotHardwareStatus(
+    firmwareUpdateHost ?? videoProbeHost,
+    statusCardOpen && appActive && !leaving,
+    hardwareRefreshSignal,
+  );
   const voiceChatOpenRef = useRef(false);
   const voiceChatEstopRef = useRef<(() => void) | null>(null);
   const [bodyHeightPanelOpen, setBodyHeightPanelOpen] = useState(false);
@@ -456,6 +472,17 @@ export function ControlScreen({
   useEffect(() => () => {
     onStatusCardOpenChange?.(false);
   }, [onStatusCardOpenChange]);
+  const prevBodyHeightActiveRef = useRef(Boolean(bodyHeight?.active));
+  useEffect(() => {
+    const active = Boolean(bodyHeight?.active);
+    const prev = prevBodyHeightActiveRef.current;
+    prevBodyHeightActiveRef.current = active;
+    if (!prev && active && connected) {
+      setBodyHeightPanelOpen(true);
+    } else if (prev && !active) {
+      setBodyHeightPanelOpen(false);
+    }
+  }, [bodyHeight?.active, connected]);
   useEffect(() => {
     if (!bodyHeightPanelOpen || !bodyHeight?.active || !bodyHeight?.supported) {
       setBodyHeightDraftM(null);
@@ -693,7 +720,7 @@ export function ControlScreen({
       for (const action of completed) {
         let state = next[action]!;
         if (state.status === 'accepted') state = transitionControlOperationState(state, 'executing').state;
-        next[action] = transitionControlOperationState(state, 'completed', action === 'stop' ? '控制权撤销已确认。' : '设备状态已确认。').state;
+        next[action] = transitionControlOperationState(state, 'completed', action === 'stop' ? '已停止操控。' : '设备状态已确认。').state;
       }
       return next;
     });
@@ -1311,19 +1338,22 @@ export function ControlScreen({
         voiceChatEstopRef.current?.();
         g20MotionGate.current.reset(); revokeOperationIntent(); resetControls(); interruptInput(); return;
       }
-      if (!context.allowed) return;
       if (intent.action === 'toggleJointParams') {
-        setJointParamsOpen(current => {
-          const next = !current;
-          if (next) {
+        if (!settingsMenuRef.current) {
+          setStatusCardOpen(current => {
+            if (current) return false;
+            if (!context.allowed) return false;
             setLeftCategory('policy');
             setSpeedLimitExpanded(false);
             setBodyHeightPanelOpen(false);
-          }
-          return next;
-        });
+            setFaultPanelOpen(false);
+            voiceChat.setOpen(false);
+            return true;
+          });
+        }
         return;
       }
+      if (!context.allowed) return;
       if (intent.action) { context.runOperation(intent.action, context.generation); return; }
       if (motion.send && intent.send && context.motion && context.productionInput?.ready && context.productionInput.onSticks) {
         const limit = speedLimitRef.current;
@@ -1474,13 +1504,13 @@ export function ControlScreen({
     ? '已验证' : runtimeState?.deviceIdentity === 'bound-unverified'
       ? '待验证' : runtimeState?.deviceIdentity === 'unbound' ? '未绑定' : '未知';
   const faultLabel = runtimeState?.faultStatus === 'clear' ? '无故障' : runtimeState?.faultStatus === 'active' ? '有故障' : '未同步';
-  const controlOwnerLabel = ({ 'none': '无人控制', 'this-device': '本设备控制', 'remote': '远程控制中', 'robot-remote': '机器人侧遥控中', 'unknown': '控制状态未知' } as const)[runtimeState?.controlOwner ?? 'unknown'];
+  const controlOwnerLabel = ({ 'none': '就绪', 'this-device': '本机操控', 'remote': '远程操控中', 'robot-remote': '遥控器使用中', 'unknown': '状态未知' } as const)[runtimeState?.controlOwner ?? 'unknown'];
   const postureLabel = runtimeState?.posture === 'standing' ? '当前站立' : runtimeState?.posture === 'sitting' ? '当前坐下' : null;
   const motorLabel = runtimeState?.motorState === 'enabled' ? '电机已使能' : runtimeState?.motorState === 'disabled' ? '电机已失能' : null;
   const statusItems = [
     { id: 'identity', label: '设备身份', value: deviceIdentityLabel },
     { id: 'connection', label: '连接状态', value: directConnection ? directConnection.fresh ? '只读已响应' : '需重新检查' : connected ? '已连接' : '未连接' },
-    { id: 'authority', label: '控制权', value: controlOwnerLabel },
+    { id: 'posture', label: '当前姿态', value: postureLabel ?? '未同步' },
     { id: 'fault', label: '故障状态', value: faultLabel },
   ];
   const statusSummary = [
@@ -1545,7 +1575,7 @@ export function ControlScreen({
   const layoutCanvasDiscs = resolveJoystickLayout(joystickPreferences[orientation], { ...layoutCanvas, baseSize: Math.min(144, layoutCanvas.width * 0.22) });
   const renderControlLease = (unframed = false) => controlSession && selectedInputSource === 'physical' ? <Pressable
     accessibilityRole="button"
-    accessibilityLabel={controlSession.leaseActive ? '释放控制' : '启用控制'}
+    accessibilityLabel={controlSession.leaseActive ? '暂停操控' : '开始操控'}
     accessibilityState={{ disabled: controlSession.busy || (!controlSession.leaseActive && !controlSession.canAcquire) }}
     disabled={joystickSettingsOpen || controlSession.busy || (!controlSession.leaseActive && !controlSession.canAcquire)}
     onPress={() => { if (!layoutEditingRef.current) (controlSession.leaseActive ? controlSession.onRelease : controlSession.onAcquire)(); }}
@@ -1557,7 +1587,7 @@ export function ControlScreen({
       borderColor: unframed ? hudBorder : 'transparent'
     }, pressed && styles.pressed]}
   ><Ionicons name={controlSession.leaseActive ? 'lock-open-outline' : 'key-outline'} size={unframed ? 24 : 18} color={unframed && !controlSession.leaseActive ? hudHeaderInk : appearance.blueInk} />
-    <Text style={[unframed ? styles.immersiveToolbarText : styles.caption, unframed && compactHeaderActions && styles.immersiveToolbarTextCompact, { color: unframed ? controlSession.leaseActive ? appearance.blueInk : hudHeaderInk : appearance.ink }]}>{controlSession.leaseActive ? '释放控制' : '启用控制'}</Text>
+    <Text style={[unframed ? styles.immersiveToolbarText : styles.caption, unframed && compactHeaderActions && styles.immersiveToolbarTextCompact, { color: unframed ? controlSession.leaseActive ? appearance.blueInk : hudHeaderInk : appearance.ink }]}>{controlSession.leaseActive ? '暂停操控' : '开始操控'}</Text>
   </Pressable> : null;
   const modeReadiness = getControlOperationReadiness({
     action: 'switchPolicy', readiness: operationReadiness,
@@ -1707,20 +1737,12 @@ export function ControlScreen({
   </View>;
 
   const renderImmersiveAuthority = () => {
-    const hasAuthority = allowInteractionPreview || Boolean(controlSession) || runtimeState?.controlOwner !== undefined;
-    if (!hasAuthority) return null;
-    const local = controlSession?.leaseActive || runtimeState?.controlOwner === 'this-device';
-    const unlocked = allowInteractionPreview || runtimeState?.deviceIdentity === 'verified';
+    if (runtimeState?.controlOwner !== 'robot-remote') return null;
     return <View style={styles.referenceAuthority} testID="control-authority">
-      <View style={[styles.referenceAuthorityChip, local && styles.referenceAuthorityChipActive]}>
-        {glass.backdrop()}
-        <Ionicons name="person" size={17} color={local ? '#EAEAEA' : hudHeaderMuted} />
-        <Text style={[styles.referenceAuthorityText, { color: local ? '#EAEAEA' : hudHeaderMuted }]}>控制权：{local ? '本机' : '未持有'}</Text>
-      </View>
       <View style={styles.referenceAuthorityChip}>
         {glass.backdrop()}
-        <Ionicons name={unlocked ? 'lock-open-outline' : 'lock-closed-outline'} size={17} color={hudHeaderMuted} />
-        <Text style={[styles.referenceAuthorityText, { color: hudHeaderMuted }]}>{unlocked ? '设备已解锁' : '设备状态未知'}</Text>
+        <Ionicons name="radio-outline" size={16} color={hudHeaderMuted} />
+        <Text style={[styles.referenceAuthorityText, { color: hudHeaderMuted }]}>遥控器使用中</Text>
       </View>
     </View>;
   };
@@ -1815,7 +1837,7 @@ export function ControlScreen({
         id: option.id,
         label: option.label.replace(/模式$/, ''),
         disabled,
-        selected: runtimeState?.currentPolicy?.id === option.id,
+        selected: !bodyHeight?.active && runtimeState?.currentPolicy?.id === option.id,
         hint: disabled ? (!modeReadiness.ready ? modeReadiness.blockedReason : customMotionBlock ?? undefined) : undefined,
       };
     })
@@ -1828,17 +1850,18 @@ export function ControlScreen({
         id: option.id,
         label: shortLabel,
         disabled: blocked,
-        selected: terrainModeCurrent === option.id,
+        selected: !bodyHeight?.active && terrainModeCurrent === option.id,
         hint: blocked ? terrainSwitchBlock ?? modeReadiness.blockedReason ?? terrainModeBlockedReason : undefined,
       };
     });
   const handleSelectHudPolicy = (id: string) => {
+    setBodyHeightPanelOpen(false);
     if (customPolicyCatalog) {
-      if (customMotionBlock || !modeReadiness.ready || runtimeState?.currentPolicy?.id === id) return;
+      if (customMotionBlock || !modeReadiness.ready || (!bodyHeight?.active && runtimeState?.currentPolicy?.id === id)) return;
       runOperation('switchPolicy', renderGeneration, id);
       return;
     }
-    if (id === terrainModeCurrent || terrainSwitchBlock) return;
+    if ((!bodyHeight?.active && id === terrainModeCurrent) || terrainSwitchBlock) return;
     const profileId = getControlTerrainPolicies(runtimeState).find(mode => mode.id === id)?.profileId;
     if (profileId) runOperation('switchPolicy', renderGeneration, profileId);
   };
@@ -1910,6 +1933,7 @@ export function ControlScreen({
     || anyJoystickActive,
   );
   const bodyHeightMoving = customMotionBlock !== null;
+  const bodyHeightStanding = runtimeState?.posture === 'standing';
   const toggleBodyHeightPanel = () => {
     setBodyHeightPanelOpen(prev => {
       const next = !prev;
@@ -2264,6 +2288,40 @@ export function ControlScreen({
     prevHudAlertKeyRef.current = nextKey;
   }, [activeHudAlert?.key]);
 
+  const batteryAlertMonitorRef = useRef<BatteryAlertMonitor | null>(null);
+  const batteryVoltageV = runtimeState?.battery?.voltageV ?? null;
+  const batteryMotorsActive = runtimeState?.motorState === 'enabled';
+  const batteryAlertsEnabled = workspaceSettings?.alertsEnabled !== false;
+  useEffect(() => {
+    if (!immersiveConnectionReady) {
+      batteryAlertMonitorRef.current?.reset();
+      return;
+    }
+    if (typeof batteryVoltageV !== 'number' || !Number.isFinite(batteryVoltageV) || batteryVoltageV <= 0) {
+      return;
+    }
+    if (!batteryAlertMonitorRef.current) {
+      batteryAlertMonitorRef.current = new BatteryAlertMonitor();
+    }
+    const obs = batteryAlertMonitorRef.current.observe(batteryVoltageV, batteryMotorsActive);
+    if (!obs.shouldCue || obs.tier === 'normal') return;
+    if (batteryAlertsEnabled) {
+      playBatteryPureTone(obs.tier, soundVolumePercent, playNativeFeedbackTone);
+    }
+    showHudNotice(
+      obs.tier === 'critical'
+        ? `电量极低 ${batteryVoltageV.toFixed(1)}V`
+        : `电量偏低 ${batteryVoltageV.toFixed(1)}V`,
+    );
+  }, [
+    immersiveConnectionReady,
+    batteryVoltageV,
+    batteryMotorsActive,
+    batteryAlertsEnabled,
+    soundVolumePercent,
+    showHudNotice,
+  ]);
+
   const toggleStatusCard = () => {
     setStatusCardOpen(prev => {
       const next = !prev;
@@ -2322,6 +2380,11 @@ export function ControlScreen({
           connectionLabel={immersiveConnectionLabel}
           deviceName={immersiveRobotName === 'DOSO 机器狗' ? '机器狗 Wi-Fi' : immersiveRobotName}
           joints={runtimeState?.joints}
+          hardware={robotHardware}
+          videoPhase={videoPresentation?.phase ?? null}
+          hasDedicatedRearCamera={hasDedicatedRearCamera}
+          depthActive={depthModeActive}
+          voicePhase={voiceChat.phase}
           showImu
           imu={runtimeState?.imu ?? null}
           body={{
@@ -2333,10 +2396,13 @@ export function ControlScreen({
             voltageV: runtimeState?.battery?.voltageV ?? null,
             leaseActive: controlSession?.leaseActive ?? (runtimeState?.controlAuthority === 'held' ? true : null),
           }}
-          onRefresh={onReconnect}
+          onRefresh={() => {
+            setHardwareRefreshSignal(n => n + 1);
+            onReconnect?.();
+          }}
           onClose={() => setStatusCardOpen(false)}
           maxWidth={Math.min(720, Math.max(280, effectiveSafeWidth - 16))}
-          maxHeight={Math.max(240, effectiveSafeHeight - 76)}
+          maxHeight={Math.max(220, effectiveSafeHeight - 114)}
         />
       ) : null,
       onOpenWorkspaceSettings: undefined,
@@ -2454,8 +2520,15 @@ export function ControlScreen({
           }
         },
         subview: activeHudSubview,
-        subviewTitle: activeHudSubview === 'layout' ? '摇杆布局' : activeHudSubview === 'input' ? '手柄校准' : activeHudSubview === 'privacy' ? '数据与隐私' : activeHudSubview === 'zeroing' ? '电机标零教程' : '设置',
-        onBackSubview: activeHudSubview === 'layout' ? closeJoystickSettings : activeHudSubview === 'input' ? closeInputSettings : () => setSettingsSubview('tabs'),
+        subviewTitle: activeHudSubview === 'layout' ? '摇杆布局' : activeHudSubview === 'input' ? '手柄校准' : activeHudSubview === 'privacy' ? '数据与隐私' : activeHudSubview === 'zeroing' ? '电机标零教程' : activeHudSubview === 'firmware' ? '固件更新' : '设置',
+        subviewHeaderAccessory: activeHudSubview === 'firmware'
+          ? <FirmwareHeaderSteps
+            onSelectStep={setFirmwareWizardStep}
+            step={firmwareWizardStep}
+            stepOneDone={firmwareStepOneReady}
+          />
+          : null,
+        onBackSubview: activeHudSubview === 'layout' ? closeJoystickSettings : activeHudSubview === 'input' ? closeInputSettings : () => { setFirmwareWizardStep('firmware'); setSettingsSubview('tabs'); },
         onOpenPrivacySubview: () => setSettingsSubview('privacy'),
         subviewContent: activeHudSubview === 'layout'
           ? renderLayoutEditor(true)
@@ -2474,7 +2547,26 @@ export function ControlScreen({
               onSourceChange={setInputSource}
               onClose={closeInputSettings}
             />
-            : null,
+            : activeHudSubview === 'firmware'
+              ? <FirmwareUpdateScreen
+                embedded
+                deviceName={robotName}
+                robotHost={firmwareUpdateHost ?? null}
+                wizardStep={firmwareWizardStep}
+                onWizardStepChange={setFirmwareWizardStep}
+                onStepOneReadyChange={setFirmwareStepOneReady}
+                onEnterSafeState={onEnterFirmwareSafeState}
+                onQuickConnectRobot={async (nextHost, nextPort = 13145) => {
+                  const cleanHost = nextHost.trim();
+                  if (!cleanHost) return false;
+                  setHostDraft(cleanHost);
+                  setPortDraft(String(nextPort));
+                  if (!workspaceSettings?.connection) return false;
+                  return await workspaceSettings.connection.onConnectControl(cleanHost, nextPort);
+                }}
+                onBack={() => { setFirmwareWizardStep('firmware'); setSettingsSubview('tabs'); }}
+              />
+              : null,
         snapshot: {
           ...settingsSnapshot,
           storageUsedGb: settingsSnapshot?.storageUsedGb ?? storageEstimate?.usedGb,
@@ -2490,8 +2582,11 @@ export function ControlScreen({
         onLayout: openJoystickSettings,
         onInput: g20Controller ? openInputSettings : undefined,
         onConnection: onOpenConnection || onOpenConnectionDiagnostics ? () => openView(onOpenConnection || onOpenConnectionDiagnostics) : undefined,
-        onDiagnostics: onOpenJointStatus || onOpenConnectionDiagnostics ? () => openView(onOpenJointStatus || onOpenConnectionDiagnostics) : undefined,
-        onPostures: () => { closeAllHudSettings(); handleLeftCategoryChange('posture'); },
+        onDiagnostics: () => {
+          closeAllHudSettings();
+          setStatusCardOpen(true);
+        },
+        onPostures: () => { closeAllHudSettings(); handleLeftCategoryChange('policy'); },
         onActions: hasGestureCatalogSupport ? () => { closeAllHudSettings(); handleLeftCategoryChange('action'); } : undefined,
         onPolicy: () => { closeAllHudSettings(); handleLeftCategoryChange('policy'); },
         ownerLabel: controlOwnerLabel,
@@ -2599,7 +2694,11 @@ export function ControlScreen({
         appUpdateStatusLabel,
         appUpdateActionLabel: availableAppUpdate ? formatAppUpdateStatus(availableAppUpdate).actionLabel : null,
         onDownloadAppUpdate: availableAppUpdate ? () => {
-          void openApkDownload(availableAppUpdate).catch(() => {
+          void openApkDownload(availableAppUpdate, {
+            onStatus: label => {
+              if (mountedRef.current) setAppUpdateStatusLabel(label);
+            },
+          }).catch(() => {
             if (mountedRef.current) setAppUpdateStatusLabel('下载失败');
           });
         } : undefined,
@@ -2625,6 +2724,8 @@ export function ControlScreen({
               if (mountedRef.current) setAppUpdateBusy(false);
             });
         },
+        onOpenFirmwareUpdate: onOpenFirmwareUpdate ? () => { setFirmwareWizardStep('firmware'); setSettingsSubview('firmware'); } : undefined,
+        firmwareUpdateBadge,
         connectionTipsOpen,
         onToggleConnectionTips: () => setConnectionTipsOpen(prev => !prev),
         autoRecord,
@@ -2682,6 +2783,8 @@ export function ControlScreen({
           setBodyHeightPanelOpen(false);
           voiceChat.setOpen(true);
         },
+        robotWifiHost: firmwareUpdateHost ?? videoProbeHost ?? null,
+        onRobotWifiNotice: showHudNotice,
         inlineConnection: workspaceSettings?.connection ? {
           hostDraft,
           portDraft,
@@ -2794,8 +2897,22 @@ export function ControlScreen({
         onReleaseControlForZeroing: controlSession?.leaseActive ? () => controlSession.onRelease() : undefined,
         clearFaultReady: clearFaultReadiness.ready,
         onClearMotorFault: () => runFromSettings('clearMotorFault'),
-        onOpenHudJointParams: () => { closeAllHudSettings(); setLeftCategory('policy'); setBodyHeightPanelOpen(false); setJointParamsOpen(true); },
-        onOpenHudJointTemp: () => { closeAllHudSettings(); setLeftCategory('policy'); setBodyHeightPanelOpen(false); setJointTempOpen(true); },
+        bodyHeightActive: Boolean(bodyHeight?.active),
+        onOpenHudBodyHeight: () => {
+          closeAllHudSettings();
+          setLeftCategory('policy');
+          setStatusCardOpen(false);
+          setSpeedLimitExpanded(false);
+          setJointParamsOpen(false);
+          setJointTempOpen(false);
+          setFaultPanelOpen(false);
+          voiceChat.setOpen(false);
+          setBodyHeightError(null);
+          setBodyHeightPanelOpen(true);
+          if (immersiveConnectionReady) {
+            void onRefreshBodyHeight?.().catch(() => undefined);
+          }
+        },
       }) : null,
       headlightMode,
       onToggleHeadlight: toggleHeadlight,
@@ -2907,6 +3024,7 @@ export function ControlScreen({
       bodyHeightError,
       bodyHeightMoving,
       bodyHeightLeased,
+      bodyHeightStanding,
       onSetBodyHeightMode: onSetBodyHeightMode ? handleSetBodyHeightMode : undefined,
       onPreviewBodyHeight: setBodyHeightDraftM,
       onCommitBodyHeight: onSetBodyHeight ? handleCommitBodyHeight : undefined,
@@ -2989,11 +3107,43 @@ export function ControlScreen({
     {settingsMenuOpen ? renderControlSettings({
       width: effectiveSafeWidth, height: effectiveSafeHeight, category: settingsCategory,
       onCategory: next => {
+        setSettingsSubview('tabs');
         setSettingsCategory(next);
         if (normalizeSettingsCategory(next) === '机器狗维护' && gestureLinkReady && robotGestures.length === 0 && !gestureListUnimplemented) {
           refreshGestureCatalog();
         }
-      }, snapshot: settingsSnapshot, overlay: showTelemetry,
+      },
+      subview: settingsSubview,
+      subviewTitle: settingsSubview === 'firmware' ? '固件更新' : settingsSubview === 'privacy' ? '数据与隐私' : settingsSubview === 'zeroing' ? '电机标零教程' : '设置',
+      subviewHeaderAccessory: settingsSubview === 'firmware'
+        ? <FirmwareHeaderSteps
+          onSelectStep={setFirmwareWizardStep}
+          step={firmwareWizardStep}
+          stepOneDone={firmwareStepOneReady}
+        />
+        : null,
+      onBackSubview: () => { setFirmwareWizardStep('firmware'); setSettingsSubview('tabs'); },
+      subviewContent: settingsSubview === 'firmware'
+        ? <FirmwareUpdateScreen
+          embedded
+          deviceName={robotName}
+          robotHost={firmwareUpdateHost ?? null}
+          wizardStep={firmwareWizardStep}
+          onWizardStepChange={setFirmwareWizardStep}
+          onStepOneReadyChange={setFirmwareStepOneReady}
+          onEnterSafeState={onEnterFirmwareSafeState}
+          onQuickConnectRobot={async (nextHost, nextPort = 13145) => {
+            const cleanHost = nextHost.trim();
+            if (!cleanHost) return false;
+            setHostDraft(cleanHost);
+            setPortDraft(String(nextPort));
+            if (!workspaceSettings?.connection) return false;
+            return await workspaceSettings.connection.onConnectControl(cleanHost, nextPort);
+          }}
+          onBack={() => { setFirmwareWizardStep('firmware'); setSettingsSubview('tabs'); }}
+        />
+        : null,
+      snapshot: settingsSnapshot, overlay: showTelemetry,
       standbyScene,
       onSelectStandbyScene: next => {
         setStandbyScene(next);
@@ -3010,6 +3160,8 @@ export function ControlScreen({
       onLayout: openJoystickSettings, onInput: g20Controller ? openInputSettings : undefined,
       onConnection: onOpenConnection || onOpenConnectionDiagnostics ? () => openView(onOpenConnection || onOpenConnectionDiagnostics) : undefined,
       onDiagnostics: onOpenJointStatus || onOpenConnectionDiagnostics ? () => openView(onOpenJointStatus || onOpenConnectionDiagnostics) : undefined,
+      onOpenFirmwareUpdate: onOpenFirmwareUpdate ? () => { setFirmwareWizardStep('firmware'); setSettingsSubview('firmware'); } : undefined,
+      firmwareUpdateBadge,
       onPostures: () => { handleCancel(); if (observingPhysical) g20Gate.current.setEnabled(true, g20Controller?.captureFence); setPostureMenuOpen(true); },
       onPolicy: () => { handleCancel(); policySelectionRef.current = operationGeneration.current; setPolicySelection(operationGeneration.current); },
       ownerLabel: controlOwnerLabel,

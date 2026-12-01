@@ -639,6 +639,7 @@ export function projectBodyHeightUi({
   state,
   draftHeightM = null,
   connected,
+  standing = true,
   faulted,
   leased,
   remoteControlled = false,
@@ -650,6 +651,7 @@ export function projectBodyHeightUi({
   state?: HudBodyHeightState | null;
   draftHeightM?: number | null;
   connected: boolean;
+  standing?: boolean;
   faulted: boolean;
   leased: boolean;
   remoteControlled?: boolean;
@@ -678,7 +680,7 @@ export function projectBodyHeightUi({
   const modeToggleDisabled = !connected || faulted || remoteControlled || leased || moving || busy || !hasModeCallback
     || (!resolved.active && !resolved.available);
   const adjustDisabled = !connected || faulted || remoteControlled || leased || busy || !hasSetCallback
-    || !resolved.active || !resolved.supported;
+    || !resolved.active || !resolved.supported || !standing;
   const decDisabled = adjustDisabled || effectiveTargetM <= bounds.minM + 0.0005;
   const incDisabled = adjustDisabled || effectiveTargetM >= bounds.maxM - 0.0005;
 
@@ -697,12 +699,13 @@ export function projectBodyHeightUi({
   let hint: string | null = null;
   if (!connected) hint = '请先连接机器狗';
   else if (faulted) hint = '存在本体故障';
-  else if (remoteControlled) hint = '控制权被占用';
+  else if (remoteControlled) hint = '遥控器使用中';
   else if (leased) hint = '请先停止移动';
   else if (moving) hint = '行走中不可调节';
-  else if (!resolved.active && !resolved.available) hint = '高度模式未就绪';
-  else if (!resolved.active) hint = '请先开启高度模式';
+  else if (!resolved.active && !resolved.available) hint = '升降模式未就绪';
+  else if (!resolved.active) hint = '请先开启升降模式';
   else if (!resolved.supported) hint = '正在同步高度';
+  else if (!standing) hint = '请先站立';
 
   return {
     state: resolved,

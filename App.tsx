@@ -13,6 +13,7 @@ import { useBrainstemControl } from './src/features/control/useBrainstemControl'
 import { useBrainstemTelemetry } from './src/features/control/useBrainstemTelemetry';
 import { useG20Input } from './src/features/control/useG20Input';
 import { useRememberedBrainstemConnection } from './src/features/control/useRememberedBrainstemConnection';
+import { useRobotHardwareStatus } from './src/features/control/useRobotHardwareStatus';
 import { createRobotDiagnosticsGateway } from './src/features/robot-lifecycle/robotDiagnosticsGateway';
 import { useDirectRobotConnection } from './src/features/robot-lifecycle/useDirectRobotConnection';
 import { wifiDiscoveryAdapter } from './src/features/robot-lifecycle/wifiDiscoveryAdapter';
@@ -39,6 +40,7 @@ import {
 } from './src/services/brainstemGrpc';
 import { getBrainstemIntegrationReadiness } from './src/services/brainstemIntegrationReadiness';
 import { createDirectRobotConnectionSnapshot, describeDirectRobotConnection } from './src/services/directRobotConnection';
+import { compareFirmwareVersions, fetchPublicStableFirmware, runRobotSafePrepSequence, type SafePrepStep } from './src/services/directFirmwareOta';
 import { validateLingtuOrigin } from './src/services/lingtuReadOnly';
 import { AppearanceControlContext, ThemePreferenceContext, useAppTheme } from './src/theme';
 import type { AppStage } from './src/types';
@@ -95,8 +97,11 @@ export default function App() {
     setLowLatencyMode(enabled);
   }, []);
   const [notice, setNotice] = useState<ToastNotice | null>(null);
+  const [firmwareUpdateBadge, setFirmwareUpdateBadge] = useState<string | null>(null);
   const noticeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const appUpdateCheckBusy = useRef(false);
+  const autoUpdatePromptedCodeRef = useRef<number | null>(null);
+  const lastAutoUpdateOkAtRef = useRef(0);
 
   const workspaceTab: RobotMainTab = stage === 'control' ? 'control' : stage === 'joint-status' ? 'status' : 'settings';
   const isRobotWorkspace = stage === 'control' || stage === 'joint-status' || stage === 'main';
@@ -117,6 +122,11 @@ export default function App() {
     if (appUpdateCheckBusy.current) return;
     appUpdateCheckBusy.current = true;
     void checkAndPromptAppUpdate({
+      onStatus: label => {
+        if (label.startsWith('下载中') || label === '请允许安装后重试' || label === '正在安装') {
+          notify('应用更新', label, 'info', label.startsWith('下载中') ? null : 3200);
+        }
+      },
       onDownloadError: () => {
         notify('应用更新', '下载失败', 'error');
       },
@@ -132,6 +142,51 @@ export default function App() {
       .finally(() => {
         appUpdateCheckBusy.current = false;
       });
+  }, [notify]);
+
+  useEffect(() => {
+    if (Platform.OS !== 'android') return undefined;
+    let cancelled = false;
+    let prevAppState = AppState.currentState;
+    const runSilentCheck = () => {
+      if (cancelled || appUpdateCheckBusy.current) return;
+      if (Date.now() - lastAutoUpdateOkAtRef.current < 60_000) return;
+      appUpdateCheckBusy.current = true;
+      void checkAndPromptAppUpdate({
+        shouldPrompt: (info) => Boolean(info.forceUpdate || autoUpdatePromptedCodeRef.current !== info.versionCode),
+        onStatus: label => {
+          if (!cancelled && (label.startsWith('下载中') || label === '请允许安装后重试' || label === '正在安装')) {
+            notify('应用更新', label, 'info', label.startsWith('下载中') ? null : 3200);
+          }
+        },
+        onAvailable: (info) => {
+          if (info?.updateAvailable) {
+            autoUpdatePromptedCodeRef.current = info.versionCode;
+          }
+        },
+        onDownloadError: () => {
+          if (!cancelled) notify('应用更新', '下载失败', 'error');
+        },
+      })
+        .then(() => {
+          lastAutoUpdateOkAtRef.current = Date.now();
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          appUpdateCheckBusy.current = false;
+        });
+    };
+    const timer = setTimeout(runSilentCheck, 2500);
+    const subscription = AppState.addEventListener('change', (nextState) => {
+      const resumed = prevAppState !== 'active' && nextState === 'active';
+      prevAppState = nextState;
+      if (resumed) runSilentCheck();
+    });
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+      subscription.remove();
+    };
   }, [notify]);
 
   useEffect(() => () => {
@@ -170,11 +225,13 @@ export default function App() {
 
   const brainstemControl = useBrainstemControl({
     ownerKey: WORKSPACE_OWNER_KEY,
-    ready: robotConnectionVisible || isRobotWorkspace,
+    ready: robotConnectionVisible || isRobotWorkspace || stage === 'firmware-update',
     autoConnectEndpoint: !robotConnectionVisible ? rememberedControl.connection?.endpoint : null,
     autoConnectPrincipal: rememberedControl.connection?.principal,
     autoReconnectEnabled: !robotConnectionVisible,
   });
+  const brainstemControlRef = useRef(brainstemControl);
+  brainstemControlRef.current = brainstemControl;
 
   useEffect(() => {
     if (stage !== 'control') setControlStatusCardOpen(false);
@@ -201,6 +258,12 @@ export default function App() {
     endpoint: controlEndpoint,
     active: !robotConnectionVisible && (stage === 'main' || stage === 'joint-status' || (stage === 'control' && brainstemControl.state.connected)),
   });
+  const [jointHardwareRefreshSignal, setJointHardwareRefreshSignal] = useState(0);
+  const jointStatusHardware = useRobotHardwareStatus(
+    controlEndpoint?.host ?? null,
+    !robotConnectionVisible && stage === 'joint-status',
+    jointHardwareRefreshSignal,
+  );
 
   const devLoopbackBootstrapped = useRef(false);
   useEffect(() => {
@@ -513,6 +576,42 @@ export default function App() {
     || '待同步';
   const workspaceLastSync = statusObservation?.observedAt ? lastSeenLabel(statusObservation.observedAt) : '尚未同步';
 
+  useEffect(() => {
+    let cancelled = false;
+    void fetchPublicStableFirmware({ model: 'THUNDER 01' })
+      .then((latest) => {
+        if (cancelled || !latest) return;
+        const robotVer = workspaceRobotVersion !== '待同步' ? workspaceRobotVersion : null;
+        if (robotVer && (compareFirmwareVersions(latest.release.version, robotVer) ?? 0) > 0) {
+          setFirmwareUpdateBadge(`有新版本 v${latest.release.version}`);
+        } else {
+          setFirmwareUpdateBadge(null);
+        }
+      })
+      .catch(() => undefined);
+    return () => { cancelled = true; };
+  }, [workspaceRobotVersion]);
+
+  const handleEnterFirmwareSafeState = useCallback(async (onStep?: (step: SafePrepStep) => void) => {
+    await runRobotSafePrepSequence({
+      readSnapshot: () => {
+        const ctrl = brainstemControlRef.current;
+        const st = ctrl.state.status;
+        return {
+          connected: ctrl.state.connected,
+          fsmKind: st?.fsmKind ?? null,
+          motorOutputEnabled: st?.motorOutputEnabled ?? null,
+          owner: st?.owner ?? null,
+          criticalMotorFault: st?.criticalMotorFault ?? null,
+          activeModeId: ctrl.state.profile?.activeModeId ?? null,
+        };
+      },
+      sit: () => brainstemControlRef.current.operationCallbacks.sit(),
+      disableMotor: () => brainstemControlRef.current.operationCallbacks.disableMotor(),
+      onStep,
+    });
+  }, []);
+
   if (portraitGuardActive) {
     return (
       <SafeAreaProvider>
@@ -631,6 +730,9 @@ export default function App() {
         {stage === 'firmware-update' ? (
           <FirmwareUpdateScreen
             deviceName={workspaceDeviceName}
+            robotHost={directEndpoint?.host ?? null}
+            onEnterSafeState={brainstemControl.state.connected ? handleEnterFirmwareSafeState : undefined}
+            onOpenConnection={() => setRobotConnectionVisible(true)}
             onBack={returnToDeviceSettings}
           />
         ) : null}
@@ -653,10 +755,14 @@ export default function App() {
                       robotDiagram={images.thunderJointDiagram}
                       studioDiagram={THUNDER_R44_TOP_STUDIO}
                       joints={statusRuntime?.joints}
+                      hardware={jointStatusHardware}
                       observedAt={statusObservation?.observedAt}
                       refreshing={directTelemetry.refreshing}
                       error={directTelemetry.error}
-                      onRefresh={controlEndpoint ? () => { void directTelemetry.refresh(); } : undefined}
+                      onRefresh={controlEndpoint ? () => {
+                        setJointHardwareRefreshSignal(n => n + 1);
+                        void directTelemetry.refresh();
+                      } : undefined}
                       showImu
                       imu={liveControlState?.imu ?? null}
                       body={{
@@ -742,6 +848,10 @@ export default function App() {
                     onStatusCardOpenChange={setControlStatusCardOpen}
                     openSettingsSignal={openSettingsSignal}
                     onOpenWorkspaceSettings={() => openRobotPage('settings')}
+                    onOpenFirmwareUpdate={() => setStage('firmware-update')}
+                    firmwareUpdateHost={directEndpoint?.host ?? null}
+                    onEnterFirmwareSafeState={brainstemControl.state.connected ? handleEnterFirmwareSafeState : undefined}
+                    firmwareUpdateBadge={firmwareUpdateBadge}
                     canRecall={false}
                     recallBlockedReason="暂不支持召回"
                     directConnection={controlEndpoint
