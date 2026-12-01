@@ -5,7 +5,7 @@
 ## 目录结构
 
 - `provision-robot-dog.sh`：幂等一键部署与 30 秒稳定性自检脚本（自动备份旧配置至 `/root/doso-backup-*`，不触碰电机使能状态）。
-- `fix-bcm43569-hotspot.sh`：RDK S100P（`6.1.158-rt58`）BCM43569（`0a5c:0bdc`）USB 热点网卡专项修复脚本——编译并签名同版本主线 `brcmutil.ko` + `brcmfmac.ko` 到 `/lib/modules/$(uname -r)/updates/`（解决 `clm_blob` 初始化死锁且满足 `CONFIG_MODULE_SIG_FORCE=y`），补装 `dnsmasq-base` DHCP，配置 5 GHz 信道 149 纯 WPA2-CCMP（禁 PMF、禁省电、`18 dBm` 发射功率锁），支持 `--check-only` 巡检与 `--source-dir`/`--source-tarball` 离线编译。
+- `fix-bcm43569-hotspot.sh`：RDK S100P（`6.1.158-rt58`）BCM43569（`0a5c:0bdc`）USB 热点网卡专项修复脚本——编译并签名同版本主线 `brcmutil.ko` + `brcmfmac.ko` 到 `/lib/modules/$(uname -r)/updates/`（解决 `clm_blob` 初始化死锁且满足 `CONFIG_MODULE_SIG_FORCE=y`），补装 `dnsmasq-base` DHCP，配置 5 GHz 信道 149 纯 WPA2-CCMP（禁 PMF、禁省电、`18 dBm` 发射功率锁），并支持 `--provision-consumer-identity`（C 端量产 `DOSO-XXXXXX` 无歧义短码 + 一机一密 + Wi-Fi 二维码导出 + Avahi 同步）、`--check-only` 巡检与 `--source-dir`/`--source-tarball` 离线编译。
 - `orbbec/camera.cpp`：支持硬件 `MJPG -> RGB8` 采集转换与散斑激光功率控制的 `lingtu::drivers::orbbec::Camera` 实现。
 - `orbbec/orbbec-mjpg-laser-power.patch`：对应的 Git 标准补丁文件。
 - `configs/camera.env.30fps`：默认高性能宽屏档（彩色 `848x480@30` 16:9 MJPG + 深度 `424x240@30` 同频帧同步 + 关闭满功率散斑激光脉冲）。

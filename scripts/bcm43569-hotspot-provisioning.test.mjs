@@ -72,6 +72,26 @@ test("provision-robot-dog.sh delegates BCM43569 fix, ensures dnsmasq-base, and d
   assert.match(provisionScript, /802-11-wireless-security\.pmf disable/);
 });
 
+test("fix-bcm43569-hotspot.sh supports C-end DOSO-XXXXXX unambiguous identity, per-device PSK, QR export, and Avahi sync", () => {
+  assert.match(fixScript, /--provision-consumer-identity/);
+  assert.match(fixScript, /--qr-out/);
+  assert.match(fixScript, /--sync-avahi/);
+  assert.match(fixScript, /ALPHABET = "23456789ABCDEFGHJKMNPQRSTUVWXYZ"/);
+  assert.match(fixScript, /CODE_LEN = 6/);
+  assert.match(fixScript, /PSK_LEN = 10/);
+  assert.match(fixScript, /\/etc\/doso\/hotspot-identity\.env/);
+  assert.match(fixScript, /WIFI:T:WPA;S:/);
+  assert.match(fixScript, /<redacted-psk>/);
+  assert.match(fixScript, /\/etc\/avahi\/services\/doso-robot\.service/);
+
+  const alphabetMatch = fixScript.match(/ALPHABET = "([^"]+)"/);
+  assert.ok(alphabetMatch, "unambiguous alphabet constant must exist");
+  const alphabet = alphabetMatch[1];
+  for (const ambiguous of ["0", "O", "1", "I", "L"]) {
+    assert.equal(alphabet.includes(ambiguous), false, `alphabet must exclude ambiguous char ${ambiguous}`);
+  }
+});
+
 test("provisioning docs reference fix-bcm43569-hotspot.sh", () => {
   const readme = fs.readFileSync(provisioningReadmePath, "utf8");
   const runbook = fs.readFileSync(runbookPath, "utf8");
@@ -79,6 +99,8 @@ test("provisioning docs reference fix-bcm43569-hotspot.sh", () => {
   assert.match(runbook, /fix-bcm43569-hotspot\.sh/);
   assert.match(runbook, /dnsmasq-base/);
   assert.match(runbook, /clm_blob/);
+  assert.match(runbook, /DOSO-XXXXXX/);
+  assert.match(runbook, /--provision-consumer-identity/);
 });
 
 test("bash syntax check and CLI flag validation (POSIX environments)", { skip: process.platform === "win32" }, () => {
@@ -91,6 +113,22 @@ test("bash syntax check and CLI flag validation (POSIX environments)", { skip: p
   assert.equal(help.status, 0, `--help failed: ${help.stderr}`);
   assert.match(help.stdout, /--check-only/);
   assert.match(help.stdout, /--source-tarball/);
+  assert.match(help.stdout, /--provision-consumer-identity/);
+
+  const dryIdentity = spawnSync("bash", [
+    fixScriptPath,
+    "--dry-run",
+    "--skip-driver",
+    "--skip-apt",
+    "--provision-consumer-identity",
+    "--identity-file",
+    "/tmp/nonexistent-doso-id-test.env",
+    "--qr-out",
+    "/tmp/nonexistent-doso-qr-test.txt",
+  ], { encoding: "utf8" });
+  assert.equal(dryIdentity.status, 0, `consumer identity dry-run failed: ${dryIdentity.stderr}`);
+  assert.match(dryIdentity.stdout, /SSID=DOSO-[23456789ABCDEFGHJKMNPQRSTUVWXYZ]{6}/);
+  assert.match(dryIdentity.stdout, /<redacted-psk>/);
 
   const badChannel = spawnSync("bash", [fixScriptPath, "--dry-run", "--channel", "6"], { encoding: "utf8" });
   assert.notEqual(badChannel.status, 0, "2.4 GHz channel 6 must be rejected");

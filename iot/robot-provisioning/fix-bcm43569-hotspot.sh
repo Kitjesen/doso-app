@@ -38,6 +38,11 @@ SOURCE_DIR=""
 SOURCE_TARBALL=""
 SOURCE_URL=""
 OTA_STATUS_URL="http://127.0.0.1:13147/v1/wifi/status"
+IDENTITY_FILE="/etc/doso/hotspot-identity.env"
+PROVISION_CONSUMER_IDENTITY=0
+ROTATE_PSK=0
+QR_OUT_FILE=""
+SYNC_AVAHI=0
 CHECK_ONLY=0
 DRY_RUN=0
 SKIP_DRIVER=0
@@ -66,6 +71,14 @@ Options:
   --iface IFACE            Hotspot Wi-Fi interface (default: wlan1)
   --ssid SSID              Hotspot SSID (optional; preserves existing SSID when updating an existing profile)
   --psk PASSPHRASE         Hotspot WPA2 passphrase (optional for existing profile; required only when creating one)
+  --provision-consumer-identity
+                           Generate/reuse C-end production SSID (DOSO-XXXXXX, 6 unambiguous chars without 0/O/1/I/L)
+                           derived from motherboard/device ID plus a unique 10-char per-device WPA2 passphrase persisted
+                           in --identity-file (0600)
+  --rotate-psk             With --provision-consumer-identity, rotate the persisted per-device WPA2 passphrase
+  --identity-file PATH     Persisted hotspot identity file (default: /etc/doso/hotspot-identity.env)
+  --qr-out PATH            Write standard Wi-Fi QR payload (WIFI:T:WPA;S:...;P:...;;) with 0600 mode for factory label printing
+  --sync-avahi             Sync /etc/avahi/services/doso-robot.service with the hotspot SSID (auto-enabled with --provision-consumer-identity)
   --channel CH             Non-DFS 5 GHz channel: 36,40,44,48,149,153,157,161,165 (default: 149)
   --cidr IP/PREFIX         Hotspot gateway CIDR (optional for existing profile; default on create: 192.168.50.1/24)
   --txpower-dbm DBM        TX power cap in dBm (default: 18)
@@ -98,11 +111,186 @@ fail() {
 run_cmd() {
   if [[ "$DRY_RUN" -eq 1 ]]; then
     printf '[dry-run]'
-    printf ' %q' "$@"
+    local prev=""
+    for arg in "$@"; do
+      if [[ "$prev" == "802-11-wireless-security.psk" ]]; then
+        printf ' <redacted-psk>'
+      else
+        printf ' %q' "$arg"
+      fi
+      prev="$arg"
+    done
     printf '\n'
   else
     "$@"
   fi
+}
+
+validate_ssid_pattern() {
+  local ssid="$1"
+  [[ -z "$ssid" ]] && return 0
+  if [[ "$ssid" =~ ^DOSO-[A-Za-z0-9_-]{2,24}$ ]]; then
+    return 0
+  fi
+  warn "SSID '$ssid' does not match App auto-discovery pattern ^DOSO-[A-Za-z0-9_-]{2,24}$ (recommended C-end format: DOSO-XXXXXX)."
+}
+
+provision_consumer_identity() {
+  command -v python3 >/dev/null 2>&1 || fail "python3 is required for --provision-consumer-identity."
+
+  local id_output
+  id_output="$(python3 - "$IDENTITY_FILE" "$HOTSPOT_SSID" "$HOTSPOT_PSK" "$ROTATE_PSK" "$DRY_RUN" << 'PYEOF'
+import hashlib, os, pathlib, re, secrets, sys
+
+# 31 unambiguous uppercase alphanumeric chars (excludes 0, O, 1, I, L)
+ALPHABET = "23456789ABCDEFGHJKMNPQRSTUVWXYZ"
+CODE_LEN = 6
+PSK_LEN = 10
+
+identity_path = pathlib.Path(sys.argv[1])
+override_ssid = sys.argv[2].strip()
+override_psk = sys.argv[3].strip()
+rotate_psk = sys.argv[4] == "1"
+dry_run = sys.argv[5] == "1"
+
+existing = {}
+if identity_path.is_file():
+    for line in identity_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        existing[k.strip()] = v.strip().strip('"').strip("'")
+
+def read_device_seed():
+    ota_env = pathlib.Path("/etc/doso/ota.env")
+    if ota_env.is_file():
+        for line in ota_env.read_text(encoding="utf-8", errors="ignore").splitlines():
+            m = re.match(r"^\s*(?:export\s+)?DOSO_OTA_DEVICE_ID\s*=\s*(.+?)\s*$", line)
+            if m:
+                val = m.group(1).strip().strip('"').strip("'")
+                if val:
+                    return f"ota-device-id:{val}"
+    mid = pathlib.Path("/etc/machine-id")
+    if mid.is_file():
+        val = mid.read_text(encoding="utf-8", errors="ignore").strip()
+        if val:
+            return f"machine-id:{val}"
+    mac = pathlib.Path("/sys/class/net/wlan0/address")
+    if mac.is_file():
+        val = mac.read_text(encoding="utf-8", errors="ignore").strip().lower()
+        if val and val != "00:00:00:00:00:00":
+            return f"wlan0-mac:{val}"
+    return f"random:{secrets.token_hex(16)}"
+
+def derive_code(seed: str) -> str:
+    digest = hashlib.sha256(f"doso-hotspot-v1:{seed}".encode("utf-8")).digest()
+    val = int.from_bytes(digest[:8], "big")
+    chars = []
+    base = len(ALPHABET)
+    for _ in range(CODE_LEN):
+        chars.append(ALPHABET[val % base])
+        val //= base
+    return "".join(chars)
+
+def gen_psk() -> str:
+    return "".join(secrets.choice(ALPHABET) for _ in range(PSK_LEN))
+
+seed = existing.get("DOSO_HOTSPOT_IDENTITY_SOURCE") or read_device_seed()
+if override_ssid:
+    ssid = override_ssid
+elif existing.get("DOSO_HOTSPOT_SSID"):
+    ssid = existing["DOSO_HOTSPOT_SSID"]
+else:
+    ssid = f"DOSO-{derive_code(seed)}"
+
+if override_psk:
+    psk = override_psk
+elif (not rotate_psk) and existing.get("DOSO_HOTSPOT_PSK"):
+    psk = existing["DOSO_HOTSPOT_PSK"]
+else:
+    psk = gen_psk()
+
+if not dry_run:
+    identity_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = identity_path.with_suffix(".tmp")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(f"DOSO_HOTSPOT_SSID={ssid}\n")
+        fh.write(f"DOSO_HOTSPOT_PSK={psk}\n")
+        fh.write(f"DOSO_HOTSPOT_IDENTITY_SOURCE={seed.split(':', 1)[0]}\n")
+    os.replace(str(tmp), str(identity_path))
+
+print(ssid)
+print(psk)
+PYEOF
+)"
+
+  HOTSPOT_SSID="$(printf '%s\n' "$id_output" | sed -n '1p')"
+  HOTSPOT_PSK="$(printf '%s\n' "$id_output" | sed -n '2p')"
+  log "Consumer hotspot identity ready: SSID=${HOTSPOT_SSID} (persisted in ${IDENTITY_FILE}, PSK redacted)"
+
+  if [[ -n "$QR_OUT_FILE" ]]; then
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+      log "[dry-run] Write Wi-Fi QR payload for ${HOTSPOT_SSID} to ${QR_OUT_FILE} (0600)"
+    else
+      python3 - "$QR_OUT_FILE" "$HOTSPOT_SSID" "$HOTSPOT_PSK" << 'PYEOF'
+import os, pathlib, sys
+qr_path = pathlib.Path(sys.argv[1])
+ssid, psk = sys.argv[2], sys.argv[3]
+def esc(v: str) -> str:
+    return v.replace("\\", "\\\\").replace(";", "\\;").replace(",", "\\,").replace(":", "\\:")
+qr_path.parent.mkdir(parents=True, exist_ok=True)
+fd = os.open(str(qr_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as fh:
+    fh.write(f"WIFI:T:WPA;S:{esc(ssid)};P:{esc(psk)};;\n")
+PYEOF
+      log "Wrote Wi-Fi QR label payload to ${QR_OUT_FILE} (mode 0600)."
+    fi
+  fi
+}
+
+sync_avahi_service() {
+  local ssid="$1"
+  [[ -n "$ssid" ]] || return 0
+  local svc="/etc/avahi/services/doso-robot.service"
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    log "[dry-run] Sync Avahi mDNS service ${svc} with name/ap=${ssid}"
+    return 0
+  fi
+  if [[ ! -d /etc/avahi/services ]]; then
+    warn "Avahi services directory /etc/avahi/services not found; skipping mDNS sync."
+    return 0
+  fi
+  local dev_id="$ssid"
+  if [[ -f /etc/doso/ota.env ]]; then
+    local ota_id
+    ota_id="$(grep -E '^[[:space:]]*(export[[:space:]]+)?DOSO_OTA_DEVICE_ID=' /etc/doso/ota.env 2>/dev/null | head -n 1 | cut -d= -f2- | tr -d "\"'[:space:]" || true)"
+    [[ -n "$ota_id" ]] && dev_id="$ota_id"
+  fi
+  cat > "$svc" << EOF
+<?xml version="1.0" standalone='no'?><!--*-nxml-*-->
+<!DOCTYPE service-group SYSTEM "avahi-service.dtd">
+<service-group>
+  <name replace-wildcards="no">${ssid}</name>
+  <service protocol="ipv4">
+    <type>_doso-robot._tcp</type>
+    <port>13145</port>
+    <txt-record>v=1</txt-record>
+    <txt-record>id=${dev_id}</txt-record>
+    <txt-record>name=${ssid}</txt-record>
+    <txt-record>ap=${ssid}</txt-record>
+    <txt-record>vport=5050</txt-record>
+    <txt-record>transport=lan-dev</txt-record>
+  </service>
+</service-group>
+EOF
+  chmod 0644 "$svc"
+  chown root:root "$svc"
+  if systemctl is-active --quiet avahi-daemon.service 2>/dev/null; then
+    systemctl reload avahi-daemon.service >/dev/null 2>&1 || systemctl restart avahi-daemon.service >/dev/null 2>&1 || true
+  fi
+  log "Synced Avahi mDNS service ${svc} (name=${ssid}, ap=${ssid})."
 }
 
 validate_channel() {
@@ -582,6 +770,11 @@ while [[ $# -gt 0 ]]; do
     --iface) HOTSPOT_IFACE="${2:?--iface requires a value}"; shift 2 ;;
     --ssid) HOTSPOT_SSID="${2:?--ssid requires a value}"; shift 2 ;;
     --psk) HOTSPOT_PSK="${2:?--psk requires a value}"; shift 2 ;;
+    --provision-consumer-identity) PROVISION_CONSUMER_IDENTITY=1; SYNC_AVAHI=1; shift ;;
+    --rotate-psk) ROTATE_PSK=1; shift ;;
+    --identity-file) IDENTITY_FILE="${2:?--identity-file requires a value}"; shift 2 ;;
+    --qr-out) QR_OUT_FILE="${2:?--qr-out requires a value}"; shift 2 ;;
+    --sync-avahi) SYNC_AVAHI=1; shift ;;
     --channel) HOTSPOT_CHANNEL="${2:?--channel requires a value}"; shift 2 ;;
     --cidr) HOTSPOT_CIDR="${2:?--cidr requires a value}"; shift 2 ;;
     --txpower-dbm) TXPOWER_DBM="${2:?--txpower-dbm requires a value}"; shift 2 ;;
@@ -601,6 +794,7 @@ done
 
 validate_channel "$HOTSPOT_CHANNEL"
 validate_positive_int "--txpower-dbm" "$TXPOWER_DBM" 5 20
+validate_ssid_pattern "$HOTSPOT_SSID"
 
 KREL="$(uname -r)"
 if [[ -z "$KERNEL_BASE_VER" ]]; then
@@ -616,6 +810,11 @@ if [[ "$DRY_RUN" -eq 0 && "$EUID" -ne 0 ]]; then
   fail "Please run with sudo: sudo bash $0 $*"
 fi
 
+if [[ "$PROVISION_CONSUMER_IDENTITY" -eq 1 ]]; then
+  provision_consumer_identity
+  validate_ssid_pattern "$HOTSPOT_SSID"
+fi
+
 log "Target kernel=$KREL (upstream=$KERNEL_BASE_VER), iface=$HOTSPOT_IFACE, conn=$RESOLVED_CONN, ch=$HOTSPOT_CHANNEL, txpower=${TXPOWER_DBM}dBm"
 
 if [[ "$SKIP_DRIVER" -eq 0 ]]; then
@@ -627,6 +826,14 @@ fi
 ensure_dnsmasq_base
 install_txpower_and_usb_guards
 configure_hotspot_profile "$RESOLVED_CONN"
+
+if [[ "$SYNC_AVAHI" -eq 1 ]]; then
+  ACTIVE_SSID="$HOTSPOT_SSID"
+  if [[ -z "$ACTIVE_SSID" && "$DRY_RUN" -eq 0 ]]; then
+    ACTIVE_SSID="$(nmcli -g 802-11-wireless.ssid connection show id "$RESOLVED_CONN" 2>/dev/null | head -n 1 || true)"
+  fi
+  sync_avahi_service "$ACTIVE_SSID"
+fi
 
 if [[ "$DRY_RUN" -eq 1 ]]; then
   log "Dry run complete."

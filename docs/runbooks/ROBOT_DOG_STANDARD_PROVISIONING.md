@@ -210,12 +210,15 @@ THUNDER_GESTURE_LIBRARY=/home/sunrise/gesture-library/gestures/library.json
    ```
    确认日志打印 `Service "DOSO-THUNDER-001" (/services/doso-robot.service) successfully established.`，且在同网段开发机向 `224.0.0.251:5353` 发送 `_doso-robot._tcp.local` PTR 查询可返回对应 IPv4、端口 `13145` 及完整 6 条 TXT 记录，同时 `lt-camera.service` 的 `NRestarts` 仍为 `0`。
 
-### 2. 多台机器狗热点命名规范（`DOSO-<id>`）
+### 2. C 端量产热点命名与一机一密规范（`DOSO-XXXXXX`）
 
-- **量产/多机规则**：每台机器狗的 5 GHz 热点 SSID 统一命名为 `DOSO-<id>`（匹配 `^DOSO-[A-Za-z0-9_-]{2,24}$`，例如 `DOSO-THUNDER-001`、`DOSO-AB12CD`），同时 App 端向下兼容研发遗留热点名 `DOSOrobotics`。
-- **单机改名命令**（保持既有 `192.168.50.1/28`、5 GHz `channel=149`、`txpower 18 dBm` 与 `pmf=1` / `ieee80211w=0` 不变）：
+- **标准 SSID 格式**：统一采用 **`DOSO-<6位短码>`**（总长 11 字符，例如 `DOSO-4A9C2F`），字符集限定为 31 位无歧义大写字母与数字 **`23456789ABCDEFGHJKMNPQRSTUVWXYZ`**（剔除 `0/O/1/I/L`，避免铭牌/口述混淆，组合空间 $31^6 \approx 8.87\text{ 亿}$），天然命中 App 现有自动识别正则 `^DOSO-[A-Za-z0-9_-]{2,24}$`（并向下兼容研发遗留名 `DOSOrobotics` 与 `DOSO-03` 等）。
+- **主板绑定、防换网卡漂移**：短码优先由 `/etc/doso/ota.env` 的 `DOSO_OTA_DEVICE_ID`（其次 `/etc/machine-id`、主板 `wlan0` MAC）经 SHA-256 确定性派生，并持久化在 `/etc/doso/hotspot-identity.env`（`0600`），**绝不绑定可拔插 USB 热点网卡 MAC**，确保更换 USB 网卡或重刷配置后仍与机身二维码铭牌一致。
+- **一机一密与产线标签**：WPA2 密码采用同字符集随机生成 10 位无歧义字符（约 49.5 bit 熵），严禁在脚本或公共仓库硬编码；支持一键导出标准 Wi-Fi 二维码载荷 `WIFI:T:WPA;S:DOSO-XXXXXX;P:<PSK>;;` 供产线贴标：
   ```bash
-  sudo nmcli connection modify dog-hotspot 802-11-wireless.ssid "DOSO-<id>"
-  sudo nmcli connection up dog-hotspot
+  # 产线一键初始化 C 端热点身份（生成/复用 DOSO-XXXXXX + 一机一密 + 同步 Avahi + 导出铭牌二维码）
+  sudo bash /home/sunrise/robot-provisioning/fix-bcm43569-hotspot.sh \
+    --provision-consumer-identity \
+    --qr-out /root/doso-hotspot-qr.txt
   ```
-- **同步更新 mDNS**：修改热点 SSID 后，务必同步更新 `/etc/avahi/services/doso-robot.service` 中的 `<name>`、`<txt-record>name=DOSO-<id></txt-record>` 与 `<txt-record>ap=DOSO-<id></txt-record>`，并执行 `sudo systemctl reload avahi-daemon.service`，确保 App 的局域网自动发现与热点扫描展示一致。
+- **同步 mDNS**：`--provision-consumer-identity` 会自动将 `/etc/avahi/services/doso-robot.service` 中的 `<name>`、`name=`、`ap=` 同步为同一个 `DOSO-XXXXXX`，保证 App 局域网发现与热点列表一致。手动改名时可执行 `sudo bash fix-bcm43569-hotspot.sh --skip-driver --ssid "DOSO-<6位码>" --sync-avahi`。
