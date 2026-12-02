@@ -218,10 +218,8 @@ probe_beacon_once() {
 
   local attempt out rc
   for attempt in 1 2; do
-    set +e
-    out="$(timeout "$SCAN_TIMEOUT_SEC" iw dev "$PROBE_IFACE" scan freq "$freq" 2>&1)"
-    rc=$?
-    set -e
+    rc=0
+    out="$(timeout "$SCAN_TIMEOUT_SEC" iw dev "$PROBE_IFACE" scan freq "$freq" 2>&1)" || rc=$?
     if (( rc == 0 )); then
       if grep -iqE "^BSS ${bssid}\b" <<< "$out"; then
         return 0
@@ -392,11 +390,8 @@ main() {
   fi
 
   # 2. Primary check: live single-frequency RF beacon self-test via PROBE_IFACE
-  local probe_rc=2
-  set +e
-  probe_beacon_once "$AP_FREQ" "$AP_BSSID"
-  probe_rc=$?
-  set -e
+  local probe_rc=0
+  probe_beacon_once "$AP_FREQ" "$AP_BSSID" || probe_rc=$?
 
   if (( probe_rc == 0 )); then
     debug_log "PASS: Live RF beacon verified on ${PROBE_IFACE} (bssid=${AP_BSSID}, ssid=${AP_SSID}, freq=${AP_FREQ} MHz)."
@@ -407,11 +402,8 @@ main() {
     if [[ "$DRY_RUN" -eq 0 ]]; then
       sleep "$BEACON_CONFIRM_DELAY_SEC"
     fi
-    local confirm_rc=2
-    set +e
-    probe_beacon_once "$AP_FREQ" "$AP_BSSID"
-    confirm_rc=$?
-    set -e
+    local confirm_rc=0
+    probe_beacon_once "$AP_FREQ" "$AP_BSSID" || confirm_rc=$?
 
     if (( confirm_rc == 0 )); then
       debug_log "PASS: Live RF beacon confirmed on retry (bssid=${AP_BSSID}, freq=${AP_FREQ} MHz)."
@@ -437,10 +429,8 @@ main() {
         post_info="$(timeout 5 iw dev "$HOTSPOT_IFACE" info 2>/dev/null || true)"
         if [[ -n "$post_info" ]]; then
           parse_iw_info "$post_info"
-          set +e
-          probe_beacon_once "$AP_FREQ" "$AP_BSSID"
-          post_rc=$?
-          set -e
+          post_rc=0
+          probe_beacon_once "$AP_FREQ" "$AP_BSSID" || post_rc=$?
         fi
         if (( post_rc == 0 )); then
           log "SUCCESS: Hotspot '${conn}' (${AP_SSID}) RF beacon restored on ${AP_FREQ} MHz."
