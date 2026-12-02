@@ -13,6 +13,7 @@
 - `configs/lingtu_camera_go2rtc_mpegts.py`：`go2rtc` H.264 零缓冲（`nobuffer` / `low_delay` / `muxdelay 0`）低延迟管道生产者。
 - `configs/go2rtc.yaml.template`：局域网离线直连 WebRTC 候选地址配置（移除不可达 Google STUN）。
 - `configs/99-doso-wlan1-txpower`：NetworkManager 钩子，将 `wlan1` 5 GHz 热点发射功率锁定为 `18.00 dBm`。
+- `configs/doso-hotspot-watchdog.sh`、`configs/doso-hotspot-watchdog.service`、`configs/doso-hotspot-watchdog.timer`：BCM43569 热点空口信标自愈看门狗（每 30 秒经 `wlan0` 只读单信道检测 `wlan1` 5 GHz 信标，配合活跃客户端防误断守卫与退避，自动修复 BCM43569 静默停播/僵尸终端锁死，且不触碰 `wlan0`）。
 - `configs/99-doso-usb-no-autosuspend.rules`、`configs/doso-usb-stability.service`：USB 电源常开与 `256 MB` `usbfs` 缓冲加固。
 - `configs/99-doso-webrtc.conf`：WebRTC 4 MB UDP 收发缓冲内核参数。
 - `configs/lt-camera-zz-doso-stability.conf`、`configs/go2rtc-zz-doso-cpu.conf`：CPU 核间亲和性隔离（保护 `CPU 4-5` 上的 `brainstem` 实时控制与 `CPU 1` 上的 USB 中断）。

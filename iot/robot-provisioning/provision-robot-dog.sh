@@ -137,18 +137,30 @@ if [[ -f /etc/brainstem/brainstem.env ]]; then
     /etc/brainstem/brainstem.env
 fi
 
-echo "[4/7] Installing USB power, sysctl WebRTC buffer, and wlan1 18 dBm TX power rules ..."
+echo "[4/7] Installing USB power, sysctl WebRTC buffer, wlan1 18 dBm TX power, and hotspot beacon watchdog ..."
 install_lf "$SCRIPT_DIR/configs/99-doso-usb-no-autosuspend.rules" /etc/udev/rules.d/99-doso-usb-no-autosuspend.rules 0644
 install_lf "$SCRIPT_DIR/configs/99-doso-webrtc.conf" /etc/sysctl.d/99-doso-webrtc.conf 0644
 install_lf "$SCRIPT_DIR/configs/99-doso-wlan1-txpower" /etc/NetworkManager/dispatcher.d/99-doso-wlan1-txpower 0755
 install_lf "$SCRIPT_DIR/configs/doso-usb-stability.service" /etc/systemd/system/doso-usb-stability.service 0644
-chown root:root /etc/NetworkManager/dispatcher.d/99-doso-wlan1-txpower
+install_lf "$SCRIPT_DIR/configs/doso-hotspot-watchdog.sh" /usr/local/sbin/doso-hotspot-watchdog.sh 0755
+install_lf "$SCRIPT_DIR/configs/doso-hotspot-watchdog.service" /etc/systemd/system/doso-hotspot-watchdog.service 0644
+install_lf "$SCRIPT_DIR/configs/doso-hotspot-watchdog.timer" /etc/systemd/system/doso-hotspot-watchdog.timer 0644
+mkdir -p /etc/doso
+cat > /etc/doso/hotspot-watchdog.env << EOF
+HOTSPOT_CONN="${HOTSPOT_CONN}"
+HOTSPOT_IFACE="${HOTSPOT_IFACE}"
+PROBE_IFACE="wlan0"
+TXPOWER_DBM="18"
+EOF
+chmod 0644 /etc/doso/hotspot-watchdog.env
+chown root:root /etc/NetworkManager/dispatcher.d/99-doso-wlan1-txpower /usr/local/sbin/doso-hotspot-watchdog.sh /etc/doso/hotspot-watchdog.env
 
 udevadm control --reload-rules
 sysctl --system >/dev/null
 systemctl daemon-reload
 systemctl enable NetworkManager-dispatcher.service 2>/dev/null || true
 systemctl enable --now doso-usb-stability.service
+systemctl enable --now doso-hotspot-watchdog.timer
 
 echo "[5/7] Building OrbbecSDK native capture (MJPG + laser power control) ..."
 if [[ -d "$LINGTU_SRC" ]]; then
