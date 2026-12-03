@@ -286,7 +286,9 @@ export async function callFirmwareOtaEndpoint<T>(
     if (code === 'release_paused') throw new Error('该版本已暂停');
     if (code === 'job_already_active') throw new Error('设备正在更新');
     if (code === 'job_already_terminal') throw new Error('任务已结束');
-    if (code === 'job_cancel_too_late') throw new Error('安装中无法取消');
+    if (code === 'job_not_cancellable' || code === 'job_cancel_too_late') {
+      throw new Error('安装中无法取消');
+    }
     if (code === 'release_incompatible') throw new Error('机型不匹配');
     if (code === 'firmware_release_not_found') throw new Error('未找到该版本');
     if (code === 'firmware_ota_unavailable') throw new Error('更新服务异常');

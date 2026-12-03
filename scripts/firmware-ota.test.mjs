@@ -113,6 +113,7 @@ test('callFirmwareOtaEndpoint handles 403 firmware_admin_only and 200 responses'
     [409, 'release_paused', /该版本已暂停/],
     [409, 'job_already_active', /设备正在更新/],
     [409, 'job_already_terminal', /任务已结束/],
+    [409, 'job_not_cancellable', /安装中无法取消/],
     [409, 'job_cancel_too_late', /安装中无法取消/],
     [503, 'firmware_ota_unavailable', /更新服务异常/],
   ]) {

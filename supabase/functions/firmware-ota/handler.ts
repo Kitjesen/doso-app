@@ -780,6 +780,13 @@ export async function handleFirmwareOta(
           "The requested firmware release is not available for this device.",
         );
       }
+      if (!isAdmin && target.adminOnly) {
+        throw new HttpError(
+          403,
+          "firmware_admin_only",
+          "This firmware release requires administrator access.",
+        );
+      }
       if (target.status === "revoked") {
         throw new HttpError(
           409,
@@ -792,13 +799,6 @@ export async function handleFirmwareOta(
           409,
           "release_paused",
           "This firmware release is currently paused.",
-        );
-      }
-      if (!isAdmin && target.adminOnly) {
-        throw new HttpError(
-          403,
-          "firmware_admin_only",
-          "This firmware release requires administrator access.",
         );
       }
 

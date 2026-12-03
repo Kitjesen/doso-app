@@ -393,7 +393,8 @@ Deno.test("preserves release metadata, hides paused/revoked from users, blocks s
         { component: "brainstem", version: "1.2.3" },
         { component: "fw-bms", version: "0.44.0" },
       ],
-      status: "active",
+      status: "revoked",
+      statusReason: "admin_internal_recall",
     },
   ];
 
@@ -525,6 +526,23 @@ Deno.test("preserves release metadata, hides paused/revoked from users, blocks s
   assertEquals(adminInspect.status, 200);
   const adminBody = await adminInspect.json();
   assertEquals(adminBody.releases.length, 4);
+
+  // Non-admin probing a revoked admin-only release must receive 403 firmware_admin_only (no lifecycle leak).
+  const userProbeAdminResp = await handleFirmwareOta(
+    new Request("https://api-test.dosorobotics.com/functions/v1/firmware-ota", {
+      method: "POST",
+      body: JSON.stringify({
+        action: "start",
+        deviceId: DEVICE_ID,
+        releaseId: "rel-bundle-admin",
+        idempotencyKey: "k-probe-admin",
+      }),
+    }),
+    { authenticate: mockAuth("user"), env: mockEnv, fetch: richFetch },
+  );
+  assertEquals(userProbeAdminResp.status, 403);
+  const userProbeErr = await userProbeAdminResp.json();
+  assertEquals(userProbeErr.error.code, "firmware_admin_only");
 
   // Starting paused or revoked release returns 409 even for admins.
   for (const [relId, expectedCode] of [
