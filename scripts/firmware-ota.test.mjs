@@ -107,4 +107,59 @@ test('callFirmwareOtaEndpoint handles 403 firmware_admin_only and 200 responses'
       ),
     /仅管理员可升级底层固件/,
   );
+
+  for (const [status, code, expected] of [
+    [409, 'release_revoked', /该版本已撤回/],
+    [409, 'release_paused', /该版本已暂停/],
+    [409, 'job_already_active', /设备正在更新/],
+    [409, 'job_already_terminal', /任务已结束/],
+    [409, 'job_cancel_too_late', /安装中无法取消/],
+    [503, 'firmware_ota_unavailable', /更新服务异常/],
+  ]) {
+    await assert.rejects(
+      () =>
+        callFirmwareOtaEndpoint(
+          { action: 'start', deviceId: '13131313-1313-4131-8131-131313131313', releaseId: 'rel-1', idempotencyKey: 'k2' },
+          {
+            accessToken: 'tok-123',
+            baseUrl: 'https://api-test.dosorobotics.com',
+            fetchImpl: async () =>
+              new Response(JSON.stringify({ error: { code, message: 'err' } }), {
+                status,
+                headers: { 'content-type': 'application/json' },
+              }),
+          },
+        ),
+      expected,
+    );
+  }
+
+  const jobsRes = await callFirmwareOtaEndpoint(
+    { action: 'jobs', deviceId: '13131313-1313-4131-8131-131313131313', limit: 10 },
+    {
+      accessToken: 'tok-123',
+      baseUrl: 'https://api-test.dosorobotics.com',
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            jobs: [
+              {
+                jobId: 'job-1',
+                deviceId: '13131313-1313-4131-8131-131313131313',
+                releaseId: 'rel-1',
+                idempotencyKey: 'k1',
+                phase: 'rolled_back',
+                phaseHistory: [
+                  { phase: 'scheduled', atMs: 1000 },
+                  { phase: 'rolled_back', atMs: 2000, message: 'health_timeout' },
+                ],
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+    },
+  );
+  assert.equal(jobsRes.jobs.length, 1);
+  assert.equal(jobsRes.jobs[0].phaseHistory?.length, 2);
 });

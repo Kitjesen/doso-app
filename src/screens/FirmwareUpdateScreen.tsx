@@ -2313,8 +2313,14 @@ export function FirmwareUpdateScreen({
                       </Text>
                     ) : activeJob.phase === 'succeeded' ? (
                       <Text style={st.okText}>已升级至 v{activeJob.version}</Text>
+                    ) : activeJob.phase === 'rollback_pending' || activeJob.phase === 'rolling_back' ? (
+                      <Text style={st.warnText}>自检异常，正在回滚</Text>
                     ) : activeJob.phase === 'rolled_back' ? (
                       <Text style={st.warnText}>启动异常，已自动退回原版本</Text>
+                    ) : activeJob.phase === 'recovery_required' ? (
+                      <Text style={st.errorText}>回滚异常，需人工恢复</Text>
+                    ) : activeJob.phase === 'cancelled' ? (
+                      <Text style={st.itemSub}>已取消</Text>
                     ) : activeJob.error ? (
                       <Text style={st.errorText}>{formatDirectOtaError(activeJob.error)}</Text>
                     ) : null}

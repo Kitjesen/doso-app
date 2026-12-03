@@ -7,6 +7,25 @@ export interface CloudOtaDevice {
   isSimulated: boolean;
 }
 
+export interface CloudOtaDeviceSafetySnapshot {
+  motorOutputEnabled?: boolean;
+  cmsState?: string;
+  vbusMinV?: number;
+  batteryPercent?: number;
+  onlineMask?: number;
+  imuFresh?: boolean;
+  lowVoltageLockout?: boolean;
+  batteryAlert?: 'normal' | 'low' | 'critical' | string;
+}
+
+export interface CloudOtaDeviceLocalJob {
+  jobId: string;
+  origin: string;
+  releaseId: string;
+  phase: string;
+  error?: string | null;
+}
+
 export interface CloudOtaDeviceStatus {
   deviceId: string;
   reportedAtMs?: number;
@@ -14,10 +33,14 @@ export interface CloudOtaDeviceStatus {
   bootId?: string;
   firmwareVersion?: string;
   releaseId?: string;
+  agentVersion?: string;
+  canReadOnly?: boolean;
   brainstemReady?: boolean;
   strategyReady?: boolean;
   activeProfile?: string;
   slots?: Record<string, string>;
+  safety?: CloudOtaDeviceSafetySnapshot | null;
+  localJob?: CloudOtaDeviceLocalJob | null;
 }
 
 export interface CloudOtaBundleItem {
@@ -47,6 +70,17 @@ export interface CloudOtaRelease {
   adminOnly?: boolean;
   changelog?: string;
   publishedAtMs?: number;
+  status?: 'active' | 'paused' | 'revoked';
+  statusReason?: string | null;
+  statusUpdatedAtMs?: number | null;
+}
+
+export interface CloudOtaJobPhaseEvent {
+  phase: string;
+  atMs: number;
+  bytesDownloaded?: number;
+  currentVersion?: string;
+  message?: string;
 }
 
 export interface CloudOtaInspectResult {
@@ -57,6 +91,8 @@ export interface CloudOtaInspectResult {
   registeredForOta: boolean;
   status: CloudOtaDeviceStatus | null;
   releases: CloudOtaRelease[];
+  activeJob?: CloudOtaJob | null;
+  recentJobs?: CloudOtaJob[];
 }
 
 export interface CloudOtaJob {
@@ -72,6 +108,7 @@ export interface CloudOtaJob {
   targetVersion?: string | null;
   currentVersion?: string | null;
   message?: string | null;
+  phaseHistory?: CloudOtaJobPhaseEvent[];
 }
 
 export interface FirmwareOtaTransport {
@@ -245,6 +282,14 @@ export async function callFirmwareOtaEndpoint<T>(
       throw new Error('仅管理员可升级底层固件');
     }
     if (response.status === 403) throw new Error('无权操作该设备');
+    if (code === 'release_revoked') throw new Error('该版本已撤回');
+    if (code === 'release_paused') throw new Error('该版本已暂停');
+    if (code === 'job_already_active') throw new Error('设备正在更新');
+    if (code === 'job_already_terminal') throw new Error('任务已结束');
+    if (code === 'job_cancel_too_late') throw new Error('安装中无法取消');
+    if (code === 'release_incompatible') throw new Error('机型不匹配');
+    if (code === 'firmware_release_not_found') throw new Error('未找到该版本');
+    if (code === 'firmware_ota_unavailable') throw new Error('更新服务异常');
     throw new Error('更新请求失败');
   }
   return data as T;

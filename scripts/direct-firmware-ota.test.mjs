@@ -816,3 +816,72 @@ test('Jetson and RDK boards share arm64-universal downloads and detect board-sta
     true,
   );
 });
+
+test('low-voltage lockout, kill-switch errors, and recovery_required UX align with edge/cloud contract', async () => {
+  const lockoutChecks = buildRobotSafetyChecks({
+    profile: { batteryPercent: 45 },
+    safety: {
+      ready: false,
+      motorOutputEnabled: false,
+      cmsState: 'grounded',
+      vbusMinV: 46.0,
+      batteryPercent: 45,
+      lowVoltageLockout: true,
+      batteryAlert: 'critical',
+    },
+  });
+  assert.deepEqual(
+    lockoutChecks.map((c) => [c.key, c.ok, c.label]),
+    [
+      ['motor', true, '电机已失能'],
+      ['posture', true, '已趴地'],
+      ['power', false, '低电锁止'],
+    ],
+  );
+
+  const lowAlertChecks = buildRobotSafetyChecks({
+    profile: { batteryPercent: 25 },
+    safety: {
+      ready: false,
+      motorOutputEnabled: false,
+      cmsState: 'grounded',
+      vbusMinV: 45.2,
+      batteryPercent: 25,
+      lowVoltageLockout: false,
+      batteryAlert: 'low',
+    },
+  });
+  assert.deepEqual(lowAlertChecks.find((c) => c.key === 'power'), {
+    key: 'power',
+    ok: false,
+    label: '电量偏低',
+  });
+
+  assert.equal(formatDirectOtaError('low_voltage_lockout'), '低电锁止，请先充电');
+  assert.equal(formatDirectOtaError('battery_alert_critical'), '电量过低，请先充电');
+  assert.equal(formatDirectOtaError('release_revoked'), '该版本已撤回');
+  assert.equal(formatDirectOtaError('release_paused'), '该版本已暂停');
+  assert.equal(formatDirectOtaError('rollback_health_mismatch'), '异常，需人工恢复');
+  assert.equal(formatDirectOtaError('device_in_recovery_mode'), '异常，需人工恢复');
+  assert.equal(formatDirectOtaError('health_boot_id_mismatch'), '自检异常，已自动回滚');
+  assert.equal(formatDirectOtaError('motor_output_enabled_during_health_check'), '自检异常，已自动回滚');
+  assert.equal(getDirectOtaStageIndex('recovery_required', false), 4);
+
+  await assert.rejects(
+    () =>
+      fetchPublicStableFirmwareWithFetch({
+        model: 'THUNDER 01',
+        releaseId: 'rel-revoked',
+        fetchImpl: async () =>
+          new Response(JSON.stringify({ error: 'release_revoked' }), {
+            status: 410,
+            headers: { 'content-type': 'application/json' },
+          }),
+      }),
+    /release_revoked/,
+  );
+
+  const screenSrc = await readFile(new URL('../src/screens/FirmwareUpdateScreen.tsx', import.meta.url), 'utf8');
+  assert.ok(screenSrc.includes('回滚异常，需人工恢复'));
+  assert.ok(screenSrc.includes('自检异常，正在回滚'));
+});
