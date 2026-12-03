@@ -76,6 +76,20 @@ export async function readFirmwareOtaJob(
   );
 }
 
+export async function listFirmwareOtaJobs(
+  deviceId: string,
+  options?: FirmwareOtaRequestOptions & { limit?: number },
+): Promise<{ jobs: CloudOtaJob[] }> {
+  return await callFirmwareOtaEndpoint(
+    {
+      action: 'jobs',
+      deviceId,
+      ...(typeof options?.limit === 'number' ? { limit: options.limit } : {}),
+    },
+    await resolveTransport(options),
+  );
+}
+
 export async function cancelFirmwareOtaJob(
   deviceId: string,
   jobId: string,

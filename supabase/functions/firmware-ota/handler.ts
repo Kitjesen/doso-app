@@ -31,6 +31,15 @@ async function readBoundedJson(
   return parsed;
 }
 
+export interface OtaBundleItemSummary {
+  component: string;
+  version: string;
+  artifactType?: string;
+  policySlot?: string;
+  artifactSizeBytes?: number;
+  requires?: Record<string, string>;
+}
+
 export interface OtaReleaseSummary {
   releaseId: string;
   version: string;
@@ -43,7 +52,23 @@ export interface OtaReleaseSummary {
   artifactType: string;
   policySlot?: string;
   component?: string;
+  minAppVersion?: string;
+  requires?: Record<string, string>;
+  bundleItems?: OtaBundleItemSummary[];
+  changelog?: string;
+  publishedAtMs?: number;
+  status?: "active" | "paused" | "revoked";
+  statusReason?: string;
+  statusUpdatedAtMs?: number;
   adminOnly?: boolean;
+}
+
+export interface OtaJobPhaseEvent {
+  phase: string;
+  atMs: number;
+  bytesDownloaded?: number;
+  currentVersion?: string;
+  message?: string;
 }
 
 type Dependencies = {
@@ -54,11 +79,26 @@ type Dependencies = {
 
 const ADMIN_ONLY_COMPONENTS = new Set(["fw-esp32", "fw-bms", "ota"]);
 const SAFE_ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
+const TERMINAL_JOB_PHASES = new Set([
+  "succeeded",
+  "failed",
+  "rolled_back",
+  "recovery_required",
+  "cancelled",
+]);
+
+function isAdminOnlyComponent(raw: unknown): boolean {
+  if (typeof raw !== "string") return false;
+  const comp = raw.trim().toLowerCase();
+  if (!comp) return false;
+  return ADMIN_ONLY_COMPONENTS.has(comp) || comp.startsWith("fw-");
+}
 
 export function isAdminOnlyRelease(release: {
   artifactType?: unknown;
   component?: unknown;
   channel?: unknown;
+  bundleItems?: unknown;
 }): boolean {
   const channel = typeof release.channel === "string"
     ? release.channel.trim().toLowerCase()
@@ -66,10 +106,40 @@ export function isAdminOnlyRelease(release: {
   if (channel !== "stable") {
     return true;
   }
-  if (release.artifactType !== "component_release") return false;
-  if (typeof release.component !== "string") return false;
-  const comp = release.component.trim().toLowerCase();
-  return ADMIN_ONLY_COMPONENTS.has(comp) || comp.startsWith("fw-");
+  if (release.artifactType === "component_release") {
+    if (typeof release.component !== "string" || !release.component.trim()) {
+      return true;
+    }
+    return isAdminOnlyComponent(release.component);
+  }
+  if (release.artifactType === "brainstem_release") {
+    return isAdminOnlyComponent(release.component);
+  }
+  if (
+    release.artifactType === "release_bundle" &&
+    Array.isArray(release.bundleItems)
+  ) {
+    return release.bundleItems.some(
+      (item) => record(item) && isAdminOnlyComponent(item.component),
+    );
+  }
+  return false;
+}
+
+export function scrubOtaMessage(raw: string, isAdmin: boolean): string {
+  let text = raw
+    .replace(/(https?:\/\/[^\s)"'<>?#]+)\?[^\s)"'<>]*/gi, "$1?<redacted>")
+    .replace(/\bBearer\s+[^\s)"'<>,;]+/gi, "Bearer <redacted>")
+    .replace(/\bOSS\s+[^\s:"'<>,;]+:[^\s)"'<>,;]+/g, "OSS <redacted>");
+  if (!isAdmin) {
+    text = text.replace(/\r?\n---\s*logs\s*---[\s\S]*$/i, "").trim();
+    if (text.length > 280) {
+      text = `${text.slice(0, 277)}...`;
+    }
+  } else if (text.length > 2048) {
+    text = `${text.slice(0, 2045)}...`;
+  }
+  return text;
 }
 
 function unavailable(detail?: string): HttpError {
@@ -238,7 +308,124 @@ function decodeBase64UrlJson(
   }
 }
 
-function sanitizeJob(value: unknown): Record<string, unknown> {
+function sanitizeStringMap(raw: unknown): Record<string, string> | undefined {
+  if (!record(raw)) return undefined;
+  const out: Record<string, string> = {};
+  let count = 0;
+  for (const [k, v] of Object.entries(raw)) {
+    if (typeof v === "string" && k.trim() && v.trim()) {
+      out[k.trim()] = v.trim();
+      count += 1;
+    }
+  }
+  return count > 0 ? out : undefined;
+}
+
+function sanitizeBundleItems(raw: unknown): OtaBundleItemSummary[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const items: OtaBundleItemSummary[] = [];
+  for (const entry of raw) {
+    if (
+      !record(entry) ||
+      typeof entry.component !== "string" ||
+      typeof entry.version !== "string"
+    ) {
+      continue;
+    }
+    const requires = sanitizeStringMap(entry.requires);
+    items.push({
+      component: entry.component,
+      version: entry.version,
+      ...(typeof entry.artifactType === "string"
+        ? { artifactType: entry.artifactType }
+        : {}),
+      ...(typeof entry.policySlot === "string"
+        ? { policySlot: entry.policySlot }
+        : {}),
+      ...(typeof entry.artifactSizeBytes === "number" &&
+          Number.isFinite(entry.artifactSizeBytes)
+        ? { artifactSizeBytes: entry.artifactSizeBytes }
+        : {}),
+      ...(requires ? { requires } : {}),
+    });
+  }
+  return items.length > 0 ? items : undefined;
+}
+
+function sanitizePhaseHistory(
+  raw: unknown,
+  isAdmin: boolean,
+): OtaJobPhaseEvent[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const events: OtaJobPhaseEvent[] = [];
+  for (const item of raw.slice(-64)) {
+    if (
+      !record(item) ||
+      typeof item.phase !== "string" ||
+      typeof item.atMs !== "number" ||
+      !Number.isFinite(item.atMs)
+    ) {
+      continue;
+    }
+    const rawMsg = typeof item.message === "string" ? item.message : "";
+    const msg = rawMsg ? scrubOtaMessage(rawMsg, isAdmin) : "";
+    events.push({
+      phase: item.phase,
+      atMs: item.atMs,
+      ...(typeof item.bytesDownloaded === "number" &&
+          Number.isFinite(item.bytesDownloaded)
+        ? { bytesDownloaded: item.bytesDownloaded }
+        : {}),
+      ...(typeof item.currentVersion === "string"
+        ? { currentVersion: item.currentVersion }
+        : {}),
+      ...(msg ? { message: msg } : {}),
+    });
+  }
+  return events.length > 0 ? events : undefined;
+}
+
+function sanitizeDeviceStatus(
+  raw: unknown,
+  isAdmin: boolean,
+): Record<string, unknown> | null {
+  if (!record(raw)) return null;
+  const out: Record<string, unknown> = { ...raw };
+  if (record(raw.localJob)) {
+    const lj: Record<string, unknown> = { ...raw.localJob };
+    if (typeof lj.error === "string") {
+      lj.error = scrubOtaMessage(lj.error, isAdmin);
+    }
+    out.localJob = lj;
+  }
+  return out;
+}
+
+function extractUpstreamError(
+  data: unknown,
+  fallbackCode: string,
+  fallbackMessage: string,
+): { code: string; message: string } {
+  const errObj = record(data) && record(data.error) ? data.error : null;
+  const rawErrStr = record(data) && typeof data.error === "string"
+    ? data.error.trim()
+    : "";
+  const code = errObj && typeof errObj.code === "string" &&
+      SAFE_ID_RE.test(errObj.code)
+    ? errObj.code
+    : rawErrStr && SAFE_ID_RE.test(rawErrStr)
+    ? rawErrStr
+    : fallbackCode;
+  const rawMessage = errObj && typeof errObj.message === "string"
+    ? errObj.message
+    : rawErrStr || fallbackMessage;
+  return { code, message: scrubOtaMessage(rawMessage, false) };
+}
+
+function sanitizeJob(
+  value: unknown,
+  isAdmin = false,
+): Record<string, unknown> {
   if (
     !record(value) ||
     typeof value.jobId !== "string" ||
@@ -253,12 +440,21 @@ function sanitizeJob(value: unknown): Record<string, unknown> {
     : null;
   const targetVersion = manifestObj && typeof manifestObj.version === "string"
     ? manifestObj.version
+    : typeof value.targetVersion === "string"
+    ? value.targetVersion
     : null;
   const totalBytes = manifestObj &&
       typeof manifestObj.artifactSizeBytes === "number" &&
       Number.isFinite(manifestObj.artifactSizeBytes)
     ? manifestObj.artifactSizeBytes
+    : typeof value.totalBytes === "number" &&
+        Number.isFinite(value.totalBytes)
+    ? value.totalBytes
     : null;
+  const scrubbedMsg = typeof value.message === "string" && value.message.trim()
+    ? scrubOtaMessage(value.message, isAdmin)
+    : null;
+  const phaseHistory = sanitizePhaseHistory(value.phaseHistory, isAdmin);
 
   return {
     jobId: value.jobId,
@@ -277,7 +473,8 @@ function sanitizeJob(value: unknown): Record<string, unknown> {
     currentVersion: typeof value.currentVersion === "string"
       ? value.currentVersion
       : null,
-    message: typeof value.message === "string" ? value.message : null,
+    message: scrubbedMsg,
+    ...(phaseHistory ? { phaseHistory } : {}),
     ...(typeof value.createdAtMs === "number" &&
         Number.isFinite(value.createdAtMs)
       ? { createdAtMs: value.createdAtMs }
@@ -289,6 +486,16 @@ function sanitizeJob(value: unknown): Record<string, unknown> {
   };
 }
 
+function normalizeReleaseStatus(
+  raw: unknown,
+): "active" | "paused" | "revoked" {
+  if (typeof raw === "string") {
+    const lower = raw.trim().toLowerCase();
+    if (lower === "paused" || lower === "revoked") return lower;
+  }
+  return "active";
+}
+
 function annotateReleases(
   raw: unknown,
   isAdmin: boolean,
@@ -297,8 +504,15 @@ function annotateReleases(
   const list: OtaReleaseSummary[] = [];
   for (const item of raw) {
     if (!record(item) || typeof item.releaseId !== "string") continue;
+    const status = normalizeReleaseStatus(item.status);
     const adminOnly = isAdminOnlyRelease(item);
-    if (!isAdmin && adminOnly) continue;
+    if (!isAdmin && (adminOnly || status !== "active")) continue;
+    const requires = sanitizeStringMap(item.requires);
+    const bundleItems = sanitizeBundleItems(item.bundleItems);
+    const statusReason =
+      typeof item.statusReason === "string" && item.statusReason.trim()
+        ? scrubOtaMessage(item.statusReason, isAdmin)
+        : undefined;
     list.push({
       releaseId: item.releaseId,
       version: typeof item.version === "string" ? item.version : "",
@@ -322,6 +536,24 @@ function annotateReleases(
         : {}),
       ...(typeof item.component === "string"
         ? { component: item.component }
+        : {}),
+      ...(typeof item.minAppVersion === "string" && item.minAppVersion.trim()
+        ? { minAppVersion: item.minAppVersion.trim() }
+        : {}),
+      ...(requires ? { requires } : {}),
+      ...(bundleItems ? { bundleItems } : {}),
+      ...(typeof item.changelog === "string" && item.changelog.trim()
+        ? { changelog: item.changelog.trim() }
+        : {}),
+      ...(typeof item.publishedAtMs === "number" &&
+          Number.isFinite(item.publishedAtMs)
+        ? { publishedAtMs: item.publishedAtMs }
+        : {}),
+      status,
+      ...(statusReason ? { statusReason } : {}),
+      ...(typeof item.statusUpdatedAtMs === "number" &&
+          Number.isFinite(item.statusUpdatedAtMs)
+        ? { statusUpdatedAtMs: item.statusUpdatedAtMs }
         : {}),
       adminOnly,
     });
@@ -403,7 +635,7 @@ export async function handleFirmwareOta(
     const fetchImpl = dependencies.fetch ?? fetch;
 
     if (action === "inspect") {
-      const [statusRes, releasesRes] = await Promise.all([
+      const [statusRes, releasesRes, jobsRes] = await Promise.all([
         upstreamFetch(
           baseUrl,
           token,
@@ -418,6 +650,13 @@ export async function handleFirmwareOta(
           { method: "GET" },
           fetchImpl,
         ),
+        upstreamFetch(
+          baseUrl,
+          token,
+          `/v1/devices/${deviceId}/firmware/jobs?limit=10`,
+          { method: "GET" },
+          fetchImpl,
+        ).catch(() => ({ status: 503, data: null })),
       ]);
       if (releasesRes.status === 404 || releasesRes.status === 403) {
         return json({
@@ -428,16 +667,35 @@ export async function handleFirmwareOta(
           registeredForOta: false,
           status: null,
           releases: [],
+          activeJob: null,
+          recentJobs: [],
         });
       }
       if (releasesRes.status < 200 || releasesRes.status >= 300) {
         throw unavailable();
       }
-      const status = statusRes.status >= 200 && statusRes.status < 300 &&
-          record(statusRes.data)
-        ? statusRes.data
+      const status = statusRes.status >= 200 && statusRes.status < 300
+        ? sanitizeDeviceStatus(statusRes.data, isAdmin)
         : null;
       const releases = annotateReleases(releasesRes.data, isAdmin);
+      const recentJobs: Record<string, unknown>[] = [];
+      if (
+        jobsRes.status >= 200 &&
+        jobsRes.status < 300 &&
+        Array.isArray(jobsRes.data)
+      ) {
+        for (const rawJob of jobsRes.data) {
+          try {
+            recentJobs.push(sanitizeJob(rawJob, isAdmin));
+          } catch {
+            // Skip malformed job entries rather than failing the whole inspect call.
+          }
+        }
+      }
+      const activeJob = recentJobs.find(
+        (j) =>
+          typeof j.phase === "string" && !TERMINAL_JOB_PHASES.has(j.phase),
+      ) ?? null;
       return json({
         deviceId,
         deviceName: device.displayName,
@@ -446,7 +704,39 @@ export async function handleFirmwareOta(
         registeredForOta: true,
         status,
         releases,
+        activeJob,
+        recentJobs,
       });
+    }
+
+    if (action === "jobs") {
+      const rawLimit = typeof body.limit === "number" &&
+          Number.isInteger(body.limit)
+        ? body.limit
+        : 20;
+      const limit = Math.min(50, Math.max(1, rawLimit));
+      const res = await upstreamFetch(
+        baseUrl,
+        token,
+        `/v1/devices/${deviceId}/firmware/jobs?limit=${limit}`,
+        { method: "GET" },
+        fetchImpl,
+      );
+      if (res.status === 404) {
+        return json({ jobs: [] });
+      }
+      if (res.status < 200 || res.status >= 300 || !Array.isArray(res.data)) {
+        throw unavailable();
+      }
+      const jobs: Record<string, unknown>[] = [];
+      for (const rawJob of res.data) {
+        try {
+          jobs.push(sanitizeJob(rawJob, isAdmin));
+        } catch {
+          // Skip malformed entries cleanly.
+        }
+      }
+      return json({ jobs });
     }
 
     if (action === "start") {
@@ -497,6 +787,20 @@ export async function handleFirmwareOta(
           "This firmware release requires administrator access.",
         );
       }
+      if (target.status === "revoked") {
+        throw new HttpError(
+          409,
+          "release_revoked",
+          "This firmware release has been revoked.",
+        );
+      }
+      if (target.status === "paused") {
+        throw new HttpError(
+          409,
+          "release_paused",
+          "This firmware release is currently paused.",
+        );
+      }
 
       const jobRes = await upstreamFetch(
         baseUrl,
@@ -506,26 +810,19 @@ export async function handleFirmwareOta(
         fetchImpl,
       );
       if (jobRes.status < 200 || jobRes.status >= 300 || !record(jobRes.data)) {
-        const errObj = record(jobRes.data) && record(jobRes.data.error)
-          ? jobRes.data.error
-          : null;
-        const msg = errObj && typeof errObj.message === "string"
-          ? errObj.message
-          : record(jobRes.data) && typeof jobRes.data.error === "string"
-          ? jobRes.data.error
-          : "Failed to start firmware update job.";
-        const code = errObj && typeof errObj.code === "string" &&
-            SAFE_ID_RE.test(errObj.code)
-          ? errObj.code
-          : "firmware_job_rejected";
+        const { code, message } = extractUpstreamError(
+          jobRes.data,
+          "firmware_job_rejected",
+          "Failed to start firmware update job.",
+        );
         throw new HttpError(
           jobRes.status >= 400 && jobRes.status < 500 ? jobRes.status : 503,
           code,
-          msg,
+          message,
         );
       }
       return json(
-        { job: sanitizeJob(jobRes.data) },
+        { job: sanitizeJob(jobRes.data, isAdmin) },
         jobRes.status === 201 || jobRes.status === 202 ? jobRes.status : 200,
       );
     }
@@ -551,10 +848,20 @@ export async function handleFirmwareOta(
       if (res.status === 404) {
         throw new HttpError(404, "firmware_job_not_found", "Job not found.");
       }
+      if (res.status >= 400 && res.status < 500) {
+        const { code, message } = extractUpstreamError(
+          res.data,
+          action === "cancel"
+            ? "firmware_job_cancel_rejected"
+            : "firmware_job_rejected",
+          "Firmware job operation failed.",
+        );
+        throw new HttpError(res.status, code, message);
+      }
       if (res.status < 200 || res.status >= 300 || !record(res.data)) {
         throw unavailable();
       }
-      return json({ job: sanitizeJob(res.data) });
+      return json({ job: sanitizeJob(res.data, isAdmin) });
     }
 
     throw new HttpError(

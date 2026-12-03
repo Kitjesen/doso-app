@@ -110,6 +110,8 @@ export interface RobotLiveSafetySummary {
   cmsState?: string | null;
   vbusMinV?: number | null;
   batteryPercent?: number | null;
+  lowVoltageLockout?: boolean | null;
+  batteryAlert?: 'normal' | 'low' | 'critical' | string | null;
 }
 
 export interface RobotLocalOtaStatus {
@@ -728,11 +730,31 @@ export function formatDirectOtaError(raw: unknown): string {
   if (lower.includes('econnrefused') || lower.includes('connection refused')) return '设备未启动升级服务';
   if (lower.includes('ehostunreach') || lower.includes('enetunreach') || lower.includes('failed to connect')) return '无法连接机器狗';
   if (lower.includes('storage_insufficient')) return '手机存储空间不足';
+  if (lower.includes('motor_output_enabled_during_health_check')) return '自检异常，已自动回滚';
   if (lower.includes('motor_output_enabled')) return '请先失能电机';
   if (lower.includes('cms_state_not_grounded')) return '请先让机器狗趴下';
-  if (lower.includes('vbus_too_low') || lower.includes('battery_too_low')) return '电量过低，请先充电';
+  if (lower.includes('low_voltage_lockout')) return '低电锁止，请先充电';
+  if (lower.includes('battery_alert_critical') || lower.includes('vbus_too_low') || lower.includes('battery_too_low')) return '电量过低，请先充电';
   if (lower.includes('task_running') || lower.includes('task_in_progress')) return '请先停止当前任务';
   if (lower.includes('safety_check_unreachable')) return '设备状态待就绪';
+  if (lower.includes('release_revoked')) return '该版本已撤回';
+  if (lower.includes('release_paused')) return '该版本已暂停';
+  if (
+    lower.includes('rollback_health_mismatch')
+    || lower.includes('rollback_health_failed')
+    || lower.includes('device_in_recovery_mode')
+    || lower.includes('recovery_required')
+  ) {
+    return '异常，需人工恢复';
+  }
+  if (
+    lower.includes('health_boot_id_mismatch')
+    || lower.includes('health_version_mismatch')
+    || lower.includes('health_release_mismatch')
+    || lower.includes('health_timeout')
+  ) {
+    return '自检异常，已自动回滚';
+  }
   if (lower.includes('manifest_signature')) return '签名校验未通过';
   if (lower.includes('manifest_expired')) return '固件包已过期，请重新下载';
   if (lower.includes('ota_lan_manifest_not_allowed')) return '该版本不支持直连升级';
@@ -770,14 +792,19 @@ export function buildRobotSafetyChecks(
   const isGrounded = !cms || cms === 'grounded';
   const battery = safety?.batteryPercent ?? status.profile.batteryPercent;
   const vbus = safety?.vbusMinV ?? null;
-  const powerOk = battery >= 20 && (vbus === null || vbus <= 0 || vbus >= 44);
-  const powerLabel = vbus !== null && vbus > 0
-    ? `${vbus.toFixed(1)}V`
-    : `电量 ${battery}%`;
+  const alert = (safety?.batteryAlert ?? '').trim().toLowerCase();
+  const lowVoltageLockout = safety?.lowVoltageLockout === true || alert === 'critical';
+  const batteryLow = alert === 'low' || battery < 20 || (vbus !== null && vbus > 0 && vbus < 44);
+  const powerOk = !lowVoltageLockout && !batteryLow;
+  const powerLabel = lowVoltageLockout
+    ? '低电锁止'
+    : powerOk
+      ? (vbus !== null && vbus > 0 ? `${vbus.toFixed(1)}V` : `电量 ${battery}%`)
+      : '电量偏低';
   return [
     { key: 'motor', ok: motorDisabled, label: motorDisabled ? '电机已失能' : '需失能电机' },
     { key: 'posture', ok: isGrounded, label: isGrounded ? '已趴地' : '需先趴下' },
-    { key: 'power', ok: powerOk, label: powerOk ? powerLabel : '电量偏低' },
+    { key: 'power', ok: powerOk, label: powerLabel },
   ];
 }
 
@@ -972,6 +999,7 @@ export function getDirectOtaStageIndex(phase: string | null | undefined, pushing
       return 3;
     case 'succeeded':
     case 'rolled_back':
+    case 'recovery_required':
       return 4;
     default:
       return -1;
@@ -1001,6 +1029,10 @@ export async function fetchPublicStableFirmwareWithFetch(options?: {
     return null;
   }
   if (!response.ok) {
+    const errBody = (await response.json().catch(() => null)) as { error?: string } | null;
+    if (typeof errBody?.error === 'string' && errBody.error.trim()) {
+      throw new Error(errBody.error.trim());
+    }
     throw new Error(`检查固件失败 (${response.status})`);
   }
   const raw = await response.json();
