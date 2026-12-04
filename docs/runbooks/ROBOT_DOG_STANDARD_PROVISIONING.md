@@ -115,12 +115,15 @@ cat /dev/shm/lingtu/camera_status.json && echo ""
    - 实测 BCM43569A2 固件 `7.35.143.46` 在 2.4 GHz `band=bg` 下虽返回 `AP` 状态但空口无信标；切换为 **5 GHz 非 DFS 信道（`band=a`, `channel=149`, 5745 MHz）** 并固定纯 WPA2-CCMP（`proto=rsn`, `pairwise=ccmp`, `group=ccmp`, `pmf=disable`, `powersave=2`）配合 `99-doso-wlan1-txpower`（`18 dBm`）后空口正常广播。
 3. **缺少 `dnsmasq` 导致无法分配 IP**：
    - 精简镜像无 `/usr/sbin/dnsmasq` 时，NetworkManager `ipv4.method=shared` 会激活连接但跳过 DHCP 启动（`could not start dnsmasq`）。安装 **`dnsmasq-base --no-install-recommends`** 即可按接口自动在 `192.168.50.1` 监听 UDP `:67` / `:53`，不安装全局 `dnsmasq.service`，与 `systemd-resolved`（`127.0.0.53:53`）零冲突。
+4. **高吞吐传输或客户端异常断开后 `brcmfmac` AP 静默停播（假在线）**：
+   - 真机多次复现：BCM43569A2 固件 `7.35.143.46` 在 iPad/掌机高带宽推流（数百 MB 至 GB 级）后客户端断开或静默时，AP 状态机可能停止在 5745 MHz 发射 Beacon，同时 `iw dev wlan1 station dump` 僵死残留 `inactive time` 持续增长的僵尸终端（即使执行 `iw dev wlan1 station del` 返回 `0` 也无法清除），而 NetworkManager / `wpa_supplicant` 仍报 `UP / COMPLETED` 无报错。
+   - **解法**：`fix-bcm43569-hotspot.sh` 与 `provision-robot-dog.sh` 统一部署 **`doso-usb-stability.service`**（锁定 `usbcore.autosuspend=-1`、`usbfs_memory_mb=256`）及 **`doso-hotspot-watchdog.timer`**（每 30 秒调用 `/usr/local/sbin/doso-hotspot-watchdog.sh`，优先经主板 `wlan0` 执行 ~100 ms 只读单信道扫描 `iw dev wlan0 scan freq <FREQ>` 核验 `wlan1` BSSID 真实空口信标；连续 2 次漏检且无 30 秒内活跃客户端时，先仅重启 `wlan1` 的 `DOSO-Hotspot` 连接并复锁 `18 dBm`；若重启后空口仍无信标且 `wlan0` 驱动非 `brcmfmac`，按 15 分钟退避升级为 `modprobe -r brcmfmac brcmutil && modprobe brcmfmac`；当 `wlan0` 不可扫描时自动退化为 10 分钟全僵尸站兜底恢复）。
 
 ```bash
 # 一键修复（不触碰 wlan0 外网连接；离线机器可传 --source-dir 或 --source-tarball）
 sudo bash /home/sunrise/robot-provisioning/fix-bcm43569-hotspot.sh
 
-# 只读巡检（校验 updates/ 签名模块、5 GHz AP、power_save=off、txpower 钩子、UDP :67 DHCP 与 OTA mode=dual）
+# 只读巡检（校验 updates/ 签名模块、5 GHz AP、power_save=off、txpower 钩子、UDP :67 DHCP、watchdog 定时器、实时空口信标与 OTA mode=dual）
 sudo bash /home/sunrise/robot-provisioning/fix-bcm43569-hotspot.sh --check-only
 ```
 

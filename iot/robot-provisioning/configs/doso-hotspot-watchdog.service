@@ -1,0 +1,10 @@
+[Unit]
+Description=DOSO BCM43569 5 GHz Hotspot Beacon Self-Heal Check
+After=NetworkManager.service doso-usb-stability.service
+Wants=NetworkManager.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/doso-hotspot-watchdog.sh
+Nice=10
+TimeoutStartSec=75

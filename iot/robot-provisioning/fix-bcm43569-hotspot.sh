@@ -18,6 +18,13 @@
 #      UDP port 67 unbound (clients hang obtaining an IP).
 #      Fix: install dnsmasq-base (--no-install-recommends) without installing the
 #      conflicting global dnsmasq systemd service (keeping systemd-resolved intact).
+#   4. BCM43569A2 firmware 7.35.143.46 can silently stop transmitting 5 GHz AP
+#      beacons after high-throughput traffic or abrupt client drops while NM and
+#      wpa_supplicant still report UP/COMPLETED and ghost stations ignore del.
+#      Fix: install doso-usb-stability.service (autosuspend=-1, usbfs=256MB) and
+#      doso-hotspot-watchdog.timer (30s read-only wlan0 single-freq RF beacon
+#      self-check with active-client guard, NM reactivate, and brcmfmac reload
+#      escalation).
 #
 # Safety:
 #   - Never touches wlan0 or disconnects external Wi-Fi.
@@ -28,6 +35,7 @@ set -euo pipefail
 
 HOTSPOT_CONN=""
 HOTSPOT_IFACE="wlan1"
+PROBE_IFACE="wlan0"
 HOTSPOT_SSID=""
 HOTSPOT_PSK=""
 HOTSPOT_CHANNEL="149"
@@ -49,6 +57,7 @@ SKIP_DRIVER=0
 FORCE_REBUILD_DRIVER=0
 SKIP_APT=0
 SKIP_RELOAD=0
+SKIP_WATCHDOG=0
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TMP_BUILD_DIR=""
@@ -69,6 +78,7 @@ Options:
   --dry-run                Print planned actions without modifying files, packages, or modules
   --conn NAME              NetworkManager hotspot profile name (default: auto-detect DOSO-Hotspot or dog-hotspot)
   --iface IFACE            Hotspot Wi-Fi interface (default: wlan1)
+  --probe-iface IFACE      Secondary Wi-Fi interface for read-only RF beacon verification (default: wlan0)
   --ssid SSID              Hotspot SSID (optional; preserves existing SSID when updating an existing profile)
   --psk PASSPHRASE         Hotspot WPA2 passphrase (optional for existing profile; required only when creating one)
   --provision-consumer-identity
@@ -90,6 +100,7 @@ Options:
   --force-rebuild-driver   Rebuild & re-sign brcmutil.ko + brcmfmac.ko even if updates/ modules exist
   --skip-apt               Do not run apt-get install dnsmasq-base
   --skip-reload            Install modules and depmod without unloading/reloading brcmfmac live
+  --skip-watchdog          Do not install/enable doso-hotspot-watchdog.timer
   --ota-url URL            Local doso-ota wifi status URL for verification (default: http://127.0.0.1:13147/v1/wifi/status)
   -h, --help               Show this help
 EOF
@@ -406,6 +417,39 @@ check_only_audit() {
     failures=$((failures + 1))
   fi
 
+  if [[ -x /usr/local/sbin/doso-hotspot-watchdog.sh ]] \
+    && systemctl is-enabled --quiet doso-hotspot-watchdog.timer 2>/dev/null \
+    && systemctl is-active --quiet doso-hotspot-watchdog.timer 2>/dev/null; then
+    log "PASS: doso-hotspot-watchdog.timer enabled and active"
+  else
+    warn "FAIL: doso-hotspot-watchdog.timer or /usr/local/sbin/doso-hotspot-watchdog.sh missing/inactive"
+    failures=$((failures + 1))
+  fi
+
+  if [[ -x /usr/local/sbin/doso-hotspot-watchdog.sh ]]; then
+    if /usr/local/sbin/doso-hotspot-watchdog.sh --check-only --conn "$conn" --iface "$HOTSPOT_IFACE" --probe "$PROBE_IFACE"; then
+      log "PASS: Live RF beacon & AP watchdog audit passed"
+    else
+      warn "FAIL: Live RF beacon & AP watchdog audit failed (possible silent beacon stall)"
+      failures=$((failures + 1))
+    fi
+  elif [[ -n "$PROBE_IFACE" ]] && ip link show dev "$PROBE_IFACE" 2>/dev/null | head -n 1 | grep -Eq '<[^>]*\bUP\b[^>]*>'; then
+    local ap_bssid ap_freq scan_out
+    ap_bssid="$(iw dev "$HOTSPOT_IFACE" info 2>/dev/null | awk '/^[[:space:]]*addr / {print tolower($2); exit}' || true)"
+    ap_freq="$(iw dev "$HOTSPOT_IFACE" info 2>/dev/null | awk '/^[[:space:]]*channel / {gsub(/[()]/, "", $3); print $3; exit}' || true)"
+    if [[ -n "$ap_bssid" && -n "$ap_freq" ]]; then
+      scan_out="$(timeout 8 iw dev "$PROBE_IFACE" scan freq "$ap_freq" 2>/dev/null || true)"
+      if [[ -n "$scan_out" ]]; then
+        if grep -iqE "^BSS ${ap_bssid}\b" <<< "$scan_out"; then
+          log "PASS: Live RF beacon seen on ${PROBE_IFACE} (${ap_bssid} @ ${ap_freq} MHz)"
+        else
+          warn "FAIL: Silent beacon stall (${PROBE_IFACE} did not see ${ap_bssid} on ${ap_freq} MHz)"
+          failures=$((failures + 1))
+        fi
+      fi
+    fi
+  fi
+
   if command -v curl >/dev/null 2>&1; then
     local ota_json
     ota_json="$(curl -fsS --max-time 3 "$OTA_STATUS_URL" 2>/dev/null || true)"
@@ -704,6 +748,82 @@ EOF
       udevadm control --reload-rules || true
     fi
   fi
+
+  local usb_svc_src="${SCRIPT_DIR}/configs/doso-usb-stability.service"
+  local usb_svc_dst="/etc/systemd/system/doso-usb-stability.service"
+  log "Ensuring USB stability tuning (usbcore.autosuspend=-1, usbfs_memory_mb=256) ..."
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    log "[dry-run] Install ${usb_svc_dst} and enable --now doso-usb-stability.service"
+  else
+    if [[ -f "$usb_svc_src" ]]; then
+      tr -d '\r' < "$usb_svc_src" > "$usb_svc_dst"
+    else
+      cat > "$usb_svc_dst" << EOF
+[Unit]
+Description=DOSO USB & Wi-Fi Hotspot Power Stability Tuning
+After=local-fs.target systemd-udevd.service NetworkManager.service
+Wants=NetworkManager.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/bash -c "echo -1 > /sys/module/usbcore/parameters/autosuspend; echo 256 > /sys/module/usbcore/parameters/usbfs_memory_mb; for f in /sys/bus/usb/devices/*/power/control; do echo on > \"\$f\" 2>/dev/null || true; done; /usr/sbin/iw dev ${HOTSPOT_IFACE} set txpower fixed ${txpower_mbm} 2>/dev/null || true"
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    fi
+    chmod 0644 "$usb_svc_dst"
+    chown root:root "$usb_svc_dst"
+    systemctl daemon-reload
+    systemctl enable --now doso-usb-stability.service >/dev/null 2>&1 || true
+  fi
+}
+
+install_hotspot_watchdog() {
+  local conn="$1"
+  local wd_src="${SCRIPT_DIR}/configs/doso-hotspot-watchdog.sh"
+  local svc_src="${SCRIPT_DIR}/configs/doso-hotspot-watchdog.service"
+  local tmr_src="${SCRIPT_DIR}/configs/doso-hotspot-watchdog.timer"
+  local wd_dst="/usr/local/sbin/doso-hotspot-watchdog.sh"
+  local svc_dst="/etc/systemd/system/doso-hotspot-watchdog.service"
+  local tmr_dst="/etc/systemd/system/doso-hotspot-watchdog.timer"
+  local env_dst="/etc/doso/hotspot-watchdog.env"
+
+  [[ -f "$wd_src" ]] || fail "Watchdog script missing: $wd_src"
+  [[ -f "$svc_src" ]] || fail "Watchdog service unit missing: $svc_src"
+  [[ -f "$tmr_src" ]] || fail "Watchdog timer unit missing: $tmr_src"
+
+  log "Installing hotspot beacon self-heal watchdog (doso-hotspot-watchdog.timer, probe=${PROBE_IFACE}) ..."
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    log "[dry-run] Install ${wd_dst}, ${svc_dst}, ${tmr_dst}, write ${env_dst} (HOTSPOT_CONN=${conn}, HOTSPOT_IFACE=${HOTSPOT_IFACE}, PROBE_IFACE=${PROBE_IFACE}, TXPOWER_DBM=${TXPOWER_DBM}), enable --now doso-hotspot-watchdog.timer"
+    return 0
+  fi
+
+  mkdir -p "$(dirname "$wd_dst")" "$(dirname "$env_dst")"
+  tr -d '\r' < "$wd_src" > "$wd_dst"
+  chmod 0755 "$wd_dst"
+  chown root:root "$wd_dst"
+
+  tr -d '\r' < "$svc_src" > "$svc_dst"
+  chmod 0644 "$svc_dst"
+  chown root:root "$svc_dst"
+
+  tr -d '\r' < "$tmr_src" > "$tmr_dst"
+  chmod 0644 "$tmr_dst"
+  chown root:root "$tmr_dst"
+
+  cat > "$env_dst" << EOF
+HOTSPOT_CONN="${conn}"
+HOTSPOT_IFACE="${HOTSPOT_IFACE}"
+PROBE_IFACE="${PROBE_IFACE}"
+TXPOWER_DBM="${TXPOWER_DBM}"
+EOF
+  chmod 0644 "$env_dst"
+  chown root:root "$env_dst"
+
+  systemctl daemon-reload
+  systemctl enable --now doso-hotspot-watchdog.timer
 }
 
 configure_hotspot_profile() {
@@ -782,6 +902,7 @@ while [[ $# -gt 0 ]]; do
     --dry-run) DRY_RUN=1; shift ;;
     --conn) HOTSPOT_CONN="${2:?--conn requires a value}"; shift 2 ;;
     --iface) HOTSPOT_IFACE="${2:?--iface requires a value}"; shift 2 ;;
+    --probe-iface) PROBE_IFACE="${2:?--probe-iface requires a value}"; shift 2 ;;
     --ssid) HOTSPOT_SSID="${2:?--ssid requires a value}"; shift 2 ;;
     --psk) HOTSPOT_PSK="${2:?--psk requires a value}"; shift 2 ;;
     --provision-consumer-identity) PROVISION_CONSUMER_IDENTITY=1; SYNC_AVAHI=1; shift ;;
@@ -800,6 +921,7 @@ while [[ $# -gt 0 ]]; do
     --force-rebuild-driver) FORCE_REBUILD_DRIVER=1; shift ;;
     --skip-apt) SKIP_APT=1; shift ;;
     --skip-reload) SKIP_RELOAD=1; shift ;;
+    --skip-watchdog) SKIP_WATCHDOG=1; shift ;;
     --ota-url) OTA_STATUS_URL="${2:?--ota-url requires a value}"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) fail "Unknown option: $1 (see --help)" ;;
@@ -840,6 +962,12 @@ fi
 ensure_dnsmasq_base
 install_txpower_and_usb_guards
 configure_hotspot_profile "$RESOLVED_CONN"
+
+if [[ "$SKIP_WATCHDOG" -eq 0 ]]; then
+  install_hotspot_watchdog "$RESOLVED_CONN"
+else
+  log "Skipping hotspot beacon watchdog installation (--skip-watchdog)."
+fi
 
 if [[ "$SYNC_AVAHI" -eq 1 ]]; then
   ACTIVE_SSID="$HOTSPOT_SSID"
