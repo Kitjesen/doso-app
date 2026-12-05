@@ -1889,3 +1889,443 @@ test('probeLingtuVoiceService prefers :8770 voice service when both :8770 and :5
   assert.equal(fallback.serviceOrigin, 'http://192.168.66.13:5050');
   assert.equal(fallback.defaultModel, 'kimi-k3.1-pro');
 });
+
+test('sound_config and earcon preview APIs sync with /api/status, /api/sound_config, /api/earcon and settings UI', async () => {
+  const calls = [];
+  let soundState = {
+    safety_alerts: true,
+    voice_cues: true,
+    motion_nav_mode: 'off',
+    obstacle_chimes: false,
+    thinking_cues: false,
+  };
+
+  const ui = mountVoicePanelHarness({
+    fetchImpl: async (url, init = {}) => {
+      const parsed = new URL(url);
+      const body = init.body ? JSON.parse(init.body) : null;
+      calls.push({ method: init.method ?? 'GET', path: parsed.pathname, body });
+
+      if (parsed.pathname === '/api/status') {
+        return {
+          status: 200,
+          json: async () => ({
+            ok: true,
+            live_state: 'idle',
+            emotion: 'neutral',
+            quiet_mode: false,
+            volume: 70,
+            sound_config: soundState,
+          }),
+        };
+      }
+      if (parsed.pathname === '/api/sound_config' && (init.method ?? 'GET') === 'GET') {
+        return { status: 200, json: async () => ({ ok: true, ...soundState }) };
+      }
+      if (parsed.pathname === '/api/sound_config' && init.method === 'POST') {
+        soundState = { ...soundState, ...body };
+        return { status: 200, json: async () => ({ ok: true, ...soundState }) };
+      }
+      if (parsed.pathname === '/api/earcon' && init.method === 'POST') {
+        return { status: 200, json: async () => ({ ok: true, id: body.id, preview: body.preview }) };
+      }
+      return { status: 404, json: async () => ({ ok: false }) };
+    },
+  });
+
+  await ui.settle();
+  assert.deepEqual({ ...ui.controller.soundConfig }, {
+    safetyAlerts: true,
+    voiceCues: true,
+    motionNavMode: 'off',
+    obstacleChimes: false,
+    thinkingCues: false,
+  });
+
+  const updated = await ui.controller.onUpdateSoundConfig({ motionNavMode: 'tone', obstacleChimes: true });
+  await ui.settle();
+  assert.equal(updated, true);
+  assert.equal(ui.controller.soundConfig.motionNavMode, 'tone');
+  assert.equal(ui.controller.soundConfig.obstacleChimes, true);
+  assert.ok(calls.some(c => c.path === '/api/sound_config' && c.method === 'POST' && c.body?.motion_nav_mode === 'tone' && c.body?.obstacle_chimes === true));
+
+  const previewed = await ui.controller.onPreviewEarcon('wake_soft');
+  await ui.settle();
+  assert.equal(previewed, true);
+  assert.ok(calls.some(c => c.path === '/api/earcon' && c.method === 'POST' && c.body?.id === 'wake_soft' && c.body?.preview === true));
+
+  // Sound preset resolution & 6-cue audition catalog stay consistent with sound_policy.py.
+  assert.equal(voiceService.resolveXiaosuanSoundPresetId(voiceService.XIAOSUAN_SOUND_PRESETS.quiet), 'quiet');
+  assert.equal(voiceService.resolveXiaosuanSoundPresetId(voiceService.XIAOSUAN_SOUND_PRESETS.standard), 'standard');
+  assert.equal(voiceService.resolveXiaosuanSoundPresetId(voiceService.XIAOSUAN_SOUND_PRESETS.full), 'full');
+  assert.equal(voiceService.resolveXiaosuanSoundPresetId(ui.controller.soundConfig), 'custom');
+  assert.deepEqual(
+    Array.from(voiceService.XIAOSUAN_EARCON_PREVIEW_OPTIONS, item => item.id),
+    ['wake_soft', 'ack_ding', 'goal_reached', 'obstacle_warn', 'battery_low', 'estop_alarm'],
+  );
+
+  // Settings UI exposes dedicated dog sound card with presets, volume, switches, and 6-cue audition grid without jargon.
+  assert.ok(referenceUiSource.includes('control-setting-dog-sound-card'));
+  assert.ok(referenceUiSource.includes('control-setting-dog-sound-presets'));
+  assert.ok(referenceUiSource.includes('control-setting-dog-preset-'));
+  assert.ok(referenceUiSource.includes('control-setting-dog-voice-cues'));
+  assert.ok(referenceUiSource.includes('control-setting-dog-safety-alerts'));
+  assert.ok(referenceUiSource.includes('control-setting-dog-motion-nav-tone'));
+  assert.ok(referenceUiSource.includes('control-setting-dog-earcon-'));
+  assert.ok(controlSource.includes('dogSoundConfig:'));
+  assert.ok(controlSource.includes('onPreviewDogEarcon:'));
+  assert.ok(controlSource.includes('activeDogEarconId'));
+
+  ui.unmount();
+  assert.equal(ui.activeIntervals, 0);
+});
+
+test('onSetDogVolume coalesces rapid slider drags and stale /api/status polls do not clobber optimistic audio mutations', async () => {
+  const calls = [];
+  let soundState = {
+    safety_alerts: true,
+    voice_cues: true,
+    motion_nav_mode: 'off',
+    obstacle_chimes: false,
+    thinking_cues: false,
+  };
+  let quietState = false;
+  let statusCallCount = 0;
+  let releaseStaleStatus = null;
+
+  const ui = mountVoicePanelHarness({
+    fetchImpl: async (url, init = {}) => {
+      const parsed = new URL(url);
+      const body = init.body ? JSON.parse(init.body) : null;
+      const method = init.method ?? 'GET';
+      calls.push({ method, path: parsed.pathname, body });
+
+      if (parsed.pathname === '/api/status') {
+        statusCallCount += 1;
+        if (statusCallCount === 2) {
+          return await new Promise(resolve => {
+            releaseStaleStatus = resolve;
+          });
+        }
+        return {
+          status: 200,
+          json: async () => ({
+            ok: true,
+            live_state: 'idle',
+            emotion: 'neutral',
+            quiet_mode: false,
+            volume: 70,
+            sound_config: soundState,
+          }),
+        };
+      }
+      if (parsed.pathname === '/api/volume' && method === 'POST') {
+        return {
+          status: 200,
+          json: async () => ({ ok: true, volume: body.volume, quiet_mode: quietState }),
+        };
+      }
+      if (parsed.pathname === '/api/quiet_mode' && method === 'POST') {
+        quietState = body.enabled === true;
+        return {
+          status: 200,
+          json: async () => ({ ok: true, enabled: quietState, quiet_mode: quietState, volume: 45 }),
+        };
+      }
+      if (parsed.pathname === '/api/sound_config' && method === 'POST') {
+        soundState = { ...soundState, ...body };
+        return { status: 200, json: async () => ({ ok: true, ...soundState }) };
+      }
+      if (parsed.pathname === '/api/transcript') {
+        return { status: 200, json: async () => ({ ok: true, live_state: 'idle', emotion: 'neutral', events: [] }) };
+      }
+      return { status: 404, json: async () => ({ ok: false }) };
+    },
+  });
+
+  await ui.settle();
+  assert.equal(ui.controller.dogVolume, 70);
+  assert.equal(ui.controller.quietMode, false);
+
+  // Rapid slider drag: immediate optimistic state reaches 80 with 0 POSTs before 120ms debounce, then 1 POST with { volume: 80 }.
+  const p1 = ui.controller.onSetDogVolume(30);
+  const p2 = ui.controller.onSetDogVolume(50);
+  const p3 = ui.controller.onSetDogVolume(80);
+  ui.render();
+  assert.equal(ui.controller.dogVolume, 80);
+  assert.equal(calls.filter(c => c.path === '/api/volume').length, 0);
+
+  ui.advance(150);
+  await Promise.all([p1, p2, p3]);
+  await ui.settle();
+
+  const volumePosts = calls.filter(c => c.path === '/api/volume' && c.method === 'POST');
+  assert.equal(volumePosts.length, 1);
+  assert.deepEqual(volumePosts[0].body, { volume: 80 });
+  assert.equal(ui.controller.dogVolume, 80);
+
+  // Collapse panel to trigger a background /api/status poll (#2), hold it in flight, mutate all 3 controls, then resolve stale poll.
+  ui.controller.setOpen(false);
+  ui.render();
+  ui.advance(2_500);
+  assert.equal(typeof releaseStaleStatus, 'function', 'second /api/status poll should be held in flight');
+
+  await ui.controller.onUpdateSoundConfig({ motionNavMode: 'voice' });
+  await ui.controller.onToggleQuietMode();
+  const pVol = ui.controller.onSetDogVolume(45);
+  ui.advance(150);
+  await pVol;
+  await ui.settle();
+
+  assert.equal(ui.controller.soundConfig.motionNavMode, 'voice');
+  assert.equal(ui.controller.quietMode, true);
+  assert.equal(ui.controller.dogVolume, 45);
+
+  releaseStaleStatus({
+    status: 200,
+    json: async () => ({
+      ok: true,
+      live_state: 'idle',
+      emotion: 'neutral',
+      quiet_mode: false,
+      volume: 70,
+      sound_config: {
+        safety_alerts: true,
+        voice_cues: true,
+        motion_nav_mode: 'off',
+        obstacle_chimes: false,
+        thinking_cues: false,
+      },
+    }),
+  });
+  await ui.settle();
+
+  assert.equal(ui.controller.soundConfig.motionNavMode, 'voice', 'stale /api/status must not clobber soundConfig');
+  assert.equal(ui.controller.quietMode, true, 'stale /api/status must not clobber quietMode');
+  assert.equal(ui.controller.dogVolume, 45, 'stale /api/status must not clobber dogVolume');
+
+  ui.unmount();
+  assert.equal(ui.activeIntervals, 0);
+});
+
+test('Adversarial voice-chat regressions: single probe/conversation init, no offline connect storm, transcript preserves soundConfig, Android native speech survives AppState blur', async () => {
+  // 1. Conversation mode must probe + createVoiceConversation EXACTLY ONCE (no self-abort / infinite creation loop).
+  let optionsCalls = 0;
+  let createConvCalls = 0;
+  const convUi = mountVoicePanelHarness({
+    fetchImpl: async (url, init = {}) => {
+      const parsed = new URL(url);
+      if (parsed.pathname === '/api/v1/agent/options') {
+        optionsCalls += 1;
+        return {
+          status: 200,
+          json: async () => ({
+            ok: true,
+            available: true,
+            default_model: 'lingtu-default',
+            roles: [{ id: 'assistant', name: '助手' }],
+            voices: [{ id: 'default', name: '默认' }],
+          }),
+        };
+      }
+      if (parsed.pathname === '/api/v1/agent/conversations' && init.method === 'POST') {
+        createConvCalls += 1;
+        return { status: 200, json: async () => ({ conversation_id: `conv_${createConvCalls}`, messages: [] }) };
+      }
+      if (parsed.pathname.startsWith('/api/v1/agent/conversations/')) {
+        return { status: 200, json: async () => ({ conversation_id: 'conv_1', messages: [], turns: [], pending_approvals: [] }) };
+      }
+      return { status: 404, json: async () => ({ ok: false }) };
+    },
+  });
+  await convUi.settle();
+  convUi.controller.setOpen(true);
+  convUi.render();
+  await convUi.settle();
+  convUi.advance(4_000);
+  await convUi.settle();
+  assert.equal(optionsCalls, 1, 'connect effect must probe agent options once without self-aborting');
+  assert.equal(createConvCalls, 1, 'connect effect must create conversation once without infinite creation storm');
+  assert.equal(convUi.controller.phase, 'ready');
+  convUi.unmount();
+
+  // 2. Unreachable robot must settle in unavailable state with ZERO infinite connecting<->unavailable storm.
+  let offlineProbes = 0;
+  const offlineUi = mountVoicePanelHarness({
+    fetchImpl: async () => {
+      offlineProbes += 1;
+      throw new Error('network down');
+    },
+  });
+  await offlineUi.settle();
+  offlineUi.controller.setOpen(true);
+  offlineUi.render();
+  await offlineUi.settle();
+  const probesAfterOpen = offlineProbes;
+  offlineUi.advance(5_000);
+  await offlineUi.settle();
+  assert.equal(offlineUi.controller.phase, 'unavailable');
+  assert.equal(offlineProbes, probesAfterOpen, 'unavailable state must not re-trigger infinite connect loop');
+  offlineUi.unmount();
+
+  // 3. readXiaosuanVoiceTranscript must preserve soundConfig inside statusPatch instead of dropping it.
+  const tx = await voiceService.readXiaosuanVoiceTranscript({
+    origin: 'http://192.168.66.64:8770',
+    allowLocalHttp: true,
+    fetchImpl: async () => ({
+      status: 200,
+      json: async () => ({
+        ok: true,
+        live_state: 'idle',
+        sound_config: {
+          safety_alerts: true,
+          voice_cues: false,
+          motion_nav_mode: 'voice',
+          obstacle_chimes: true,
+          thinking_cues: false,
+        },
+        events: [],
+      }),
+    }),
+  });
+  assert.equal(tx.statusPatch.soundConfig?.motionNavMode, 'voice', 'transcript statusPatch must keep soundConfig');
+  assert.equal(tx.statusPatch.soundConfig?.voiceCues, false);
+
+  // 4. Android native speech (system speech activity steals focus -> appActive=false) must NOT self-cancel!
+  let resolveNativeRecognition;
+  let abortedCount = 0;
+  const slots = [];
+  const effects = [];
+  const pendingEffects = [];
+  let cursor = 0;
+  let dirty = false;
+  let currentAppActive = true;
+  let latest = null;
+  const changed = (p, n) => !p || !n || p.length !== n.length || n.some((v, i) => !Object.is(v, p[i]));
+  const reactStub = {
+    useState(init) {
+      const i = cursor++;
+      if (!(i in slots)) slots[i] = typeof init === 'function' ? init() : init;
+      return [slots[i], v => {
+        const next = typeof v === 'function' ? v(slots[i]) : v;
+        if (!Object.is(next, slots[i])) { slots[i] = next; dirty = true; }
+      }];
+    },
+    useRef(init) { const i = cursor++; return slots[i] ??= { current: init }; },
+    useMemo(f, d) { const i = cursor++; if (changed(slots[i]?.deps, d)) slots[i] = { deps: d, value: f() }; return slots[i].value; },
+    useCallback(cb, d) { const i = cursor++; if (changed(slots[i]?.deps, d)) slots[i] = { deps: d, value: cb }; return slots[i].value; },
+    useEffect(eff, d) {
+      const i = cursor++;
+      if (changed(slots[i]?.deps, d)) {
+        pendingEffects.push(() => {
+          slots[i]?.cleanup?.();
+          const cleanup = eff();
+          slots[i] = { cleanup, deps: d };
+          effects[i] = slots[i];
+        });
+      }
+    },
+  };
+  const sentTexts = [];
+  const androidSvcMod = { exports: {} };
+  vm.runInNewContext(ts.transpileModule(serviceSource, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText, {
+    module: androidSvcMod,
+    exports: androidSvcMod.exports,
+    __DEV__: false,
+    URL,
+    AbortController,
+    setTimeout,
+    clearTimeout,
+    fetch: async (url, init = {}) => {
+      const parsed = new URL(url);
+      const body = init.body ? JSON.parse(init.body) : null;
+      if (parsed.pathname === '/api/status') {
+        return { status: 200, json: async () => ({ ok: true, live_state: 'idle', emotion: 'neutral' }) };
+      }
+      if (parsed.pathname === '/api/chat' || parsed.pathname === '/api/v1/instruction') {
+        if (body?.text) sentTexts.push(body.text);
+        if (body?.instruction) sentTexts.push(body.instruction);
+        return { status: 200, json: async () => ({ ok: true, reply: '好的' }) };
+      }
+      if (parsed.pathname === '/api/transcript') {
+        return { status: 200, json: async () => ({ ok: true, events: [] }) };
+      }
+      return { status: 404, json: async () => ({ ok: false }) };
+    },
+    require(name) {
+      if (name === 'react-native') return { Platform: { OS: 'android' } };
+      if (name === './brainstemGrpc') {
+        return {
+          isNativeVoiceInputAvailable: async () => true,
+          recognizeNativeVoiceOnce: () => new Promise(resolve => { resolveNativeRecognition = resolve; }),
+          speakNativeVoiceText: async () => false,
+          stopNativeVoiceSpeech: () => { abortedCount += 1; },
+        };
+      }
+      if (name === './brainstemWebDevBridge') return { resolveWebDevBridgeOrigin: () => 'http://127.0.0.1:8121' };
+      if (name === './lingtuReadOnly') return { validateLingtuOrigin: v => new URL(String(v)).origin };
+      throw new Error(`Unexpected dep: ${name}`);
+    },
+  });
+  const androidHookMod = { exports: {} };
+  vm.runInNewContext(ts.transpileModule(hookSource, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText, {
+    module: androidHookMod,
+    exports: androidHookMod.exports,
+    AbortController,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    require(name) {
+      if (name === 'react') return reactStub;
+      if (name === '../../services/lingtuVoiceChat') return androidSvcMod.exports;
+      throw new Error(`Unexpected dep: ${name}`);
+    },
+  });
+  const renderAndroid = () => {
+    let passes = 0;
+    do {
+      assert.ok(++passes < 20);
+      cursor = 0;
+      dirty = false;
+      latest = androidHookMod.exports.useRobotVoiceChat({
+        appActive: currentAppActive,
+        connected: true,
+        endpoint: 'http://192.168.66.64:8770',
+        allowLocalHttp: true,
+        volumePercent: 65,
+        voiceReplyEnabled: false,
+        onToggleVoiceReply: () => {},
+      });
+      while (pendingEffects.length) pendingEffects.shift()();
+    } while (dirty);
+  };
+  renderAndroid();
+  await new Promise(r => setImmediate(r));
+  renderAndroid();
+  assert.equal(latest.speechSupported, true);
+  latest.onToggleListening();
+  renderAndroid();
+  assert.equal(latest.listening, true);
+  // System speech activity pauses app -> appActive becomes false; native speech MUST remain active!
+  currentAppActive = false;
+  renderAndroid();
+  assert.equal(latest.listening, true, 'Android native speech must survive AppState blur from system speech dialog');
+  // System speech activity returns transcript & app resumes.
+  currentAppActive = true;
+  resolveNativeRecognition('站起来');
+  await new Promise(r => setImmediate(r));
+  renderAndroid();
+  await new Promise(r => setImmediate(r));
+  renderAndroid();
+  assert.ok(
+    sentTexts.includes('站起来') || latest.messages.some(m => m.text === '站起来'),
+    'transcript returned after Android system speech dialog blur must dispatch instead of being dropped',
+  );
+  assert.ok(abortedCount >= 1);
+  for (const eff of effects) eff?.cleanup?.();
+});

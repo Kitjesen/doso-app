@@ -826,3 +826,93 @@ test('returning from background auto-rescans to discover newly joined Wi-Fi robo
   assert.ok(view.element('wifi-discovery-item-THUNDER-01'));
   view.unmount();
 });
+
+test('QR scan button joins DOSO hotspot in 1 step and surfaces camera permission settings on denial', async () => {
+  const joined = [];
+  let scanOutcome = { status: 'scanned', payload: 'WIFI:T:WPA;S:DOSO-QR01;P:CustomQr88;;' };
+  const view = mount({
+    adapter: {
+      platform: 'android-scan',
+      canJoinKnownHotspot: true,
+      canDiscoverLan: true,
+      canScanQr: true,
+      async scan() { return { ssids: [], throttled: false }; },
+      async currentSsid() { return null; },
+      async joinedHotspotSsid() { return null; },
+      async discoverLanRobots() { return { robots: [], timedOut: false }; },
+      async stopLanDiscovery() {},
+      async scanRobotQrCode() { return scanOutcome; },
+      async joinKnownHotspot(ssid, passphrase) {
+        joined.push({ ssid, passphrase });
+        return 'joined';
+      },
+      async releaseJoinedNetwork() {},
+    },
+  });
+
+  await view.settle();
+  const qrBtn = view.element('wifi-discovery-scan-qr');
+  assert.ok(qrBtn, 'QR scan button rendered when adapter supports scanning');
+  await qrBtn.props.onPress();
+  await view.settle(600);
+  assert.deepEqual(joined, [{ ssid: 'DOSO-QR01', passphrase: 'CustomQr88' }]);
+  assert.equal(view.quickConnects[0][0], '192.168.50.1');
+  assert.equal(view.quickConnects[0][2].hotspotSsid, 'DOSO-QR01');
+
+  // Blocked camera permission surfaces concise copy and opens Settings CTA
+  scanOutcome = { status: 'permission_blocked' };
+  await view.element('wifi-discovery-scan-qr').props.onPress();
+  await view.settle();
+  assert.match(view.copy, /无相机权限/);
+  assert.ok(view.element('wifi-discovery-settings'));
+  view.unmount();
+});
+
+test('QR scan returns false when hotspot join is cancelled or fails, Kotlin rules match JS corpus, and iOS adapter checks native module', async () => {
+  // 1. Cancelled or failed hotspot join after valid QR scan must NOT connect host or claim success.
+  let joinOutcome = 'cancelled';
+  const view = mount({
+    adapter: {
+      platform: 'android-scan',
+      canJoinKnownHotspot: true,
+      canDiscoverLan: true,
+      canScanQr: true,
+      async scan() { return { ssids: [], throttled: false }; },
+      async currentSsid() { return null; },
+      async joinedHotspotSsid() { return null; },
+      async discoverLanRobots() { return { robots: [], timedOut: false }; },
+      async stopLanDiscovery() {},
+      async scanRobotQrCode() { return { status: 'scanned', payload: 'WIFI:T:WPA;S:DOSO-QR02;P:CustomQr88;;' }; },
+      async joinKnownHotspot() {
+        if (joinOutcome === 'throw') throw new Error('join_failed');
+        return joinOutcome;
+      },
+      async releaseJoinedNetwork() {},
+    },
+  });
+  await view.settle();
+  await view.element('wifi-discovery-scan-qr').props.onPress();
+  await view.settle();
+  assert.equal(view.quickConnects.length, 0, 'cancelled hotspot join must not invoke quickConnect');
+  assert.match(view.copy, /连接失败|已取消/, 'cancelled hotspot join must surface honest failure/cancel status');
+
+  joinOutcome = 'throw';
+  await view.element('wifi-discovery-scan-qr').props.onPress();
+  await view.settle();
+  assert.equal(view.quickConnects.length, 0, 'failed hotspot join must not invoke quickConnect');
+  assert.match(view.copy, /连接失败/, 'failed hotspot join must surface honest failure status');
+  view.unmount();
+
+  // 2. Kotlin QrScannerActivity SSID/buffer rules align with robotHotspotRules.ts.
+  const qrKt = readFileSync(new URL('../modules/robot-wifi/android/src/main/java/expo/modules/robotwifi/QrScannerActivity.kt', import.meta.url), 'utf8');
+  assert.match(qrKt, /HOTSPOT_PREFIX_REGEX = Regex\("\^DOSO\[-_\]\[A-Za-z0-9_-\]\{2,24\}\$", RegexOption\.IGNORE_CASE\)/);
+  assert.match(qrKt, /private var reusableYBuffer = ByteArray\(0\)/);
+  assert.match(qrKt, /isStrictPrivateIpv4/);
+
+  // 3. iOS adapter reports canJoinKnownHotspot honestly based on native module availability and podspec exists.
+  const iosSrc = readFileSync(new URL('../src/features/robot-lifecycle/wifiDiscoveryAdapter.ios.ts', import.meta.url), 'utf8');
+  assert.match(iosSrc, /const hasJoinHotspot = typeof module\?\.joinKnownSsid === 'function'/);
+  assert.match(iosSrc, /canJoinKnownHotspot: hasJoinHotspot/);
+  const podspec = readFileSync(new URL('../modules/robot-wifi/ios/DosoRobotWifi.podspec', import.meta.url), 'utf8');
+  assert.match(podspec, /s\.name\s*=\s*'DosoRobotWifi'/);
+});

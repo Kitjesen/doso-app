@@ -953,7 +953,8 @@ export function releaseRequiresSafetyGate(
     return (release.component ?? '').trim().toLowerCase() === 'brainstem';
   }
   if (release.artifactType === 'policy_package') {
-    return (release.policySlot ?? '').trim().toLowerCase() !== 'recovery';
+    const slot = (release.policySlot ?? '').trim().toLowerCase();
+    return slot !== 'recovery' && slot !== 'elbow_recovery' && slot !== 'elbow-recovery';
   }
   if (release.artifactType === 'release_bundle') {
     if (!Array.isArray(release.bundleItems) || release.bundleItems.length === 0) return true;
@@ -962,7 +963,7 @@ export function releaseRequiresSafetyGate(
       if (comp === 'brainstem' || item.artifactType === 'brainstem_release') return true;
       if (item.artifactType === 'policy_package' || Boolean(item.policySlot) || comp.startsWith('policy-')) {
         const slot = (item.policySlot ?? comp.replace(/^policy-/, '')).trim().toLowerCase();
-        return slot !== 'recovery';
+        return slot !== 'recovery' && slot !== 'elbow_recovery' && slot !== 'elbow-recovery';
       }
       return false;
     });

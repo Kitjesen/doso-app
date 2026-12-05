@@ -211,6 +211,9 @@ export function formatControlOwnerLabel(
   leaseActive?: boolean | null,
   connected?: boolean,
 ): { label: string; tone: HardwareHealthTone } {
+  if (owner === 'yunzhuo_avoid' || owner === 'robot-remote-avoid') {
+    return { label: '遥控避障', tone: 'ok' };
+  }
   if (owner === 'yunzhuo' || owner === 'robot-remote') {
     return { label: '遥控器', tone: 'warn' };
   }

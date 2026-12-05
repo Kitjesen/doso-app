@@ -250,3 +250,32 @@ test('manualReconnect recovers cleanly after stop_unconfirmed while automatic re
   assert.equal(f.session.state.failureCode, null);
   await f.recovery.disconnect();
 });
+
+test('autoConnect enforces stop_unconfirmed lock during network switch while allowing clean automatic migration', async t => {
+  t.mock.method(console, 'info', () => {});
+  const f = fixture();
+  await f.recovery.connect(endpoint, '');
+  await dispatchOnce(f);
+  f.transport.read = async () => { throw { code: 'unavailable' }; };
+  f.transport.interrupt = async () => { throw { code: 'stop_unconfirmed' }; };
+  await f.session.refresh();
+  assert.equal(f.session.state.failureCode, 'stop_unconfirmed');
+  assert.equal(f.session.canReconnectAfterFailure, false);
+
+  // Automatic network-switch reconnect to another host MUST be blocked while stop_unconfirmed is latched.
+  f.transport.read = async () => f.reply();
+  f.transport.interrupt = async () => f.reply();
+  const secondHost = { host: '192.168.50.1', port: 13145, transport: 'lan-dev' };
+  const blocked = await f.recovery.autoConnect(secondHost, '');
+  assert.equal(blocked, false, 'autoConnect must not bypass stop_unconfirmed lock');
+  assert.equal(f.session.state.connected, false);
+  assert.equal(f.session.state.failureCode, 'stop_unconfirmed');
+
+  // Explicit operator manual reconnect clears the lock, after which autoConnect works on normal transient drops.
+  assert.equal(await f.recovery.manualReconnect(), true);
+  await f.session.disconnect();
+  const migrated = await f.recovery.autoConnect(secondHost, '');
+  assert.equal(migrated, true);
+  assert.equal(f.session.state.connected, true);
+  await f.recovery.disconnect();
+});

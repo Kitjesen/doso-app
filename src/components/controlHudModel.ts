@@ -643,6 +643,7 @@ export function projectBodyHeightUi({
   faulted,
   leased,
   remoteControlled = false,
+  remoteAvoidControlled = false,
   otherDeviceControlled = false,
   moving,
   busy,
@@ -656,6 +657,7 @@ export function projectBodyHeightUi({
   faulted: boolean;
   leased: boolean;
   remoteControlled?: boolean;
+  remoteAvoidControlled?: boolean;
   otherDeviceControlled?: boolean;
   moving: boolean;
   busy: boolean;
@@ -679,9 +681,9 @@ export function projectBodyHeightUi({
       : liveCurrentM !== null
         ? clampBodyHeightM(liveCurrentM, resolved)
         : bounds.defaultM;
-  const modeToggleDisabled = !connected || faulted || remoteControlled || otherDeviceControlled || leased || moving || busy || !hasModeCallback
+  const modeToggleDisabled = !connected || faulted || remoteControlled || remoteAvoidControlled || otherDeviceControlled || leased || moving || busy || !hasModeCallback
     || (!resolved.active && !resolved.available);
-  const adjustDisabled = !connected || faulted || remoteControlled || otherDeviceControlled || leased || busy || !hasSetCallback
+  const adjustDisabled = !connected || faulted || remoteControlled || remoteAvoidControlled || otherDeviceControlled || leased || busy || !hasSetCallback
     || !resolved.active || !resolved.supported || !standing;
   const decDisabled = adjustDisabled || effectiveTargetM <= bounds.minM + 0.0005;
   const incDisabled = adjustDisabled || effectiveTargetM >= bounds.maxM - 0.0005;
@@ -702,6 +704,7 @@ export function projectBodyHeightUi({
   if (!connected) hint = '请先连接机器狗';
   else if (faulted) hint = '存在本体故障';
   else if (remoteControlled) hint = '遥控器使用中';
+  else if (remoteAvoidControlled) hint = '遥控避障中';
   else if (otherDeviceControlled) hint = '其他设备操控中';
   else if (leased) hint = '请先停止移动';
   else if (moving) hint = '行走中不可调节';

@@ -542,6 +542,9 @@ function mount({ dev = true, initialAppState = 'active', dimensions = { fontScal
       available: false,
       origin: null,
       state: null,
+      controlState: null,
+      controlBadge: null,
+      controlCue: null,
       modeLabel: '避障遥控',
       modeTone: 'normal',
       panelOpen: false,
@@ -550,11 +553,16 @@ function mount({ dev = true, initialAppState = 'active', dimensions = { fontScal
       maps: [],
       mapsLoading: false,
       pickingMap: false,
+      localization: null,
+      mapSave: { phase: 'idle', operationId: null, mapName: null, stageLabel: null, progress: null, error: null },
       setPickingMap() { },
       refreshMaps: async () => [],
       switchMode: async () => { },
       toggleAvoid: async () => { },
       stopMode: async () => { },
+      saveMap: async () => false,
+      cancelMapSave: async () => { },
+      clearMapSave() { },
       onEstop() { },
       resetEstop: async () => { },
       onManualTakeover() { },
@@ -562,6 +570,15 @@ function mount({ dev = true, initialAppState = 'active', dimensions = { fontScal
   };
   dependencies['../components/LingtuModePanel'] = {
     LingtuModePanel: 'LingtuModePanel',
+  };
+  dependencies['../components/LingtuMapPickerModal'] = {
+    LingtuMapPickerModal: 'LingtuMapPickerModal',
+  };
+  dependencies['../components/MediaGalleryModal'] = {
+    MediaGalleryModal: 'MediaGalleryModal',
+  };
+  dependencies['../services/controlMediaGallery'] = {
+    isMediaGalleryAvailable: () => false,
   };
 
   const statusBentoModule = { exports: {} };
@@ -1272,7 +1289,7 @@ test('production control center exposes truthful status and offline preview stic
   for (const entry of ['map', 'tasks', 'routes', 'connection']) assert.ok(screen.find(`control-open-${entry}`));
   assert.equal(screen.find('control-recall').props.disabled, true);
   assert.ok(screen.find('control-terrain-mode'));
-  for (const mode of ['flat', 'stairs', 'platform']) assert.equal(screen.find(`control-terrain-mode-${mode}`).props.disabled, true);
+  for (const mode of ['flat', 'stairs', 'platform', 'spin', 'jump']) assert.equal(screen.find(`control-terrain-mode-${mode}`).props.disabled, true);
   assert.equal(typeof screen.find('control-terrain-mode-recovery').props.onPress, 'function');
   assert.equal(screen.find('control-preview-toggle'), undefined);
   assert.equal(screen.find('control-stop-disabled'), undefined);
@@ -1552,7 +1569,11 @@ test('real control session feeds slot buttons and dispatches the advertised ID i
     if (landscape) { openSettings(screen, 'control-open-policy'); screen.render(); }
     const prefix = landscape ? 'control-mode-' : 'control-terrain-mode-';
     assert.equal(screen.find(`${prefix}flat`).props.disabled, true);
-    assert.equal(screen.find(`${prefix}platform`).props.disabled, true);
+    if (landscape) {
+      assert.equal(screen.find('control-mode-platform').props.disabled, true);
+    } else {
+      assert.equal(screen.find('control-terrain-mode-platform'), undefined);
+    }
     assert.equal(screen.find(`${prefix}stairs`).props.disabled, false);
     screen.find(`${prefix}stairs`).props.onPress(); screen.render();
     assert.equal(calls.length, 0);
@@ -1592,6 +1613,8 @@ test('landscape mode entry opens real policy selection without executing a polic
   assert.equal(screen.find('control-mode-flat').props.disabled, false);
   assert.equal(screen.find('control-mode-stairs').props.disabled, true);
   assert.equal(screen.find('control-mode-platform').props.disabled, true);
+  assert.equal(screen.find('control-mode-spin').props.disabled, true);
+  assert.equal(screen.find('control-mode-jump').props.disabled, true);
   assert.equal(screen.find('control-mode-recovery'), undefined);
   assert.equal(called, 0);
   assert.equal(screen.pair.disabled, true);
@@ -2643,6 +2666,14 @@ test('touch release uses the neutral callback and blocked posture has a visible 
   screen.unmount();
 });
 
+function expandHudModes(screen) {
+  const toggle = screen.find('control-hud-mode-drawer-toggle');
+  if (toggle && !toggle.props.accessibilityState?.expanded) {
+    toggle.props.onPress();
+    screen.render();
+  }
+}
+
 function selectLeftCategory(screen, category) {
   if (category === 'policy') {
     if (screen.find('control-hud-action-dock')) {
@@ -2722,9 +2753,10 @@ test('receiving landscape video renders G20 HUD controls and confirms eligible t
   assert.equal(screen.pair.right.axis, 'x');
   assert.equal(screen.pair.left.axis, 'xy');
   assert.match(screen.copy, /THUNDER-01/); assert.match(screen.copy, /已连接/);
-  assert.match(screen.copy, /本设备控制/);
-  assert.match(screen.copy, /设备已解锁/);
+  assert.equal(screen.find('control-hud-local-control'), undefined, 'Redundant local-control tag is removed from driving HUD');
+  assert.equal(screen.find('control-hud-unlocked'), undefined, 'Redundant unlocked tag is removed from driving HUD');
   assert.match(screen.find('control-hud-battery-bar').props.children ? screen.copy : '', /80%/);
+  expandHudModes(screen);
   assert.ok(screen.find('control-hud-terrain-capsule-flat'));
   assert.match(screen.copy, /平地/);
   assert.match(screen.copy, /楼梯/);
@@ -2777,6 +2809,7 @@ test('receiving landscape video renders G20 HUD controls and confirms eligible t
   assert.equal(screen.find('control-hud-local-control'), undefined);
   screen.render({ safetyLock: false, runtimeState: terrainRuntime });
   selectLeftCategory(screen, 'policy');
+  expandHudModes(screen);
   screen.find('control-hud-terrain-capsule-stairs').props.onPress();
   await screen.settle();
   assert.deepEqual(policies, ['stairs'], 'Row 3 HUD terrain capsules switch immediately on 1 tap without modal confirmation');
@@ -3631,6 +3664,7 @@ test('body height panel enforces safety guards, dynamic robot range, mutual excl
   assert.equal(screen.find('control-hud-category-posture'), undefined);
   assert.equal(screen.find('control-hud-posture-height'), undefined);
   assert.ok(screen.find('control-hud-posture-prone'), '趴下 sits directly on bottom posture dock');
+  expandHudModes(screen);
   assert.ok(screen.find('control-hud-terrain-capsule-height'), '升降 sits at peer level with 平地/楼梯/高台');
   screen.find('control-hud-terrain-capsule-height').props.onPress();
   screen.render();
@@ -4151,6 +4185,7 @@ test('proactive alert banner, physical auto-hide discs, unified openSettingsSign
   screen.render();
   assert.equal(screen.hapticCalls.filter(k => k === 'step').length, 1);
 
+  expandHudModes(screen);
   screen.find('control-hud-terrain-capsule-height').props.onPress();
   screen.render();
   screen.find('control-hud-height-inc').props.onPress();
@@ -5014,7 +5049,7 @@ test('G20 and landscape HUD keep notifications strictly below top bar, clear of 
     screen.render();
     const speedBarStyle = flat(screen.find('control-hud-speed-limit-bar').props.style);
     if (effH < 410) {
-      assert.ok(speedBarStyle.top >= 126, `${vp.name}: speed limit bar top ${speedBarStyle.top} clears Row 4`);
+      assert.ok(speedBarStyle.top >= 88, `${vp.name}: speed limit bar top ${speedBarStyle.top} clears Row 2/3`);
     }
     screen.find('control-hud-speed-limit-toggle').props.onPress();
     screen.render();
@@ -5085,6 +5120,7 @@ test('G20 and landscape HUD keep notifications strictly below top bar, clear of 
     screen.render();
 
     // 7. Vertical left-edge 升降 rail: opens via Row 3 升降 mode capsule, suppresses passive prompt, anchors active hudNotice at bottom-center, and never shifts rail top.
+    expandHudModes(screen);
     screen.find('control-hud-terrain-capsule-height').props.onPress();
     screen.render();
     const overlayStackBefore = flat(screen.find('control-hud-overlay-stack').props.style);
@@ -5386,6 +5422,7 @@ test('gestures, policy switches in stationary walking, clearMotorFault, and norm
       speed: { linearMps: 0, lateralMps: 0, yawRps: 0, source: 'device' },
     },
   });
+  expandHudModes(screen);
   screen.find('control-hud-terrain-capsule-stairs').props.onPress();
   await screen.settle();
   screen.render({
@@ -5548,4 +5585,581 @@ test('G20 physical stop triggers Brainstem emergency stop without local lease, d
   }
 
   screen.unmount();
+});
+
+test('HUD hides misleading avoid toggle, shows control_state badge/cue, and maps yunzhuo_avoid to 遥控避障中', async () => {
+  const screen = mount({
+    dev: false,
+    landscapeDocksExpanded: false,
+    dimensions: { width: 960, height: 600, fontScale: 1 },
+    connected: true,
+    manualControlBlockedReason: '其他设备操控中',
+    runtimeState: {
+      controlLink: 'connected',
+      controlAuthority: 'not-held',
+      controlOwner: 'remote',
+      motorState: 'enabled',
+      posture: 'standing',
+      faultStatus: 'clear',
+    },
+    bodyHeight: {
+      available: true,
+      modeId: 'height',
+      active: false,
+      supported: true,
+      currentHeightM: 0.375,
+      targetHeightM: 0.375,
+      defaultHeightM: 0.375,
+      minHeightM: 0.15,
+      maxHeightM: 0.50,
+      rateMps: 0.1,
+    },
+    onSetBodyHeightMode: async () => { },
+    onSetBodyHeight: async () => { },
+    lingtuControl: {
+      available: true,
+      origin: 'http://192.168.66.13:5050',
+      state: {
+        mode: 'teleop_avoid',
+        activeMap: null,
+        teleopAvoid: true,
+        mapSaveAllowed: false,
+        switching: false,
+        estopActive: false,
+        availableModes: ['teleop', 'teleop_avoid', 'map', 'nav', 'explore'],
+        controlState: {
+          owner: 'yunzhuo_avoid',
+          delegated: true,
+          awaitCenterUnlock: true,
+          delegationDegraded: false,
+        },
+      },
+      controlState: {
+        owner: 'yunzhuo_avoid',
+        delegated: true,
+        awaitCenterUnlock: true,
+        delegationDegraded: false,
+      },
+      controlBadge: { label: '遥控避障', tone: 'ok' },
+      controlCue: { label: '摇杆回中解锁', tone: 'warn' },
+      localization: null,
+      mapSave: { phase: 'idle', operationId: null, mapName: null, stageLabel: null, progress: null, error: null },
+      modeLabel: '避障遥控',
+      modeTone: 'normal',
+      panelOpen: false,
+      setPanelOpen() { },
+      busy: false,
+      maps: [],
+      mapsLoading: false,
+      pickingMap: false,
+      setPickingMap() { },
+      refreshMaps: async () => [],
+      switchMode: async () => { },
+      toggleAvoid: async () => { },
+      stopMode: async () => { },
+      saveMap: async () => false,
+      cancelMapSave: async () => { },
+      clearMapSave() { },
+      onEstop() { },
+      resetEstop: async () => { },
+      onManualTakeover() { },
+    },
+  });
+  await screen.settle();
+
+  // User-selected layout: unified LingTu left tick rail (modes + inline 避障) mounts inside left telemetry.
+  const leftTelemetry = screen.find('control-hud-left-telemetry');
+  assert.ok(leftTelemetry);
+  const lingtuOverlay = screen.find('control-lingtu-overlay');
+  assert.ok(lingtuOverlay);
+  assert.equal(lingtuOverlay.props.children?.props?.controller?.state?.mode, 'teleop_avoid');
+  assert.equal(typeof lingtuOverlay.props.children?.props?.controller?.toggleAvoid, 'function');
+
+  // Concise control badge and unlock cue render cleanly.
+  assert.ok(screen.find('control-hud-lingtu-owner'));
+  assert.match(screen.copy, /遥控避障/);
+  assert.ok(screen.find('control-hud-lingtu-cue'));
+  assert.match(screen.copy, /摇杆回中解锁/);
+
+  // Body height rail reports 遥控避障中 instead of misleading 其他设备操控中.
+  expandHudModes(screen);
+  screen.find('control-hud-terrain-capsule-height').props.onPress();
+  screen.render();
+  assert.equal(screen.find('control-hud-height-hint').props.children, '遥控避障中');
+  assert.doesNotMatch(screen.copy, /其他设备操控中|需自动充电桩/);
+
+  screen.unmount();
+});
+
+test('P0-A/P0-D: G20 physical stop works in touch mode, overlays block sticks, and autonomous nav takeover gates motion', async () => {
+  const hardware = physicalFixture();
+  let stops = 0;
+  let lingtuEstops = 0;
+  let takeovers = 0;
+  let stickSends = 0;
+  const screen = mount({
+    dev: false,
+    landscapeDocksExpanded: false,
+    dimensions: { width: 960, height: 600, fontScale: 1 },
+    connected: true,
+    inputSource: 'touch',
+    g20Controller: hardware.controller,
+    runtimeState: {
+      controlLink: 'connected',
+      controlAuthority: 'not-held',
+      controlOwner: 'remote',
+      motorState: 'enabled',
+      fsmState: 'walking',
+      posture: 'standing',
+      faultStatus: 'clear',
+    },
+    operationReadiness: {
+      stop: { ready: true },
+    },
+    operationCallbacks: {
+      stop: async () => { stops += 1; },
+    },
+    productionInput: {
+      ready: false,
+      touchReady: false,
+      onDrive() {},
+      onTurn() {},
+      onSticks() { stickSends += 1; },
+      onInterrupt() {},
+    },
+    lingtuControl: {
+      available: true,
+      origin: 'http://192.168.50.1:5050',
+      state: {
+        mode: 'nav',
+        activeMap: 'lab_floor_1',
+        teleopAvoid: false,
+        mapSaveAllowed: false,
+        switching: false,
+        estopActive: false,
+        availableModes: ['teleop', 'nav', 'explore'],
+        controlState: { owner: 'autonomy', delegated: false, awaitCenterUnlock: false, delegationDegraded: false },
+      },
+      controlState: { owner: 'autonomy', delegated: false, awaitCenterUnlock: false, delegationDegraded: false },
+      controlBadge: { label: '自主运行', tone: 'ok' },
+      controlCue: null,
+      localization: null,
+      mapSave: { phase: 'idle', operationId: null, mapName: null, stageLabel: null, progress: null, error: null },
+      modeLabel: '导航',
+      modeTone: 'active',
+      panelOpen: false,
+      setPanelOpen() {},
+      busy: false,
+      maps: ['lab_floor_1'],
+      mapsLoading: false,
+      pickingMap: false,
+      setPickingMap() {},
+      refreshMaps: async () => ['lab_floor_1'],
+      switchMode: async () => true,
+      toggleAvoid: async () => {},
+      stopMode: async () => true,
+      saveMap: async () => false,
+      cancelMapSave: async () => {},
+      clearMapSave() {},
+      onEstop: async () => { lingtuEstops += 1; return 'unconfirmed'; },
+      resetEstop: async () => {},
+      onManualTakeover: async () => { takeovers += 1; return false; },
+    },
+  });
+  await screen.settle();
+
+  // 1. Calibrated fresh G20 physical stop key MUST trigger BOTH Brainstem & LingTu E-STOP even in touch input mode!
+  hardware.sample({ pressed: ['stop'] });
+  await screen.settle();
+  assert.equal(stops, 1, 'G20 physical stop must trigger Brainstem stop in touch mode');
+  assert.equal(lingtuEstops, 1, 'G20 physical stop must trigger LingTu E-STOP in touch mode');
+
+  // 2. Switch to physical mode while LingTu is in autonomous nav & Brainstem controlOwner='remote':
+  //    deflecting stick MUST invoke onManualTakeover without sending non-zero stick commands in the same tick!
+  screen.render({ inputSource: 'physical' });
+  hardware.sample({ neutral: true });
+  hardware.sample({ moving: true });
+  await screen.settle();
+  assert.equal(takeovers, 1, 'physical stick deflection during autonomous nav must trigger takeover even when controlOwner=remote');
+  assert.equal(stickSends, 0, 'non-zero stick samples must not be sent while autonomous exit is unconfirmed');
+
+  // 3. When 3D map picker is open (pickingMap=true), physical sticks are blocked even in teleop!
+  screen.render({
+    inputSource: 'physical',
+    runtimeState: {
+      controlLink: 'connected',
+      controlAuthority: 'held',
+      controlOwner: 'this-device',
+      motorState: 'enabled',
+      fsmState: 'standing',
+      posture: 'standing',
+      faultStatus: 'clear',
+    },
+    lingtuControl: {
+      available: true,
+      origin: 'http://192.168.50.1:5050',
+      state: { mode: 'teleop_avoid', activeMap: null, teleopAvoid: true, mapSaveAllowed: false, switching: false, estopActive: false, availableModes: ['teleop', 'nav'], controlState: null },
+      controlState: null, controlBadge: null, controlCue: null, localization: null,
+      mapSave: { phase: 'idle', operationId: null, mapName: null, stageLabel: null, progress: null, error: null },
+      modeLabel: '避障', modeTone: 'normal', panelOpen: false, setPanelOpen() {}, busy: false, maps: [], mapsLoading: false,
+      pickingMap: true, setPickingMap() {}, refreshMaps: async () => [], switchMode: async () => true, toggleAvoid: async () => {},
+      stopMode: async () => true, saveMap: async () => false, cancelMapSave: async () => {}, clearMapSave() {},
+      onEstop: async () => 'confirmed', resetEstop: async () => {}, onManualTakeover: async () => true,
+    },
+  });
+  hardware.sample({ neutral: true });
+  hardware.sample({ moving: true });
+  await screen.settle();
+  assert.equal(stickSends, 0, 'physical sticks must be blocked while 3D map picker overlay is open');
+  screen.unmount();
+});
+
+test('dual-path E-STOP waits for dispatched LingTu stop even when available=false and portrait stop stays enabled while submitted', async () => {
+  let resolveBrainstemStop;
+  let resolveLingtuStop;
+  const screen = mount({
+    dev: false,
+    dimensions: { width: 390, height: 844, fontScale: 1 },
+    connected: true,
+    runtimeState: {
+      controlLink: 'connected',
+      controlAuthority: 'held',
+      controlOwner: 'this-device',
+      motorState: 'enabled',
+      fsmState: 'standing',
+      posture: 'standing',
+      faultStatus: 'clear',
+    },
+    operationReadiness: {
+      stop: { ready: true },
+    },
+    operationCallbacks: {
+      stop: () => new Promise(resolve => { resolveBrainstemStop = resolve; }),
+    },
+    lingtuControl: {
+      available: false,
+      origin: 'http://192.168.50.1:5050',
+      state: null,
+      controlState: null, controlBadge: null, controlCue: null, localization: null,
+      mapSave: { phase: 'idle', operationId: null, mapName: null, stageLabel: null, progress: null, error: null },
+      modeLabel: '避障', modeTone: 'normal', panelOpen: false, setPanelOpen() {}, busy: false, maps: [], mapsLoading: false,
+      pickingMap: false, setPickingMap() {}, refreshMaps: async () => [], switchMode: async () => true, toggleAvoid: async () => {},
+      stopMode: async () => true, saveMap: async () => false, cancelMapSave: async () => {}, clearMapSave() {},
+      onEstop: () => new Promise(resolve => { resolveLingtuStop = resolve; }),
+      resetEstop: async () => {}, onManualTakeover: async () => true,
+    },
+  });
+  await screen.settle();
+
+  // Trigger E-STOP in portrait layout.
+  const stopBtn = screen.find('control-action-stop');
+  assert.ok(stopBtn);
+  stopBtn.props.onPress();
+  await screen.settle();
+  // While submitted, portrait stop button MUST remain enabled so operator can re-press E-STOP!
+  assert.equal(screen.find('control-action-stop')?.props?.disabled, false, 'portrait E-STOP must remain repeatable while submitted');
+
+  // Brainstem stop resolves and robot reports stopped, while LingTu E-STOP is still pending!
+  resolveBrainstemStop();
+  screen.render({
+    runtimeState: {
+      controlLink: 'connected',
+      controlAuthority: 'not-held',
+      controlOwner: 'none',
+      motorState: 'disabled',
+      fsmState: 'grounded',
+      posture: 'sitting',
+      faultStatus: 'clear',
+    },
+  });
+  await screen.settle();
+  const statusPendingNode = screen.find('control-action-status-stop');
+  const statusPending = Array.isArray(statusPendingNode?.props?.children)
+    ? statusPendingNode.props.children.join('')
+    : String(statusPendingNode?.props?.children ?? '');
+  assert.ok(!statusPending.includes('已完成'), `must not report 已完成 while LingTu E-STOP is still pending, got: ${statusPending}`);
+
+  // LingTu E-STOP resolves unconfirmed -> must surface 停止未确认 (failed).
+  resolveLingtuStop('unconfirmed');
+  await screen.settle();
+  const statusFailedNode = screen.find('control-action-status-stop');
+  const statusFailed = Array.isArray(statusFailedNode?.props?.children)
+    ? statusFailedNode.props.children.join('')
+    : String(statusFailedNode?.props?.children ?? '');
+  assert.ok(statusFailed.includes('停止未确认'), `expected 停止未确认 after LingTu unconfirmed, got: ${statusFailed}`);
+  screen.unmount();
+});
+
+test('landscape HUD and portrait mode list support all 5 slots (flat, stairs, platform, spin/handstand, jump)', async () => {
+  const switched = [];
+  const runtimeWithAll5 = {
+    controlLink: 'connected',
+    controlAuthority: 'held',
+    controlOwner: 'this-device',
+    posture: 'standing',
+    fsmState: 'standing',
+    motorState: 'enabled',
+    faultStatus: 'clear',
+    currentPolicy: { id: 'flat', label: '平地模式', terrainModeId: 'flat' },
+    policyCatalogStatus: 'synced',
+    policyOptions: [
+      { id: 'flat', label: '平地模式', terrainModeId: 'flat' },
+      { id: 'stairs', label: '楼梯模式', terrainModeId: 'stairs' },
+      { id: 'platform', label: '高台模式', terrainModeId: 'platform' },
+      { id: 'handstand', label: '陀螺模式', terrainModeId: 'spin' },
+      { id: 'jump', label: '跳跃模式', terrainModeId: 'jump' },
+    ],
+    terrainMode: {
+      current: 'flat',
+      catalogStatus: 'synced',
+      source: 'device',
+      options: [
+        { id: 'flat', label: '平地模式' },
+        { id: 'stairs', label: '楼梯模式' },
+        { id: 'platform', label: '高台模式' },
+        { id: 'spin', label: '陀螺模式' },
+        { id: 'jump', label: '跳跃模式' },
+      ],
+    },
+  };
+  const screen = mount({
+    dev: false,
+    landscapeDocksExpanded: true,
+    dimensions: { width: 844, height: 390, fontScale: 1 },
+    connected: true,
+    runtimeState: runtimeWithAll5,
+    operationReadiness: { switchPolicy: { ready: true } },
+    operationCallbacks: { switchPolicy: async id => { switched.push(id); } },
+  });
+  await screen.settle();
+  expandHudModes(screen);
+  assert.ok(screen.find('control-hud-terrain-row-0'));
+  assert.ok(screen.find('control-hud-terrain-capsule-flat'));
+  assert.ok(screen.find('control-hud-terrain-capsule-stairs'));
+  assert.ok(screen.find('control-hud-terrain-capsule-platform'));
+  assert.ok(screen.find('control-hud-terrain-capsule-spin'));
+  assert.ok(screen.find('control-hud-terrain-capsule-jump'));
+  assert.match(screen.copy, /陀螺/);
+  assert.match(screen.copy, /跳跃/);
+
+  screen.find('control-hud-terrain-capsule-spin').props.onPress();
+  await screen.settle();
+  screen.find('control-hud-terrain-capsule-jump').props.onPress();
+  await screen.settle();
+  assert.deepEqual(switched, ['handstand', 'jump']);
+  screen.unmount();
+});
+
+test('dual-stance X and elbow UI shows only activated modes, hides unactivated height, and switches stance cleanly', async () => {
+  const switched = [];
+  const policyOptions = [
+    { id: 'flat', label: '平地模式', terrainModeId: 'flat' },
+    { id: 'stairs', label: '楼梯模式', terrainModeId: 'stairs' },
+    { id: 'elbow_flat', label: '全肘平地', terrainModeId: 'flat', stance: 'elbow' },
+    { id: 'elbow_jump', label: '全肘跳跃', terrainModeId: 'jump', stance: 'elbow' },
+  ];
+  const baseRuntime = {
+    controlLink: 'connected',
+    controlAuthority: 'held',
+    controlOwner: 'this-device',
+    posture: 'standing',
+    fsmState: 'standing',
+    motorState: 'enabled',
+    faultStatus: 'clear',
+    policyCatalogStatus: 'synced',
+    policyOptions,
+  };
+  const xRuntime = {
+    ...baseRuntime,
+    currentPolicy: { id: 'flat', label: '平地模式', terrainModeId: 'flat' },
+    terrainMode: {
+      current: 'flat',
+      catalogStatus: 'synced',
+      source: 'device',
+      options: [
+        { id: 'flat', label: '平地模式' },
+        { id: 'stairs', label: '楼梯模式' },
+      ],
+    },
+  };
+  const hiddenHeight = {
+    available: false,
+    modeId: null,
+    active: false,
+    supported: false,
+    currentHeightM: null,
+    targetHeightM: null,
+    defaultHeightM: 0.375,
+    minHeightM: 0.25,
+    maxHeightM: 0.50,
+    rateMps: 0.05,
+  };
+  const screen = mount({
+    dev: false,
+    landscapeDocksExpanded: true,
+    dimensions: { width: 844, height: 390, fontScale: 1 },
+    connected: true,
+    runtimeState: xRuntime,
+    bodyHeight: hiddenHeight,
+    operationReadiness: { switchPolicy: { ready: true } },
+    operationCallbacks: { switchPolicy: async id => { switched.push(id); } },
+  });
+  await screen.settle();
+
+  // Starts folded as inline horizontal pill: [ X式 ▸ | 平地 ▸ ].
+  assert.equal(screen.find('control-hud-stance-menu'), undefined);
+  assert.equal(screen.find('control-hud-terrain-row-0'), undefined);
+  assert.equal(screen.find('control-hud-mode-header').props.children.props.children, 'X式 ▸');
+  assert.equal(screen.find('control-hud-mode-drawer-toggle').props.children.props.children, '平地 ▸');
+
+  // Tap [ X式 ▸ ] -> fans out [ X式 全肘 ‹ ] inline; tap 全肘 -> switches policy AND fans out modes inline.
+  screen.find('control-hud-mode-header').props.onPress();
+  await screen.settle();
+  assert.ok(screen.find('control-hud-stance-menu'));
+  assert.ok(screen.find('control-hud-stance-x'));
+  assert.ok(screen.find('control-hud-stance-elbow'));
+  assert.equal(screen.find('control-hud-stance-x').props.disabled, false);
+  assert.equal(screen.find('control-hud-stance-x').props.accessibilityState.selected, true);
+  assert.equal(screen.find('control-hud-stance-elbow').props.disabled, false);
+  assert.equal(screen.find('control-hud-stance-elbow').props.accessibilityState.selected, false);
+
+  screen.find('control-hud-stance-elbow').props.onPress();
+  await screen.settle();
+  assert.deepEqual(switched, ['elbow_flat']);
+
+  screen.render({
+    runtimeState: {
+      ...baseRuntime,
+      currentPolicy: { id: 'elbow_flat', label: '全肘平地', terrainModeId: 'flat', stance: 'elbow' },
+      terrainMode: {
+        current: 'flat',
+        catalogStatus: 'synced',
+        source: 'device',
+        options: [
+          { id: 'flat', label: '全肘平地' },
+          { id: 'jump', label: '全肘跳跃' },
+        ],
+      },
+    },
+    bodyHeight: {
+      ...hiddenHeight,
+      available: true,
+      modeId: 'elbow_height',
+    },
+  });
+  await screen.settle();
+  assert.equal(screen.find('control-hud-stance-menu'), undefined, 'picking stance closes stance menu');
+  assert.equal(screen.find('control-hud-mode-header').props.children.props.children, '全肘 ▸');
+  assert.equal(screen.find('control-hud-mode-drawer-toggle').props.children.props.children, '‹');
+  assert.ok(screen.find('control-hud-terrain-row-0'), 'switching stance auto-expands mode options inline');
+  assert.ok(screen.find('control-hud-terrain-capsule-flat'));
+  assert.ok(screen.find('control-hud-terrain-capsule-jump'));
+  assert.ok(screen.find('control-hud-terrain-capsule-height'));
+  assert.equal(screen.find('control-hud-terrain-capsule-stairs'), undefined);
+  assert.equal(screen.find('control-hud-terrain-capsule-platform'), undefined);
+  assert.equal(screen.find('control-hud-terrain-capsule-spin'), undefined);
+
+  screen.find('control-hud-terrain-capsule-jump').props.onPress();
+  await screen.settle();
+  assert.deepEqual(switched, ['elbow_flat', 'elbow_jump']);
+
+  // Tapping ‹ folds back to [ 全肘 ▸ | 跳跃 ▸ ]; tapping again re-expands inline.
+  screen.find('control-hud-mode-drawer-toggle').props.onPress();
+  await screen.settle();
+  assert.equal(screen.find('control-hud-terrain-row-0'), undefined);
+  screen.find('control-hud-mode-drawer-toggle').props.onPress();
+  await screen.settle();
+  assert.ok(screen.find('control-hud-terrain-row-0'));
+
+  // Bottom primary dock & camera dock fold into compact pills and expand cleanly without mutating motor state.
+  assert.ok(screen.find('control-hud-motor-power'));
+  assert.ok(screen.find('control-hud-quick-stand'));
+  screen.find('control-hud-primary-dock-toggle').props.onPress();
+  await screen.settle();
+  assert.equal(screen.find('control-hud-motor-power'), undefined);
+  assert.equal(screen.find('control-hud-quick-stand'), undefined);
+  assert.ok(screen.find('control-hud-primary-dock-toggle'));
+  screen.find('control-hud-primary-dock-toggle').props.onPress();
+  await screen.settle();
+  assert.ok(screen.find('control-hud-motor-power'));
+  assert.ok(screen.find('control-hud-quick-stand'));
+
+  assert.ok(screen.find('control-hud-photo-capture'));
+  assert.ok(screen.find('control-hud-camera-count-toggle'));
+  screen.find('control-hud-camera-dock-toggle').props.onPress();
+  await screen.settle();
+  assert.equal(screen.find('control-hud-photo-capture'), undefined);
+  assert.equal(screen.find('control-hud-camera-count-toggle'), undefined);
+  assert.ok(screen.find('control-hud-camera-dock-toggle'));
+  screen.find('control-hud-camera-dock-toggle').props.onPress();
+  await screen.settle();
+  assert.ok(screen.find('control-hud-photo-capture'));
+  assert.ok(screen.find('control-hud-camera-count-toggle'));
+
+  // Re-open stance dropdown from [ 全肘 ▸ ] and switch back to X式.
+  screen.find('control-hud-mode-header').props.onPress();
+  await screen.settle();
+  assert.ok(screen.find('control-hud-stance-menu'));
+  screen.find('control-hud-stance-x').props.onPress();
+  await screen.settle();
+  assert.deepEqual(switched, ['elbow_flat', 'elbow_jump', 'flat']);
+
+  screen.render({
+    runtimeState: {
+      ...xRuntime,
+      policyOptions: [
+        { id: 'flat', label: '平地模式', terrainModeId: 'flat' },
+        { id: 'stairs', label: '楼梯模式', terrainModeId: 'stairs' },
+      ],
+    },
+    bodyHeight: hiddenHeight,
+  });
+  await screen.settle();
+  assert.equal(screen.find('control-hud-stance-menu'), undefined);
+  assert.equal(screen.find('control-hud-stance-x'), undefined);
+  assert.equal(screen.find('control-hud-stance-elbow'), undefined);
+  assert.equal(screen.find('control-hud-mode-header').props.children.props.children, '常规');
+  screen.unmount();
+
+  const portraitSwitched = [];
+  const portrait = mount({
+    dev: false,
+    dimensions: { width: 430, height: 900, fontScale: 1 },
+    connected: true,
+    runtimeState: xRuntime,
+    operationReadiness: { switchPolicy: { ready: true } },
+    operationCallbacks: { switchPolicy: async id => { portraitSwitched.push(id); } },
+  });
+  await portrait.settle();
+  assert.ok(portrait.find('control-portrait-stance-x'));
+  assert.ok(portrait.find('control-portrait-stance-elbow'));
+  assert.equal(portrait.find('control-portrait-stance-x').props.disabled, true);
+  assert.equal(portrait.find('control-portrait-stance-elbow').props.disabled, false);
+  assert.ok(portrait.find('control-terrain-mode-flat'));
+  assert.ok(portrait.find('control-terrain-mode-stairs'));
+  assert.equal(portrait.find('control-terrain-mode-platform'), undefined);
+  assert.equal(portrait.find('control-terrain-mode-spin'), undefined);
+  assert.equal(portrait.find('control-terrain-mode-jump'), undefined);
+
+  portrait.find('control-portrait-stance-elbow').props.onPress();
+  await portrait.settle();
+  assert.deepEqual(portraitSwitched, ['elbow_flat']);
+  portrait.unmount();
+});
+
+test('cold-start settling curtain blocks portrait flash before Android orientation settles and app.json keeps dark splash config', () => {
+  const appSource = readFileSync(new URL('../App.tsx', import.meta.url), 'utf8');
+  const curtainIdx = appSource.indexOf('testID="landscape-settling-curtain"');
+  const guardIdx = appSource.indexOf('<LandscapeGuard />');
+  assert.ok(curtainIdx > 0 && guardIdx > curtainIdx, 'App.tsx must render dark settling curtain before LandscapeGuard');
+  assert.match(
+    appSource,
+    /viewportWidth <= 0 \|\| viewportHeight <= 0 \|\| \(portraitGuardActive && Platform\.OS === 'android' && !androidPortraitSettled\)/,
+  );
+
+  const appConfig = JSON.parse(readFileSync(new URL('../app.json', import.meta.url), 'utf8'));
+  const splashPlugin = appConfig.expo.plugins.find(entry => Array.isArray(entry) && entry[0] === 'expo-splash-screen');
+  assert.ok(splashPlugin, 'app.json must configure expo-splash-screen');
+  assert.equal(splashPlugin[1].backgroundColor, '#141414');
+  assert.equal(splashPlugin[1].dark?.backgroundColor, '#141414');
 });

@@ -84,6 +84,15 @@
           "isAndroidMotionActivityEnabled": false
         }
       ],
+      [
+        "expo-splash-screen",
+        {
+          "backgroundColor": "#141414",
+          "dark": {
+            "backgroundColor": "#141414"
+          }
+        }
+      ],
       "./plugins/withLegacyBleLocationPermissions",
       "./plugins/withPinnedWebRtcAndroid",
       "./plugins/withReceiveOnlyWebRtc",

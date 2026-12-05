@@ -4,11 +4,25 @@ import android.content.pm.PackageManager
 
 class Intent(val action: String? = null) {
   var flags: Int = 0
+  var componentClassName: String? = null
+  val extras = mutableMapOf<String, String?>()
 
   fun addFlags(flags: Int): Intent {
     this.flags = this.flags or flags
     return this
   }
+
+  fun setClassName(packageName: String, className: String): Intent {
+    this.componentClassName = "$packageName/$className"
+    return this
+  }
+
+  fun putExtra(key: String, value: String?): Intent {
+    extras[key] = value
+    return this
+  }
+
+  fun getStringExtra(key: String): String? = extras[key]
 
   companion object {
     const val FLAG_ACTIVITY_NEW_TASK = 0x10000000
@@ -22,6 +36,7 @@ abstract class BroadcastReceiver {
 
 open class Context {
   val applicationContext: Context get() = this
+  val packageName: String = "com.doso.robot"
   val contentResolver: Any = Any()
   val connectivity = android.net.ConnectivityManager()
   val wifi = android.net.wifi.WifiManager()

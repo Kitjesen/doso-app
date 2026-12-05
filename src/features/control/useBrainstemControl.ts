@@ -33,9 +33,12 @@ export function useBrainstemControl({ ownerKey, ready, autoConnectEndpoint, auto
   const recovery = useMemo(() => new BrainstemConnectionRecovery(session, () => performance.now(),
     (endpoint, principal) => connectedCallback.current?.(endpoint, principal)), [session]);
   const callbacks = useMemo(() => ({
-    connect: recovery.connect.bind(recovery), action: session.action.bind(session), acquire: session.acquire.bind(session),
+    connect: recovery.connect.bind(recovery),
+    autoConnect: recovery.autoConnect.bind(recovery),
+    action: session.action.bind(session), acquire: session.acquire.bind(session),
     retryNow: () => recovery.retryNow(),
     manualReconnect: () => recovery.manualReconnect(),
+    setDelegatedAvoid: (active: boolean) => session.setDelegatedAvoid(active),
     setImuNotifyEnabled: (enabled: boolean) => session.setImuNotifyEnabled(enabled),
     setSpeedMode: (mode: 'normal' | 'high') => session.setSpeedMode(mode),
     onSetBodyHeightMode: (enabled: boolean) => session.setBodyHeightMode(enabled),
@@ -49,6 +52,7 @@ export function useBrainstemControl({ ownerKey, ready, autoConnectEndpoint, auto
     turn: (vector: ControlVector) => session.turn(vector).catch(() => undefined),
     sticks: (drive: ControlVector, turn: ControlVector, sampledAtMonotonicMs?: number) => session.sticks(drive, turn, sampledAtMonotonicMs).catch(() => undefined),
     interrupt: () => session.interrupt().catch(() => undefined),
+    releaseControl: () => session.interrupt(false),
     disconnect: recovery.disconnect.bind(recovery), suspend: recovery.suspend.bind(recovery),
     operationCallbacks: {
       stop: () => session.emergencyStop(), stand: () => session.action('stand-up'), sit: () => session.action('sit-down'),
@@ -112,6 +116,7 @@ export function useBrainstemControl({ ownerKey, ready, autoConnectEndpoint, auto
   return { state: session.state, runtimeState: { ...session.runtimeState, signal }, latencyMs: session.latencyMs, speedMode: session.speedMode, bodyHeight: session.bodyHeight, recoveryStatus: session.recoveryStatus, operationReadiness: session.operationReadiness,
     canAcquire: session.canAcquire, canUseManualControl: session.canUseManualControl,
     canBeginManualControl: session.canBeginManualControl, canBeginTouchControl: session.canBeginTouchControl,
+    canReconnectAfterFailure: session.canReconnectAfterFailure,
     touchBlockedReason: session.touchBlockedReason, manualPrepared: session.state.manualPrepared,
     reconnecting: recovery.reconnecting, ...callbacks
   };

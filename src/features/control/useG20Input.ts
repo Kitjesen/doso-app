@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AppState } from 'react-native';
 import { g20Input } from '../../services/g20Input';
-import { beginG20Calibration, G20_INPUT_MAX_AGE_MS, isG20Calibrated, learnG20Axis, learnG20Button,
+import { beginG20Calibration, G20_INPUT_MAX_AGE_MS, isG20Calibrated, isG20StopButtonPressed, learnG20Axis, learnG20Button,
   parseG20Sample, projectG20Input, type G20Axis, type G20ButtonAction, type G20Calibration, type G20Frame, type G20Sample } from './g20InputModel';
 
 export type G20InputEvent = Readonly<{ sample: G20Sample | null; frame: G20Frame | null }>;
@@ -126,8 +126,25 @@ export function useG20Input(active: boolean) {
         catch { fail('无法验证通道配置，请重新校验'); return; }
       }
       if (calibration && isG20Calibrated(calibration)) {
-        try { frame = projectG20Input(calibration, sample); }
-        catch { calibration = null; message = '输入配置已变化，请重新校验'; }
+        try {
+          frame = projectG20Input(calibration, sample);
+        } catch (error) {
+          if (error && typeof error === 'object' && 'ambiguousButton' in error) {
+            // Do not destroy a valid calibration during a transient non-stop button transition,
+            // and keep the mapped stop button independently reachable with zero motion.
+            message = '按键状态不明确，请松开按键';
+            if (isG20StopButtonPressed(calibration, sample)) {
+              frame = {
+                vector: { leftX: 0, leftY: 0, rightX: 0, rightY: 0 },
+                pressed: ['stop'],
+                neutral: false,
+              };
+            }
+          } else {
+            calibration = null;
+            message = '输入配置已变化，请重新校验';
+          }
+        }
       }
       const calibrating = calibration ? beginCalibration || state.current.calibrating : false;
       // Control subscribers receive every sample; channel labels do not need a 50 Hz React render.

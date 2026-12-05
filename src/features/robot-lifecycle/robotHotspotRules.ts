@@ -27,6 +27,10 @@ export type ParsedRobotHotspotQr = Readonly<{
   secured: boolean;
 }>;
 
+export type ParsedRobotConnectQr =
+  | Readonly<{ kind: 'hotspot'; qr: ParsedRobotHotspotQr }>
+  | Readonly<{ kind: 'endpoint'; host: string; port: number }>;
+
 function unescapeWifiQrField(raw: string): string {
   let out = '';
   for (let i = 0; i < raw.length; i += 1) {
@@ -98,6 +102,92 @@ export function parseRobotHotspotQrPayload(raw: string | null | undefined): Pars
     return null;
   }
   return Object.freeze({ rule, ssid: rule.ssid, passphrase: null, secured: false });
+}
+
+function isStrictPrivateIpv4(host: string): boolean {
+  const parts = host.split('.');
+  if (parts.length !== 4) return false;
+  const nums: number[] = [];
+  for (const part of parts) {
+    if (!/^(0|[1-9][0-9]{0,2})$/.test(part)) return false;
+    const n = Number(part);
+    if (n < 0 || n > 255) return false;
+    nums.push(n);
+  }
+  return nums[0] === 10
+    || (nums[0] === 172 && nums[1] >= 16 && nums[1] <= 31)
+    || (nums[0] === 192 && nums[1] === 168);
+}
+
+/**
+ * Parses any supported robot connect QR payload:
+ * 1. Factory Wi-Fi QR (`WIFI:T:WPA;S:DOSO-XXXXXX;P:...;;`)
+ * 2. Deep-link QR (`doso://connect?ssid=DOSO-XXXXXX&pass=...` or `doso://connect?host=192.168.x.x&port=13145`)
+ * 3. Direct private IPv4 QR (`192.168.x.x` or `192.168.x.x:13145`)
+ */
+export function parseRobotQrPayload(raw: string | null | undefined): ParsedRobotConnectQr | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 256) return null;
+
+  const wifiQr = parseRobotHotspotQrPayload(trimmed);
+  if (wifiQr) return Object.freeze({ kind: 'hotspot', qr: wifiQr });
+
+  if (/^doso:\/\//i.test(trimmed)) {
+    const qIdx = trimmed.indexOf('?');
+    if (qIdx < 0) return null;
+    const queryStr = trimmed.slice(qIdx + 1).split('#')[0] ?? '';
+    const params: Record<string, string> = {};
+    for (const pair of queryStr.split('&')) {
+      if (!pair) continue;
+      const eq = pair.indexOf('=');
+      const rawK = eq >= 0 ? pair.slice(0, eq) : pair;
+      const rawV = eq >= 0 ? pair.slice(eq + 1) : '';
+      let k = rawK;
+      let v = rawV;
+      try { k = decodeURIComponent(rawK.replace(/\+/g, ' ')); } catch { /* keep raw */ }
+      try { v = decodeURIComponent(rawV.replace(/\+/g, ' ')); } catch { /* keep raw */ }
+      const key = k.trim().toLowerCase();
+      if (key && !(key in params)) params[key] = v;
+    }
+    const ssidParam = params.ssid;
+    if (ssidParam) {
+      const rule = matchRobotHotspot(ssidParam);
+      if (!rule) return null;
+      const passParam = (params.pass ?? params.password ?? '').trim();
+      if (passParam.length > 0) {
+        if (!isValidWpa2Passphrase(passParam)) return null;
+        return Object.freeze({
+          kind: 'hotspot',
+          qr: Object.freeze({ rule, ssid: rule.ssid, passphrase: passParam, secured: true }),
+        });
+      }
+      return Object.freeze({
+        kind: 'hotspot',
+        qr: Object.freeze({ rule, ssid: rule.ssid, passphrase: null, secured: false }),
+      });
+    }
+    const hostParam = (params.host ?? params.ip ?? '').trim();
+    if (hostParam && isStrictPrivateIpv4(hostParam)) {
+      const portRaw = params.port;
+      const port = portRaw ? Number(portRaw) : ROBOT_HOTSPOT_PORT;
+      if (Number.isInteger(port) && port >= 1 && port <= 65535) {
+        return Object.freeze({ kind: 'endpoint', host: hostParam, port });
+      }
+    }
+    return null;
+  }
+
+  const stripped = trimmed.replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+  const match = /^([0-9.]+)(?::([0-9]{1,5}))?$/.exec(stripped);
+  if (match) {
+    const host = match[1];
+    const port = match[2] ? Number(match[2]) : ROBOT_HOTSPOT_PORT;
+    if (isStrictPrivateIpv4(host) && Number.isInteger(port) && port >= 1 && port <= 65535) {
+      return Object.freeze({ kind: 'endpoint', host, port });
+    }
+  }
+  return null;
 }
 
 export const ROBOT_HOTSPOT_RULES: readonly RobotHotspotRule[] = Object.freeze([

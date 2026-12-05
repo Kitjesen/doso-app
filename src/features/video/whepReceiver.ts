@@ -84,9 +84,9 @@ export class WhepReceiver {
     const released = this.retire(session);
     this.session = null;
     await session?.negotiation;
-    const results = await Promise.all([this.retiring, released]);
-    const lateResource = await this.deleteResource(session);
-    return results.every(Boolean) && lateResource;
+    const lateResourcePromise = this.deleteResource(session);
+    this.retiring = Promise.all([this.retiring, released, lateResourcePromise]).then(r => r.every(Boolean));
+    return this.retiring;
   }
   reconnect() { this.stop(); this.attempt = 0; this.start(); }
   async renew(viewerToken: string): Promise<boolean> {
@@ -112,17 +112,36 @@ export class WhepReceiver {
       id: `video-${++receiverSequence}`, retired: false, pc: null as Peer | null, stream: null as VideoStream | null,
       rotation: 0, streams: undefined as readonly string[] | undefined, abort: new AbortController(), postPending: false, resource: null as string | null, etag: null as string | null,
       timer: null as ReturnType<typeof setTimeout> | null, poll: null as ReturnType<typeof setTimeout> | null,
+      disconnectTimer: null as ReturnType<typeof setTimeout> | null,
       iceFinish: null as (() => void) | null, listener: null as (() => void) | null, trackListener: null as ((event: any) => void) | null,
       stageCancel: null as (() => void) | null,
       connectedAt: null as number | null, lastFrameAt: null as number | null, decoded: 0, answerAt: null as number | null,
       negotiation: null as Promise<void> | null, deletion: null as Promise<boolean> | null,
+      lastEmittedPhase: null as VideoSnapshot['phase'] | null,
+      lastEmittedStream: null as VideoStream | null,
+      lastEmittedRotation: -1,
+      lastEmittedError: null as VideoSnapshot['error'],
     };
   }
   private emit(session: NonNullable<WhepReceiver['session']>, phase: VideoSnapshot['phase'], error: VideoSnapshot['error'] = null) {
-    if (this.current(session)) this.publish({
+    if (!this.current(session)) return;
+    const stream = phase === 'receiving' || phase === 'connecting' ? session.stream : null;
+    if (
+      session.lastEmittedPhase === phase
+      && session.lastEmittedStream === stream
+      && session.lastEmittedRotation === session.rotation
+      && session.lastEmittedError === error
+    ) {
+      return;
+    }
+    session.lastEmittedPhase = phase;
+    session.lastEmittedStream = stream;
+    session.lastEmittedRotation = session.rotation;
+    session.lastEmittedError = error;
+    this.publish({
       id: session.id,
       phase,
-      stream: phase === 'receiving' || phase === 'connecting' ? session.stream : null,
+      stream,
       rotation: session.rotation,
       error,
       ...(session.streams ? { streams: session.streams } : {}),
@@ -166,6 +185,10 @@ export class WhepReceiver {
     // Let a sent offer finish within its existing budget so a late Location can be deleted.
     if (!session.postPending) { session.abort.abort(); if (session.timer !== null) this.runtime.clearTimeout(session.timer); }
     if (session.poll !== null) this.runtime.clearTimeout(session.poll);
+    if (session.disconnectTimer !== null) {
+      this.runtime.clearTimeout(session.disconnectTimer);
+      session.disconnectTimer = null;
+    }
     session.iceFinish?.();
     session.stageCancel?.();
     if (session.pc) {
@@ -234,14 +257,38 @@ export class WhepReceiver {
     const track = (event: any) => {
       if (!this.current(session)) return;
       if (event.track?.kind !== 'video') { event.track?.stop(); return; }
-      session.stream = event.streams?.[0] ?? this.runtime.makeStream(event.track);
+      const nextStream = event.streams?.[0] ?? this.runtime.makeStream(event.track);
+      if (session.stream && session.stream !== nextStream) {
+        try { session.stream.release?.(false); } catch { /* Already disposed. */ }
+      }
+      session.stream = nextStream;
       this.emit(session, session.lastFrameAt === null ? 'connecting' : 'receiving');
     };
     session.trackListener = track;
     session.listener = () => {
       if (!this.current(session)) return;
-      if (pc.connectionState === 'connected' && session.connectedAt === null) session.connectedAt = this.runtime.now();
-      if (['failed', 'disconnected', 'closed'].includes(pc.connectionState)) this.fail(session, 'connection');
+      if (pc.connectionState === 'connected') {
+        if (session.connectedAt === null) session.connectedAt = this.runtime.now();
+        if (session.disconnectTimer !== null) {
+          this.runtime.clearTimeout(session.disconnectTimer);
+          session.disconnectTimer = null;
+        }
+        return;
+      }
+      if (pc.connectionState === 'disconnected') {
+        if (session.disconnectTimer === null) {
+          session.disconnectTimer = this.runtime.setTimeout(() => {
+            session.disconnectTimer = null;
+            if (this.current(session) && pc.connectionState === 'disconnected') {
+              this.fail(session, 'connection');
+            }
+          }, 2500);
+        }
+        return;
+      }
+      if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+        this.fail(session, 'connection');
+      }
     };
     pc.addEventListener('track', track);
     pc.addEventListener('connectionstatechange', session.listener);
@@ -304,13 +351,23 @@ export class WhepReceiver {
       finally { if (timeout !== null) this.runtime.clearTimeout(timeout); }
       if (!this.current(session)) return;
       let decoded = 0;
-      stats?.forEach(report => { if (report.type === 'inbound-rtp' && (report.kind === 'video' || report.mediaType === 'video') && Number.isFinite(report.framesDecoded)) decoded += report.framesDecoded; });
-      if (decoded > session.decoded && session.stream) {
-        session.lastFrameAt = this.runtime.now();
-        this.attempt = 0;
-        this.emit(session, 'receiving');
+      let hasVideoReport = false;
+      stats?.forEach(report => {
+        if (report.type === 'inbound-rtp' && (report.kind === 'video' || report.mediaType === 'video') && Number.isFinite(report.framesDecoded)) {
+          hasVideoReport = true;
+          decoded += report.framesDecoded;
+        }
+      });
+      // Only update decoded baseline when stats actually returned a video inbound-rtp report;
+      // a getStats() timeout (stats === null) must never zero session.decoded and defeat frozen-video detection.
+      if (stats !== null && hasVideoReport) {
+        if (decoded > session.decoded && session.stream) {
+          session.lastFrameAt = this.runtime.now();
+          this.attempt = 0;
+          this.emit(session, 'receiving');
+        }
+        session.decoded = decoded;
       }
-      session.decoded = decoded;
     } catch { /* The bounded frame watchdog also handles missing decode statistics. */ }
     if (!this.current(session)) return;
     const now = this.runtime.now();

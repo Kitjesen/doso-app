@@ -27,6 +27,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 internal data class SnapshotOutput(
   val fileName: String,
@@ -60,18 +61,43 @@ internal object AndroidWebRtcCapture {
     val videoTrack = DosoWebRtcTrackLookup.resolveVideoTrack(reactContext, pcId, trackId, streamUrl)
       ?: throw IllegalStateException("当前未找到正在播放的 WebRTC 视频轨")
 
-    var nv21Bytes: ByteArray? = null
-    var srcWidth = 0
-    var srcHeight = 0
-    var frameRotation = 0
+    val capturedFrame = AtomicReference<VideoFrame?>(null)
     val captured = AtomicBoolean(false)
     val latch = CountDownLatch(1)
 
+    // Retain frame and immediately yield WebRTC's render callback thread; run YUV/JPEG off-thread.
     val sink = VideoSink { frame ->
       if (!captured.compareAndSet(false, true)) return@VideoSink
-      var i420: VideoFrame.I420Buffer? = null
       try {
-        i420 = frame.buffer.toI420()
+        frame.retain()
+        capturedFrame.set(frame)
+      } finally {
+        latch.countDown()
+      }
+    }
+
+    videoTrack.addSink(sink)
+    try {
+      if (!latch.await(SNAPSHOT_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+        // Release if a frame arrived right as the timeout elapsed.
+        capturedFrame.getAndSet(null)?.release()
+        throw IllegalStateException("等待实时视频帧超时，无法抓拍")
+      }
+    } finally {
+      try {
+        videoTrack.removeSink(sink)
+      } catch (_: Throwable) {
+      }
+    }
+
+    val frame = capturedFrame.getAndSet(null) ?: throw IllegalStateException("当前视频帧无效，无法抓拍")
+    var nv21Bytes: ByteArray? = null
+    var srcWidth = 0
+    var srcHeight = 0
+    val frameRotation = frame.rotation
+    try {
+      val i420 = frame.buffer.toI420()
+      try {
         if (i420 != null && i420.width > 0 && i420.height > 0) {
           nv21Bytes = MediaCaptureCore.packI420ToNv21(
             i420.dataY,
@@ -85,24 +111,12 @@ internal object AndroidWebRtcCapture {
           )
           srcWidth = i420.width
           srcHeight = i420.height
-          frameRotation = frame.rotation
         }
       } finally {
         i420?.release()
-        latch.countDown()
-      }
-    }
-
-    videoTrack.addSink(sink)
-    try {
-      if (!latch.await(SNAPSHOT_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
-        throw IllegalStateException("等待实时视频帧超时，无法抓拍")
       }
     } finally {
-      try {
-        videoTrack.removeSink(sink)
-      } catch (_: Throwable) {
-      }
+      frame.release()
     }
 
     val yuv = nv21Bytes ?: throw IllegalStateException("当前视频帧无效，无法抓拍")
@@ -123,24 +137,25 @@ internal object AndroidWebRtcCapture {
     if (totalRotation != 0) {
       val sourceBitmap = BitmapFactory.decodeByteArray(finalJpeg, 0, finalJpeg.size)
       if (sourceBitmap != null) {
-        val matrix = Matrix().apply { postRotate(totalRotation.toFloat()) }
-        val rotatedBitmap = Bitmap.createBitmap(
-          sourceBitmap,
-          0,
-          0,
-          sourceBitmap.width,
-          sourceBitmap.height,
-          matrix,
-          true,
-        )
+        var rotatedBitmap: Bitmap? = null
         try {
+          val matrix = Matrix().apply { postRotate(totalRotation.toFloat()) }
+          rotatedBitmap = Bitmap.createBitmap(
+            sourceBitmap,
+            0,
+            0,
+            sourceBitmap.width,
+            sourceBitmap.height,
+            matrix,
+            true,
+          )
           val rotatedOut = ByteArrayOutputStream()
           rotatedBitmap.compress(Bitmap.CompressFormat.JPEG, 92, rotatedOut)
           finalJpeg = rotatedOut.toByteArray()
           finalWidth = rotatedBitmap.width
           finalHeight = rotatedBitmap.height
         } finally {
-          if (rotatedBitmap !== sourceBitmap) rotatedBitmap.recycle()
+          if (rotatedBitmap != null && rotatedBitmap !== sourceBitmap) rotatedBitmap.recycle()
           sourceBitmap.recycle()
         }
       }
@@ -174,15 +189,18 @@ internal class ActiveWebRtcRecording private constructor(
 
   private var codec: MediaCodec? = null
   private var muxer: MediaMuxer? = null
-  private var muxerStarted = false
+  @Volatile private var muxerStarted = false
   private var trackIndex = -1
   private var useSemiPlanar = true
   private var configuredWidth = 0
   private var configuredHeight = 0
-  private var framesWritten = 0
+  private var encoderInputStride = 0
+  private var encoderInputSliceHeight = 0
+  @Volatile private var framesQueued = 0
+  @Volatile private var framesWritten = 0
   private var startNs = 0L
-  private var lastPtsUs = -1L
-  private var encoderFailed: Throwable? = null
+  @Volatile private var lastPtsUs = -1L
+  @Volatile private var encoderFailed: Throwable? = null
 
   private val sink = VideoSink { frame ->
     if (stopping.get() || cancelled.get() || encoderFailed != null) return@VideoSink
@@ -257,7 +275,13 @@ internal class ActiveWebRtcRecording private constructor(
     configuredHeight = height
     startNs = SystemClock.elapsedRealtimeNanos()
     val totalRotation = MediaCaptureCore.normalizeRotation(frame.rotation + rotationDegrees)
-    codec = createAvcEncoder(width, height)
+    val created = createAvcEncoder(width, height)
+    codec = created
+    val inputFmt = try { created.inputFormat } catch (_: Throwable) { null }
+    encoderInputStride = inputFmt?.takeIf { it.containsKey(MediaFormat.KEY_STRIDE) }
+      ?.getInteger(MediaFormat.KEY_STRIDE)?.takeIf { it >= width } ?: width
+    encoderInputSliceHeight = inputFmt?.takeIf { it.containsKey(MediaFormat.KEY_SLICE_HEIGHT) }
+      ?.getInteger(MediaFormat.KEY_SLICE_HEIGHT)?.takeIf { it >= height } ?: height
     muxer = MediaMuxer(tempFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4).apply {
       setOrientationHint(totalRotation)
     }
@@ -307,13 +331,21 @@ internal class ActiveWebRtcRecording private constructor(
       initializePipeline(frame)
     }
     val activeCodec = codec ?: return
-    val i420 = frame.buffer.toI420() ?: return
+    val srcBuffer = frame.buffer
+    val srcW = srcBuffer.width
+    val srcH = srcBuffer.height
+    if (srcW <= 0 || srcH <= 0) return
+    val scaled = if (MediaCaptureCore.evenDimension(srcW) != configuredWidth || MediaCaptureCore.evenDimension(srcH) != configuredHeight) {
+      srcBuffer.cropAndScale(0, 0, srcW, srcH, configuredWidth, configuredHeight)
+    } else {
+      null
+    }
+    val i420 = try {
+      (scaled ?: srcBuffer).toI420()
+    } finally {
+      scaled?.release()
+    } ?: return
     try {
-      val frameW = MediaCaptureCore.evenDimension(i420.width)
-      val frameH = MediaCaptureCore.evenDimension(i420.height)
-      if (frameW != configuredWidth || frameH != configuredHeight) {
-        return
-      }
       val inputIndex = activeCodec.dequeueInputBuffer(10_000L)
       if (inputIndex >= 0) {
         val inputBuffer: ByteBuffer? = activeCodec.getInputBuffer(inputIndex)
@@ -330,6 +362,8 @@ internal class ActiveWebRtcRecording private constructor(
               configuredWidth,
               configuredHeight,
               inputBuffer,
+              encoderInputStride,
+              encoderInputSliceHeight,
             )
           } else {
             MediaCaptureCore.packI420ToPlanar(
@@ -342,10 +376,13 @@ internal class ActiveWebRtcRecording private constructor(
               configuredWidth,
               configuredHeight,
               inputBuffer,
+              encoderInputStride,
+              encoderInputSliceHeight,
             )
           }
           val nowPtsUs = maxOf(lastPtsUs + 1L, (SystemClock.elapsedRealtimeNanos() - startNs) / 1000L)
           lastPtsUs = nowPtsUs
+          framesQueued += 1
           activeCodec.queueInputBuffer(inputIndex, 0, bytesWritten, nowPtsUs, 0)
         }
       }
@@ -359,13 +396,20 @@ internal class ActiveWebRtcRecording private constructor(
     try {
       if (!discard) {
         val activeCodec = codec
-        if (activeCodec != null) {
-          val inputIndex = activeCodec.dequeueInputBuffer(50_000L)
-          if (inputIndex >= 0) {
-            val ptsUs = maxOf(0L, lastPtsUs + 1L)
-            activeCodec.queueInputBuffer(inputIndex, 0, 0, ptsUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-            drainEncoder(true)
+        if (activeCodec != null && framesQueued > 0) {
+          var eosQueued = false
+          val deadlineMs = SystemClock.elapsedRealtime() + 600L
+          while (SystemClock.elapsedRealtime() < deadlineMs) {
+            drainEncoder(false)
+            val inputIndex = activeCodec.dequeueInputBuffer(20_000L)
+            if (inputIndex >= 0) {
+              val ptsUs = maxOf(0L, lastPtsUs + 1L)
+              activeCodec.queueInputBuffer(inputIndex, 0, 0, ptsUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+              eosQueued = true
+              break
+            }
           }
+          drainEncoder(eosQueued)
         }
       }
     } catch (error: Throwable) {
@@ -401,18 +445,27 @@ internal class ActiveWebRtcRecording private constructor(
       videoTrack.removeSink(sink)
     } catch (_: Throwable) {
     }
-    if (handler.post {
-      try {
-        finalizePipelineOnHandler(discard = cancelled.get())
-      } finally {
-        latch.countDown()
+    var drained = false
+    try {
+      if (handler.post {
+        try {
+          finalizePipelineOnHandler(discard = cancelled.get())
+        } finally {
+          latch.countDown()
+        }
+      }) {
+        drained = latch.await(4000, TimeUnit.MILLISECONDS)
       }
-    }) {
-      latch.await(4000, TimeUnit.MILLISECONDS)
+    } catch (_: InterruptedException) {
+      Thread.currentThread().interrupt()
+    } finally {
+      handlerThread.quitSafely()
     }
-    handlerThread.quitSafely()
 
     try {
+      if (!drained) {
+        throw IllegalStateException("录屏收尾超时，未生成完整文件")
+      }
       encoderFailed?.let { throw it }
       if (cancelled.get() || !muxerStarted || framesWritten <= 0 || !tempFile.exists() || tempFile.length() <= 0L) {
         throw IllegalStateException("未采集到足够视频帧，录屏未生成有效文件")
@@ -428,9 +481,11 @@ internal class ActiveWebRtcRecording private constructor(
         locationLabel = saved.locationLabel,
       )
     } finally {
-      try {
-        if (tempFile.exists()) tempFile.delete()
-      } catch (_: Throwable) {
+      if (drained) {
+        try {
+          if (tempFile.exists()) tempFile.delete()
+        } catch (_: Throwable) {
+        }
       }
     }
   }
@@ -443,19 +498,27 @@ internal class ActiveWebRtcRecording private constructor(
       videoTrack.removeSink(sink)
     } catch (_: Throwable) {
     }
-    if (handler.post {
-      try {
-        finalizePipelineOnHandler(discard = true)
-      } finally {
-        latch.countDown()
-      }
-    }) {
-      latch.await(2000, TimeUnit.MILLISECONDS)
-    }
-    handlerThread.quitSafely()
+    var drained = false
     try {
-      if (tempFile.exists()) tempFile.delete()
-    } catch (_: Throwable) {
+      if (handler.post {
+        try {
+          finalizePipelineOnHandler(discard = true)
+        } finally {
+          latch.countDown()
+        }
+      }) {
+        drained = latch.await(2000, TimeUnit.MILLISECONDS)
+      }
+    } catch (_: InterruptedException) {
+      Thread.currentThread().interrupt()
+    } finally {
+      handlerThread.quitSafely()
+      if (drained) {
+        try {
+          if (tempFile.exists()) tempFile.delete()
+        } catch (_: Throwable) {
+        }
+      }
     }
   }
 
@@ -472,7 +535,12 @@ internal class ActiveWebRtcRecording private constructor(
         ?: throw IllegalStateException("当前未找到正在播放的 WebRTC 视频轨")
       val tempFile = File(reactContext.cacheDir, "doso_rec_${System.nanoTime()}.mp4")
       val session = ActiveWebRtcRecording(reactContext, videoTrack, fileName, rotationDegrees, tempFile)
-      videoTrack.addSink(session.sink)
+      try {
+        videoTrack.addSink(session.sink)
+      } catch (e: Throwable) {
+        session.handlerThread.quitSafely()
+        throw e
+      }
       return session
     }
   }

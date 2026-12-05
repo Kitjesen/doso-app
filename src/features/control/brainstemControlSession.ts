@@ -7,7 +7,7 @@ import { projectBrainstemHistorySpeed, type BrainstemHistorySpeed } from '../../
 // @ts-expect-error Node 24 type stripping requires explicit TypeScript extensions.
 import { emptyRecoveryStatus, type RobotRecoveryCommand, type RobotRecoveryStatus } from './robotRecovery.ts';
 import type { BrainstemGrpcEndpoint, BrainstemGrpcProfile, BrainstemGrpcStatus } from '../../services/brainstemGrpc';
-import type { ControlActionReadiness, ControlOperation, ControlRuntimeState } from './controlOperations';
+import type { ControlActionReadiness, ControlOperation, ControlRuntimeState, ControlStanceId } from './controlOperations';
 // @ts-expect-error Node 24 type stripping requires explicit TypeScript extensions.
 import { currentPolicyFromProfile, profileOptions, terrainModeFromProfile } from '../../services/directRobotConnection.ts';
 // @ts-expect-error Node 24 type stripping requires explicit TypeScript extensions.
@@ -79,6 +79,7 @@ export class BrainstemControlSession {
   private sessionId: string | null = null;
   private retired = false;
   private stopUnconfirmed = false;
+  private pendingForceStopConnection: number | null = null;
   private authorityTouched = false;
   private settling = 0;
   private verifiedConnection = 0;
@@ -123,6 +124,7 @@ export class BrainstemControlSession {
   private bodyHeightUnsupported = false;
   private bodyHeightReading: Promise<void> | null = null;
   private auxReads = 0;
+  private delegatedAvoid = false;
 
   private readonly transport: BrainstemControlTransport;
   private readonly allowed: () => boolean;
@@ -170,14 +172,44 @@ export class BrainstemControlSession {
   private sleep(ms: number): Promise<void> {
     return new Promise(resolve => { setTimeout(resolve, ms); });
   }
-  private bodyHeightCapability(profile: BrainstemGrpcProfile | null = this.currentProfile()) {
+  private modeStance(id?: string | null): ControlStanceId {
+    return /^elbow([_-]|$)/i.test((id ?? '').trim()) ? 'elbow' : 'x';
+  }
+  private bodyHeightCapabilitiesByStance(profile: BrainstemGrpcProfile | null = this.currentProfile()): {
+    valid: readonly NonNullable<BrainstemGrpcProfile['modeCapabilities']>[number][];
+    x: NonNullable<BrainstemGrpcProfile['modeCapabilities']>[number] | null;
+    elbow: NonNullable<BrainstemGrpcProfile['modeCapabilities']>[number] | null;
+  } {
     const caps = profile?.modeCapabilities;
-    if (!caps?.length) return null;
-    const matches = caps.filter(mode => mode.kind === 'body-height');
-    if (matches.length !== 1) return null;
-    const candidate = matches[0];
-    if (caps.filter(other => other.id === candidate.id).length !== 1) return null;
-    return candidate;
+    if (!caps?.length) return { valid: [], x: null, elbow: null };
+    const uniqueHeightCaps = caps.filter(
+      mode => mode.kind === 'body-height' && caps.filter(other => other.id === mode.id).length === 1,
+    );
+    const xCaps = uniqueHeightCaps.filter(mode => this.modeStance(mode.id) === 'x');
+    const elbowCaps = uniqueHeightCaps.filter(mode => this.modeStance(mode.id) === 'elbow');
+    const x = xCaps.length === 1 ? xCaps[0] : null;
+    const elbow = elbowCaps.length === 1 ? elbowCaps[0] : null;
+    const valid = [...(x ? [x] : []), ...(elbow ? [elbow] : [])];
+    return { valid, x, elbow };
+  }
+  private bodyHeightCapability(
+    profile: BrainstemGrpcProfile | null = this.currentProfile(),
+    preferredStance?: ControlStanceId,
+  ) {
+    const byStance = this.bodyHeightCapabilitiesByStance(profile);
+    if (!byStance.x && !byStance.elbow) return null;
+    if (preferredStance) return byStance[preferredStance];
+    const activeId = (profile?.activeModeId ?? '').trim();
+    if (activeId) {
+      const activeHeight = byStance.valid.find(cap => cap.id === activeId);
+      if (activeHeight) return activeHeight;
+      const activeLocomotion = profileOptions(profile!).find(opt => opt.id === activeId);
+      if (activeLocomotion) return byStance[activeLocomotion.stance ?? this.modeStance(activeLocomotion.id)];
+      if (this.modeStance(activeId) === 'elbow') return byStance.elbow;
+    }
+    const policies = profile ? profileOptions(profile) : [];
+    const firstStance = policies.length > 0 ? (policies[0].stance ?? this.modeStance(policies[0].id)) : 'x';
+    return byStance[firstStance] ?? byStance.x ?? byStance.elbow;
   }
   private hasModernModeCapabilities(profile: BrainstemGrpcProfile | null): boolean {
     return Boolean(profile?.modeCapabilities?.some(mode => mode.kind === 'locomotion' || mode.kind === 'body-height'));
@@ -208,6 +240,15 @@ export class BrainstemControlSession {
     if (enabled && this.imu && this.now() - this.imuObservedAt >= 0 && this.now() - this.imuObservedAt < 1000) {
       this.notify();
     }
+  }
+  setDelegatedAvoid(active: boolean) {
+    const next = Boolean(active);
+    if (this.delegatedAvoid === next) return;
+    this.delegatedAvoid = next;
+    this.notify();
+  }
+  private get remoteLeaseLabel(): string {
+    return this.delegatedAvoid ? '遥控避障中' : '其他设备操控中';
   }
   private recordLatency(startedAt: number) {
     const finishedAt = this.now();
@@ -398,7 +439,7 @@ export class BrainstemControlSession {
     this.bodyHeightReading = task;
     try { await task; } finally { if (this.bodyHeightReading === task) this.bodyHeightReading = null; }
   }
-  async setBodyHeightMode(enabled: boolean): Promise<void> {
+  async setBodyHeightMode(enabled: boolean, preferredStance?: ControlStanceId): Promise<void> {
     const epoch = this.epoch;
     const id = this.sessionId;
     if (!id || !this.valid(epoch) || this.sessionId !== id) {
@@ -408,7 +449,7 @@ export class BrainstemControlSession {
     if (!profile) {
       throw Object.assign(new Error('机器人当前状态不允许此操作。'), { code: 'precondition' });
     }
-    const cap = this.bodyHeightCapability(profile);
+    const cap = this.bodyHeightCapability(profile, preferredStance);
     if (enabled) {
       if (!cap || !cap.available || cap.availability !== 'available') {
         throw Object.assign(new Error('机器人当前状态不允许此操作。'), { code: 'precondition' });
@@ -417,8 +458,14 @@ export class BrainstemControlSession {
         await this.action('switch-profile', cap.id);
       }
     } else if (!cap || profile.activeModeId === cap.id) {
+      const activeStance = this.modeStance(profile.activeModeId ?? cap?.id);
       const locomotion = profileOptions(profile);
-      const target = locomotion.find(option => option.id === 'flat')?.id ?? locomotion[0]?.id;
+      const sameStance = locomotion.filter(option => (option.stance ?? this.modeStance(option.id)) === activeStance);
+      const target =
+        sameStance.find(option => (option.terrainModeId ?? option.id) === 'flat')?.id
+        ?? sameStance[0]?.id
+        ?? locomotion.find(option => option.id === 'flat')?.id
+        ?? locomotion[0]?.id;
       if (!target) {
         throw Object.assign(new Error('机器人当前状态不允许此操作。'), { code: 'precondition' });
       }
@@ -893,7 +940,7 @@ export class BrainstemControlSession {
     if (s.fsmKind === 'transitioning') return '姿态切换中';
     if (s.fsmKind === 'damping') return '阻尼软停中';
     if (s.owner === 'yunzhuo') return '遥控器使用中';
-    if (s.grpcLeaseActive && !this.state.leaseActive) return '其他设备操控中';
+    if (s.grpcLeaseActive && !this.state.leaseActive) return this.remoteLeaseLabel;
     if (!this.currentProfile()) return '等待策略同步';
     if (this.currentProfile()?.activeModeId === 'recovery') return '当前为恢复模式';
     return '等待控制就绪';
@@ -927,7 +974,7 @@ export class BrainstemControlSession {
     const switchBlockedReason = status?.owner === 'yunzhuo'
       ? '遥控器使用中'
       : remoteLease
-        ? '其他设备操控中'
+        ? this.remoteLeaseLabel
         : this.moving
           ? '行走中不可切换'
           : '当前不可切换模式';
@@ -936,7 +983,7 @@ export class BrainstemControlSession {
       : status?.owner === 'yunzhuo'
         ? '遥控器使用中'
         : remoteLease
-          ? '其他设备操控中'
+          ? this.remoteLeaseLabel
           : '当前不可站立';
     return {
       stop: result(this.state.connected, '未连接机器狗'),
@@ -952,7 +999,8 @@ export class BrainstemControlSession {
         && (status?.fsmKind === 'grounded' || status?.fsmKind === 'standing' || (status?.fsmKind === 'walking' && !this.moving))
         && !remoteLease
         && !!this.currentProfile()
-        && (profileOptions(this.currentProfile()!).length > 0 || Boolean(this.bodyHeightCapability(this.currentProfile())?.available && this.bodyHeightCapability(this.currentProfile())?.availability === 'available')),
+        && (profileOptions(this.currentProfile()!).length > 0
+          || this.bodyHeightCapabilitiesByStance(this.currentProfile()).valid.some(cap => cap.available && cap.availability === 'available')),
         switchBlockedReason,
       ),
       setZero: result(!!base && status?.owner !== 'yunzhuo' && status?.fsmKind === 'grounded' && !status.grpcLeaseActive, '请先趴地'),
@@ -1212,9 +1260,12 @@ export class BrainstemControlSession {
         // Operator/screen +X points right; Brainstem body +Y is left and +Z is CCW.
         // Normal mode maps full stick travel to 1.0 m/s; confirmed high-speed mode maps to 2.5 m/s.
         const linearScale = this.currentSpeedMode === 'high' ? 2.5 : 1;
+        const activeProfile = this.currentProfile();
+        const activeTerrain = activeProfile ? terrainModeFromProfile(activeProfile).current : null;
+        const yawScale = activeTerrain === 'spin' ? 7.5 : 1;
         const forward = -input.drive.y * linearScale;
         const lateral = -input.drive.x * linearScale;
-        const yawRate = -input.turn.x;
+        const yawRate = -input.turn.x * yawScale;
         this.authorityTouched = true;
         const inputStartedAt = this.now();
         const reply = await this.transport.input(id, forward === 0 ? 0 : forward, lateral === 0 ? 0 : lateral,
@@ -1274,28 +1325,50 @@ export class BrainstemControlSession {
     }
     const nativeMayHoldLease = force || this.state.leaseActive || this.acquiring || this.inputBusy || this.moving || this.pendingAction !== null;
     if (!nativeMayHoldLease && !this.state.manualPrepared) return;
+    const connection = this.verifiedConnection;
     // Rotate before cancellation so a late Acquire/ACK can never re-arm UI.
     const epoch = ++this.epoch; this.busy = true; this.pendingAction = null; this.reading = false; this.inputBusy = false;
     this.resetInput(); this.acquiring = false; this.publish({ leaseActive: false, manualPrepared: false, phase: 'operating' });
     if (!nativeMayHoldLease) { this.busy = false; this.publish({ phase: 'ready' }); return; }
-    try { const reply = await (force && this.transport.emergencyStop
-      ? this.transport.emergencyStop(id)
-      : this.transport.interrupt(id)); if (this.valid(epoch)) {
-      if (reply?.leaseActive || reply?.leaseOwnerMatched) throw { code: 'stop_unconfirmed' };
-      this.authorityTouched = false;
-      this.busy = false;
-      if (reply) this.apply({ ...reply, leaseActive: false });
-      else if (this.fresh() && this.state.status && !this.state.status.grpcLeaseActive) {
-        this.publish({ phase: 'ready', leaseActive: false, leaseOwnerMatched: false, manualPrepared: false });
-      } else {
-        this.publish({ phase: 'ready', status: null, observedAt: null });
+    if (force) this.pendingForceStopConnection = connection;
+    try {
+      const reply = await (force && this.transport.emergencyStop
+        ? this.transport.emergencyStop(id)
+        : this.transport.interrupt(id));
+      if (force && this.pendingForceStopConnection === connection) {
+        this.pendingForceStopConnection = null;
       }
-    } }
-    catch (error) { await this.fail(epoch, error); throw new Error(failureMessage(error)); }
+      if (this.valid(epoch)) {
+        if (reply?.leaseActive || reply?.leaseOwnerMatched) throw { code: 'stop_unconfirmed' };
+        this.authorityTouched = false;
+        this.busy = false;
+        if (reply) this.apply({ ...reply, leaseActive: false });
+        else if (this.fresh() && this.state.status && !this.state.status.grpcLeaseActive) {
+          this.publish({ phase: 'ready', leaseActive: false, leaseOwnerMatched: false, manualPrepared: false });
+        } else {
+          this.publish({ phase: 'ready', status: null, observedAt: null });
+        }
+      } else if (force && (reply?.leaseActive || reply?.leaseOwnerMatched)) {
+        this.recordStopFailure(connection);
+      }
+    } catch (error) {
+      if (force && this.pendingForceStopConnection === connection) {
+        this.pendingForceStopConnection = null;
+      }
+      if (force && !this.valid(epoch)) {
+        // Lifecycle disconnect/backgrounding advanced epoch before emergencyStop rejected:
+        // preserve the unconfirmed-stop latch so foreground recovery cannot auto-reconnect.
+        this.recordStopFailure(connection);
+      } else {
+        await this.fail(epoch, error);
+      }
+      throw new Error(failureMessage(error));
+    }
   }
 
   async disconnect(): Promise<void> {
     const id = this.sessionId; const connection = this.verifiedConnection;
+    const forceStopInFlight = this.pendingForceStopConnection === connection;
     this.stopRecoveryHeartbeat();
     this.measuredLatencyMs = null;
     this.currentSpeedMode = null;
@@ -1303,17 +1376,21 @@ export class BrainstemControlSession {
     this.bodyHeightUnsupported = false;
     this.bodyHeightReading = null;
     this.auxReads = 0;
+    this.delegatedAvoid = false;
     this.sessionId = null; this.epoch++;
     this.releaseImu();
     this.releaseHistory();
     const authorityTouched = this.authorityTouched;
+    if (forceStopInFlight) {
+      this.stopUnconfirmed = true;
+    }
     this.busy = false; this.pendingAction = null; this.reading = false; this.inputBusy = false; this.acquiring = false; this.resetInput();
     this.settling++;
     this.publish({ ...initial(), ...(this.stopUnconfirmed ? { phase: 'error' as const, failureCode: 'stop_unconfirmed', error: STOP_UNCONFIRMED_MESSAGE } : {}) });
     try {
       if (id) {
         // Native lifecycle already retires untouched status channels; only mutations need a stop receipt.
-        if (authorityTouched) await this.transport.interrupt(id).catch(() => this.recordStopFailure(connection));
+        if (authorityTouched && !forceStopInFlight) await this.transport.interrupt(id).catch(() => this.recordStopFailure(connection));
         await this.transport.close(id).catch(() => undefined);
       }
     } finally { this.settling--; }
@@ -1329,7 +1406,8 @@ export class BrainstemControlSession {
     const controlOwner = !s ? 'unknown' : s.owner === 'yunzhuo' && !s.grpcLeaseActive ? 'robot-remote'
       : s.owner === 'none' && !s.grpcLeaseActive && !this.state.leaseActive ? 'none'
       : s.owner === 'grpc' && s.grpcLeaseActive
-        ? this.state.leaseActive ? this.state.leaseOwnerMatched ? 'this-device' : 'unknown' : 'remote'
+        ? this.state.leaseActive ? this.state.leaseOwnerMatched ? 'this-device' : 'unknown'
+          : this.delegatedAvoid ? 'robot-remote-avoid' : 'remote'
         : 'unknown';
     return { controlLink: s || awaitingAction ? 'connected' : 'disconnected', controlAuthority: this.canUseManualControl ? 'held' : 'not-held', controlOwner,
       fsmState: s ? s.fsmKind : 'unknown',

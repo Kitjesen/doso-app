@@ -4,8 +4,14 @@ import {
   connectRobotWifi,
   createFetchRobotWifiTransport,
   forgetRobotWifi,
+  readRobotHotspotStatus,
   readRobotWifiStatus,
+  renameRobotHotspotSsid,
   scanRobotWifiNetworks,
+  updateRobotHotspotPassword,
+  type RobotHotspotPasswordResult,
+  type RobotHotspotRenameResult,
+  type RobotHotspotStatus,
   type RobotWifiActionResult,
   type RobotWifiLanTransport,
   type RobotWifiScanResult,
@@ -52,4 +58,24 @@ export function forgetRobotWifiNetwork(
   ssid: string,
 ): Promise<RobotWifiActionResult> {
   return forgetRobotWifi(host, ssid, createRobotWifiTransport());
+}
+
+export function renameRobotHotspot(
+  host: string,
+  ssid: string,
+): Promise<RobotHotspotRenameResult> {
+  return renameRobotHotspotSsid(host, ssid, createRobotWifiTransport());
+}
+
+export function fetchRobotHotspotStatus(
+  host: string,
+): Promise<{ status: RobotHotspotStatus | null; errorCode: string | null }> {
+  return readRobotHotspotStatus(host, createRobotWifiTransport());
+}
+
+export function changeRobotHotspotPassword(
+  host: string,
+  options: { password?: string | null; resetToDefault?: boolean },
+): Promise<RobotHotspotPasswordResult> {
+  return updateRobotHotspotPassword(host, options, createRobotWifiTransport());
 }

@@ -122,6 +122,27 @@ export function learnG20Button(calibration: G20Calibration, action: G20ButtonAct
 export function isG20Calibrated(calibration: G20Calibration | null): boolean {
   return !!calibration && G20_AXES.every(axis => !!calibration.axes[axis]);
 }
+export class G20AmbiguousButtonError extends Error {
+  readonly ambiguousButton = true;
+  constructor(message = '按键状态不明确，请松开按键') {
+    super(message);
+    this.name = 'G20AmbiguousButtonError';
+  }
+}
+
+export function isG20StopButtonPressed(calibration: G20Calibration | null, sample: G20Sample): boolean {
+  if (!calibration || !isG20Calibrated(calibration)) return false;
+  const mapping = calibration.buttons.stop;
+  if (!mapping || !integer(mapping.channel) || mapping.channel < 0 || mapping.channel > 15) return false;
+  try {
+    assertSame(calibration, sample);
+  } catch {
+    return false;
+  }
+  const raw = sample.channels[mapping.channel];
+  return Number.isFinite(raw) && Math.abs(raw - mapping.pressed) <= mapping.tolerance;
+}
+
 export function projectG20Input(calibration: G20Calibration, sample: G20Sample) {
   assertSame(calibration, sample);
   if (!isG20Calibrated(calibration)) throw Error('摇杆尚未完成校验');
@@ -149,7 +170,7 @@ export function projectG20Input(calibration: G20Calibration, sample: G20Sample) 
     if (!mapping) continue;
     const raw = sample.channels[mapping.channel];
     if (Math.abs(raw - mapping.pressed) <= mapping.tolerance) pressed.push(action);
-    else if (Math.abs(raw - mapping.rest) > mapping.tolerance) throw Error('按键状态不明确，请松开按键');
+    else if (Math.abs(raw - mapping.rest) > mapping.tolerance) throw new G20AmbiguousButtonError();
   }
   return { vector, pressed, neutral: Object.values(vector).every(value => value === 0) && pressed.length === 0 };
 }

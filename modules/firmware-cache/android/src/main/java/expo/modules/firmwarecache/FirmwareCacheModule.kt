@@ -8,17 +8,21 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
+import android.os.SystemClock
 import android.provider.Settings
 import androidx.core.content.FileProvider
 import com.jcraft.jsch.ChannelExec
 import com.jcraft.jsch.ChannelSftp
 import com.jcraft.jsch.JSch
 import com.jcraft.jsch.SocketFactory
+import expo.modules.kotlin.Promise
+import expo.modules.kotlin.functions.Queues
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
+import java.io.Closeable
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -33,6 +37,12 @@ import java.net.Proxy
 import java.net.Socket
 import java.net.URL
 import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Streams signed firmware packages directly to private app storage with incremental SHA-256
@@ -42,15 +52,11 @@ import java.security.MessageDigest
 class FirmwareCacheModule : Module() {
   companion object {
     private const val CACHE_DIR_NAME = "doso-firmware-cache"
-    private const val META_FILE_NAME = "cache-meta.json"
-    private const val MAX_ARTIFACT_BYTES = 512L * 1024L * 1024L
-    private const val MIN_FREE_SPACE_BUFFER_BYTES = 32L * 1024L * 1024L
     private const val MAX_REDIRECTS = 5
-    private const val CHUNK_BYTES = 64 * 1024
-    private const val PROGRESS_INTERVAL_MS = 180L
-    private val SAFE_KEY_REGEX = Regex("^[A-Za-z0-9._-]{1,128}$")
+    private const val CHUNK_BYTES = FirmwareCacheCore.CHUNK_BYTES
+    private const val LAN_IO_BUFFER_BYTES = 8 * 1024
+    private const val PROGRESS_INTERVAL_MS = FirmwareCacheCore.PROGRESS_INTERVAL_MS
     private val SAFE_USER_REGEX = Regex("^[A-Za-z0-9._-]{1,32}$")
-    private val HEX_64_REGEX = Regex("^[0-9a-fA-F]{64}$")
     private val ALLOWED_SERVICE_UNITS = listOf(
       "doso-ota.service",
       "doso-brainstem.service",
@@ -59,6 +65,94 @@ class FirmwareCacheModule : Module() {
       "doso-voice.service",
     )
     private val ALLOWED_SERVICE_ACTIONS = setOf("start", "restart", "stop")
+  }
+
+  // Dedicated executors isolate LingTu E-STOP POST from safety reads, slow map previews,
+  // WHEP signaling, OTA transfers, and Expo's shared AsyncFunction HandlerThread.
+  private val lanEstopExecutor: ExecutorService = Executors.newCachedThreadPool()
+  private val lanSafetyExecutor: ExecutorService = Executors.newFixedThreadPool(4)
+  private val lanGeneralExecutor: ExecutorService = Executors.newFixedThreadPool(6)
+  private val otaTransferExecutor: ExecutorService = Executors.newFixedThreadPool(4)
+  private val lanDeadlineScheduler: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor()
+  private val activeLanRequests = ConcurrentHashMap<String, LanRequestHandle>()
+  private val allActiveHandles = ConcurrentHashMap.newKeySet<LanRequestHandle>()
+  private val cacheCore = FirmwareCacheCore()
+  private val moduleDestroyed = AtomicBoolean(false)
+
+  private fun runOnOtaExecutor(promise: Promise, errorCode: String = "OTA_ERROR", block: () -> Any?) {
+    if (moduleDestroyed.get()) {
+      promise.reject(errorCode, "module_destroyed", null)
+      return
+    }
+    try {
+      otaTransferExecutor.execute {
+        if (moduleDestroyed.get()) {
+          promise.reject(errorCode, "module_destroyed", null)
+          return@execute
+        }
+        try {
+          promise.resolve(block())
+        } catch (e: Throwable) {
+          promise.reject(errorCode, e.message ?: "ota_operation_failed", e)
+        }
+      }
+    } catch (e: Throwable) {
+      promise.reject(errorCode, e.message ?: "ota_dispatch_failed", e)
+    }
+  }
+
+  private class LanRequestHandle {
+    val cancelled = AtomicBoolean(false)
+    val timedOut = AtomicBoolean(false)
+    private val lock = Any()
+    private var resource: Closeable? = null
+
+    fun attach(closeable: Closeable) {
+      val closeNow = synchronized(lock) {
+        if (cancelled.get() || timedOut.get()) {
+          true
+        } else {
+          resource = closeable
+          false
+        }
+      }
+      if (closeNow) {
+        try { closeable.close() } catch (_: Throwable) {}
+        throw IOException(if (timedOut.get()) "lan_http_timeout" else "lan_request_cancelled")
+      }
+    }
+
+    fun detach(closeable: Closeable) {
+      synchronized(lock) {
+        if (resource === closeable) {
+          resource = null
+        }
+      }
+    }
+
+    fun timeout() {
+      val target = synchronized(lock) {
+        timedOut.set(true)
+        val current = resource
+        resource = null
+        current
+      }
+      if (target != null) {
+        try { target.close() } catch (_: Throwable) {}
+      }
+    }
+
+    fun cancel() {
+      val target = synchronized(lock) {
+        cancelled.set(true)
+        val current = resource
+        resource = null
+        current
+      }
+      if (target != null) {
+        try { target.close() } catch (_: Throwable) {}
+      }
+    }
   }
 
   override fun definition() = ModuleDefinition {
@@ -101,60 +195,50 @@ class FirmwareCacheModule : Module() {
       }
     }
 
-    AsyncFunction("readMetadata") {
-      val dir = cacheDir()
-      val file = File(dir, META_FILE_NAME)
-      if (!file.isFile) null else file.readText(Charsets.UTF_8)
-    }
-
-    AsyncFunction("writeMetadata") { json: String ->
-      val dir = cacheDir()
-      val tmp = File(dir, "$META_FILE_NAME.tmp")
-      val dst = File(dir, META_FILE_NAME)
-      tmp.writeText(json, Charsets.UTF_8)
-      if (!tmp.renameTo(dst)) {
-        dst.writeText(json, Charsets.UTF_8)
-        tmp.delete()
+    AsyncFunction("readMetadata") { promise: Promise ->
+      runOnOtaExecutor(promise, "CACHE_ERROR") {
+        cacheCore.readMetadata(cacheDir())
       }
-      true
-    }
+    }.runOnQueue(Queues.MAIN)
 
-    AsyncFunction("hasFile") { cacheKey: String, expectedSize: Double ->
-      val safeKey = validateCacheKey(cacheKey)
-      val size = expectedSize.toLong()
-      val file = File(cacheDir(), safeKey)
-      size > 0L && file.isFile && file.length() == size
-    }
-
-    AsyncFunction("hasVerifiedFile") { cacheKey: String, expectedSize: Double, expectedSha256: String ->
-      val safeKey = validateCacheKey(cacheKey)
-      val size = expectedSize.toLong()
-      val normalizedSha = expectedSha256.trim().lowercase()
-      if (size <= 0L || !HEX_64_REGEX.matches(normalizedSha)) return@AsyncFunction false
-      val file = File(cacheDir(), safeKey)
-      if (!file.isFile || file.length() != size) return@AsyncFunction false
-      computeFileSha256(file) == normalizedSha
-    }
-
-    AsyncFunction("deleteFile") { cacheKey: String ->
-      val safeKey = validateCacheKey(cacheKey)
-      if (safeKey == META_FILE_NAME) {
-        throw IllegalArgumentException("cache_key_reserved")
+    AsyncFunction("writeMetadata") { json: String, promise: Promise ->
+      runOnOtaExecutor(promise, "CACHE_ERROR") {
+        cacheCore.writeMetadata(cacheDir(), json)
       }
-      val dir = cacheDir()
-      val mainDeleted = File(dir, safeKey).delete()
-      val partDeleted = File(dir, "$safeKey.part").delete()
-      mainDeleted || partDeleted
-    }
+    }.runOnQueue(Queues.MAIN)
 
-    AsyncFunction("clearCache") {
-      val dir = cacheDir()
-      dir.listFiles()?.forEach { it.deleteRecursively() }
-      true
-    }
+    AsyncFunction("hasFile") { cacheKey: String, expectedSize: Double, promise: Promise ->
+      runOnOtaExecutor(promise, "CACHE_ERROR") {
+        cacheCore.hasFile(cacheDir(), cacheKey, expectedSize.toLong())
+      }
+    }.runOnQueue(Queues.MAIN)
+
+    AsyncFunction("hasVerifiedFile") { cacheKey: String, expectedSize: Double, expectedSha256: String, promise: Promise ->
+      runOnOtaExecutor(promise, "CACHE_ERROR") {
+        cacheCore.hasVerifiedFile(cacheDir(), cacheKey, expectedSize.toLong(), expectedSha256)
+      }
+    }.runOnQueue(Queues.MAIN)
+
+    AsyncFunction("deleteFile") { cacheKey: String, promise: Promise ->
+      runOnOtaExecutor(promise, "CACHE_ERROR") {
+        cacheCore.deleteFile(cacheDir(), cacheKey)
+      }
+    }.runOnQueue(Queues.MAIN)
+
+    AsyncFunction("clearCache") { promise: Promise ->
+      runOnOtaExecutor(promise, "CACHE_ERROR") {
+        cacheCore.clearFirmwareCache(cacheDir())
+      }
+    }.runOnQueue(Queues.MAIN)
+
+    AsyncFunction("pruneStaleApks") { keepCacheKey: String, promise: Promise ->
+      runOnOtaExecutor(promise, "CACHE_ERROR") {
+        cacheCore.pruneStaleApks(cacheDir(), keepCacheKey)
+      }
+    }.runOnQueue(Queues.MAIN)
 
     AsyncFunction("installCachedApk") { cacheKey: String ->
-      val safeKey = validateCacheKey(cacheKey)
+      val safeKey = FirmwareCacheCore.validateCacheKey(cacheKey)
       if (!safeKey.endsWith(".apk", ignoreCase = true)) {
         throw IllegalArgumentException("apk_cache_key_invalid")
       }
@@ -188,245 +272,267 @@ class FirmwareCacheModule : Module() {
         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
       }
       val activity = appContext.currentActivity
-      if (activity != null) {
-        activity.startActivity(installIntent)
-      } else {
-        installIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        context.startActivity(installIntent)
+      try {
+        if (activity != null) {
+          activity.startActivity(installIntent)
+        } else {
+          installIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+          context.startActivity(installIntent)
+        }
+      } catch (_: android.content.ActivityNotFoundException) {
+        throw IOException("apk_installer_unavailable")
       }
       "installing"
     }
 
-    AsyncFunction("lanRequest") { method: String, urlString: String, jsonBody: String?, timeoutMs: Double? ->
-      val cleanMethod = method.trim().uppercase()
-      if (cleanMethod !in listOf("GET", "POST")) {
-        throw IllegalArgumentException("lan_method_invalid")
+    AsyncFunction("lanHttp") { method: String, urlString: String, bodyText: String?, rawHeaders: Map<String, Any?>?, timeoutMs: Double?, promise: Promise ->
+      dispatchLanRequest(
+        requestId = null,
+        method = method,
+        allowedMethods = setOf("GET", "POST", "PUT", "PATCH", "DELETE"),
+        urlString = urlString,
+        bodyText = bodyText,
+        rawHeaders = rawHeaders,
+        defaultContentType = null,
+        includeHeaders = true,
+        timeoutMs = timeoutMs,
+        promise = promise,
+      )
+    }.runOnQueue(Queues.MAIN)
+
+    AsyncFunction("lanHttpCancellable") { requestId: String, method: String, urlString: String, bodyText: String?, rawHeaders: Map<String, Any?>?, timeoutMs: Double?, promise: Promise ->
+      dispatchLanRequest(
+        requestId = requestId.trim().takeIf { it.isNotEmpty() && it.length <= 128 },
+        method = method,
+        allowedMethods = setOf("GET", "POST", "PUT", "PATCH", "DELETE"),
+        urlString = urlString,
+        bodyText = bodyText,
+        rawHeaders = rawHeaders,
+        defaultContentType = null,
+        includeHeaders = true,
+        timeoutMs = timeoutMs,
+        promise = promise,
+      )
+    }.runOnQueue(Queues.MAIN)
+
+    AsyncFunction("lanRequest") { method: String, urlString: String, jsonBody: String?, timeoutMs: Double?, promise: Promise ->
+      dispatchLanRequest(
+        requestId = null,
+        method = method,
+        allowedMethods = setOf("GET", "POST", "PATCH", "DELETE"),
+        urlString = urlString,
+        bodyText = jsonBody,
+        rawHeaders = null,
+        defaultContentType = if (jsonBody != null) "application/json" else null,
+        includeHeaders = false,
+        timeoutMs = timeoutMs,
+        promise = promise,
+      )
+    }.runOnQueue(Queues.MAIN)
+
+    AsyncFunction("lanRequestCancellable") { requestId: String, method: String, urlString: String, jsonBody: String?, timeoutMs: Double?, promise: Promise ->
+      dispatchLanRequest(
+        requestId = requestId.trim().takeIf { it.isNotEmpty() && it.length <= 128 },
+        method = method,
+        allowedMethods = setOf("GET", "POST", "PATCH", "DELETE"),
+        urlString = urlString,
+        bodyText = jsonBody,
+        rawHeaders = null,
+        defaultContentType = if (jsonBody != null) "application/json" else null,
+        includeHeaders = false,
+        timeoutMs = timeoutMs,
+        promise = promise,
+      )
+    }.runOnQueue(Queues.MAIN)
+
+    AsyncFunction("cancelLanRequest") { requestId: String ->
+      val key = requestId.trim()
+      if (key.isNotEmpty()) {
+        activeLanRequests.remove(key)?.cancel()
       }
-      val url = validateLanUploadUrl(urlString)
-      val timeout = (timeoutMs?.toInt() ?: 8_000).coerceIn(1_500, 60_000)
-      try {
-        if (url.protocol == "http") {
-          executeLanHttpSocketRequest(
-            method = cleanMethod,
-            url = url,
-            bodyBytes = jsonBody?.toByteArray(Charsets.UTF_8),
-            contentType = if (jsonBody != null) "application/json" else null,
-            uploadFile = null,
-            progressKey = null,
-            timeoutMs = timeout,
-            maxResponseBytes = 262_144,
-          )
-        } else {
-          val conn = openLanConnection(url).apply {
-            requestMethod = cleanMethod
-            connectTimeout = timeout
-            readTimeout = timeout
-            instanceFollowRedirects = false
-            setRequestProperty("Accept", "application/json")
-            setRequestProperty("Accept-Encoding", "identity")
-            if (jsonBody != null) {
+      true
+    }.runOnQueue(Queues.MAIN)
+
+    AsyncFunction("downloadFile") { urlString: String, cacheKey: String, expectedSize: Double, expectedSha256: String, promise: Promise ->
+      runOnOtaExecutor(promise, "DOWNLOAD_ERROR") {
+        val result = cacheCore.downloadToCache(
+          dir = cacheDir(),
+          cacheKey = cacheKey,
+          expectedBytes = expectedSize.toLong(),
+          expectedSha256 = expectedSha256,
+          openConnection = { offset -> openDownloadConnection(urlString, offset) },
+          onProgress = { transferred, total -> emitProgress(FirmwareCacheCore.validateCacheKey(cacheKey), "download", transferred, total) },
+          isCancelled = { moduleDestroyed.get() },
+        )
+        mapOf(
+          "cacheKey" to result.cacheKey,
+          "sizeBytes" to result.sizeBytes.toDouble(),
+          "sha256" to result.sha256,
+        )
+      }
+    }.runOnQueue(Queues.MAIN)
+
+    AsyncFunction("uploadFile") { cacheKey: String, uploadUrlString: String, promise: Promise ->
+      runOnOtaExecutor(promise, "UPLOAD_ERROR") {
+        val safeKey = FirmwareCacheCore.validateCacheKey(cacheKey)
+        val file = File(cacheDir(), safeKey)
+        if (!file.isFile || file.length() <= 0L) {
+          throw IOException("cached_artifact_missing")
+        }
+        val url = validateLanUploadUrl(uploadUrlString)
+        val totalBytes = file.length()
+        val uploadHandle = LanRequestHandle()
+        allActiveHandles.add(uploadHandle)
+
+        try {
+          if (url.protocol == "http") {
+            executeLanHttpSocketRequest(
+              method = "PUT",
+              url = url,
+              bodyBytes = null,
+              contentType = "application/octet-stream",
+              uploadFile = file,
+              progressKey = safeKey,
+              timeoutMs = 60_000,
+              maxResponseBytes = 131_072,
+              requestHandle = uploadHandle,
+            )
+          } else {
+            val conn = openLanConnection(url).apply {
+              requestMethod = "PUT"
               doOutput = true
-              setRequestProperty("Content-Type", "application/json")
+              doInput = true
+              connectTimeout = 10_000
+              readTimeout = 60_000
+              instanceFollowRedirects = false
+              setFixedLengthStreamingMode(totalBytes)
+              setRequestProperty("Content-Type", "application/octet-stream")
+              setRequestProperty("Accept", "application/json")
+              setRequestProperty("Accept-Encoding", "identity")
             }
-          }
-          try {
-            if (jsonBody != null) {
-              val bytes = jsonBody.toByteArray(Charsets.UTF_8)
-              conn.setFixedLengthStreamingMode(bytes.size)
-              conn.outputStream.use { it.write(bytes) }
-            }
-            val status = conn.responseCode
-            val stream = if (status in 200..399) conn.inputStream else conn.errorStream
-            val bodyText = readStreamBoundedUtf8(stream, 262_144)
-            mapOf(
-              "status" to status,
-              "body" to bodyText,
-            )
-          } finally {
-            conn.disconnect()
-          }
-        }
-      } catch (e: Throwable) {
-        android.util.Log.e("DosoFirmwareCache", "lanRequest failed ($cleanMethod $url): ${e.message}", e)
-        throw e
-      }
-    }
 
-    AsyncFunction("downloadFile") { urlString: String, cacheKey: String, expectedSize: Double, expectedSha256: String ->
-      val safeKey = validateCacheKey(cacheKey)
-      val expectedBytes = expectedSize.toLong()
-      if (expectedBytes <= 0L || expectedBytes > MAX_ARTIFACT_BYTES) {
-        throw IllegalArgumentException("artifact_size_invalid")
-      }
-      val normalizedSha = expectedSha256.trim().lowercase()
-      if (!HEX_64_REGEX.matches(normalizedSha)) {
-        throw IllegalArgumentException("artifact_hash_invalid")
-      }
+            try {
+              val buffer = ByteArray(CHUNK_BYTES)
+              var sent = 0L
+              var lastEmit = 0L
 
-      val dir = cacheDir()
-      val finalFile = File(dir, safeKey)
-      val partFile = File(dir, "$safeKey.part")
-      var resumeOffset = if (partFile.isFile) partFile.length() else 0L
-      if (resumeOffset >= expectedBytes) {
-        if (resumeOffset > expectedBytes) {
-          partFile.delete()
-          resumeOffset = 0L
-        } else {
-          // Verify existing full .part file before hitting network at all.
-          val existingSha = computeFileSha256(partFile)
-          if (existingSha == normalizedSha) {
-            if (finalFile.exists()) finalFile.delete()
-            if (!partFile.renameTo(finalFile)) {
-              throw IOException("cache_commit_failed")
-            }
-            emitProgress(safeKey, "download", expectedBytes, expectedBytes)
-            return@AsyncFunction mapOf(
-              "cacheKey" to safeKey,
-              "sizeBytes" to expectedBytes.toDouble(),
-              "sha256" to existingSha,
-            )
-          }
-          partFile.delete()
-          resumeOffset = 0L
-        }
-      }
-      val neededBytes = (expectedBytes - resumeOffset).coerceAtLeast(0L)
-      if (dir.usableSpace < neededBytes + MIN_FREE_SPACE_BUFFER_BYTES) {
-        throw IOException("storage_insufficient")
-      }
-
-      var conn = openDownloadConnection(urlString, resumeOffset)
-      try {
-        var status = conn.responseCode
-        if (resumeOffset > 0L && status == 416) {
-          conn.disconnect()
-          partFile.delete()
-          resumeOffset = 0L
-          conn = openDownloadConnection(urlString, 0L)
-          status = conn.responseCode
-        }
-        if (status !in 200..299) {
-          throw IOException("download_http_$status")
-        }
-        val appendMode = resumeOffset > 0L && status == 206
-        if (resumeOffset > 0L && !appendMode) {
-          partFile.delete()
-          resumeOffset = 0L
-        }
-        val expectedRemaining = expectedBytes - resumeOffset
-        val contentLength = conn.contentLengthLong
-        if (contentLength > 0L && contentLength != expectedRemaining) {
-          partFile.delete()
-          throw IOException("artifact_size_mismatch")
-        }
-
-        val digest = if (!appendMode) MessageDigest.getInstance("SHA-256") else null
-        var received = resumeOffset
-        var lastEmit = 0L
-        val buffer = ByteArray(CHUNK_BYTES)
-        if (resumeOffset > 0L) {
-          emitProgress(safeKey, "download", received, expectedBytes)
-        }
-
-        BufferedInputStream(conn.inputStream, CHUNK_BYTES).use { input ->
-          BufferedOutputStream(FileOutputStream(partFile, appendMode), CHUNK_BYTES).use { output ->
-            while (true) {
-              val count = input.read(buffer)
-              if (count < 0) break
-              received += count.toLong()
-              if (received > expectedBytes) {
-                partFile.delete()
-                throw IOException("artifact_size_exceeded")
+              FileInputStream(file).use { input ->
+                conn.outputStream.use { output ->
+                  while (true) {
+                    if (moduleDestroyed.get()) throw IOException("upload_cancelled")
+                    val count = input.read(buffer)
+                    if (count < 0) break
+                    if (count == 0) continue
+                    output.write(buffer, 0, count)
+                    sent += count.toLong()
+                    val now = System.currentTimeMillis()
+                    if (now - lastEmit >= PROGRESS_INTERVAL_MS || sent == totalBytes) {
+                      lastEmit = now
+                      emitProgress(safeKey, "upload", sent, totalBytes)
+                    }
+                  }
+                  output.flush()
+                }
               }
-              digest?.update(buffer, 0, count)
-              output.write(buffer, 0, count)
-              val now = System.currentTimeMillis()
-              if (now - lastEmit >= PROGRESS_INTERVAL_MS || received == expectedBytes) {
-                lastEmit = now
-                emitProgress(safeKey, "download", received, expectedBytes)
-              }
-            }
-            output.flush()
-          }
-        }
 
-        if (received != expectedBytes) {
-          throw IOException("download_incomplete")
+              val status = conn.responseCode
+              val stream = if (status in 200..399) conn.inputStream else conn.errorStream
+              val bodyText = readStreamBoundedUtf8(stream, 131_072)
+
+              mapOf(
+                "status" to status,
+                "body" to bodyText,
+              )
+            } finally {
+              conn.disconnect()
+            }
+          }
+        } catch (e: Throwable) {
+          android.util.Log.e("DosoFirmwareCache", "uploadFile failed ($safeKey -> $url): ${e.message}", e)
+          throw e
+        } finally {
+          allActiveHandles.remove(uploadHandle)
         }
-        val actualSha = if (digest != null) {
-          digest.digest().joinToString("") { "%02x".format(it) }
-        } else {
-          computeFileSha256(partFile)
+      }
+    }.runOnQueue(Queues.MAIN)
+
+    AsyncFunction("bootstrapRobotOta") { hostRaw: String, portNum: Double, usernameRaw: String, password: String, agentCacheKey: String, expectedSha256: String, verifyKeyPem: String, promise: Promise ->
+      runOnOtaExecutor(promise, "BOOTSTRAP_ERROR") {
+        val host = hostRaw.trim()
+        val port = portNum.toInt().coerceIn(1, 65535)
+        validateLanUploadUrl("http://$host:$port")
+        val username = usernameRaw.trim()
+        if (!SAFE_USER_REGEX.matches(username)) {
+          throw IllegalArgumentException("ssh_username_invalid")
         }
-        if (actualSha != normalizedSha) {
-          partFile.delete()
+        if (password.isEmpty() || password.contains('\u0000') || password.contains('\n') || password.contains('\r')) {
+          throw IllegalArgumentException("ssh_password_invalid")
+        }
+        val safeKey = FirmwareCacheCore.validateCacheKey(agentCacheKey)
+        val agentFile = File(cacheDir(), safeKey)
+        if (!agentFile.isFile || agentFile.length() <= 0L) {
+          throw IOException("bootstrap_agent_missing")
+        }
+        val normalizedSha = expectedSha256.trim().lowercase()
+        if (!FirmwareCacheCore.isValidSha256Hex(normalizedSha)) {
+          throw IllegalArgumentException("artifact_hash_invalid")
+        }
+        val actualLocalSha = FirmwareCacheCore.computeFileSha256(agentFile)
+        if (actualLocalSha != normalizedSha) {
           throw IOException("artifact_hash_mismatch")
         }
-
-        if (finalFile.exists()) finalFile.delete()
-        if (!partFile.renameTo(finalFile)) {
-          throw IOException("cache_commit_failed")
+        val pubPem = verifyKeyPem.trim() + "\n"
+        if (!pubPem.contains("-----BEGIN PUBLIC KEY-----")) {
+          throw IllegalArgumentException("verify_key_invalid")
         }
 
-        mapOf(
-          "cacheKey" to safeKey,
-          "sizeBytes" to received.toDouble(),
-          "sha256" to actualSha,
-        )
-      } catch (e: Throwable) {
-        // Keep partial file on transient I/O dropouts so next tap resumes from Range offset.
-        val msg = e.message ?: ""
-        if (msg.contains("mismatch") || msg.contains("exceeded") || msg.contains("invalid")) {
-          partFile.delete()
-        }
-        throw e
-      } finally {
-        conn.disconnect()
-      }
-    }
+        val jsch = JSch()
+        val session = jsch.getSession(username, host, port)
+        session.setPassword(password)
+        session.setConfig("StrictHostKeyChecking", "no")
+        session.setConfig("PreferredAuthentications", "password,keyboard-interactive")
+        session.setSocketFactory(createWifiBoundSocketFactory(host))
 
-    AsyncFunction("uploadFile") { cacheKey: String, uploadUrlString: String ->
-      val safeKey = validateCacheKey(cacheKey)
-      val file = File(cacheDir(), safeKey)
-      if (!file.isFile || file.length() <= 0L) {
-        throw IOException("cached_artifact_missing")
-      }
-      val url = validateLanUploadUrl(uploadUrlString)
-      val totalBytes = file.length()
+        try {
+          session.connect(12_000)
 
-      try {
-        if (url.protocol == "http") {
-          executeLanHttpSocketRequest(
-            method = "PUT",
-            url = url,
-            bodyBytes = null,
-            contentType = "application/octet-stream",
-            uploadFile = file,
-            progressKey = safeKey,
-            timeoutMs = 60_000,
-            maxResponseBytes = 131_072,
+          // Step 1: Preflight architecture, Rust brainstem base & motor safety check
+          val pre = execSshCommand(
+            session,
+            "printf 'ARCH=%s\\n' \"$(uname -m)\"; " +
+              "printf 'BS_LOAD=%s\\n' \"$(systemctl show -p LoadState --value doso-brainstem.service 2>/dev/null || echo not-found)\"; " +
+              "printf 'HEALTH=%s\\n' \"$(curl -sS --max-time 2 http://127.0.0.1:5054/health 2>/dev/null || echo '{}')\"",
+            null,
+            10_000,
           )
-        } else {
-          val conn = openLanConnection(url).apply {
-            requestMethod = "PUT"
-            doOutput = true
-            doInput = true
-            connectTimeout = 10_000
-            readTimeout = 60_000
-            instanceFollowRedirects = false
-            setFixedLengthStreamingMode(totalBytes)
-            setRequestProperty("Content-Type", "application/octet-stream")
-            setRequestProperty("Accept", "application/json")
-            setRequestProperty("Accept-Encoding", "identity")
+          val arch = pre.stdout.lineSequence().firstOrNull { it.startsWith("ARCH=") }?.removePrefix("ARCH=")?.trim() ?: ""
+          if (arch != "aarch64") {
+            throw IOException("bootstrap_arch_unsupported:$arch")
+          }
+          val bsLoad = pre.stdout.lineSequence().firstOrNull { it.startsWith("BS_LOAD=") }?.removePrefix("BS_LOAD=")?.trim() ?: ""
+          if (bsLoad != "loaded") {
+            throw IOException("legacy_robot_migration_required")
+          }
+          val healthJson = pre.stdout.lineSequence().firstOrNull { it.startsWith("HEALTH=") }?.removePrefix("HEALTH=")?.trim() ?: ""
+          if (healthJson.replace(" ", "").contains("\"motor_output_enabled\":true")) {
+            throw IOException("motor_output_enabled")
           }
 
+          // Step 2: Stream verified ARM64 doso-ota binary, verify pubkey & installer over SFTP
+          val tag = System.currentTimeMillis().toString(36)
+          val remoteBin = "/tmp/.doso_ota_boot_$tag"
+          val remotePub = "/tmp/.doso_ota_pub_$tag"
+          val remoteScript = "/tmp/.doso_ota_install_$tag.sh"
+          val installScript = buildBootstrapInstallScript(remoteBin, remotePub, remoteScript, normalizedSha)
+          val totalBytes = agentFile.length()
+          val sftp = session.openChannel("sftp") as ChannelSftp
           try {
-            val buffer = ByteArray(CHUNK_BYTES)
-            var sent = 0L
-            var lastEmit = 0L
-
-            BufferedInputStream(FileInputStream(file), CHUNK_BYTES).use { input ->
-              BufferedOutputStream(conn.outputStream, CHUNK_BYTES).use { output ->
+            sftp.connect(12_000)
+            FileInputStream(agentFile).use { input ->
+              BufferedOutputStream(sftp.put(remoteBin), CHUNK_BYTES).use { output ->
+                val buffer = ByteArray(CHUNK_BYTES)
+                var sent = 0L
+                var lastEmit = 0L
                 while (true) {
                   val count = input.read(buffer)
                   if (count < 0) break
@@ -435,254 +541,357 @@ class FirmwareCacheModule : Module() {
                   val now = System.currentTimeMillis()
                   if (now - lastEmit >= PROGRESS_INTERVAL_MS || sent == totalBytes) {
                     lastEmit = now
-                    emitProgress(safeKey, "upload", sent, totalBytes)
+                    emitProgress(safeKey, "bootstrap", sent, totalBytes)
                   }
                 }
                 output.flush()
               }
             }
-
-            val status = conn.responseCode
-            val stream = if (status in 200..399) conn.inputStream else conn.errorStream
-            val bodyText = readStreamBoundedUtf8(stream, 131_072)
-
-            mapOf(
-              "status" to status,
-              "body" to bodyText,
-            )
+            sftp.put(pubPem.toByteArray(Charsets.UTF_8).inputStream(), remotePub)
+            sftp.put((installScript + "\n").toByteArray(Charsets.UTF_8).inputStream(), remoteScript)
+            sftp.chmod(0b111_000_000, remoteScript)
           } finally {
-            conn.disconnect()
+            if (sftp.isConnected) sftp.disconnect()
           }
-        }
-      } catch (e: Throwable) {
-        android.util.Log.e("DosoFirmwareCache", "uploadFile failed ($safeKey -> $url): ${e.message}", e)
-        throw e
-      }
-    }
 
-    AsyncFunction("bootstrapRobotOta") { hostRaw: String, portNum: Double, usernameRaw: String, password: String, agentCacheKey: String, expectedSha256: String, verifyKeyPem: String ->
-      val host = hostRaw.trim()
-      val port = portNum.toInt().coerceIn(1, 65535)
-      validateLanUploadUrl("http://$host:$port")
-      val username = usernameRaw.trim()
-      if (!SAFE_USER_REGEX.matches(username)) {
-        throw IllegalArgumentException("ssh_username_invalid")
-      }
-      if (password.isEmpty() || password.contains('\u0000') || password.contains('\n') || password.contains('\r')) {
-        throw IllegalArgumentException("ssh_password_invalid")
-      }
-      val safeKey = validateCacheKey(agentCacheKey)
-      val agentFile = File(cacheDir(), safeKey)
-      if (!agentFile.isFile || agentFile.length() <= 0L) {
-        throw IOException("bootstrap_agent_missing")
-      }
-      val normalizedSha = expectedSha256.trim().lowercase()
-      if (!HEX_64_REGEX.matches(normalizedSha)) {
-        throw IllegalArgumentException("artifact_hash_invalid")
-      }
-      val actualLocalSha = computeFileSha256(agentFile)
-      if (actualLocalSha != normalizedSha) {
-        throw IOException("artifact_hash_mismatch")
-      }
-      val pubPem = verifyKeyPem.trim() + "\n"
-      if (!pubPem.contains("-----BEGIN PUBLIC KEY-----")) {
-        throw IllegalArgumentException("verify_key_invalid")
-      }
-
-      val jsch = JSch()
-      val session = jsch.getSession(username, host, port)
-      session.setPassword(password)
-      session.setConfig("StrictHostKeyChecking", "no")
-      session.setConfig("PreferredAuthentications", "password,keyboard-interactive")
-      session.setSocketFactory(createWifiBoundSocketFactory(host))
-
-      try {
-        session.connect(12_000)
-
-        // Step 1: Preflight architecture, Rust brainstem base & motor safety check
-        val pre = execSshCommand(
-          session,
-          "printf 'ARCH=%s\\n' \"$(uname -m)\"; " +
-            "printf 'BS_LOAD=%s\\n' \"$(systemctl show -p LoadState --value doso-brainstem.service 2>/dev/null || echo not-found)\"; " +
-            "printf 'HEALTH=%s\\n' \"$(curl -sS --max-time 2 http://127.0.0.1:5054/health 2>/dev/null || echo '{}')\"",
-          null,
-          10_000,
-        )
-        val arch = pre.stdout.lineSequence().firstOrNull { it.startsWith("ARCH=") }?.removePrefix("ARCH=")?.trim() ?: ""
-        if (arch != "aarch64") {
-          throw IOException("bootstrap_arch_unsupported:$arch")
-        }
-        val bsLoad = pre.stdout.lineSequence().firstOrNull { it.startsWith("BS_LOAD=") }?.removePrefix("BS_LOAD=")?.trim() ?: ""
-        if (bsLoad != "loaded") {
-          throw IOException("legacy_robot_migration_required")
-        }
-        val healthJson = pre.stdout.lineSequence().firstOrNull { it.startsWith("HEALTH=") }?.removePrefix("HEALTH=")?.trim() ?: ""
-        if (healthJson.replace(" ", "").contains("\"motor_output_enabled\":true")) {
-          throw IOException("motor_output_enabled")
-        }
-
-        // Step 2: Stream verified ARM64 doso-ota binary, verify pubkey & installer over SFTP
-        val tag = System.currentTimeMillis().toString(36)
-        val remoteBin = "/tmp/.doso_ota_boot_$tag"
-        val remotePub = "/tmp/.doso_ota_pub_$tag"
-        val remoteScript = "/tmp/.doso_ota_install_$tag.sh"
-        val installScript = buildBootstrapInstallScript(remoteBin, remotePub, remoteScript, normalizedSha)
-        val totalBytes = agentFile.length()
-        val sftp = session.openChannel("sftp") as ChannelSftp
-        try {
-          sftp.connect(12_000)
-          BufferedInputStream(FileInputStream(agentFile), CHUNK_BYTES).use { input ->
-            BufferedOutputStream(sftp.put(remoteBin), CHUNK_BYTES).use { output ->
-              val buffer = ByteArray(CHUNK_BYTES)
-              var sent = 0L
-              var lastEmit = 0L
-              while (true) {
-                val count = input.read(buffer)
-                if (count < 0) break
-                output.write(buffer, 0, count)
-                sent += count.toLong()
-                val now = System.currentTimeMillis()
-                if (now - lastEmit >= PROGRESS_INTERVAL_MS || sent == totalBytes) {
-                  lastEmit = now
-                  emitProgress(safeKey, "bootstrap", sent, totalBytes)
-                }
-              }
-              output.flush()
+          // Step 3: Install atomically via root/sudo, preserving identity/cloud token & enabling LAN signed-only OTA.
+          var installRes = execSshCommand(
+            session,
+            "if [ \"\$(id -u)\" -eq 0 ]; then bash '$remoteScript'; else sudo -n bash '$remoteScript'; fi",
+            null,
+            45_000,
+          )
+          if (installRes.exitCode != 0 && !installRes.stdout.contains("BOOTSTRAP_OK")) {
+            val firstErr = installRes.stderr
+            if (firstErr.contains("password", ignoreCase = true) || firstErr.contains("sudo", ignoreCase = true)) {
+              installRes = execSshCommand(
+                session,
+                "sudo -S -p '' bash '$remoteScript'",
+                "$password\n",
+                45_000,
+              )
             }
           }
-          sftp.put(pubPem.toByteArray(Charsets.UTF_8).inputStream(), remotePub)
-          sftp.put((installScript + "\n").toByteArray(Charsets.UTF_8).inputStream(), remoteScript)
-          sftp.chmod(0b111_000_000, remoteScript)
+          if (installRes.exitCode != 0 || !installRes.stdout.contains("BOOTSTRAP_OK")) {
+            val detail = (installRes.stderr + "\n" + installRes.stdout).trim()
+            android.util.Log.e("DosoFirmwareCache", "bootstrap_install_failed (rc=${installRes.exitCode}): $detail")
+            if (detail.contains("incorrect password", ignoreCase = true) || detail.contains("Sorry, try again", ignoreCase = true)) {
+              throw IOException("ssh_auth_failed")
+            }
+            if (detail.contains("LEGACY_ROBOT_MIGRATION_REQUIRED")) {
+              throw IOException("legacy_robot_migration_required")
+            }
+            if (detail.contains("ROBOT_CAN_MAPPING_MISSING")) {
+              throw IOException("robot_can_mapping_missing")
+            }
+            throw IOException("bootstrap_install_failed:${detail.takeLast(240)}")
+          }
+
+          val devId = installRes.stdout.lineSequence().firstOrNull { it.startsWith("DEVICE_ID=") }?.removePrefix("DEVICE_ID=")?.trim() ?: ""
+          val hwRev = installRes.stdout.lineSequence().firstOrNull { it.startsWith("HW_REV=") }?.removePrefix("HW_REV=")?.trim() ?: ""
+          val udevMapped = installRes.stdout.lineSequence().firstOrNull { it.startsWith("UDEV_MAPPED=") }?.removePrefix("UDEV_MAPPED=")?.trim() == "1"
+          mapOf(
+            "ok" to true,
+            "lanDirectOta" to true,
+            "deviceId" to devId,
+            "hardwareRevision" to hwRev,
+            "udevMapped" to udevMapped,
+            "services" to parseServiceStatusLines(installRes.stdout),
+          )
+        } catch (e: com.jcraft.jsch.JSchException) {
+          val msg = e.message ?: ""
+          if (msg.contains("Auth fail", ignoreCase = true) || msg.contains("Auth cancel", ignoreCase = true)) {
+            throw IOException("ssh_auth_failed")
+          }
+          throw IOException("ssh_connect_failed:$msg")
         } finally {
-          if (sftp.isConnected) sftp.disconnect()
+          if (session.isConnected) session.disconnect()
+        }
+      }
+    }.runOnQueue(Queues.MAIN)
+
+    AsyncFunction("inspectRobotServices") { hostRaw: String, portNum: Double, usernameRaw: String, password: String, promise: Promise ->
+      runOnOtaExecutor(promise, "SSH_ERROR") {
+        val (host, port, username) = validateSshTarget(hostRaw, portNum, usernameRaw, password)
+        var session: com.jcraft.jsch.Session? = null
+        try {
+          session = openWifiBoundSshSession(host, port, username, password)
+          val res = execSshCommand(session, buildInspectServicesCommand(), null, 12_000)
+          if (res.exitCode != 0 && !res.stdout.contains("SVC=")) {
+            throw IOException("service_control_failed:${(res.stderr + "\n" + res.stdout).trim().takeLast(200)}")
+          }
+          buildServicesResponseMap(res.stdout)
+        } catch (e: com.jcraft.jsch.JSchException) {
+          mapJschException(e)
+        } finally {
+          if (session?.isConnected == true) session.disconnect()
+        }
+      }
+    }.runOnQueue(Queues.MAIN)
+
+    AsyncFunction("controlRobotService") { hostRaw: String, portNum: Double, usernameRaw: String, password: String, unitRaw: String, actionRaw: String, promise: Promise ->
+      runOnOtaExecutor(promise, "SSH_ERROR") {
+        val (host, port, username) = validateSshTarget(hostRaw, portNum, usernameRaw, password)
+        val unit = unitRaw.trim()
+        val action = actionRaw.trim().lowercase()
+        if (unit != "all" && unit !in ALLOWED_SERVICE_UNITS) {
+          throw IllegalArgumentException("service_unit_not_allowed")
+        }
+        if (action !in ALLOWED_SERVICE_ACTIONS || (unit == "all" && action == "stop")) {
+          throw IllegalArgumentException("service_action_not_allowed")
         }
 
-        // Step 3: Install atomically via root/sudo, preserving identity/cloud token & enabling LAN signed-only OTA.
-        // Try root or passwordless sudo first so NOPASSWD sudoers never swallows stdin; fall back to `sudo -S`.
-        var installRes = execSshCommand(
-          session,
-          "if [ \"\$(id -u)\" -eq 0 ]; then bash '$remoteScript'; else sudo -n bash '$remoteScript'; fi",
-          null,
-          45_000,
-        )
-        if (installRes.exitCode != 0 && !installRes.stdout.contains("BOOTSTRAP_OK")) {
-          val firstErr = installRes.stderr
-          if (firstErr.contains("password", ignoreCase = true) || firstErr.contains("sudo", ignoreCase = true)) {
-            installRes = execSshCommand(
+        var session: com.jcraft.jsch.Session? = null
+        try {
+          session = openWifiBoundSshSession(host, port, username, password)
+          // Safety lock: never stop or restart brainstem while motor output is enabled.
+          val touchesRunningBrainstem = (unit == "doso-brainstem.service" && (action == "stop" || action == "restart"))
+            || (unit == "all" && action == "restart")
+          if (touchesRunningBrainstem) {
+            val h = execSshCommand(
               session,
-              "sudo -S -p '' bash '$remoteScript'",
-              "$password\n",
-              45_000,
+              "curl -sS --max-time 2 http://127.0.0.1:5054/health 2>/dev/null || echo '{}'",
+              null,
+              6_000,
+            )
+            if (h.stdout.replace(" ", "").contains("\"motor_output_enabled\":true")) {
+              throw IOException("motor_output_enabled")
+            }
+          }
+
+          val tag = System.currentTimeMillis().toString(36)
+          val remoteScript = "/tmp/.doso_svc_$tag.sh"
+          val scriptBody = buildControlServiceScript(remoteScript, unit, action)
+          val sftp = session.openChannel("sftp") as ChannelSftp
+          try {
+            sftp.connect(10_000)
+            sftp.put((scriptBody + "\n").toByteArray(Charsets.UTF_8).inputStream(), remoteScript)
+            sftp.chmod(0b111_000_000, remoteScript)
+          } finally {
+            if (sftp.isConnected) sftp.disconnect()
+          }
+
+          val res = execRootOrSudoScript(session, password, remoteScript, "SVC_OK", 35_000)
+          if (res.exitCode != 0 || !res.stdout.contains("SVC_OK")) {
+            val detail = (res.stderr + "\n" + res.stdout).trim()
+            if (detail.contains("incorrect password", ignoreCase = true) || detail.contains("Sorry, try again", ignoreCase = true)) {
+              throw IOException("ssh_auth_failed")
+            }
+            throw IOException("service_control_failed:${detail.takeLast(220)}")
+          }
+          buildServicesResponseMap(res.stdout)
+        } catch (e: com.jcraft.jsch.JSchException) {
+          mapJschException(e)
+        } finally {
+          if (session?.isConnected == true) session.disconnect()
+        }
+      }
+    }.runOnQueue(Queues.MAIN)
+
+    OnDestroy {
+      moduleDestroyed.set(true)
+      val pending = (activeLanRequests.values + allActiveHandles).toSet()
+      activeLanRequests.clear()
+      allActiveHandles.clear()
+      for (handle in pending) {
+        handle.cancel()
+      }
+      lanDeadlineScheduler.shutdownNow()
+      lanEstopExecutor.shutdownNow()
+      lanSafetyExecutor.shutdownNow()
+      lanGeneralExecutor.shutdownNow()
+      otaTransferExecutor.shutdownNow()
+    }
+  }
+
+  private fun isLanEstopTrigger(method: String, url: URL): Boolean {
+    if (method != "POST") return false
+    val path = (url.path ?: "").lowercase()
+    return path.endsWith("/safety/modes/estop") || path.endsWith("/api/estop")
+  }
+
+  private fun isLanSafetyPath(url: URL): Boolean {
+    val path = (url.path ?: "").lowercase()
+    return path.endsWith("/safety/modes/estop")
+      || path.endsWith("/mode/stop")
+      || path.endsWith("/estop/reset")
+      || path.contains("/safety/")
+  }
+
+  private fun remainingTimeoutMs(deadlineElapsedMs: Long?, fallbackMs: Int): Int {
+    if (deadlineElapsedMs == null) return fallbackMs
+    val remaining = (deadlineElapsedMs - SystemClock.elapsedRealtime()).toInt()
+    if (remaining <= 0) throw IOException("lan_http_timeout")
+    return remaining
+  }
+
+  private fun dispatchLanRequest(
+    requestId: String?,
+    method: String,
+    allowedMethods: Set<String>,
+    urlString: String,
+    bodyText: String?,
+    rawHeaders: Map<String, Any?>?,
+    defaultContentType: String?,
+    includeHeaders: Boolean,
+    timeoutMs: Double?,
+    promise: Promise,
+  ) {
+    if (moduleDestroyed.get()) {
+      promise.reject("LAN_HTTP_ERROR", "module_destroyed", null)
+      return
+    }
+    val cleanMethod = method.trim().uppercase()
+    if (cleanMethod !in allowedMethods) {
+      promise.reject("LAN_HTTP_INVALID", "lan_method_invalid", null)
+      return
+    }
+    // Parse URL syntax on Main without blocking DNS (non-numeric hostnames resolve on worker).
+    val url = try {
+      parseLanUrlSyntax(urlString)
+    } catch (e: Throwable) {
+      promise.reject("LAN_HTTP_INVALID", e.message ?: "lan_url_invalid", e)
+      return
+    }
+    val cleanHeaders = try {
+      sanitizeLanHeaders(rawHeaders)
+    } catch (e: Throwable) {
+      promise.reject("LAN_HTTP_INVALID", e.message ?: "lan_headers_invalid", e)
+      return
+    }
+    val timeout = (timeoutMs?.toInt() ?: 8_000).coerceIn(1_500, 60_000)
+    val deadlineElapsedMs = SystemClock.elapsedRealtime() + timeout
+    val handle = LanRequestHandle()
+    allActiveHandles.add(handle)
+    if (requestId != null) {
+      activeLanRequests.put(requestId, handle)?.cancel()
+    }
+    val deadlineFuture = try {
+      lanDeadlineScheduler.schedule({ handle.timeout() }, timeout.toLong(), TimeUnit.MILLISECONDS)
+    } catch (_: Throwable) {
+      null
+    }
+    val executor = when {
+      isLanEstopTrigger(cleanMethod, url) -> lanEstopExecutor
+      isLanSafetyPath(url) -> lanSafetyExecutor
+      else -> lanGeneralExecutor
+    }
+    try {
+      executor.execute {
+        try {
+          if (moduleDestroyed.get() || handle.cancelled.get()) {
+            throw IOException("lan_request_cancelled")
+          }
+          if (handle.timedOut.get()) {
+            throw IOException("lan_http_timeout")
+          }
+          validateLanHostResolved(url)
+          val remainingMs = remainingTimeoutMs(deadlineElapsedMs, timeout)
+          val result = if (url.protocol == "http") {
+            executeLanHttpSocketRequest(
+              method = cleanMethod,
+              url = url,
+              bodyBytes = bodyText?.toByteArray(Charsets.UTF_8),
+              contentType = defaultContentType,
+              uploadFile = null,
+              progressKey = null,
+              timeoutMs = remainingMs,
+              maxResponseBytes = 2_097_152,
+              extraHeaders = cleanHeaders,
+              deadlineElapsedMs = deadlineElapsedMs,
+              requestHandle = handle,
+            )
+          } else {
+            val conn = openLanConnection(url).apply {
+              requestMethod = cleanMethod
+              connectTimeout = minOf(remainingMs, 10_000)
+              readTimeout = remainingMs
+              instanceFollowRedirects = false
+              if (!includeHeaders) setRequestProperty("Accept", "application/json")
+              setRequestProperty("Accept-Encoding", "identity")
+              for ((k, v) in cleanHeaders) {
+                setRequestProperty(k, v)
+              }
+              if (bodyText != null) {
+                doOutput = true
+                if (defaultContentType != null) {
+                  setRequestProperty("Content-Type", defaultContentType)
+                }
+              }
+            }
+            val connCloser = Closeable { conn.disconnect() }
+            handle.attach(connCloser)
+            try {
+              if (bodyText != null) {
+                val bytes = bodyText.toByteArray(Charsets.UTF_8)
+                conn.setFixedLengthStreamingMode(bytes.size)
+                conn.outputStream.use { it.write(bytes) }
+              }
+              val status = conn.responseCode
+              val expectedLength = conn.contentLengthLong
+              if (expectedLength > 2_097_152L) {
+                throw IOException("lan_response_too_large")
+              }
+              val stream = if (status in 200..399) conn.inputStream else conn.errorStream
+              val body = readStreamBoundedUtf8(stream, 2_097_152, deadlineElapsedMs, handle, expectedLength)
+              if (includeHeaders) {
+                val responseHeaders = LinkedHashMap<String, String>()
+                for ((k, values) in conn.headerFields) {
+                  if (k != null && !values.isNullOrEmpty()) {
+                    responseHeaders[k.lowercase()] = values.last()
+                  }
+                }
+                mapOf(
+                  "status" to status,
+                  "body" to body,
+                  "headers" to responseHeaders,
+                )
+              } else {
+                mapOf(
+                  "status" to status,
+                  "body" to body,
+                )
+              }
+            } finally {
+              handle.detach(connCloser)
+              conn.disconnect()
+            }
+          }
+          if (includeHeaders) {
+            promise.resolve(result)
+          } else {
+            promise.resolve(
+              mapOf(
+                "status" to (result["status"] ?: 0),
+                "body" to (result["body"] ?: ""),
+              ),
             )
           }
-        }
-        if (installRes.exitCode != 0 || !installRes.stdout.contains("BOOTSTRAP_OK")) {
-          val detail = (installRes.stderr + "\n" + installRes.stdout).trim()
-          android.util.Log.e("DosoFirmwareCache", "bootstrap_install_failed (rc=${installRes.exitCode}): $detail")
-          if (detail.contains("incorrect password", ignoreCase = true) || detail.contains("Sorry, try again", ignoreCase = true)) {
-            throw IOException("ssh_auth_failed")
+        } catch (e: Throwable) {
+          val msg = when {
+            handle.cancelled.get() -> "lan_request_cancelled"
+            handle.timedOut.get() -> "lan_http_timeout"
+            else -> e.message ?: "lan_request_failed"
           }
-          if (detail.contains("LEGACY_ROBOT_MIGRATION_REQUIRED")) {
-            throw IOException("legacy_robot_migration_required")
+          if (msg != "lan_request_cancelled") {
+            android.util.Log.e("DosoFirmwareCache", "LAN HTTP failed ($cleanMethod $url): $msg", e)
           }
-          if (detail.contains("ROBOT_CAN_MAPPING_MISSING")) {
-            throw IOException("robot_can_mapping_missing")
-          }
-          throw IOException("bootstrap_install_failed:${detail.takeLast(240)}")
-        }
-
-        val devId = installRes.stdout.lineSequence().firstOrNull { it.startsWith("DEVICE_ID=") }?.removePrefix("DEVICE_ID=")?.trim() ?: ""
-        val hwRev = installRes.stdout.lineSequence().firstOrNull { it.startsWith("HW_REV=") }?.removePrefix("HW_REV=")?.trim() ?: ""
-        val udevMapped = installRes.stdout.lineSequence().firstOrNull { it.startsWith("UDEV_MAPPED=") }?.removePrefix("UDEV_MAPPED=")?.trim() == "1"
-        mapOf(
-          "ok" to true,
-          "lanDirectOta" to true,
-          "deviceId" to devId,
-          "hardwareRevision" to hwRev,
-          "udevMapped" to udevMapped,
-          "services" to parseServiceStatusLines(installRes.stdout),
-        )
-      } catch (e: com.jcraft.jsch.JSchException) {
-        val msg = e.message ?: ""
-        if (msg.contains("Auth fail", ignoreCase = true) || msg.contains("Auth cancel", ignoreCase = true)) {
-          throw IOException("ssh_auth_failed")
-        }
-        throw IOException("ssh_connect_failed:$msg")
-      } finally {
-        if (session.isConnected) session.disconnect()
-      }
-    }
-
-    AsyncFunction("inspectRobotServices") { hostRaw: String, portNum: Double, usernameRaw: String, password: String ->
-      val (host, port, username) = validateSshTarget(hostRaw, portNum, usernameRaw, password)
-      val session = openWifiBoundSshSession(host, port, username, password)
-      try {
-        val res = execSshCommand(session, buildInspectServicesCommand(), null, 12_000)
-        if (res.exitCode != 0 && !res.stdout.contains("SVC=")) {
-          throw IOException("service_control_failed:${(res.stderr + "\n" + res.stdout).trim().takeLast(200)}")
-        }
-        buildServicesResponseMap(res.stdout)
-      } catch (e: com.jcraft.jsch.JSchException) {
-        mapJschException(e)
-      } finally {
-        if (session.isConnected) session.disconnect()
-      }
-    }
-
-    AsyncFunction("controlRobotService") { hostRaw: String, portNum: Double, usernameRaw: String, password: String, unitRaw: String, actionRaw: String ->
-      val (host, port, username) = validateSshTarget(hostRaw, portNum, usernameRaw, password)
-      val unit = unitRaw.trim()
-      val action = actionRaw.trim().lowercase()
-      if (unit != "all" && unit !in ALLOWED_SERVICE_UNITS) {
-        throw IllegalArgumentException("service_unit_not_allowed")
-      }
-      if (action !in ALLOWED_SERVICE_ACTIONS || (unit == "all" && action == "stop")) {
-        throw IllegalArgumentException("service_action_not_allowed")
-      }
-
-      val session = openWifiBoundSshSession(host, port, username, password)
-      try {
-        // Safety lock: never stop or restart brainstem while motor output is enabled.
-        val touchesRunningBrainstem = (unit == "doso-brainstem.service" && (action == "stop" || action == "restart"))
-          || (unit == "all" && action == "restart")
-        if (touchesRunningBrainstem) {
-          val h = execSshCommand(
-            session,
-            "curl -sS --max-time 2 http://127.0.0.1:5054/health 2>/dev/null || echo '{}'",
-            null,
-            6_000,
-          )
-          if (h.stdout.replace(" ", "").contains("\"motor_output_enabled\":true")) {
-            throw IOException("motor_output_enabled")
-          }
-        }
-
-        val tag = System.currentTimeMillis().toString(36)
-        val remoteScript = "/tmp/.doso_svc_$tag.sh"
-        val scriptBody = buildControlServiceScript(remoteScript, unit, action)
-        val sftp = session.openChannel("sftp") as ChannelSftp
-        try {
-          sftp.connect(10_000)
-          sftp.put((scriptBody + "\n").toByteArray(Charsets.UTF_8).inputStream(), remoteScript)
-          sftp.chmod(0b111_000_000, remoteScript)
+          promise.reject("LAN_HTTP_ERROR", msg, e)
         } finally {
-          if (sftp.isConnected) sftp.disconnect()
-        }
-
-        val res = execRootOrSudoScript(session, password, remoteScript, "SVC_OK", 35_000)
-        if (res.exitCode != 0 || !res.stdout.contains("SVC_OK")) {
-          val detail = (res.stderr + "\n" + res.stdout).trim()
-          if (detail.contains("incorrect password", ignoreCase = true) || detail.contains("Sorry, try again", ignoreCase = true)) {
-            throw IOException("ssh_auth_failed")
+          deadlineFuture?.cancel(false)
+          allActiveHandles.remove(handle)
+          if (requestId != null) {
+            activeLanRequests.remove(requestId, handle)
           }
-          throw IOException("service_control_failed:${detail.takeLast(220)}")
         }
-        buildServicesResponseMap(res.stdout)
-      } catch (e: com.jcraft.jsch.JSchException) {
-        mapJschException(e)
-      } finally {
-        if (session.isConnected) session.disconnect()
       }
+    } catch (e: Throwable) {
+      deadlineFuture?.cancel(false)
+      allActiveHandles.remove(handle)
+      if (requestId != null) {
+        activeLanRequests.remove(requestId, handle)
+      }
+      promise.reject("LAN_HTTP_ERROR", e.message ?: "lan_dispatch_failed", e)
     }
   }
 
@@ -808,26 +1017,52 @@ class FirmwareCacheModule : Module() {
     return url.openConnection(Proxy.NO_PROXY) as HttpURLConnection
   }
 
-  private fun readStreamBoundedUtf8(stream: InputStream?, maxBytes: Int): String {
-    if (stream == null) return ""
+  private fun readStreamBoundedUtf8(
+    stream: InputStream?,
+    maxBytes: Int,
+    deadlineElapsedMs: Long? = null,
+    requestHandle: LanRequestHandle? = null,
+    expectedContentLength: Long = -1L,
+  ): String {
+    if (stream == null) {
+      if (expectedContentLength > 0L) throw IOException("lan_http_unexpected_eof")
+      return ""
+    }
     val out = ByteArrayOutputStream()
     val buf = ByteArray(8192)
     var total = 0
     stream.use { input ->
-      while (total < maxBytes) {
-        val toRead = minOf(buf.size, maxBytes - total)
-        val n = input.read(buf, 0, toRead)
+      while (true) {
+        if (requestHandle?.cancelled?.get() == true) throw IOException("lan_request_cancelled")
+        if (requestHandle?.timedOut?.get() == true) throw IOException("lan_http_timeout")
+        if (deadlineElapsedMs != null && SystemClock.elapsedRealtime() > deadlineElapsedMs) {
+          throw IOException("lan_http_timeout")
+        }
+        val n = input.read(buf, 0, buf.size)
         if (n < 0) break
         if (n > 0) {
+          if (total + n > maxBytes) {
+            throw IOException("lan_response_too_large")
+          }
           out.write(buf, 0, n)
           total += n
         }
       }
     }
+    if (expectedContentLength >= 0L && total.toLong() != expectedContentLength) {
+      throw IOException("lan_http_unexpected_eof")
+    }
     return out.toString(Charsets.UTF_8.name())
   }
 
-  private fun openLanSocket(host: String, port: Int, connectTimeoutMs: Int, readTimeoutMs: Int): Socket {
+  private fun openLanSocket(
+    host: String,
+    port: Int,
+    connectTimeoutMs: Int,
+    readTimeoutMs: Int,
+    deadlineElapsedMs: Long? = null,
+    requestHandle: LanRequestHandle? = null,
+  ): Socket {
     val cleanHost = host.lowercase()
     var socket: Socket? = null
     if (cleanHost != "localhost" && cleanHost != "127.0.0.1" && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
@@ -835,26 +1070,62 @@ class FirmwareCacheModule : Module() {
       if (wifi != null) {
         var candidate: Socket? = null
         try {
+          val budget = minOf(remainingTimeoutMs(deadlineElapsedMs, connectTimeoutMs), 10_000)
           candidate = wifi.socketFactory.createSocket()
-          candidate.connect(InetSocketAddress(host, port), connectTimeoutMs)
+          requestHandle?.attach(candidate)
+          candidate.connect(InetSocketAddress(host, port), budget)
           socket = candidate
-        } catch (_: Throwable) {
-          try { candidate?.close() } catch (_: Throwable) {}
-          // Fall back to default routing if Wi-Fi socket binding fails.
+        } catch (e: Throwable) {
+          if (candidate != null) {
+            requestHandle?.detach(candidate)
+            try { candidate.close() } catch (_: Throwable) {}
+          }
+          if (requestHandle?.cancelled?.get() == true) throw IOException("lan_request_cancelled")
+          if (requestHandle?.timedOut?.get() == true) throw IOException("lan_http_timeout")
+          if (e.message == "lan_http_timeout") throw e
+          // Fall back to default routing if Wi-Fi socket binding fails and deadline remains.
         }
       }
     }
-    val resolved = socket ?: Socket().apply {
-      connect(InetSocketAddress(host, port), connectTimeoutMs)
+    val resolved = socket ?: run {
+      val fallbackBudget = minOf(remainingTimeoutMs(deadlineElapsedMs, connectTimeoutMs), 10_000)
+      val fallback = Socket()
+      requestHandle?.attach(fallback)
+      try {
+        fallback.connect(InetSocketAddress(host, port), fallbackBudget)
+        fallback
+      } catch (e: Throwable) {
+        requestHandle?.detach(fallback)
+        try { fallback.close() } catch (_: Throwable) {}
+        throw e
+      }
     }
-    resolved.soTimeout = readTimeoutMs
+    try {
+      resolved.soTimeout = remainingTimeoutMs(deadlineElapsedMs, readTimeoutMs)
+    } catch (e: Throwable) {
+      requestHandle?.detach(resolved)
+      try { resolved.close() } catch (_: Throwable) {}
+      throw e
+    }
     return resolved
   }
 
-  private fun readHttpHeaderBlock(input: BufferedInputStream, maxHeaderBytes: Int = 32_768): ByteArray {
+  private fun readHttpHeaderBlock(
+    socket: Socket,
+    input: BufferedInputStream,
+    maxHeaderBytes: Int = 32_768,
+    deadlineElapsedMs: Long? = null,
+    requestHandle: LanRequestHandle? = null,
+    fallbackTimeoutMs: Int = 8_000,
+  ): ByteArray {
     val out = ByteArrayOutputStream()
     var matchState = 0
     while (out.size() < maxHeaderBytes) {
+      if (requestHandle?.cancelled?.get() == true) throw IOException("lan_request_cancelled")
+      if (requestHandle?.timedOut?.get() == true) throw IOException("lan_http_timeout")
+      if (deadlineElapsedMs != null && out.size() % 128 == 0) {
+        socket.soTimeout = remainingTimeoutMs(deadlineElapsedMs, fallbackTimeoutMs)
+      }
       val b = input.read()
       if (b < 0) throw IOException("lan_http_eof_in_headers")
       out.write(b)
@@ -872,32 +1143,88 @@ class FirmwareCacheModule : Module() {
     throw IOException("lan_http_headers_too_large")
   }
 
-  private fun readAsciiLine(input: BufferedInputStream, maxLen: Int = 1024): String {
+  private fun readAsciiLineStrict(
+    socket: Socket,
+    input: BufferedInputStream,
+    maxLen: Int = 1024,
+    deadlineElapsedMs: Long? = null,
+    requestHandle: LanRequestHandle? = null,
+    fallbackTimeoutMs: Int = 8_000,
+  ): String {
     val out = ByteArrayOutputStream()
-    while (out.size() < maxLen) {
+    var sawNewline = false
+    var readBytes = 0
+    while (readBytes < maxLen) {
+      if (requestHandle?.cancelled?.get() == true) throw IOException("lan_request_cancelled")
+      if (requestHandle?.timedOut?.get() == true) throw IOException("lan_http_timeout")
+      if (deadlineElapsedMs != null && readBytes % 64 == 0) {
+        socket.soTimeout = remainingTimeoutMs(deadlineElapsedMs, fallbackTimeoutMs)
+      }
       val b = input.read()
-      if (b < 0) break
-      if (b == '\n'.code) break
+      if (b < 0) throw IOException("lan_http_unexpected_eof")
+      readBytes += 1
+      if (b == '\n'.code) {
+        sawNewline = true
+        break
+      }
       if (b != '\r'.code) out.write(b)
     }
+    if (!sawNewline) throw IOException("lan_http_bad_chunk")
     return out.toString(Charsets.ISO_8859_1.name())
   }
 
-  private fun readExactBytesBounded(input: InputStream, count: Long, out: ByteArrayOutputStream, maxTotal: Int) {
+  private fun readExactBytesBounded(
+    socket: Socket,
+    input: InputStream,
+    count: Long,
+    out: ByteArrayOutputStream,
+    maxTotal: Int,
+    deadlineElapsedMs: Long? = null,
+    requestHandle: LanRequestHandle? = null,
+    fallbackTimeoutMs: Int = 8_000,
+  ) {
+    if (count < 0L) throw IOException("lan_http_invalid_length")
+    if (count > maxTotal.toLong() - out.size().toLong()) {
+      throw IOException("lan_response_too_large")
+    }
     val buf = ByteArray(8192)
     var remaining = count
     while (remaining > 0L) {
+      if (requestHandle?.cancelled?.get() == true) throw IOException("lan_request_cancelled")
+      if (requestHandle?.timedOut?.get() == true) throw IOException("lan_http_timeout")
+      if (deadlineElapsedMs != null) {
+        socket.soTimeout = remainingTimeoutMs(deadlineElapsedMs, fallbackTimeoutMs)
+      }
       val toRead = minOf(buf.size.toLong(), remaining).toInt()
       val n = input.read(buf, 0, toRead)
-      if (n < 0) break
+      if (n < 0) throw IOException("lan_http_unexpected_eof")
       if (n > 0) {
-        val room = maxTotal - out.size()
-        if (room > 0) {
-          out.write(buf, 0, minOf(n, room))
-        }
+        out.write(buf, 0, n)
         remaining -= n.toLong()
       }
     }
+  }
+
+  private fun sanitizeLanHeaders(rawHeaders: Map<String, Any?>?): Map<String, String> {
+    if (rawHeaders.isNullOrEmpty()) return emptyMap()
+    if (rawHeaders.size > 16) throw IllegalArgumentException("lan_headers_too_many")
+    val out = LinkedHashMap<String, String>()
+    for ((rawKey, rawVal) in rawHeaders) {
+      val key = rawKey.trim()
+      if (key.length !in 1..64 || !key.matches(Regex("[A-Za-z0-9-]+"))) {
+        throw IllegalArgumentException("lan_header_name_invalid")
+      }
+      val lower = key.lowercase()
+      if (lower == "host" || lower == "connection" || lower == "content-length" || lower == "accept-encoding" || lower == "transfer-encoding") {
+        continue
+      }
+      val value = (rawVal?.toString() ?: "").trim()
+      if (value.length > 4096 || value.contains('\r') || value.contains('\n') || value.contains('\u0000')) {
+        throw IllegalArgumentException("lan_header_value_invalid")
+      }
+      out[key] = value
+    }
+    return out
   }
 
   private fun executeLanHttpSocketRequest(
@@ -909,109 +1236,163 @@ class FirmwareCacheModule : Module() {
     progressKey: String?,
     timeoutMs: Int,
     maxResponseBytes: Int,
+    extraHeaders: Map<String, String> = emptyMap(),
+    deadlineElapsedMs: Long? = null,
+    requestHandle: LanRequestHandle? = null,
   ): Map<String, Any> {
+    if (requestHandle?.cancelled?.get() == true) throw IOException("lan_request_cancelled")
     val port = if (url.port > 0) url.port else 80
     val path = (if (url.path.isNullOrEmpty()) "/" else url.path) + (if (url.query.isNullOrEmpty()) "" else "?${url.query}")
     val hostHeader = if (url.port > 0) "${url.host}:${url.port}" else url.host
     val totalLength = uploadFile?.length() ?: bodyBytes?.size?.toLong() ?: 0L
-    val connectTimeout = minOf(timeoutMs, 10_000)
+    val initialRemaining = remainingTimeoutMs(deadlineElapsedMs, timeoutMs)
+    val connectTimeout = minOf(initialRemaining, 10_000)
 
-    openLanSocket(url.host, port, connectTimeout, timeoutMs).use { socket ->
-      val outStream = BufferedOutputStream(socket.getOutputStream(), CHUNK_BYTES)
-      val headerBuilder = StringBuilder()
-        .append(method).append(' ').append(path).append(" HTTP/1.1\r\n")
-        .append("Host: ").append(hostHeader).append("\r\n")
-        .append("Accept: application/json\r\n")
-        .append("Accept-Encoding: identity\r\n")
-        .append("Connection: close\r\n")
-      if (contentType != null) {
-        headerBuilder.append("Content-Type: ").append(contentType).append("\r\n")
-      }
-      if (uploadFile != null || bodyBytes != null || method == "POST" || method == "PUT") {
-        headerBuilder.append("Content-Length: ").append(totalLength).append("\r\n")
-      }
-      headerBuilder.append("\r\n")
-      outStream.write(headerBuilder.toString().toByteArray(Charsets.ISO_8859_1))
+    openLanSocket(url.host, port, connectTimeout, initialRemaining, deadlineElapsedMs, requestHandle).use { socket ->
+      try {
+        socket.soTimeout = remainingTimeoutMs(deadlineElapsedMs, timeoutMs)
+        // Use 256 KB only for bulk firmware uploads; 8 KB for JSON/control polls (32x less heap churn per request).
+        val outBufBytes = if (uploadFile != null) CHUNK_BYTES else LAN_IO_BUFFER_BYTES
+        val outStream = BufferedOutputStream(socket.getOutputStream(), outBufBytes)
+        val hasAccept = extraHeaders.keys.any { it.equals("accept", ignoreCase = true) }
+        val hasContentType = extraHeaders.keys.any { it.equals("content-type", ignoreCase = true) }
+        val headerBuilder = StringBuilder()
+          .append(method).append(' ').append(path).append(" HTTP/1.1\r\n")
+          .append("Host: ").append(hostHeader).append("\r\n")
+        if (!hasAccept) {
+          headerBuilder.append("Accept: application/json\r\n")
+        }
+        headerBuilder
+          .append("Accept-Encoding: identity\r\n")
+          .append("Connection: close\r\n")
+        if (contentType != null && !hasContentType) {
+          headerBuilder.append("Content-Type: ").append(contentType).append("\r\n")
+        }
+        for ((k, v) in extraHeaders) {
+          headerBuilder.append(k).append(": ").append(v).append("\r\n")
+        }
+        if (uploadFile != null || bodyBytes != null || method == "POST" || method == "PUT") {
+          headerBuilder.append("Content-Length: ").append(totalLength).append("\r\n")
+        }
+        headerBuilder.append("\r\n")
+        outStream.write(headerBuilder.toString().toByteArray(Charsets.ISO_8859_1))
 
-      if (uploadFile != null) {
-        val buffer = ByteArray(CHUNK_BYTES)
-        var sent = 0L
-        var lastEmit = 0L
-        BufferedInputStream(FileInputStream(uploadFile), CHUNK_BYTES).use { fileIn ->
-          while (true) {
-            val count = fileIn.read(buffer)
-            if (count < 0) break
-            outStream.write(buffer, 0, count)
-            sent += count.toLong()
-            if (progressKey != null) {
-              val now = System.currentTimeMillis()
-              if (now - lastEmit >= PROGRESS_INTERVAL_MS || sent == totalLength) {
-                lastEmit = now
-                emitProgress(progressKey, "upload", sent, totalLength)
+        if (uploadFile != null) {
+          try { socket.sendBufferSize = CHUNK_BYTES } catch (_: Throwable) {}
+          val buffer = ByteArray(CHUNK_BYTES)
+          var sent = 0L
+          var lastEmit = 0L
+          FileInputStream(uploadFile).use { fileIn ->
+            while (true) {
+              if (moduleDestroyed.get()) throw IOException("upload_cancelled")
+              if (requestHandle?.cancelled?.get() == true) throw IOException("lan_request_cancelled")
+              val count = fileIn.read(buffer)
+              if (count < 0) break
+              if (count == 0) continue
+              outStream.write(buffer, 0, count)
+              sent += count.toLong()
+              if (progressKey != null) {
+                val now = System.currentTimeMillis()
+                if (now - lastEmit >= PROGRESS_INTERVAL_MS || sent == totalLength) {
+                  lastEmit = now
+                  emitProgress(progressKey, "upload", sent, totalLength)
+                }
               }
             }
           }
+        } else if (bodyBytes != null && bodyBytes.isNotEmpty()) {
+          outStream.write(bodyBytes)
         }
-      } else if (bodyBytes != null && bodyBytes.isNotEmpty()) {
-        outStream.write(bodyBytes)
+        outStream.flush()
+
+        socket.soTimeout = remainingTimeoutMs(deadlineElapsedMs, timeoutMs)
+        val inStream = BufferedInputStream(socket.getInputStream(), LAN_IO_BUFFER_BYTES)
+        val headerText = String(
+          readHttpHeaderBlock(socket, inStream, 32_768, deadlineElapsedMs, requestHandle, timeoutMs),
+          Charsets.ISO_8859_1,
+        )
+        val headerLines = headerText.split("\r\n").filter { it.isNotEmpty() }
+        val statusParts = (headerLines.firstOrNull() ?: "").split(" ")
+        val statusCode = statusParts.getOrNull(1)?.toIntOrNull()
+          ?: throw IOException("lan_http_invalid_status")
+
+        var contentLength: Long? = null
+        var isChunked = false
+        val responseHeaders = LinkedHashMap<String, String>()
+        for (line in headerLines.drop(1)) {
+          val colon = line.indexOf(':')
+          if (colon <= 0) continue
+          val key = line.substring(0, colon).trim().lowercase()
+          val value = line.substring(colon + 1).trim()
+          responseHeaders[key] = value
+          if (key == "content-length") {
+            contentLength = value.toLongOrNull()
+          } else if (key == "transfer-encoding" && value.lowercase().contains("chunked")) {
+            isChunked = true
+          }
+        }
+
+        val bodyOut = ByteArrayOutputStream()
+        val hasNoBody = method == "HEAD" || statusCode == 204 || statusCode == 304 || statusCode in 100..199
+        if (hasNoBody) {
+          // RFC 9110: 1xx, 204, 304, and HEAD responses carry no message body.
+        } else if (isChunked) {
+          var sawZeroChunk = false
+          while (true) {
+            socket.soTimeout = remainingTimeoutMs(deadlineElapsedMs, timeoutMs)
+            val sizeLine = readAsciiLineStrict(socket, inStream, 1024, deadlineElapsedMs, requestHandle, timeoutMs)
+              .substringBefore(';')
+              .trim()
+            if (sizeLine.isEmpty()) throw IOException("lan_http_bad_chunk")
+            val chunkSize = sizeLine.toLongOrNull(16) ?: throw IOException("lan_http_bad_chunk")
+            if (chunkSize == 0L) {
+              // Consume final trailer lines up to the terminating CRLF (capped to prevent trailer DoS).
+              var trailerLines = 0
+              while (true) {
+                val trailer = readAsciiLineStrict(socket, inStream, 1024, deadlineElapsedMs, requestHandle, timeoutMs)
+                if (trailer.isEmpty()) break
+                trailerLines += 1
+                if (trailerLines > 64) throw IOException("lan_http_headers_too_large")
+              }
+              sawZeroChunk = true
+              break
+            }
+            readExactBytesBounded(socket, inStream, chunkSize, bodyOut, maxResponseBytes, deadlineElapsedMs, requestHandle, timeoutMs)
+            val chunkEnd = readAsciiLineStrict(socket, inStream, 16, deadlineElapsedMs, requestHandle, timeoutMs)
+            if (chunkEnd.isNotEmpty()) throw IOException("lan_http_bad_chunk")
+          }
+          if (!sawZeroChunk) throw IOException("lan_http_unexpected_eof")
+        } else if (contentLength != null) {
+          if (contentLength > maxResponseBytes.toLong()) {
+            throw IOException("lan_response_too_large")
+          }
+          socket.soTimeout = remainingTimeoutMs(deadlineElapsedMs, timeoutMs)
+          readExactBytesBounded(socket, inStream, contentLength, bodyOut, maxResponseBytes, deadlineElapsedMs, requestHandle, timeoutMs)
+        } else {
+          val buf = ByteArray(8192)
+          while (true) {
+            if (requestHandle?.cancelled?.get() == true) throw IOException("lan_request_cancelled")
+            socket.soTimeout = remainingTimeoutMs(deadlineElapsedMs, timeoutMs)
+            val n = inStream.read(buf, 0, buf.size)
+            if (n < 0) break
+            if (n > 0) {
+              if (bodyOut.size() + n > maxResponseBytes) {
+                throw IOException("lan_response_too_large")
+              }
+              bodyOut.write(buf, 0, n)
+            }
+          }
+        }
+
+        return mapOf(
+          "status" to statusCode,
+          "body" to bodyOut.toString(Charsets.UTF_8.name()),
+          "headers" to responseHeaders,
+        )
+      } finally {
+        requestHandle?.detach(socket)
       }
-      outStream.flush()
-
-      val inStream = BufferedInputStream(socket.getInputStream(), CHUNK_BYTES)
-      val headerText = String(readHttpHeaderBlock(inStream), Charsets.ISO_8859_1)
-      val headerLines = headerText.split("\r\n").filter { it.isNotEmpty() }
-      val statusParts = (headerLines.firstOrNull() ?: "").split(" ")
-      val statusCode = statusParts.getOrNull(1)?.toIntOrNull()
-        ?: throw IOException("lan_http_invalid_status")
-
-      var contentLength: Long? = null
-      var isChunked = false
-      for (line in headerLines.drop(1)) {
-        val colon = line.indexOf(':')
-        if (colon <= 0) continue
-        val key = line.substring(0, colon).trim().lowercase()
-        val value = line.substring(colon + 1).trim()
-        if (key == "content-length") {
-          contentLength = value.toLongOrNull()
-        } else if (key == "transfer-encoding" && value.lowercase().contains("chunked")) {
-          isChunked = true
-        }
-      }
-
-      val bodyOut = ByteArrayOutputStream()
-      if (isChunked) {
-        while (true) {
-          val sizeLine = readAsciiLine(inStream).substringBefore(';').trim()
-          if (sizeLine.isEmpty()) break
-          val chunkSize = sizeLine.toLongOrNull(16) ?: throw IOException("lan_http_bad_chunk")
-          if (chunkSize == 0L) break
-          readExactBytesBounded(inStream, chunkSize, bodyOut, maxResponseBytes)
-          readAsciiLine(inStream) // trailing CRLF after chunk
-        }
-      } else if (contentLength != null) {
-        readExactBytesBounded(inStream, contentLength, bodyOut, maxResponseBytes)
-      } else {
-        val buf = ByteArray(8192)
-        while (bodyOut.size() < maxResponseBytes) {
-          val n = inStream.read(buf, 0, minOf(buf.size, maxResponseBytes - bodyOut.size()))
-          if (n < 0) break
-          if (n > 0) bodyOut.write(buf, 0, n)
-        }
-      }
-
-      return mapOf(
-        "status" to statusCode,
-        "body" to bodyOut.toString(Charsets.UTF_8.name()),
-      )
     }
-  }
-
-  private fun validateCacheKey(raw: String): String {
-    val key = raw.trim()
-    if (!SAFE_KEY_REGEX.matches(key) || key.contains("..") || key.startsWith(".")) {
-      throw IllegalArgumentException("cache_key_invalid")
-    }
-    return key
   }
 
   private fun validateDownloadUrl(raw: String): URL {
@@ -1025,19 +1406,6 @@ class FirmwareCacheModule : Module() {
       throw IllegalArgumentException("download_url_credentials_forbidden")
     }
     return url
-  }
-
-  private fun computeFileSha256(file: File): String {
-    val digest = MessageDigest.getInstance("SHA-256")
-    val buffer = ByteArray(CHUNK_BYTES)
-    BufferedInputStream(FileInputStream(file), CHUNK_BYTES).use { input ->
-      while (true) {
-        val count = input.read(buffer)
-        if (count < 0) break
-        digest.update(buffer, 0, count)
-      }
-    }
-    return digest.digest().joinToString("") { "%02x".format(it) }
   }
 
   private fun openDownloadConnection(initialUrl: String, resumeOffset: Long = 0L): HttpURLConnection {
@@ -1065,7 +1433,12 @@ class FirmwareCacheModule : Module() {
           setRequestProperty("Range", "bytes=$resumeOffset-")
         }
       }
-      val status = conn.responseCode
+      val status = try {
+        conn.responseCode
+      } catch (e: Throwable) {
+        conn.disconnect()
+        throw e
+      }
       if (status in listOf(301, 302, 303, 307, 308)) {
         val location = conn.getHeaderField("Location")
         conn.disconnect()
@@ -1081,43 +1454,82 @@ class FirmwareCacheModule : Module() {
     throw IOException("download_redirect_limit")
   }
 
-  private fun validateLanUploadUrl(raw: String): URL {
-    val url = URL(raw.trim())
+  private fun hasControlOrSpace(text: String?): Boolean {
+    if (text == null) return false
+    for (ch in text) {
+      if (ch.code <= 0x20 || ch.code == 0x7f) return true
+    }
+    return false
+  }
+
+  private fun parseLanUrlSyntax(raw: String): URL {
+    val trimmed = raw.trim()
+    val url = URL(trimmed)
     if (url.protocol != "http" && url.protocol != "https") {
       throw IllegalArgumentException("upload_url_scheme_invalid")
     }
     if (!url.userInfo.isNullOrEmpty()) {
       throw IllegalArgumentException("upload_url_credentials_forbidden")
     }
+    if (url.host.isNullOrBlank() || hasControlOrSpace(url.host) || hasControlOrSpace(url.path) || hasControlOrSpace(url.query)) {
+      throw IllegalArgumentException("lan_url_invalid")
+    }
+    return url
+  }
+
+  private fun isPrivateIpv4Literal(host: String): Boolean {
+    val ip = ipv4ToLong(host) ?: return false
+    val a = ((ip ushr 24) and 0xff).toInt()
+    val b = ((ip ushr 16) and 0xff).toInt()
+    return a == 10 || a == 127 || (a == 172 && b in 16..31) || (a == 192 && b == 168) || (a == 169 && b == 254)
+  }
+
+  private fun validateLanHostResolved(url: URL) {
     val host = url.host.lowercase()
-    if (host == "localhost" || host == "127.0.0.1") {
-      return url
+    if (host == "localhost" || host == "127.0.0.1" || isPrivateIpv4Literal(host)) {
+      return
     }
     val addr = InetAddress.getByName(host)
     val allowedLan = addr is Inet4Address && (addr.isSiteLocalAddress || addr.isLinkLocalAddress || addr.isLoopbackAddress)
     if (!allowedLan) {
       throw IllegalArgumentException("upload_url_must_be_lan")
     }
+  }
+
+  private fun validateLanUploadUrl(raw: String): URL {
+    val url = parseLanUrlSyntax(raw)
+    validateLanHostResolved(url)
     return url
   }
 
   private data class SshExecResult(val exitCode: Int, val stdout: String, val stderr: String)
 
-  private fun createWifiBoundSocketFactory(host: String): SocketFactory {
+  private fun createWifiBoundSocketFactory(host: String, connectTimeoutMs: Int = 10_000): SocketFactory {
     val cleanHost = host.lowercase()
     return object : SocketFactory {
       override fun createSocket(targetHost: String, targetPort: Int): Socket {
         if (cleanHost != "localhost" && cleanHost != "127.0.0.1" && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
           val wifi = findActiveWifiNetwork(cleanHost)
           if (wifi != null) {
+            var candidate: Socket? = null
             try {
-              return wifi.socketFactory.createSocket(targetHost, targetPort)
+              candidate = wifi.socketFactory.createSocket()
+              candidate.connect(InetSocketAddress(targetHost, targetPort), connectTimeoutMs)
+              return candidate
             } catch (_: Throwable) {
+              try { candidate?.close() } catch (_: Throwable) {}
               // Fall back to default route if binding fails.
             }
           }
         }
-        return Socket(targetHost, targetPort)
+        val fallback = Socket()
+        try {
+          fallback.connect(InetSocketAddress(targetHost, targetPort), connectTimeoutMs)
+          return fallback
+        } catch (e: Throwable) {
+          try { fallback.close() } catch (_: Throwable) {}
+          throw e
+        }
       }
 
       override fun getInputStream(socket: Socket): InputStream = socket.getInputStream()

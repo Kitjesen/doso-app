@@ -57,7 +57,11 @@ function openWorkspace(context = {}) {
     useCallback: fn => fn,
     stage: 'control',
     workspaceTab: 'control',
-    brainstemControl: { state: { connected: false }, operationCallbacks: { stop: () => assert.fail('offline navigation sent STOP') } },
+    brainstemControl: {
+      state: { connected: false },
+      releaseControl: () => assert.fail('offline navigation released control'),
+      operationCallbacks: { stop: () => assert.fail('offline navigation sent E-STOP') },
+    },
     diagnosticNavigationOwner: owner,
     diagnosticNavigation: { current: owner },
     controlExitPending: { current: false },
@@ -184,21 +188,24 @@ test('production props use only the explicit live core, never the read-only snap
     drive: value => session.drive(value), turn: value => session.turn(value), interrupt: () => session.interrupt() });
   const context = () => ({ controlEndpoint: endpoint, brainstemControl: core(),
     directConnection: { snapshot: snapshot(), presentation: pure.exports.describeDirectRobotConnection(snapshot()) } });
-  assert.equal(attribute('ControlScreen', 'productionInput', context()).ready, false);
-  attribute('ControlScreen', 'productionInput', context()).onDrive({ x: 0, y: -1 });
-  await Promise.resolve(); assert.deepEqual(calls, []);
-  await session.connect(endpoint, 'doso-g20@robot');
-  assert.equal(attribute('ControlScreen', 'connected', context()), true);
-  assert.equal(attribute('ControlScreen', 'canUseManualControl', context()), false, 'mTLS status still has no touch intent or lease');
-  assert.equal(session.prepareManualControl(), true);
-  const input = attribute('ControlScreen', 'productionInput', context());
-  assert.equal(input.ready, true); input.onDrive({ x: 0, y: -1 });
-  for (let i = 0; i < 6; i++) await Promise.resolve();
-  assert.deepEqual(calls, ['acquire'], 'first gesture only acquires and verifies zero ACK');
-  input.onDrive({ x: 0, y: -1 }); for (let i = 0; i < 6; i++) await Promise.resolve();
-  assert.deepEqual(calls, ['acquire', 'input']);
-  assert.equal(attribute('ControlScreen', 'runtimeState', context()).controlAuthority, 'held');
-  await session.disconnect();
+  try {
+    assert.equal(attribute('ControlScreen', 'productionInput', context()).ready, false);
+    attribute('ControlScreen', 'productionInput', context()).onDrive({ x: 0, y: -1 });
+    await Promise.resolve(); assert.deepEqual(calls, []);
+    await session.connect(endpoint, 'doso-g20@robot');
+    assert.equal(attribute('ControlScreen', 'connected', context()), true);
+    assert.equal(attribute('ControlScreen', 'canUseManualControl', context()), false, 'mTLS status still has no touch intent or lease');
+    assert.equal(session.prepareManualControl(), true);
+    const input = attribute('ControlScreen', 'productionInput', context());
+    assert.equal(input.ready, true); input.onDrive({ x: 0, y: -1 });
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+    assert.deepEqual(calls, ['acquire'], 'first gesture only acquires and verifies zero ACK');
+    input.onDrive({ x: 0, y: -1 }); for (let i = 0; i < 6; i++) await Promise.resolve();
+    assert.deepEqual(calls, ['acquire', 'input']);
+    assert.equal(attribute('ControlScreen', 'runtimeState', context()).controlAuthority, 'held');
+  } finally {
+    await session.disconnect();
+  }
   assert.equal(attribute('ControlScreen', 'productionInput', context()).ready, false);
   assert.equal(attribute('ControlScreen', 'connected', context()), false);
 });
@@ -345,17 +352,21 @@ test('the Thunder model diagram is wired to JointStatusScreen', () => {
   assert.equal(attribute('JointStatusScreen', 'robotDiagram', context), diagram);
 });
 
-test('the control status shortcut retires input, then waits for stop and keeps the connection', async () => {
+test('the control status shortcut retires input, releases control without E-STOP, and keeps the connection', async () => {
   const calls = [];
   const open = attribute('ControlScreen', 'onOpenJointStatus', {
     openRobotPage: openWorkspace({
-      brainstemControl: { state: { connected: true }, operationCallbacks: { stop: async () => { calls.push('stop'); } } },
+      brainstemControl: {
+        state: { connected: true },
+        releaseControl: async () => { calls.push('release'); },
+        operationCallbacks: { stop: async () => assert.fail('navigation triggered E-STOP') },
+      },
       prepareControlExit: { current: () => { calls.push('retire input'); } },
       setStage: value => calls.push(value),
     }),
   });
   await open();
-  assert.deepEqual(calls, ['retire input', 'stop', 'joint-status']);
+  assert.deepEqual(calls, ['retire input', 'release', 'joint-status']);
 });
 
 test('returning from direct diagnostics returns to control without reopening the connection form', () => {
@@ -404,26 +415,41 @@ test('a retained joystick callback cannot send after diagnostics retires a real 
     action: async () => { calls.push('action'); return reply(); },
   });
   const endpoint = { host: 'robot-a.example.test', port: 13145, clientIdentityAlias: 'chosen' };
-  await session.connect(endpoint, 'doso-g20@robot');
-  session.prepareManualControl();
-  await session.drive({ x: 0, y: -0.5 });
-  assert.equal(session.state.leaseActive, true);
-  const staleDrive = vector => session.drive(vector);
-  await openWorkspace({ brainstemControl: {
-    state: session.state, operationCallbacks: { stop: () => session.interrupt() } }, setStage() {} })('status');
-  assert.equal(session.state.connected, true); assert.equal(session.state.leaseActive, false);
-  await staleDrive({ x: 0, y: -1 });
-  for (let i = 0; i < 5; i++) await Promise.resolve();
-  assert.equal(calls.filter(value => value === 'acquire').length, 1);
-  assert.equal(calls.includes('input'), false); assert.equal(calls.includes('action'), false);
-  assert.ok(!calls.includes('close'));
-  await session.disconnect();
+  try {
+    await session.connect(endpoint, 'doso-g20@robot');
+    session.prepareManualControl();
+    await session.drive({ x: 0, y: -0.5 });
+    assert.equal(session.state.leaseActive, true);
+    const staleDrive = vector => session.drive(vector);
+    await openWorkspace({
+      brainstemControl: {
+        state: session.state,
+        releaseControl: () => session.interrupt(false),
+        operationCallbacks: { stop: () => assert.fail('navigation triggered E-STOP') },
+      },
+      setStage() {},
+    })('status');
+    assert.equal(session.state.connected, true); assert.equal(session.state.leaseActive, false);
+    await staleDrive({ x: 0, y: -1 });
+    for (let i = 0; i < 5; i++) await Promise.resolve();
+    assert.equal(calls.filter(value => value === 'acquire').length, 1);
+    assert.equal(calls.includes('input'), false); assert.equal(calls.includes('action'), false);
+    assert.ok(!calls.includes('close'));
+  } finally {
+    await session.disconnect();
+  }
 });
 
 test('stop failure, background or a retired diagnostic request cannot navigate or clear its error', async () => {
   const calls = [];
-  const base = { brainstemControl: { state: { connected: true }, operationCallbacks: { stop: async () => { throw Error('stop_unconfirmed'); } } },
-    setStage: value => calls.push(value) };
+  const base = {
+    brainstemControl: {
+      state: { connected: true },
+      releaseControl: async () => { throw Error('stop_unconfirmed'); },
+      operationCallbacks: { stop: () => assert.fail('navigation triggered E-STOP') },
+    },
+    setStage: value => calls.push(value),
+  };
   await openWorkspace(base)('status');
   base.brainstemControl.state = { connected: false, failureCode: 'stop_unconfirmed' };
   await openWorkspace(base)('settings');
@@ -432,7 +458,11 @@ test('stop failure, background or a retired diagnostic request cannot navigate o
   const owner = {}, navigation = { current: owner }, appState = { currentState: 'active' };
   const open = openWorkspace({ ...base,
     diagnosticNavigationOwner: owner, diagnosticNavigation: navigation, AppState: appState,
-    brainstemControl: { state: { connected: true }, operationCallbacks: { stop: () => new Promise(resolve => { resolveStop = resolve; }) } },
+    brainstemControl: {
+      state: { connected: true },
+      releaseControl: () => new Promise(resolve => { resolveStop = resolve; }),
+      operationCallbacks: { stop: () => assert.fail('navigation triggered E-STOP') },
+    },
   });
   const pending = open('status');
   navigation.current = {}; resolveStop(); await pending;
@@ -442,7 +472,7 @@ test('stop failure, background or a retired diagnostic request cannot navigate o
   assert.deepEqual(calls, []);
 });
 
-test('the status page is available before a device connects, and only one destination is accepted while waiting for STOP', async () => {
+test('the status page is available before a device connects, and only one destination is accepted while waiting for releaseControl', async () => {
   const calls = [];
   await openWorkspace({ setStage: value => calls.push(value) })('status');
   assert.deepEqual(calls, ['joint-status']);
@@ -451,7 +481,11 @@ test('the status page is available before a device connects, and only one destin
   let settingsSignals = 0;
   let resumed = 0;
   const open = openWorkspace({
-    brainstemControl: { state: { connected: true }, operationCallbacks: { stop: () => new Promise(resolve => { confirmStop = resolve; }) } },
+    brainstemControl: {
+      state: { connected: true },
+      releaseControl: () => new Promise(resolve => { confirmStop = resolve; }),
+      operationCallbacks: { stop: () => assert.fail('navigation triggered E-STOP') },
+    },
     prepareControlExit: { current: () => () => { resumed++; } },
     setStage: value => calls.push(value),
     setOpenSettingsSignal: update => { settingsSignals = typeof update === 'function' ? update(settingsSignals) : update; },
@@ -464,10 +498,10 @@ test('the status page is available before a device connects, and only one destin
   confirmStop(); await waiting;
   assert.deepEqual(calls, ['control']);
   assert.equal(settingsSignals, 1);
-  assert.equal(resumed, 1, 'opening unified settings in place on control resumes control after STOP confirms');
+  assert.equal(resumed, 1, 'opening unified settings in place on control resumes control after releaseControl confirms');
 });
 
-test('leaving the control workspace on Android waits for STOP before the native exit', async () => {
+test('leaving the control workspace on Android waits for releaseControl before the native exit', async () => {
   const calls = [];
   const openOffline = openWorkspace({
     BackHandler: { exitApp: () => calls.push('exit') },
@@ -479,33 +513,53 @@ test('leaving the control workspace on Android waits for STOP before the native 
   let confirmStop;
   const open = openWorkspace({
     BackHandler: { exitApp: () => calls.push('exit') },
-    brainstemControl: { state: { connected: true }, operationCallbacks: { stop: () => {
-      calls.push('stop');
-      return new Promise(resolve => { confirmStop = resolve; });
-    } } },
+    brainstemControl: {
+      state: { connected: true },
+      releaseControl: () => {
+        calls.push('release');
+        return new Promise(resolve => { confirmStop = resolve; });
+      },
+      operationCallbacks: { stop: () => assert.fail('Android exit triggered E-STOP') },
+    },
     prepareControlExit: { current: () => { calls.push('retire'); return () => calls.push('resume'); } },
     setStage: () => assert.fail('Android exit changed the workspace page'),
   });
   const leaving = open(null);
   await open(null);
   await open('status');
-  assert.deepEqual(calls, ['retire', 'stop']);
+  assert.deepEqual(calls, ['retire', 'release']);
   confirmStop();
   await leaving;
-  assert.deepEqual(calls, ['retire', 'stop', 'exit', 'resume']);
+  assert.deepEqual(calls, ['retire', 'release', 'exit', 'resume']);
 });
 
-test('an unconfirmed STOP leaves Android in the control workspace', async () => {
+test('an unconfirmed STOP or failed releaseControl leaves Android in the control workspace', async () => {
   const calls = [];
   await openWorkspace({
-    brainstemControl: { state: { connected: false, failureCode: 'stop_unconfirmed' }, operationCallbacks: { stop: async () => {
-      calls.push('stop');
-      throw Error('stop_unconfirmed');
-    } } },
+    brainstemControl: {
+      state: { connected: false, failureCode: 'stop_unconfirmed' },
+      releaseControl: async () => assert.fail('already unconfirmed offline stop should block immediately'),
+      operationCallbacks: { stop: async () => assert.fail('Android exit triggered E-STOP') },
+    },
     prepareControlExit: { current: () => () => calls.push('resume') },
     setStage: () => assert.fail('Android exit changed the workspace page'),
   })(null);
-  assert.deepEqual(calls, ['stop', 'resume']);
+  assert.deepEqual(calls, ['resume']);
+
+  calls.length = 0;
+  await openWorkspace({
+    brainstemControl: {
+      state: { connected: true },
+      releaseControl: async () => {
+        calls.push('release');
+        throw Error('stop_unconfirmed');
+      },
+      operationCallbacks: { stop: async () => assert.fail('Android exit triggered E-STOP') },
+    },
+    prepareControlExit: { current: () => () => calls.push('resume') },
+    setStage: () => assert.fail('Android exit changed the workspace page'),
+  })(null);
+  assert.deepEqual(calls, ['release', 'resume']);
 });
 
 test('opening a connection overlay retires an awaiting diagnostics continuation', () => {
@@ -552,7 +606,11 @@ test('a background then foreground cycle retires a delayed diagnostics continuat
   let settingsSignals = 0;
   const open = openWorkspace({
     diagnosticNavigationOwner: owner, diagnosticNavigation: navigation, AppState: appState, controlExitRevision: revision,
-    brainstemControl: { state: { connected: true }, operationCallbacks: { stop: () => new Promise(resolve => { resolveStop = resolve; }) } },
+    brainstemControl: {
+      state: { connected: true },
+      releaseControl: () => new Promise(resolve => { resolveStop = resolve; }),
+      operationCallbacks: { stop: () => assert.fail('navigation triggered E-STOP') },
+    },
     setStage: value => calls.push(value),
     setOpenSettingsSignal: update => { settingsSignals = typeof update === 'function' ? update(settingsSignals) : update; },
   });

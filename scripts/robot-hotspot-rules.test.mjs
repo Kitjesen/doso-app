@@ -141,3 +141,197 @@ test('parseRobotHotspotQrPayload parses factory DOSO Wi-Fi QR strings and reject
     assert.equal(rules.parseRobotHotspotQrPayload(bad), null, String(bad));
   }
 });
+
+test('parseRobotQrPayload supports hotspot Wi-Fi QR, doso:// links, and private LAN IPv4 while rejecting public/non-DOSO targets', () => {
+  const wifi = rules.parseRobotQrPayload('WIFI:T:WPA;S:DOSO-99AA;P:dosorobotics;;');
+  assert.equal(wifi?.kind, 'hotspot');
+  assert.equal(wifi?.qr.ssid, 'DOSO-99AA');
+  assert.equal(wifi?.qr.passphrase, 'dosorobotics');
+
+  const deepLinkHotspot = rules.parseRobotQrPayload('doso://connect?ssid=DOSO-05&pass=MySecret99');
+  assert.equal(deepLinkHotspot?.kind, 'hotspot');
+  assert.equal(deepLinkHotspot?.qr.ssid, 'DOSO-05');
+  assert.equal(deepLinkHotspot?.qr.passphrase, 'MySecret99');
+
+  const deepLinkIp = rules.parseRobotQrPayload('doso://connect?host=192.168.66.20&port=13145');
+  assert.deepEqual(plain(deepLinkIp), { kind: 'endpoint', host: '192.168.66.20', port: 13145 });
+
+  const bareIp = rules.parseRobotQrPayload('192.168.50.1');
+  assert.deepEqual(plain(bareIp), { kind: 'endpoint', host: '192.168.50.1', port: 13145 });
+
+  const customPortIp = rules.parseRobotQrPayload('10.0.0.88:13149');
+  assert.deepEqual(plain(customPortIp), { kind: 'endpoint', host: '10.0.0.88', port: 13149 });
+
+  for (const bad of [
+    '8.8.8.8',
+    'https://example.com',
+    'doso://connect?host=1.1.1.1',
+    'doso://connect?ssid=OfficeWiFi&pass=12345678',
+    'WIFI:T:WPA;S:HomeRouter;P:12345678;;',
+    '',
+  ]) {
+    assert.equal(rules.parseRobotQrPayload(bad), null, String(bad));
+  }
+});
+
+test('SSID auto-reacquire switches immediately from stale indoor IP to outdoor hotspot and ignores transient null flaps', () => {
+  const auto = load('src/features/robot-lifecycle/autoReacquireRobot.ts', {
+    './robotHotspotRules': rules,
+  });
+
+  // 1. Cold start outdoors while remembered indoor IP is still active -> immediate hotspot reacquire.
+  let state = auto.INITIAL_SSID_POLL_STATE;
+  let step = auto.evaluateSsidPollTransition(state, { ssid: 'DOSO-AB12CD', currentHost: '192.168.66.64', now: 1_000 });
+  assert.equal(step.action, 'reacquire');
+  assert.equal(step.reason, 'initial-hotspot-mismatch');
+  state = step.nextState;
+
+  // Cooldown suppresses repeated mismatch retries within 15s while robot boots.
+  step = auto.evaluateSsidPollTransition(state, { ssid: 'DOSO-AB12CD', currentHost: '192.168.66.64', now: 6_000 });
+  assert.equal(step.action, 'none');
+  step = auto.evaluateSsidPollTransition(state, { ssid: 'DOSO-AB12CD', currentHost: '192.168.66.64', now: 16_500 });
+  assert.equal(step.action, 'reacquire');
+  assert.equal(step.reason, 'hotspot-mismatch');
+
+  // 2. Already on outdoor hotspot (192.168.50.1): transient null SSID flap MUST NOT trigger reconnect storm.
+  let outdoor = auto.INITIAL_SSID_POLL_STATE;
+  step = auto.evaluateSsidPollTransition(outdoor, { ssid: 'DOSO-AB12CD', currentHost: '192.168.50.1', now: 1_000 });
+  assert.equal(step.action, 'none');
+  outdoor = step.nextState;
+
+  step = auto.evaluateSsidPollTransition(outdoor, { ssid: null, currentHost: '192.168.50.1', now: 3_500 });
+  assert.equal(step.action, 'none');
+  outdoor = step.nextState;
+  assert.equal(outdoor.lastStableSsid, 'DOSO-AB12CD');
+
+  step = auto.evaluateSsidPollTransition(outdoor, { ssid: 'DOSO-AB12CD', currentHost: '192.168.50.1', now: 6_000 });
+  assert.equal(step.action, 'none');
+  outdoor = step.nextState;
+
+  // 3. Real SSID switch (outdoor hotspot -> office Wi-Fi) triggers ssid-changed reacquire.
+  step = auto.evaluateSsidPollTransition(outdoor, { ssid: 'Office-5G', currentHost: '192.168.50.1', now: 9_000 });
+  assert.equal(step.action, 'reacquire');
+  assert.equal(step.reason, 'ssid-changed');
+  assert.equal(step.nextState.lastStableSsid, 'Office-5G');
+});
+
+test('auto-reacquire refuses wrong robot identity on LAN or mismatched hotspot and catches initial indoor reverse migration', () => {
+  const auto = load('src/features/robot-lifecycle/autoReacquireRobot.ts', {
+    './robotHotspotRules': rules,
+  });
+
+  // 1. Previous robot A, LAN discovers ONLY robot B -> MUST return null (never auto-select robot B).
+  const wrongLan = auto.pickAutoReacquireTarget({
+    currentSsid: 'Office-5G',
+    previousHost: '192.168.50.1',
+    previousRobotId: 'robot-A',
+    discoveredRobots: [
+      { host: '192.168.1.20', port: 13145, robotId: 'robot-B', displayName: 'Robot B', brainstemReachable: true },
+    ],
+  });
+  assert.equal(wrongLan, null);
+
+  // 2. Previous robot A, LAN discovers robot A + robot B -> picks robot A.
+  const matchedLan = auto.pickAutoReacquireTarget({
+    currentSsid: 'Office-5G',
+    previousHost: '192.168.50.1',
+    previousRobotId: 'robot-A',
+    discoveredRobots: [
+      { host: '192.168.1.20', port: 13145, robotId: 'robot-B', displayName: 'Robot B', brainstemReachable: true },
+      { host: '192.168.1.21', port: 13145, robotId: 'robot-A', displayName: 'Robot A', brainstemReachable: true },
+    ],
+  });
+  assert.equal(matchedLan?.host, '192.168.1.21');
+  assert.equal(matchedLan?.id, 'robot-A');
+
+  // 3. Previous robot A on DOSO-AAAAAA refuses mismatched hotspot DOSO-BBBBBB.
+  assert.equal(
+    auto.pickAutoReacquireTarget({
+      currentSsid: 'DOSO-BBBBBB',
+      previousHost: '192.168.1.21',
+      previousRobotId: 'robot-A',
+      previousHotspotSsid: 'DOSO-AAAAAA',
+    }),
+    null,
+  );
+
+  // 4. Previous robot A with unknown hotspot SSID requires probed hotspot robotId match before taking 192.168.50.1.
+  assert.equal(
+    auto.pickAutoReacquireTarget({
+      currentSsid: 'DOSO-AAAAAA',
+      previousHost: '192.168.1.21',
+      previousRobotId: 'robot-A',
+    }),
+    null,
+  );
+  assert.equal(
+    auto.pickAutoReacquireTarget({
+      currentSsid: 'DOSO-AAAAAA',
+      previousHost: '192.168.1.21',
+      previousRobotId: 'robot-A',
+      discoveredRobots: [
+        { host: '192.168.50.1', port: 13145, robotId: 'robot-B', brainstemReachable: true },
+      ],
+    }),
+    null,
+  );
+  const verifiedHotspot = auto.pickAutoReacquireTarget({
+    currentSsid: 'DOSO-AAAAAA',
+    previousHost: '192.168.1.21',
+    previousRobotId: 'robot-A',
+    discoveredRobots: [
+      { host: '192.168.50.1', port: 13145, robotId: 'robot-A', displayName: 'Robot A', brainstemReachable: true },
+    ],
+  });
+  assert.equal(verifiedHotspot?.host, '192.168.50.1');
+  assert.equal(verifiedHotspot?.id, 'robot-A');
+
+  // 4b. Shared legacy `DOSOrobotics` SSID MUST NOT skip discovery or stamp robot-A onto an unprobed 192.168.50.1 gateway!
+  assert.equal(
+    auto.pickAutoReacquireTarget({
+      currentSsid: 'DOSOrobotics',
+      previousHost: '192.168.1.21',
+      previousRobotId: 'robot-A',
+      previousHotspotSsid: 'DOSOrobotics',
+    }),
+    null,
+  );
+  assert.equal(
+    auto.pickAutoReacquireTarget({
+      currentSsid: 'DOSOrobotics',
+      previousHost: '192.168.1.21',
+      previousRobotId: 'robot-A',
+      previousHotspotSsid: 'DOSOrobotics',
+      discoveredRobots: [],
+    }),
+    null,
+  );
+  const verifiedLegacy = auto.pickAutoReacquireTarget({
+    currentSsid: 'DOSOrobotics',
+    previousHost: '192.168.1.21',
+    previousRobotId: 'robot-A',
+    previousHotspotSsid: 'DOSOrobotics',
+    discoveredRobots: [
+      { host: '192.168.50.1', port: 13145, robotId: 'robot-A', displayName: 'Robot A', brainstemReachable: true },
+    ],
+  });
+  assert.equal(verifiedLegacy?.host, '192.168.50.1');
+  assert.equal(verifiedLegacy?.id, 'robot-A');
+
+  // 5. Reverse migration: cold start on indoor Wi-Fi while pointing at stale hotspot 192.168.50.1 triggers initial-indoor-mismatch.
+  const reverse = auto.evaluateSsidPollTransition(auto.INITIAL_SSID_POLL_STATE, {
+    ssid: 'Office-5G',
+    currentHost: '192.168.50.1',
+    now: 2_000,
+  });
+  assert.equal(reverse.action, 'reacquire');
+  assert.equal(reverse.reason, 'initial-indoor-mismatch');
+
+  // 6. Self-loop prevention scripts only disconnect on confirmed AP BSSID/SSID match, not external router subnet overlap.
+  const dispatcher = readFileSync(new URL('../iot/robot-provisioning/configs/99-doso-prevent-self-loop', import.meta.url), 'utf8');
+  assert.match(dispatcher, /AP_MAC" = "\$STA_BSSID"/);
+  assert.match(dispatcher, /-z "\$STA_BSSID"/);
+  assert.match(dispatcher, /keeping external STA connected/);
+  const fixScript = readFileSync(new URL('../iot/robot-provisioning/fix-bcm43569-hotspot.sh', import.meta.url), 'utf8');
+  assert.match(fixScript, /keeping external STA connected/);
+});

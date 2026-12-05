@@ -1,13 +1,52 @@
 import type { BrainstemGrpcMotorState, BrainstemGrpcObservation, BrainstemGrpcProfile, RobotModeCapability } from './brainstemGrpc';
 // @ts-expect-error Node 24 type stripping requires explicit TypeScript extensions.
 import { recoveryModeFromProfile } from '../features/control/robotModeCapabilities.ts';
-import type { ControlJointState, ControlPolicyOption, ControlRuntimeState, ControlTerrainModeId, ControlTerrainModeOption } from '../features/control/controlOperations';
+import type { ControlJointState, ControlPolicyOption, ControlRuntimeState, ControlStanceId, ControlTerrainModeId, ControlTerrainModeOption } from '../features/control/controlOperations';
 
 const TERRAIN_MODE_OPTIONS: readonly ControlTerrainModeOption[] = [
   { id: 'flat', label: '平地模式' },
   { id: 'stairs', label: '楼梯模式' },
   { id: 'platform', label: '高台模式' },
+  { id: 'spin', label: '陀螺模式' },
+  { id: 'jump', label: '跳跃模式' },
 ];
+
+const TERRAIN_SLOT_ALIASES: Readonly<Record<string, ControlTerrainModeId>> = {
+  flat: 'flat',
+  stairs: 'stairs',
+  platform: 'platform',
+  high_platform: 'platform',
+  'high-platform': 'platform',
+  spin: 'spin',
+  handstand: 'spin',
+  handstand_spin: 'spin',
+  'handstand-spin': 'spin',
+  gyro: 'spin',
+  jump: 'jump',
+  jumping: 'jump',
+};
+
+function parseStanceTerrainSlot(raw: string): { stance: ControlStanceId; terrain: ControlTerrainModeId } | null {
+  const norm = raw.trim().toLowerCase();
+  if (!norm) return null;
+  if (norm === 'elbow') return { stance: 'elbow', terrain: 'flat' };
+  let stance: ControlStanceId = 'x';
+  let rest = norm;
+  if (norm.startsWith('elbow_') || norm.startsWith('elbow-')) {
+    stance = 'elbow';
+    rest = norm.slice(6);
+  } else if (norm.startsWith('x_') || norm.startsWith('x-')) {
+    stance = 'x';
+    rest = norm.slice(2);
+  }
+  const terrain = TERRAIN_SLOT_ALIASES[rest];
+  return terrain ? { stance, terrain } : null;
+}
+
+function optionStance(option: Pick<ControlPolicyOption, 'id' | 'stance'>): ControlStanceId {
+  if (option.stance === 'elbow') return 'elbow';
+  return /^elbow([_-]|$)/i.test(option.id.trim()) ? 'elbow' : 'x';
+}
 // Brainstem JointsMatrix: 12 leg joints first, then the four foot motors.
 const JOINT_LABELS = ['前右髋', '前右大腿', '前右小腿', '前左髋', '前左大腿', '前左小腿', '后右髋', '后右大腿', '后右小腿', '后左髋', '后左大腿', '后左小腿', '前右足轮', '前左足轮', '后右足轮', '后左足轮'];
 
@@ -138,9 +177,14 @@ export function profileOptions(profile: BrainstemGrpcProfile): readonly ControlP
   if (motion?.length) {
     return motion.filter(mode => mode.available && mode.availability === 'available' &&
       profile.modeCapabilities!.filter(other => other.id === mode.id).length === 1).map(mode => {
-      const key = mode.id === 'high_platform' ? 'platform' : mode.id;
-      const terrain = TERRAIN_MODE_OPTIONS.find(option => option.id === key);
-      return { id: mode.id, label: mode.label || terrain?.label || mode.id, ...(terrain ? { terrainModeId: terrain.id } : {}) };
+      const parsed = parseStanceTerrainSlot(mode.id);
+      const terrain = parsed ? TERRAIN_MODE_OPTIONS.find(option => option.id === parsed.terrain) : undefined;
+      return {
+        id: mode.id,
+        label: mode.label || terrain?.label || mode.id,
+        ...(terrain ? { terrainModeId: terrain.id } : {}),
+        ...(parsed?.stance === 'elbow' ? { stance: 'elbow' as const } : {}),
+      };
     });
   }
   // Older/custom catalogs retain their full-profile-name path.
@@ -148,10 +192,18 @@ export function profileOptions(profile: BrainstemGrpcProfile): readonly ControlP
   const seen = new Set<string>();
   return profile.available.map((id, index) => {
     // Slot-enabled Brainstem prefixes descriptions with the configured slot key.
-    const key = /^(flat|stairs|platform):/.exec(descriptions[index] ?? '')?.[1] ?? id;
-    const terrainModeId = TERRAIN_MODE_OPTIONS.find(option => option.id === key)?.id;
-    return { id, label: descriptions[index] || id, ...(terrainModeId ? { terrainModeId } : {}),
-      recovery: id.trim().toLowerCase() === 'recovery' || /^recovery:/i.test(descriptions[index] ?? '') };
+    const prefix = /^((?:elbow[_-]|x[_-])?(?:flat|stairs|platform|high_platform|high-platform|spin|handstand|handstand_spin|handstand-spin|gyro|jump|jumping)|elbow):/i.exec(descriptions[index] ?? '')?.[1];
+    const parsed = parseStanceTerrainSlot(prefix ?? id);
+    const terrainModeId = parsed ? TERRAIN_MODE_OPTIONS.find(option => option.id === parsed.terrain)?.id : undefined;
+    const recovery = /^(?:elbow[_-]|x[_-])?recovery$/i.test(id.trim())
+      || /^(?:elbow[_-]|x[_-])?recovery:/i.test(descriptions[index] ?? '');
+    return {
+      id,
+      label: descriptions[index] || id,
+      ...(terrainModeId ? { terrainModeId } : {}),
+      ...(parsed?.stance === 'elbow' ? { stance: 'elbow' as const } : {}),
+      recovery,
+    };
   }).filter(option => {
     if (!option.id || !option.label || option.recovery || seen.has(option.id)) return false;
     seen.add(option.id);
@@ -162,15 +214,37 @@ export function profileOptions(profile: BrainstemGrpcProfile): readonly ControlP
 export function currentPolicyFromProfile(profile: BrainstemGrpcProfile): ControlRuntimeState['currentPolicy'] {
   if (profile.modeCapabilities?.some(mode => mode.kind === 'locomotion')) {
     const selected = profileOptions(profile).find(option => option.id === profile.activeModeId);
-    return selected ? { id: selected.id, label: selected.label } : null;
+    return selected ? {
+      id: selected.id,
+      label: selected.label,
+      ...(selected.terrainModeId ? { terrainModeId: selected.terrainModeId } : {}),
+      ...(selected.stance ? { stance: selected.stance } : {}),
+    } : null;
   }
-  return profile.current ? { id: profile.current, label: profile.currentDescription || profile.current } : null;
+  if (!profile.current) return null;
+  const matched = profileOptions(profile).find(option => option.id === profile.current);
+  const stance = matched?.stance ?? (/^elbow([_-]|$)/i.test(profile.current.trim()) ? 'elbow' : undefined);
+  return {
+    id: profile.current,
+    label: profile.currentDescription || profile.current,
+    ...(stance ? { stance } : {}),
+  };
 }
 
 export function terrainModeFromProfile(profile: BrainstemGrpcProfile): { current: ControlTerrainModeId | null; options: readonly ControlTerrainModeOption[] } {
-  const policies = profileOptions(profile);
+  const allPolicies = profileOptions(profile);
+  const currentPolicy = currentPolicyFromProfile(profile);
+  const activeModeId = (profile.activeModeId ?? '').trim();
+  const activeStance: ControlStanceId = currentPolicy
+    ? optionStance(currentPolicy)
+    : /^elbow([_-]|$)/i.test(activeModeId)
+      ? 'elbow'
+      : allPolicies.length > 0
+        ? optionStance(allPolicies[0])
+        : 'x';
+  const policies = allPolicies.filter(item => optionStance(item) === activeStance);
   const options = TERRAIN_MODE_OPTIONS.filter(option => policies.filter(item => item.terrainModeId === option.id).length === 1);
-  const current = policies.find(item => item.id === currentPolicyFromProfile(profile)?.id)?.terrainModeId ?? null;
+  const current = policies.find(item => item.id === currentPolicy?.id)?.terrainModeId ?? null;
   return { current: options.some(option => option.id === current) ? current : null, options };
 }
 

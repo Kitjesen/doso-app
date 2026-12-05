@@ -482,10 +482,15 @@ export function isWifiJoinResult(value: unknown): value is WifiJoinResult {
   return value === 'joined' || value === 'already' || value === 'cancelled';
 }
 
+export type QrScanResult =
+  | Readonly<{ status: 'scanned'; payload: string }>
+  | Readonly<{ status: 'cancelled' | 'permission_denied' | 'permission_blocked' | 'unavailable' }>;
+
 export type WifiDiscoveryAdapter = Readonly<{
   platform: WifiPlatformKind;
   canJoinKnownHotspot: boolean;
   canDiscoverLan?: boolean;
+  canScanQr?: boolean;
   scan(): Promise<WifiScanPayload>;
   cachedSsids?(): Promise<WifiScanPayload>;
   currentSsid(): Promise<string | null>;
@@ -495,6 +500,7 @@ export type WifiDiscoveryAdapter = Readonly<{
   stopLanDiscovery?(): Promise<void>;
   onLanRobotFound?(listener: (robot: DiscoveredLanRobot) => void): LanRobotFoundSubscription;
   joinKnownHotspot(ssid: string, passphrase?: string): Promise<WifiJoinResult>;
+  scanRobotQrCode?(): Promise<QrScanResult>;
   openWifiSettings?(): Promise<boolean>;
   releaseJoinedNetwork(): Promise<void>;
 }>;

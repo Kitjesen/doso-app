@@ -185,6 +185,7 @@ export function FsdSegmentedControl<T extends string>({
  */
 export function FsdSwitch({
   checked,
+  compact = false,
   disabled = false,
   onPress,
   activeTrackColor = '#EAEAEA',
@@ -194,6 +195,7 @@ export function FsdSwitch({
   testID,
 }: {
   checked?: boolean;
+  compact?: boolean;
   disabled?: boolean;
   onPress?: () => void;
   activeTrackColor?: string;
@@ -206,6 +208,7 @@ export function FsdSwitch({
   const isOn = Boolean(checked);
   const progress = useRef(new Animated.Value(isOn ? 1 : 0)).current;
   const pressScale = useRef(new Animated.Value(1)).current;
+  const travel = compact ? 16 : 18;
 
   useEffect(() => {
     const target = isOn ? 1 : 0;
@@ -223,8 +226,8 @@ export function FsdSwitch({
   }, [isOn, progress, reduced]);
 
   const thumbX = typeof progress.interpolate === 'function'
-    ? progress.interpolate({ inputRange: [0, 1], outputRange: [0, 18] })
-    : (isOn ? 18 : 0);
+    ? progress.interpolate({ inputRange: [0, 1], outputRange: [0, travel] })
+    : (isOn ? travel : 0);
 
   return (
     <Pressable
@@ -248,6 +251,7 @@ export function FsdSwitch({
       }}
       style={[
         styles.switchTrack,
+        compact && styles.switchTrackCompact,
         {
           backgroundColor: isOn ? activeTrackColor : '#181818',
           borderColor: isOn ? 'rgba(255,255,255,0.22)' : 'rgba(255,255,255,0.12)',
@@ -260,6 +264,7 @@ export function FsdSwitch({
         pointerEvents="none"
         style={[
           styles.switchThumb,
+          compact && styles.switchThumbCompact,
           {
             backgroundColor: isOn ? activeThumbColor : '#D4D4D4',
             opacity: checked === undefined ? 0.65 : 1,
@@ -690,10 +695,20 @@ const styles = StyleSheet.create({
     paddingHorizontal: 2,
     width: 42,
   },
+  switchTrackCompact: {
+    borderRadius: 10,
+    height: 20,
+    width: 36,
+  },
   switchThumb: {
     borderRadius: 9,
     height: 18,
     width: 18,
+  },
+  switchThumbCompact: {
+    borderRadius: 7,
+    height: 14,
+    width: 14,
   },
   sliderTouchArea: {
     height: 28,

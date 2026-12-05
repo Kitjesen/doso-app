@@ -115,6 +115,12 @@ test('native media-capture core passes JVM unit tests and compiles cleanly again
     await mkdir(webrtcExtracted, { recursive: true });
     run('jar', ['xf', webrtcAar, 'libs/libwebrtc.jar'], { cwd: webrtcExtracted });
 
+    const androidxCoreVersions = (await readdir(path.join(homedir(), '.gradle/caches/modules-2/files-2.1/androidx.core/core'))).sort();
+    const androidxCoreAar = await cached('androidx.core', 'core', androidxCoreVersions[androidxCoreVersions.length - 1], 'aar');
+    const androidxCoreExtracted = path.join(output, 'androidx-core');
+    await mkdir(androidxCoreExtracted, { recursive: true });
+    run('jar', ['xf', androidxCoreAar, 'classes.jar'], { cwd: androidxCoreExtracted });
+
     const fullClasspath = [
       classes,
       compiler[1],
@@ -125,6 +131,7 @@ test('native media-capture core passes JVM unit tests and compiles cleanly again
       path.join(reactExtracted, 'classes.jar'),
       rnWebRtcJar,
       path.join(webrtcExtracted, 'libs/libwebrtc.jar'),
+      path.join(androidxCoreExtracted, 'classes.jar'),
       await cached('androidx.annotation', 'annotation-jvm', '1.9.1'),
     ];
 
@@ -138,9 +145,29 @@ test('native media-capture core passes JVM unit tests and compiles cleanly again
     compileKotlin(fullClasspath, [
       kotlinMain('MediaCaptureCore.kt'),
       kotlinMain('AndroidMediaStoreWriter.kt'),
+      kotlinMain('AndroidMediaGallery.kt'),
+      kotlinMain('DosoMediaFileProvider.kt'),
       kotlinMain('AndroidWebRtcRecorder.kt'),
+      kotlinMain('DosoVideoPlayerView.kt'),
       kotlinMain('MediaCaptureModule.kt'),
     ]);
+
+    const manifestXml = await readFile(path.join(nativeSrc, 'main/AndroidManifest.xml'), 'utf8');
+    assert.match(manifestXml, /expo\.modules\.mediacapture\.DosoMediaFileProvider/, 'module manifest must register dedicated DosoMediaFileProvider');
+    assert.match(manifestXml, /\$\{applicationId\}\.mediaprovider/, 'module manifest must declare .mediaprovider authority');
+    const mediaPathsXml = await readFile(path.join(nativeSrc, 'main/res/xml/doso_media_file_paths.xml'), 'utf8');
+    assert.match(mediaPathsXml, /Pictures\/DOSO\//);
+    assert.match(mediaPathsXml, /Movies\/DOSO\//);
+
+    const gallerySource = await readFile(kotlinMain('AndroidMediaGallery.kt'), 'utf8');
+    assert.match(gallerySource, /\.mediaprovider/, 'legacy share must use dedicated .mediaprovider instead of .apkprovider');
+    assert.doesNotMatch(gallerySource, /\.apkprovider/, 'legacy share must never reuse .apkprovider');
+    assert.match(gallerySource, /isWithinAllowedMediaDir/, 'file deletion/sharing must enforce canonical directory boundary');
+    assert.match(gallerySource, /isOwnedMediaStoreRow/, 'MediaStore deletion/sharing must verify DOSO ownership');
+
+    const moduleSource = await readFile(kotlinMain('MediaCaptureModule.kt'), 'utf8');
+    assert.match(moduleSource, /galleryExecutor/, 'listMedia/deleteMedia must run on a dedicated background executor');
+    assert.match(moduleSource, /galleryExecutor\.execute/, 'listMedia/deleteMedia must dispatch onto galleryExecutor');
 
     const config = JSON.parse(await readFile(path.join(moduleRoot, 'expo-module.config.json'), 'utf8'));
     assert.deepEqual(config.android.modules, ['expo.modules.mediacapture.MediaCaptureModule']);

@@ -1,0 +1,61 @@
+#!/bin/bash
+# Prevents a dual-NIC robot's STA Wi-Fi interface (e.g. wlan0) from associating
+# with its own AP hotspot (e.g. wlan1) when both share an SSID outdoors.
+PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+IFACE="$1"
+ACTION="$2"
+AP_IFACE="${DOSO_WIFI_AP_IFACE:-wlan1}"
+
+[ "$IFACE" = "$AP_IFACE" ] && exit 0
+case "$ACTION" in
+  up|dhcp4-change|connectivity-change) ;;
+  *) exit 0 ;;
+esac
+
+[ -d "/sys/class/net/${AP_IFACE}" ] || exit 0
+AP_INFO="$(iw dev "$AP_IFACE" info 2>/dev/null || true)"
+echo "$AP_INFO" | grep -q "type AP" || exit 0
+
+AP_MAC="$(echo "$AP_INFO" | awk '/^[[:space:]]*addr / {print tolower($2); exit}')"
+if [ -z "$AP_MAC" ]; then
+  AP_MAC="$(tr '[:upper:]' '[:lower:]' < "/sys/class/net/${AP_IFACE}/address" 2>/dev/null || true)"
+fi
+AP_SSID="$(echo "$AP_INFO" | awk '/^[[:space:]]*ssid / {$1=""; sub(/^[[:space:]]+/, ""); print; exit}')"
+AP_IP="$(ip -4 -o addr show dev "$AP_IFACE" 2>/dev/null | awk '{print $4}' | head -n 1)"
+AP_PREFIX="${AP_IP%.*}."
+
+STA_MAC="$(tr '[:upper:]' '[:lower:]' < "/sys/class/net/${IFACE}/address" 2>/dev/null || true)"
+STA_LINK="$(iw dev "$IFACE" link 2>/dev/null || true)"
+STA_BSSID="$(echo "$STA_LINK" | awk '/Connected to/ {print tolower($3)}' | head -n 1)"
+STA_SSID="$(echo "$STA_LINK" | awk '/^[[:space:]]*SSID:/ {$1=""; sub(/^[[:space:]]+/, ""); print; exit}')"
+STA_IP="$(ip -4 -o addr show dev "$IFACE" 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n 1)"
+
+AP_SEES_STA=0
+if [ -n "$STA_MAC" ] && iw dev "$AP_IFACE" station dump 2>/dev/null | grep -qi "Station[[:space:]]\+${STA_MAC}"; then
+  AP_SEES_STA=1
+fi
+
+SELF_LOOP=0
+if [ "$AP_SEES_STA" = "1" ]; then
+  SELF_LOOP=1
+elif [ -n "$AP_MAC" ] && [ -n "$STA_BSSID" ] && [ "$AP_MAC" = "$STA_BSSID" ]; then
+  SELF_LOOP=1
+elif [ -z "$STA_BSSID" ] && [ -n "$AP_SSID" ] && [ -n "$STA_SSID" ] && [ "$AP_SSID" = "$STA_SSID" ] \
+  && [ -n "$AP_IP" ] && [ -n "$STA_IP" ] && [ "${STA_IP#${AP_PREFIX}}" != "$STA_IP" ]; then
+  SELF_LOOP=1
+elif [ -n "$AP_IP" ] && [ -n "$STA_IP" ] && [ "${STA_IP#${AP_PREFIX}}" != "$STA_IP" ]; then
+  # Same subnet on a distinct external router BSSID is a routing conflict, NOT a self-loop.
+  logger -t doso-wifi-guard "Subnet overlap on ${IFACE} (bssid=${STA_BSSID:-none}, ip=${STA_IP:-none}, ap=${AP_IFACE}/${AP_MAC:-none}); keeping external STA connected" || true
+fi
+
+if [ "$SELF_LOOP" = "1" ]; then
+  logger -t doso-wifi-guard "Blocking self-hotspot loop on ${IFACE} (bssid=${STA_BSSID:-none}, ssid=${STA_SSID:-none}, ip=${STA_IP:-none}, ap=${AP_IFACE}/${AP_MAC:-none}, seen_by_ap=${AP_SEES_STA})" || true
+  CON_UUID="${CONNECTION_UUID:-}"
+  if [ -z "$CON_UUID" ]; then
+    CON_UUID="$(nmcli -g GENERAL.CON-UUID device show "$IFACE" 2>/dev/null | head -n 1 || true)"
+  fi
+  if [ -n "$CON_UUID" ] && [ "$CON_UUID" != "--" ]; then
+    nmcli con modify uuid "$CON_UUID" connection.autoconnect no 2>/dev/null || true
+  fi
+  nmcli dev disconnect "$IFACE" 2>/dev/null || true
+fi

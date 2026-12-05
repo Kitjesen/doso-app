@@ -25,6 +25,7 @@ export type StandbyScene3DProps = Readonly<{
   paused?: boolean;
   bodyHeightM?: number | null;
   driveInput?: StandbyDriveInput | null;
+  prefsReady?: boolean;
 }>;
 
 type WebViewHandle = {
@@ -122,6 +123,22 @@ function StaticPosterLayer({
 }
 
 export function StandbyScene3D({
+  prefsReady = true,
+  ...rest
+}: StandbyScene3DProps) {
+  if (!prefsReady && Platform?.OS === 'android') {
+    return (
+      <View
+        pointerEvents="none"
+        style={[StyleSheet.absoluteFill, { backgroundColor: '#121212' }]}
+        testID="control-standby-3d-stage"
+      />
+    );
+  }
+  return <StandbyScene3DInner {...rest} />;
+}
+
+function StandbyScene3DInner({
   scene,
   accentTone = 'graphite',
   interactive = true,

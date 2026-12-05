@@ -58,6 +58,10 @@ export function useRememberedBrainstemConnection(ownerKey: string | null, ready:
   }, [captured]);
 
   const loaded = !!ownerKey && ready && selection?.owner === captured;
+  const connection = loaded ? selection.connection : null;
   const error = ready && failure?.owner === captured && failure.revision === captured.revision ? failure.message : null;
-  return { connection: loaded ? selection.connection : null, loaded, error, ...callbacks };
+  return useMemo(
+    () => ({ connection, loaded, error, ...callbacks }),
+    [callbacks, connection, error, loaded],
+  );
 }

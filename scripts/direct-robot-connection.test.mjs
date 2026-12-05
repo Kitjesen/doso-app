@@ -324,3 +324,93 @@ test('modern slots require explicit available enum consistently with Android', (
   const p = motionProfile(); delete p.modeCapabilities[1].availability;
   assert.deepEqual(runtime({ profile: p }).policyOptions.map(option => option.id), ['flat', 'high_platform']);
 });
+
+test('spin aliases (handstand/spin) and jump map cleanly while preserving advertised wire IDs', () => {
+  const modernProfile = {
+    current: 'handstand_spin_v2',
+    available: ['flat_v1', 'stairs_v1', 'high_model_v4', 'handstand_spin_v2', 'jump_v1'],
+    descriptions: ['', '', '', '', ''],
+    currentDescription: '',
+    activeModeId: 'handstand',
+    modeCapabilities: [
+      { id: 'flat', kind: 'locomotion', available: true, availability: 'available', label: '', unavailableReason: '', profileId: 'flat_v1' },
+      { id: 'stairs', kind: 'locomotion', available: true, availability: 'available', label: '', unavailableReason: '', profileId: 'stairs_v1' },
+      { id: 'high_platform', kind: 'locomotion', available: true, availability: 'available', label: '', unavailableReason: '', profileId: 'high_model_v4' },
+      { id: 'handstand', kind: 'locomotion', available: true, availability: 'available', label: '', unavailableReason: '', profileId: 'handstand_spin_v2' },
+      { id: 'jump', kind: 'locomotion', available: true, availability: 'available', label: '', unavailableReason: '', profileId: 'jump_v1' },
+    ],
+  };
+  const modernState = runtime({ profile: modernProfile });
+  assert.deepEqual(modernState.policyOptions.map(o => o.id), ['flat', 'stairs', 'high_platform', 'handstand', 'jump']);
+  assert.deepEqual(modernState.policyOptions.map(o => o.terrainModeId), ['flat', 'stairs', 'platform', 'spin', 'jump']);
+  assert.equal(modernState.currentPolicy?.id, 'handstand');
+  assert.equal(modernState.terrainMode?.current, 'spin');
+
+  const legacyProfile = {
+    current: 'jump_v1',
+    available: ['spin_v1', 'jump_v1'],
+    descriptions: ['spin: 陀螺', 'jump: 跳跃'],
+    currentDescription: 'jump: 跳跃',
+  };
+  const legacyState = runtime({ profile: legacyProfile });
+  assert.deepEqual(legacyState.policyOptions.map(o => o.terrainModeId), ['spin', 'jump']);
+  assert.equal(legacyState.terrainMode?.current, 'jump');
+});
+
+test('simultaneous x and elbow stance slots parse without colliding across modern and legacy catalogs', () => {
+  const dualModernProfile = {
+    current: 'elbow_jump_v2',
+    available: [
+      'flat_v1', 'stairs_v1', 'platform_v1', 'spin_v1', 'jump_v1',
+      'elbow_flat_v1', 'elbow_stairs_v1', 'elbow_platform_v1', 'elbow_spin_v1', 'elbow_jump_v2',
+    ],
+    descriptions: [],
+    currentDescription: '',
+    activeModeId: 'elbow_jump',
+    modeCapabilities: [
+      { id: 'flat', kind: 'locomotion', available: true, availability: 'available', label: '', unavailableReason: '', profileId: 'flat_v1' },
+      { id: 'stairs', kind: 'locomotion', available: true, availability: 'available', label: '', unavailableReason: '', profileId: 'stairs_v1' },
+      { id: 'platform', kind: 'locomotion', available: true, availability: 'available', label: '', unavailableReason: '', profileId: 'platform_v1' },
+      { id: 'spin', kind: 'locomotion', available: true, availability: 'available', label: '', unavailableReason: '', profileId: 'spin_v1' },
+      { id: 'jump', kind: 'locomotion', available: true, availability: 'available', label: '', unavailableReason: '', profileId: 'jump_v1' },
+      { id: 'elbow_flat', kind: 'locomotion', available: true, availability: 'available', label: '', unavailableReason: '', profileId: 'elbow_flat_v1' },
+      { id: 'elbow_stairs', kind: 'locomotion', available: true, availability: 'available', label: '', unavailableReason: '', profileId: 'elbow_stairs_v1' },
+      { id: 'elbow_platform', kind: 'locomotion', available: true, availability: 'available', label: '', unavailableReason: '', profileId: 'elbow_platform_v1' },
+      { id: 'elbow_spin', kind: 'locomotion', available: true, availability: 'available', label: '', unavailableReason: '', profileId: 'elbow_spin_v1' },
+      { id: 'elbow_jump', kind: 'locomotion', available: true, availability: 'available', label: '', unavailableReason: '', profileId: 'elbow_jump_v2' },
+    ],
+  };
+  const dualState = runtime({ profile: dualModernProfile });
+  assert.equal(dualState.policyOptions.length, 10);
+  assert.deepEqual(
+    dualState.policyOptions.filter(o => o.stance === undefined).map(o => o.terrainModeId),
+    ['flat', 'stairs', 'platform', 'spin', 'jump'],
+  );
+  assert.deepEqual(
+    dualState.policyOptions.filter(o => o.stance === 'elbow').map(o => o.terrainModeId),
+    ['flat', 'stairs', 'platform', 'spin', 'jump'],
+  );
+  assert.equal(dualState.currentPolicy?.id, 'elbow_jump');
+  assert.equal(dualState.currentPolicy?.stance, 'elbow');
+  assert.equal(dualState.terrainMode?.current, 'jump');
+
+  const dualLegacyProfile = {
+    current: 'elbow_flat_m1',
+    available: ['flat_m1', 'elbow_flat_m1', 'elbow-spin_m1', 'elbow_jump_m1', 'elbow_recovery_m1'],
+    descriptions: [
+      'flat: 平地',
+      'elbow_flat: 全肘平地',
+      'elbow-spin: 全肘陀螺',
+      'elbow_jump: 全肘跳跃',
+      'elbow_recovery: 全肘爬起',
+    ],
+    currentDescription: '全肘平地',
+  };
+  const legacyDualState = runtime({ profile: dualLegacyProfile });
+  assert.deepEqual(legacyDualState.policyOptions.map(o => o.id), ['flat_m1', 'elbow_flat_m1', 'elbow-spin_m1', 'elbow_jump_m1']);
+  assert.equal(legacyDualState.policyOptions[0].stance, undefined);
+  assert.deepEqual(legacyDualState.policyOptions.slice(1).map(o => o.stance), ['elbow', 'elbow', 'elbow']);
+  assert.deepEqual(legacyDualState.policyOptions.slice(1).map(o => o.terrainModeId), ['flat', 'spin', 'jump']);
+  assert.equal(legacyDualState.currentPolicy?.id, 'elbow_flat_m1');
+  assert.equal(legacyDualState.currentPolicy?.stance, 'elbow');
+});
