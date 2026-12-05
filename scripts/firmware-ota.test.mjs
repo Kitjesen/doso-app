@@ -62,6 +62,13 @@ test('partitionFirmwareReleases prioritizes release_bundle and isolates adminOnl
   assert.equal(describeReleaseTitle({ ...releases[0], policySlot: 'spin' }), '陀螺运动策略');
   assert.equal(describeReleaseTitle({ ...releases[0], policySlot: 'handstand-spin' }), '陀螺运动策略');
   assert.equal(describeReleaseTitle({ ...releases[0], policySlot: 'jumping' }), '跳跃运动策略');
+  assert.equal(describeReleaseTitle({ ...releases[0], policySlot: 'elbow_flat' }), '全肘平地运动策略');
+  assert.equal(describeReleaseTitle({ ...releases[0], policySlot: 'elbow_stairs' }), '全肘爬楼越障策略');
+  assert.equal(describeReleaseTitle({ ...releases[0], policySlot: 'elbow_platform' }), '全肘高台越障策略');
+  assert.equal(describeReleaseTitle({ ...releases[0], policySlot: 'elbow_spin' }), '全肘陀螺运动策略');
+  assert.equal(describeReleaseTitle({ ...releases[0], policySlot: 'elbow-jump' }), '全肘跳跃运动策略');
+  assert.equal(describeReleaseTitle({ ...releases[0], policySlot: 'elbow_height' }), '全肘机身高度策略');
+  assert.equal(describeReleaseTitle({ ...releases[0], policySlot: 'elbow_recovery' }), '全肘自主起身策略');
 });
 
 test('phase, byte, and online helpers format cleanly', () => {

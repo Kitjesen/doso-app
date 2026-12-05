@@ -909,7 +909,16 @@ export default function App() {
     });
   }, []);
 
-  if (portraitGuardActive && (Platform.OS !== 'android' || androidPortraitSettled)) {
+  if (viewportWidth <= 0 || viewportHeight <= 0 || (portraitGuardActive && Platform.OS === 'android' && !androidPortraitSettled)) {
+    return (
+      <SafeAreaProvider>
+        <StatusBar hidden style="light" />
+        <View style={[styles.screen, { backgroundColor: FSD_CHARCOAL_BG }]} testID="landscape-settling-curtain" />
+      </SafeAreaProvider>
+    );
+  }
+
+  if (portraitGuardActive) {
     return (
       <SafeAreaProvider>
         <StatusBar style="light" />

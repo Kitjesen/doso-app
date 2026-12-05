@@ -174,23 +174,37 @@ export function formatFirmwareDate(timestampMs: number | null | undefined, compa
   return compact ? `${m}-${day}` : `${y}-${m}-${day}`;
 }
 
+function parsePolicySlotLabel(rawSlot: string): { isElbow: boolean; base: string } {
+  const norm = rawSlot.trim().toLowerCase();
+  if (norm === 'elbow') return { isElbow: true, base: 'flat' };
+  if (norm.startsWith('elbow_') || norm.startsWith('elbow-')) {
+    return { isElbow: true, base: norm.slice(6) };
+  }
+  if (norm.startsWith('x_') || norm.startsWith('x-')) {
+    return { isElbow: false, base: norm.slice(2) };
+  }
+  return { isElbow: false, base: norm };
+}
+
 export function describeBundleItemLabel(
   item: Pick<CloudOtaBundleItem, 'component' | 'artifactType' | 'policySlot'>,
 ): string {
   const comp = (item.component ?? '').trim().toLowerCase();
-  const slot = (
+  const rawSlot = (
     item.policySlot
     ?? (comp.startsWith('policy-') ? comp.slice('policy-'.length) : '')
   ).trim().toLowerCase();
   if (item.artifactType === 'policy_package' || Boolean(item.policySlot) || comp.startsWith('policy-')) {
-    if (slot === 'flat') return '平地策略';
-    if (slot === 'stairs') return '爬楼策略';
-    if (slot === 'platform' || slot === 'high_platform' || slot === 'high-platform') return '高台策略';
-    if (slot === 'spin' || slot === 'handstand' || slot === 'handstand_spin' || slot === 'handstand-spin' || slot === 'gyro') return '陀螺策略';
-    if (slot === 'jump' || slot === 'jumping') return '跳跃策略';
-    if (slot === 'height') return '高度策略';
-    if (slot === 'recovery') return '起身策略';
-    return '运动策略';
+    const { isElbow, base } = parsePolicySlotLabel(rawSlot);
+    const prefix = isElbow ? '全肘' : '';
+    if (base === 'flat') return `${prefix}平地策略`;
+    if (base === 'stairs') return `${prefix}爬楼策略`;
+    if (base === 'platform' || base === 'high_platform' || base === 'high-platform') return `${prefix}高台策略`;
+    if (base === 'spin' || base === 'handstand' || base === 'handstand_spin' || base === 'handstand-spin' || base === 'gyro') return `${prefix}陀螺策略`;
+    if (base === 'jump' || base === 'jumping') return `${prefix}跳跃策略`;
+    if (base === 'height') return `${prefix}高度策略`;
+    if (base === 'recovery') return `${prefix}起身策略`;
+    return isElbow ? '全肘策略' : '运动策略';
   }
   if (comp === 'brainstem' || item.artifactType === 'brainstem_release') return '主控';
   if (comp === 'voice') return '语音';
@@ -203,15 +217,16 @@ export function describeReleaseTitle(release: CloudOtaRelease): string {
   if (release.artifactType === 'release_bundle') return '整机固件包';
   if (release.artifactType === 'brainstem_release') return '主控固件';
   if (release.artifactType === 'policy_package') {
-    const slot = (release.policySlot ?? '').trim().toLowerCase();
-    if (slot === 'flat') return '平地运动策略';
-    if (slot === 'stairs') return '爬楼越障策略';
-    if (slot === 'platform' || slot === 'high_platform' || slot === 'high-platform') return '高台越障策略';
-    if (slot === 'spin' || slot === 'handstand' || slot === 'handstand_spin' || slot === 'handstand-spin' || slot === 'gyro') return '陀螺运动策略';
-    if (slot === 'jump' || slot === 'jumping') return '跳跃运动策略';
-    if (slot === 'height') return '机身高度策略';
-    if (slot === 'recovery') return '自主起身策略';
-    return '运动控制策略';
+    const { isElbow, base } = parsePolicySlotLabel(release.policySlot ?? '');
+    const prefix = isElbow ? '全肘' : '';
+    if (base === 'flat') return `${prefix}平地运动策略`;
+    if (base === 'stairs') return `${prefix}爬楼越障策略`;
+    if (base === 'platform' || base === 'high_platform' || base === 'high-platform') return `${prefix}高台越障策略`;
+    if (base === 'spin' || base === 'handstand' || base === 'handstand_spin' || base === 'handstand-spin' || base === 'gyro') return `${prefix}陀螺运动策略`;
+    if (base === 'jump' || base === 'jumping') return `${prefix}跳跃运动策略`;
+    if (base === 'height') return `${prefix}机身高度策略`;
+    if (base === 'recovery') return `${prefix}自主起身策略`;
+    return isElbow ? '全肘运动策略' : '运动控制策略';
   }
   if (release.artifactType === 'component_release') {
     const comp = (release.component ?? '').toLowerCase();

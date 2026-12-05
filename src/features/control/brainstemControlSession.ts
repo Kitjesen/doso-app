@@ -7,7 +7,7 @@ import { projectBrainstemHistorySpeed, type BrainstemHistorySpeed } from '../../
 // @ts-expect-error Node 24 type stripping requires explicit TypeScript extensions.
 import { emptyRecoveryStatus, type RobotRecoveryCommand, type RobotRecoveryStatus } from './robotRecovery.ts';
 import type { BrainstemGrpcEndpoint, BrainstemGrpcProfile, BrainstemGrpcStatus } from '../../services/brainstemGrpc';
-import type { ControlActionReadiness, ControlOperation, ControlRuntimeState } from './controlOperations';
+import type { ControlActionReadiness, ControlOperation, ControlRuntimeState, ControlStanceId } from './controlOperations';
 // @ts-expect-error Node 24 type stripping requires explicit TypeScript extensions.
 import { currentPolicyFromProfile, profileOptions, terrainModeFromProfile } from '../../services/directRobotConnection.ts';
 // @ts-expect-error Node 24 type stripping requires explicit TypeScript extensions.
@@ -172,14 +172,44 @@ export class BrainstemControlSession {
   private sleep(ms: number): Promise<void> {
     return new Promise(resolve => { setTimeout(resolve, ms); });
   }
-  private bodyHeightCapability(profile: BrainstemGrpcProfile | null = this.currentProfile()) {
+  private modeStance(id?: string | null): ControlStanceId {
+    return /^elbow([_-]|$)/i.test((id ?? '').trim()) ? 'elbow' : 'x';
+  }
+  private bodyHeightCapabilitiesByStance(profile: BrainstemGrpcProfile | null = this.currentProfile()): {
+    valid: readonly NonNullable<BrainstemGrpcProfile['modeCapabilities']>[number][];
+    x: NonNullable<BrainstemGrpcProfile['modeCapabilities']>[number] | null;
+    elbow: NonNullable<BrainstemGrpcProfile['modeCapabilities']>[number] | null;
+  } {
     const caps = profile?.modeCapabilities;
-    if (!caps?.length) return null;
-    const matches = caps.filter(mode => mode.kind === 'body-height');
-    if (matches.length !== 1) return null;
-    const candidate = matches[0];
-    if (caps.filter(other => other.id === candidate.id).length !== 1) return null;
-    return candidate;
+    if (!caps?.length) return { valid: [], x: null, elbow: null };
+    const uniqueHeightCaps = caps.filter(
+      mode => mode.kind === 'body-height' && caps.filter(other => other.id === mode.id).length === 1,
+    );
+    const xCaps = uniqueHeightCaps.filter(mode => this.modeStance(mode.id) === 'x');
+    const elbowCaps = uniqueHeightCaps.filter(mode => this.modeStance(mode.id) === 'elbow');
+    const x = xCaps.length === 1 ? xCaps[0] : null;
+    const elbow = elbowCaps.length === 1 ? elbowCaps[0] : null;
+    const valid = [...(x ? [x] : []), ...(elbow ? [elbow] : [])];
+    return { valid, x, elbow };
+  }
+  private bodyHeightCapability(
+    profile: BrainstemGrpcProfile | null = this.currentProfile(),
+    preferredStance?: ControlStanceId,
+  ) {
+    const byStance = this.bodyHeightCapabilitiesByStance(profile);
+    if (!byStance.x && !byStance.elbow) return null;
+    if (preferredStance) return byStance[preferredStance];
+    const activeId = (profile?.activeModeId ?? '').trim();
+    if (activeId) {
+      const activeHeight = byStance.valid.find(cap => cap.id === activeId);
+      if (activeHeight) return activeHeight;
+      const activeLocomotion = profileOptions(profile!).find(opt => opt.id === activeId);
+      if (activeLocomotion) return byStance[activeLocomotion.stance ?? this.modeStance(activeLocomotion.id)];
+      if (this.modeStance(activeId) === 'elbow') return byStance.elbow;
+    }
+    const policies = profile ? profileOptions(profile) : [];
+    const firstStance = policies.length > 0 ? (policies[0].stance ?? this.modeStance(policies[0].id)) : 'x';
+    return byStance[firstStance] ?? byStance.x ?? byStance.elbow;
   }
   private hasModernModeCapabilities(profile: BrainstemGrpcProfile | null): boolean {
     return Boolean(profile?.modeCapabilities?.some(mode => mode.kind === 'locomotion' || mode.kind === 'body-height'));
@@ -409,7 +439,7 @@ export class BrainstemControlSession {
     this.bodyHeightReading = task;
     try { await task; } finally { if (this.bodyHeightReading === task) this.bodyHeightReading = null; }
   }
-  async setBodyHeightMode(enabled: boolean): Promise<void> {
+  async setBodyHeightMode(enabled: boolean, preferredStance?: ControlStanceId): Promise<void> {
     const epoch = this.epoch;
     const id = this.sessionId;
     if (!id || !this.valid(epoch) || this.sessionId !== id) {
@@ -419,7 +449,7 @@ export class BrainstemControlSession {
     if (!profile) {
       throw Object.assign(new Error('机器人当前状态不允许此操作。'), { code: 'precondition' });
     }
-    const cap = this.bodyHeightCapability(profile);
+    const cap = this.bodyHeightCapability(profile, preferredStance);
     if (enabled) {
       if (!cap || !cap.available || cap.availability !== 'available') {
         throw Object.assign(new Error('机器人当前状态不允许此操作。'), { code: 'precondition' });
@@ -428,8 +458,14 @@ export class BrainstemControlSession {
         await this.action('switch-profile', cap.id);
       }
     } else if (!cap || profile.activeModeId === cap.id) {
+      const activeStance = this.modeStance(profile.activeModeId ?? cap?.id);
       const locomotion = profileOptions(profile);
-      const target = locomotion.find(option => option.id === 'flat')?.id ?? locomotion[0]?.id;
+      const sameStance = locomotion.filter(option => (option.stance ?? this.modeStance(option.id)) === activeStance);
+      const target =
+        sameStance.find(option => (option.terrainModeId ?? option.id) === 'flat')?.id
+        ?? sameStance[0]?.id
+        ?? locomotion.find(option => option.id === 'flat')?.id
+        ?? locomotion[0]?.id;
       if (!target) {
         throw Object.assign(new Error('机器人当前状态不允许此操作。'), { code: 'precondition' });
       }
@@ -963,7 +999,8 @@ export class BrainstemControlSession {
         && (status?.fsmKind === 'grounded' || status?.fsmKind === 'standing' || (status?.fsmKind === 'walking' && !this.moving))
         && !remoteLease
         && !!this.currentProfile()
-        && (profileOptions(this.currentProfile()!).length > 0 || Boolean(this.bodyHeightCapability(this.currentProfile())?.available && this.bodyHeightCapability(this.currentProfile())?.availability === 'available')),
+        && (profileOptions(this.currentProfile()!).length > 0
+          || this.bodyHeightCapabilitiesByStance(this.currentProfile()).valid.some(cap => cap.available && cap.availability === 'available')),
         switchBlockedReason,
       ),
       setZero: result(!!base && status?.owner !== 'yunzhuo' && status?.fsmKind === 'grounded' && !status.grpcLeaseActive, '请先趴地'),

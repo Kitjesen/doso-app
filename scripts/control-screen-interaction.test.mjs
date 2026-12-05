@@ -1569,7 +1569,11 @@ test('real control session feeds slot buttons and dispatches the advertised ID i
     if (landscape) { openSettings(screen, 'control-open-policy'); screen.render(); }
     const prefix = landscape ? 'control-mode-' : 'control-terrain-mode-';
     assert.equal(screen.find(`${prefix}flat`).props.disabled, true);
-    assert.equal(screen.find(`${prefix}platform`).props.disabled, true);
+    if (landscape) {
+      assert.equal(screen.find('control-mode-platform').props.disabled, true);
+    } else {
+      assert.equal(screen.find('control-terrain-mode-platform'), undefined);
+    }
     assert.equal(screen.find(`${prefix}stairs`).props.disabled, false);
     screen.find(`${prefix}stairs`).props.onPress(); screen.render();
     assert.equal(calls.length, 0);
@@ -2662,6 +2666,14 @@ test('touch release uses the neutral callback and blocked posture has a visible 
   screen.unmount();
 });
 
+function expandHudModes(screen) {
+  const toggle = screen.find('control-hud-mode-drawer-toggle');
+  if (toggle && !toggle.props.accessibilityState?.expanded) {
+    toggle.props.onPress();
+    screen.render();
+  }
+}
+
 function selectLeftCategory(screen, category) {
   if (category === 'policy') {
     if (screen.find('control-hud-action-dock')) {
@@ -2744,6 +2756,7 @@ test('receiving landscape video renders G20 HUD controls and confirms eligible t
   assert.equal(screen.find('control-hud-local-control'), undefined, 'Redundant local-control tag is removed from driving HUD');
   assert.equal(screen.find('control-hud-unlocked'), undefined, 'Redundant unlocked tag is removed from driving HUD');
   assert.match(screen.find('control-hud-battery-bar').props.children ? screen.copy : '', /80%/);
+  expandHudModes(screen);
   assert.ok(screen.find('control-hud-terrain-capsule-flat'));
   assert.match(screen.copy, /平地/);
   assert.match(screen.copy, /楼梯/);
@@ -2796,6 +2809,7 @@ test('receiving landscape video renders G20 HUD controls and confirms eligible t
   assert.equal(screen.find('control-hud-local-control'), undefined);
   screen.render({ safetyLock: false, runtimeState: terrainRuntime });
   selectLeftCategory(screen, 'policy');
+  expandHudModes(screen);
   screen.find('control-hud-terrain-capsule-stairs').props.onPress();
   await screen.settle();
   assert.deepEqual(policies, ['stairs'], 'Row 3 HUD terrain capsules switch immediately on 1 tap without modal confirmation');
@@ -3650,6 +3664,7 @@ test('body height panel enforces safety guards, dynamic robot range, mutual excl
   assert.equal(screen.find('control-hud-category-posture'), undefined);
   assert.equal(screen.find('control-hud-posture-height'), undefined);
   assert.ok(screen.find('control-hud-posture-prone'), '趴下 sits directly on bottom posture dock');
+  expandHudModes(screen);
   assert.ok(screen.find('control-hud-terrain-capsule-height'), '升降 sits at peer level with 平地/楼梯/高台');
   screen.find('control-hud-terrain-capsule-height').props.onPress();
   screen.render();
@@ -4170,6 +4185,7 @@ test('proactive alert banner, physical auto-hide discs, unified openSettingsSign
   screen.render();
   assert.equal(screen.hapticCalls.filter(k => k === 'step').length, 1);
 
+  expandHudModes(screen);
   screen.find('control-hud-terrain-capsule-height').props.onPress();
   screen.render();
   screen.find('control-hud-height-inc').props.onPress();
@@ -5033,7 +5049,7 @@ test('G20 and landscape HUD keep notifications strictly below top bar, clear of 
     screen.render();
     const speedBarStyle = flat(screen.find('control-hud-speed-limit-bar').props.style);
     if (effH < 410) {
-      assert.ok(speedBarStyle.top >= 126, `${vp.name}: speed limit bar top ${speedBarStyle.top} clears Row 4`);
+      assert.ok(speedBarStyle.top >= 88, `${vp.name}: speed limit bar top ${speedBarStyle.top} clears Row 2/3`);
     }
     screen.find('control-hud-speed-limit-toggle').props.onPress();
     screen.render();
@@ -5104,6 +5120,7 @@ test('G20 and landscape HUD keep notifications strictly below top bar, clear of 
     screen.render();
 
     // 7. Vertical left-edge 升降 rail: opens via Row 3 升降 mode capsule, suppresses passive prompt, anchors active hudNotice at bottom-center, and never shifts rail top.
+    expandHudModes(screen);
     screen.find('control-hud-terrain-capsule-height').props.onPress();
     screen.render();
     const overlayStackBefore = flat(screen.find('control-hud-overlay-stack').props.style);
@@ -5405,6 +5422,7 @@ test('gestures, policy switches in stationary walking, clearMotorFault, and norm
       speed: { linearMps: 0, lateralMps: 0, yawRps: 0, source: 'device' },
     },
   });
+  expandHudModes(screen);
   screen.find('control-hud-terrain-capsule-stairs').props.onPress();
   await screen.settle();
   screen.render({
@@ -5664,6 +5682,7 @@ test('HUD hides misleading avoid toggle, shows control_state badge/cue, and maps
   assert.match(screen.copy, /摇杆回中解锁/);
 
   // Body height rail reports 遥控避障中 instead of misleading 其他设备操控中.
+  expandHudModes(screen);
   screen.find('control-hud-terrain-capsule-height').props.onPress();
   screen.render();
   assert.equal(screen.find('control-hud-height-hint').props.children, '遥控避障中');
@@ -5913,6 +5932,11 @@ test('landscape HUD and portrait mode list support all 5 slots (flat, stairs, pl
     operationCallbacks: { switchPolicy: async id => { switched.push(id); } },
   });
   await screen.settle();
+  expandHudModes(screen);
+  assert.ok(screen.find('control-hud-terrain-row-0'));
+  assert.ok(screen.find('control-hud-terrain-capsule-flat'));
+  assert.ok(screen.find('control-hud-terrain-capsule-stairs'));
+  assert.ok(screen.find('control-hud-terrain-capsule-platform'));
   assert.ok(screen.find('control-hud-terrain-capsule-spin'));
   assert.ok(screen.find('control-hud-terrain-capsule-jump'));
   assert.match(screen.copy, /陀螺/);
@@ -5924,4 +5948,218 @@ test('landscape HUD and portrait mode list support all 5 slots (flat, stairs, pl
   await screen.settle();
   assert.deepEqual(switched, ['handstand', 'jump']);
   screen.unmount();
+});
+
+test('dual-stance X and elbow UI shows only activated modes, hides unactivated height, and switches stance cleanly', async () => {
+  const switched = [];
+  const policyOptions = [
+    { id: 'flat', label: '平地模式', terrainModeId: 'flat' },
+    { id: 'stairs', label: '楼梯模式', terrainModeId: 'stairs' },
+    { id: 'elbow_flat', label: '全肘平地', terrainModeId: 'flat', stance: 'elbow' },
+    { id: 'elbow_jump', label: '全肘跳跃', terrainModeId: 'jump', stance: 'elbow' },
+  ];
+  const baseRuntime = {
+    controlLink: 'connected',
+    controlAuthority: 'held',
+    controlOwner: 'this-device',
+    posture: 'standing',
+    fsmState: 'standing',
+    motorState: 'enabled',
+    faultStatus: 'clear',
+    policyCatalogStatus: 'synced',
+    policyOptions,
+  };
+  const xRuntime = {
+    ...baseRuntime,
+    currentPolicy: { id: 'flat', label: '平地模式', terrainModeId: 'flat' },
+    terrainMode: {
+      current: 'flat',
+      catalogStatus: 'synced',
+      source: 'device',
+      options: [
+        { id: 'flat', label: '平地模式' },
+        { id: 'stairs', label: '楼梯模式' },
+      ],
+    },
+  };
+  const hiddenHeight = {
+    available: false,
+    modeId: null,
+    active: false,
+    supported: false,
+    currentHeightM: null,
+    targetHeightM: null,
+    defaultHeightM: 0.375,
+    minHeightM: 0.25,
+    maxHeightM: 0.50,
+    rateMps: 0.05,
+  };
+  const screen = mount({
+    dev: false,
+    landscapeDocksExpanded: true,
+    dimensions: { width: 844, height: 390, fontScale: 1 },
+    connected: true,
+    runtimeState: xRuntime,
+    bodyHeight: hiddenHeight,
+    operationReadiness: { switchPolicy: { ready: true } },
+    operationCallbacks: { switchPolicy: async id => { switched.push(id); } },
+  });
+  await screen.settle();
+
+  // Starts folded as inline horizontal pill: [ X式 ▸ | 平地 ▸ ].
+  assert.equal(screen.find('control-hud-stance-menu'), undefined);
+  assert.equal(screen.find('control-hud-terrain-row-0'), undefined);
+  assert.equal(screen.find('control-hud-mode-header').props.children.props.children, 'X式 ▸');
+  assert.equal(screen.find('control-hud-mode-drawer-toggle').props.children.props.children, '平地 ▸');
+
+  // Tap [ X式 ▸ ] -> fans out [ X式 全肘 ‹ ] inline; tap 全肘 -> switches policy AND fans out modes inline.
+  screen.find('control-hud-mode-header').props.onPress();
+  await screen.settle();
+  assert.ok(screen.find('control-hud-stance-menu'));
+  assert.ok(screen.find('control-hud-stance-x'));
+  assert.ok(screen.find('control-hud-stance-elbow'));
+  assert.equal(screen.find('control-hud-stance-x').props.disabled, false);
+  assert.equal(screen.find('control-hud-stance-x').props.accessibilityState.selected, true);
+  assert.equal(screen.find('control-hud-stance-elbow').props.disabled, false);
+  assert.equal(screen.find('control-hud-stance-elbow').props.accessibilityState.selected, false);
+
+  screen.find('control-hud-stance-elbow').props.onPress();
+  await screen.settle();
+  assert.deepEqual(switched, ['elbow_flat']);
+
+  screen.render({
+    runtimeState: {
+      ...baseRuntime,
+      currentPolicy: { id: 'elbow_flat', label: '全肘平地', terrainModeId: 'flat', stance: 'elbow' },
+      terrainMode: {
+        current: 'flat',
+        catalogStatus: 'synced',
+        source: 'device',
+        options: [
+          { id: 'flat', label: '全肘平地' },
+          { id: 'jump', label: '全肘跳跃' },
+        ],
+      },
+    },
+    bodyHeight: {
+      ...hiddenHeight,
+      available: true,
+      modeId: 'elbow_height',
+    },
+  });
+  await screen.settle();
+  assert.equal(screen.find('control-hud-stance-menu'), undefined, 'picking stance closes stance menu');
+  assert.equal(screen.find('control-hud-mode-header').props.children.props.children, '全肘 ▸');
+  assert.equal(screen.find('control-hud-mode-drawer-toggle').props.children.props.children, '‹');
+  assert.ok(screen.find('control-hud-terrain-row-0'), 'switching stance auto-expands mode options inline');
+  assert.ok(screen.find('control-hud-terrain-capsule-flat'));
+  assert.ok(screen.find('control-hud-terrain-capsule-jump'));
+  assert.ok(screen.find('control-hud-terrain-capsule-height'));
+  assert.equal(screen.find('control-hud-terrain-capsule-stairs'), undefined);
+  assert.equal(screen.find('control-hud-terrain-capsule-platform'), undefined);
+  assert.equal(screen.find('control-hud-terrain-capsule-spin'), undefined);
+
+  screen.find('control-hud-terrain-capsule-jump').props.onPress();
+  await screen.settle();
+  assert.deepEqual(switched, ['elbow_flat', 'elbow_jump']);
+
+  // Tapping ‹ folds back to [ 全肘 ▸ | 跳跃 ▸ ]; tapping again re-expands inline.
+  screen.find('control-hud-mode-drawer-toggle').props.onPress();
+  await screen.settle();
+  assert.equal(screen.find('control-hud-terrain-row-0'), undefined);
+  screen.find('control-hud-mode-drawer-toggle').props.onPress();
+  await screen.settle();
+  assert.ok(screen.find('control-hud-terrain-row-0'));
+
+  // Bottom primary dock & camera dock fold into compact pills and expand cleanly without mutating motor state.
+  assert.ok(screen.find('control-hud-motor-power'));
+  assert.ok(screen.find('control-hud-quick-stand'));
+  screen.find('control-hud-primary-dock-toggle').props.onPress();
+  await screen.settle();
+  assert.equal(screen.find('control-hud-motor-power'), undefined);
+  assert.equal(screen.find('control-hud-quick-stand'), undefined);
+  assert.ok(screen.find('control-hud-primary-dock-toggle'));
+  screen.find('control-hud-primary-dock-toggle').props.onPress();
+  await screen.settle();
+  assert.ok(screen.find('control-hud-motor-power'));
+  assert.ok(screen.find('control-hud-quick-stand'));
+
+  assert.ok(screen.find('control-hud-photo-capture'));
+  assert.ok(screen.find('control-hud-camera-count-toggle'));
+  screen.find('control-hud-camera-dock-toggle').props.onPress();
+  await screen.settle();
+  assert.equal(screen.find('control-hud-photo-capture'), undefined);
+  assert.equal(screen.find('control-hud-camera-count-toggle'), undefined);
+  assert.ok(screen.find('control-hud-camera-dock-toggle'));
+  screen.find('control-hud-camera-dock-toggle').props.onPress();
+  await screen.settle();
+  assert.ok(screen.find('control-hud-photo-capture'));
+  assert.ok(screen.find('control-hud-camera-count-toggle'));
+
+  // Re-open stance dropdown from [ 全肘 ▸ ] and switch back to X式.
+  screen.find('control-hud-mode-header').props.onPress();
+  await screen.settle();
+  assert.ok(screen.find('control-hud-stance-menu'));
+  screen.find('control-hud-stance-x').props.onPress();
+  await screen.settle();
+  assert.deepEqual(switched, ['elbow_flat', 'elbow_jump', 'flat']);
+
+  screen.render({
+    runtimeState: {
+      ...xRuntime,
+      policyOptions: [
+        { id: 'flat', label: '平地模式', terrainModeId: 'flat' },
+        { id: 'stairs', label: '楼梯模式', terrainModeId: 'stairs' },
+      ],
+    },
+    bodyHeight: hiddenHeight,
+  });
+  await screen.settle();
+  assert.equal(screen.find('control-hud-stance-menu'), undefined);
+  assert.equal(screen.find('control-hud-stance-x'), undefined);
+  assert.equal(screen.find('control-hud-stance-elbow'), undefined);
+  assert.equal(screen.find('control-hud-mode-header').props.children.props.children, '常规');
+  screen.unmount();
+
+  const portraitSwitched = [];
+  const portrait = mount({
+    dev: false,
+    dimensions: { width: 430, height: 900, fontScale: 1 },
+    connected: true,
+    runtimeState: xRuntime,
+    operationReadiness: { switchPolicy: { ready: true } },
+    operationCallbacks: { switchPolicy: async id => { portraitSwitched.push(id); } },
+  });
+  await portrait.settle();
+  assert.ok(portrait.find('control-portrait-stance-x'));
+  assert.ok(portrait.find('control-portrait-stance-elbow'));
+  assert.equal(portrait.find('control-portrait-stance-x').props.disabled, true);
+  assert.equal(portrait.find('control-portrait-stance-elbow').props.disabled, false);
+  assert.ok(portrait.find('control-terrain-mode-flat'));
+  assert.ok(portrait.find('control-terrain-mode-stairs'));
+  assert.equal(portrait.find('control-terrain-mode-platform'), undefined);
+  assert.equal(portrait.find('control-terrain-mode-spin'), undefined);
+  assert.equal(portrait.find('control-terrain-mode-jump'), undefined);
+
+  portrait.find('control-portrait-stance-elbow').props.onPress();
+  await portrait.settle();
+  assert.deepEqual(portraitSwitched, ['elbow_flat']);
+  portrait.unmount();
+});
+
+test('cold-start settling curtain blocks portrait flash before Android orientation settles and app.json keeps dark splash config', () => {
+  const appSource = readFileSync(new URL('../App.tsx', import.meta.url), 'utf8');
+  const curtainIdx = appSource.indexOf('testID="landscape-settling-curtain"');
+  const guardIdx = appSource.indexOf('<LandscapeGuard />');
+  assert.ok(curtainIdx > 0 && guardIdx > curtainIdx, 'App.tsx must render dark settling curtain before LandscapeGuard');
+  assert.match(
+    appSource,
+    /viewportWidth <= 0 \|\| viewportHeight <= 0 \|\| \(portraitGuardActive && Platform\.OS === 'android' && !androidPortraitSettled\)/,
+  );
+
+  const appConfig = JSON.parse(readFileSync(new URL('../app.json', import.meta.url), 'utf8'));
+  const splashPlugin = appConfig.expo.plugins.find(entry => Array.isArray(entry) && entry[0] === 'expo-splash-screen');
+  assert.ok(splashPlugin, 'app.json must configure expo-splash-screen');
+  assert.equal(splashPlugin[1].backgroundColor, '#141414');
+  assert.equal(splashPlugin[1].dark?.backgroundColor, '#141414');
 });

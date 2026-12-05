@@ -449,6 +449,13 @@ test('ReleaseBundle atomic preference, policy component keys, and minAppVersion 
   assert.equal(describeBundleItemLabel({ component: 'policy-spin', policySlot: 'spin' }), '陀螺策略');
   assert.equal(describeBundleItemLabel({ component: 'policy-handstand', policySlot: 'handstand' }), '陀螺策略');
   assert.equal(describeBundleItemLabel({ component: 'policy-jump', policySlot: 'jump' }), '跳跃策略');
+  assert.equal(describeBundleItemLabel({ component: 'policy-elbow-flat', policySlot: 'elbow_flat' }), '全肘平地策略');
+  assert.equal(describeBundleItemLabel({ component: 'policy-elbow-stairs', policySlot: 'elbow_stairs' }), '全肘爬楼策略');
+  assert.equal(describeBundleItemLabel({ component: 'policy-elbow-platform', policySlot: 'elbow_platform' }), '全肘高台策略');
+  assert.equal(describeBundleItemLabel({ component: 'policy-elbow-spin', policySlot: 'elbow_spin' }), '全肘陀螺策略');
+  assert.equal(describeBundleItemLabel({ component: 'policy-elbow-jump', policySlot: 'elbow-jump' }), '全肘跳跃策略');
+  assert.equal(describeBundleItemLabel({ component: 'policy-elbow-height', policySlot: 'elbow_height' }), '全肘高度策略');
+  assert.equal(describeBundleItemLabel({ component: 'policy-elbow-recovery', policySlot: 'elbow_recovery' }), '全肘起身策略');
 
   const bundleRel = {
     releaseId: 'bundle-2.0.0-stable',
@@ -731,7 +738,11 @@ test('safety gate scope, legacy/CAN bootstrap guardrails, and changelog/batch re
   assert.equal(releaseRequiresSafetyGate({ artifactType: 'policy_package', policySlot: 'flat' }), true);
   assert.equal(releaseRequiresSafetyGate({ artifactType: 'policy_package', policySlot: 'spin' }), true);
   assert.equal(releaseRequiresSafetyGate({ artifactType: 'policy_package', policySlot: 'jump' }), true);
+  assert.equal(releaseRequiresSafetyGate({ artifactType: 'policy_package', policySlot: 'elbow_flat' }), true);
+  assert.equal(releaseRequiresSafetyGate({ artifactType: 'policy_package', policySlot: 'elbow_jump' }), true);
   assert.equal(releaseRequiresSafetyGate({ artifactType: 'policy_package', policySlot: 'recovery' }), false);
+  assert.equal(releaseRequiresSafetyGate({ artifactType: 'policy_package', policySlot: 'elbow_recovery' }), false);
+  assert.equal(releaseRequiresSafetyGate({ artifactType: 'policy_package', policySlot: 'elbow-recovery' }), false);
   assert.equal(
     packagesRequireSafetyGate([
       { release: { artifactType: 'component_release', component: 'voice' } },

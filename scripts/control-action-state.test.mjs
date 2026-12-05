@@ -1,7 +1,15 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { transitionControlOperationState, getControlTerrainPolicies, controlTerrainMotionBlock, controlTerrainSwitchBlock } from '../src/features/control/controlOperations.ts';
+import {
+  transitionControlOperationState,
+  getControlTerrainPolicies,
+  controlTerrainMotionBlock,
+  controlTerrainSwitchBlock,
+  getAvailableStances,
+  getActiveStance,
+  resolveStanceSwitchTarget,
+} from '../src/features/control/controlOperations.ts';
 
 test('terrain modes bind exact advertised profile IDs, not similar filenames or descriptions', () => {
   const state = { policyCatalogStatus: 'synced', currentPolicy: { id: 'platform', label: 'device' }, policyOptions: [
@@ -84,5 +92,40 @@ test('blocked UI can return to idle or submit only after readiness changes', () 
   assert.equal(idle.accepted, true);
   const submitted = transitionControlOperationState(idle.state, 'submitted');
   assert.equal(submitted.accepted, true);
+});
+
+test('dual-stance (x and elbow) resolves activated stances, filters stance slots cleanly, and picks stance switch targets', () => {
+  const dualState = {
+    policyCatalogStatus: 'synced',
+    currentPolicy: { id: 'elbow_stairs', label: '全肘楼梯', terrainModeId: 'stairs', stance: 'elbow' },
+    policyOptions: [
+      { id: 'flat', label: '平地模式', terrainModeId: 'flat' },
+      { id: 'elbow_flat', label: '全肘平地', terrainModeId: 'flat', stance: 'elbow' },
+      { id: 'elbow_stairs', label: '全肘楼梯', terrainModeId: 'stairs', stance: 'elbow' },
+      { id: 'elbow_jump', label: '全肘跳跃', terrainModeId: 'jump', stance: 'elbow' },
+    ],
+  };
+
+  assert.deepEqual(getAvailableStances(dualState), ['x', 'elbow']);
+  assert.equal(getActiveStance(dualState), 'elbow');
+
+  const xPolicies = getControlTerrainPolicies(dualState, 'x');
+  assert.deepEqual(xPolicies.map(p => p.profileId), ['flat', null, null, null, null]);
+  assert.equal(xPolicies.some(p => p.selected), false);
+
+  const elbowPolicies = getControlTerrainPolicies(dualState, 'elbow');
+  assert.deepEqual(elbowPolicies.map(p => p.profileId), ['elbow_flat', 'elbow_stairs', null, null, 'elbow_jump']);
+  assert.equal(elbowPolicies[1].selected, true);
+
+  assert.equal(resolveStanceSwitchTarget(dualState, 'x', 'stairs'), 'flat');
+  assert.equal(resolveStanceSwitchTarget({ ...dualState, currentPolicy: { id: 'flat', label: '平地模式', terrainModeId: 'flat' } }, 'elbow', 'stairs'), 'elbow_stairs');
+  assert.equal(resolveStanceSwitchTarget({ ...dualState, currentPolicy: { id: 'flat', label: '平地模式', terrainModeId: 'flat' } }, 'elbow', 'platform'), 'elbow_flat');
+
+  const elbowWithHeightOnly = {
+    policyCatalogStatus: 'synced',
+    currentPolicy: { id: 'flat', label: '平地模式', terrainModeId: 'flat' },
+    policyOptions: [{ id: 'flat', label: '平地模式', terrainModeId: 'flat' }],
+  };
+  assert.deepEqual(getAvailableStances(elbowWithHeightOnly, { available: true }, ['elbow']), ['x', 'elbow']);
 });
 

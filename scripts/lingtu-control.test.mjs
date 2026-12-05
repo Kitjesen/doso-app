@@ -614,11 +614,40 @@ test('LingtuModePanel renders left tick rail with 手动 建图 导航 探索 an
   avoidSwitch.props.onPress();
   assert.equal(avoidToggles, 1);
 
-  // Tapping already-selected 手动 (while in teleop_avoid) is a no-op; tapping 建图 and 探索 switches cleanly.
+  // Tapping already-selected 手动 (while expanded) folds/toggles drawer; tapping 建图 and 探索 switches cleanly.
   modeButtons[0].props.onPress();
   modeButtons[1].props.onPress();
   modeButtons[3].props.onPress();
   assert.deepEqual(switched, ['map', 'explore']);
+
+  // Verify defaultExpanded={false} starts collapsed (only active mode + 避障), expands on tap, and folds on switch.
+  slots.length = 0;
+  switched.length = 0;
+  const renderPanel = () => {
+    cursor = 0;
+    const out = [];
+    const collect = n => {
+      if (n == null || typeof n !== 'object') return;
+      if (Array.isArray(n)) { n.forEach(collect); return; }
+      out.push(n);
+      collect(n.props?.children);
+    };
+    collect(panelMod.exports.LingtuModePanel({ controller, defaultExpanded: false, onClose() { } }));
+    return out;
+  };
+  let collapsedNodes = renderPanel();
+  let btns = collapsedNodes.filter(n => typeof n.props?.testID === 'string' && n.props.testID.startsWith('lingtu-mode-btn-'));
+  assert.deepEqual(btns.map(n => n.props.testID), ['lingtu-mode-btn-teleop']);
+  assert.ok(collapsedNodes.find(n => n.props?.testID === 'control-hud-lingtu-avoid'));
+  btns[0].props.onPress();
+  collapsedNodes = renderPanel();
+  btns = collapsedNodes.filter(n => typeof n.props?.testID === 'string' && n.props.testID.startsWith('lingtu-mode-btn-'));
+  assert.equal(btns.length, 4);
+  btns[1].props.onPress();
+  assert.deepEqual(switched, ['map']);
+  collapsedNodes = renderPanel();
+  btns = collapsedNodes.filter(n => typeof n.props?.testID === 'string' && n.props.testID.startsWith('lingtu-mode-btn-'));
+  assert.equal(btns.length, 1);
 });
 
 test('readLingtuMapCatalog, readLingtuMapMinimap, and projectWorldToMinimapNormalized parse real LingTu map preview contracts', async () => {

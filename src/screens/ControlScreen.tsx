@@ -44,7 +44,17 @@ import {
   type VideoQualityPreset,
 } from '../features/control/controlPreferences';
 import { type ReactNode, type RefObject, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AppState, type ImageSourcePropType, type LayoutChangeEvent, Pressable, ScrollView, StyleSheet, useWindowDimensions, View } from 'react-native';
+import { AppState, type ImageSourcePropType, type LayoutChangeEvent, LayoutAnimation, Platform, Pressable, ScrollView, StyleSheet, useWindowDimensions, View } from 'react-native';
+
+function animateHudFold() {
+  try {
+    if (Platform?.OS !== 'web' && typeof LayoutAnimation?.configureNext === 'function' && LayoutAnimation?.Presets?.easeInEaseOut) {
+      LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
+    }
+  } catch {
+    // Headless test stub without native LayoutAnimation presets.
+  }
+}
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { ControlJoystickPair, type JoystickVector } from '../components/ControlJoystick';
@@ -64,13 +74,12 @@ import type { G20InputController } from '../features/control/useG20Input';
 import { Text } from '../components/AppText';
 import { getProductAppearance } from '../appearance';
 import type { RobotDiagnosticsDeviceClass, RobotDiagnosticsGateway } from '../features/robot-lifecycle/robotDiagnosticsGateway';
-import { controlTerrainMotionBlock, controlTerrainSwitchBlock, CONTROL_TERRAIN_MODE_OPTIONS, controlOperationLabels, controlOperationStatusLabels, getControlOperationReadiness, getControlPolicyOptions, getControlTerrainModeOptions, transitionControlOperationState, type ControlActionReadiness, type ControlInputSource, type ControlOperation, type ControlOperationCallbacks, type ControlOperationState, type ControlRuntimeState, type ControlTerrainModeId } from '../features/control/controlOperations';
+import { controlTerrainMotionBlock, controlTerrainSwitchBlock, CONTROL_STANCE_OPTIONS, CONTROL_TERRAIN_MODE_OPTIONS, controlOperationLabels, controlOperationStatusLabels, getActiveStance, getAvailableStances, getControlOperationReadiness, getControlPolicyOptions, getControlTerrainModeOptions, getControlTerrainPolicies, getPolicyStance, resolveStanceSwitchTarget, transitionControlOperationState, type ControlActionReadiness, type ControlInputSource, type ControlOperation, type ControlOperationCallbacks, type ControlOperationState, type ControlRuntimeState, type ControlStanceId, type ControlTerrainModeId } from '../features/control/controlOperations';
 import { getBrainstemIntegrationReadiness, type BrainstemIntegrationReadiness } from '../services/brainstemIntegrationReadiness';
 import { playNativeFeedbackTone, setControlNavigationHidden, speakNativeVoiceText } from '../services/brainstemGrpc';
 import { useAppTheme } from '../theme';
 import { typography } from '../typography';
 import { getControlLayoutMetrics } from './controlLayout';
-import { getControlTerrainPolicies } from '../features/control/controlOperations';
 
 export type DevelopmentControlInput = Readonly<{
   ready: boolean;
@@ -341,6 +350,7 @@ export function ControlScreen({
   const [videoQuality, setVideoQuality] = useState<VideoQualityPreset>('高清');
   const [standbyScene, setStandbyScene] = useState<StandbySceneId>(() => createDefaultControlPreferences().standbyScene);
   const [accentTone, setAccentTone] = useState<ControlAccentTone>('graphite');
+  const [controlPrefsLoaded, setControlPrefsLoaded] = useState(false);
   const [hotspotScanPulse, setHotspotScanPulse] = useState(0);
   const settingsHotspotReleaseRef = useRef<() => void>(() => {});
   const settingsHotspotRescanTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -362,6 +372,10 @@ export function ControlScreen({
   const controlPrefsRef = useRef<ControlUserPreferences>(createDefaultControlPreferences());
   const controlPrefsLoadedRef = useRef(false);
   const [speedLimitExpanded, setSpeedLimitExpanded] = useState(false);
+  const [hudStanceExpanded, setHudStanceExpanded] = useState(false);
+  const [hudModesExpanded, setHudModesExpanded] = useState(false);
+  const [primaryDockExpanded, setPrimaryDockExpanded] = useState(true);
+  const [cameraDockExpanded, setCameraDockExpanded] = useState(true);
   const [confirmingHighSpeed, setConfirmingHighSpeed] = useState(false);
   const [speedModePending, setSpeedModePending] = useState(false);
   const [jointParamsOpen, setJointParamsOpen] = useState(false);
@@ -696,10 +710,14 @@ export function ControlScreen({
     ...option,
     label: CONTROL_TERRAIN_MODE_OPTIONS.find(mode => mode.id === (option.terrainModeId ?? option.id))?.label ?? option.label
   }));
-  const customPolicyCatalog = policyOptions.some(option => !CONTROL_TERRAIN_MODE_OPTIONS.some(mode => mode.id === (option.terrainModeId ?? option.id)));
+  const availableStances = getAvailableStances(runtimeState, bodyHeight);
+  const activeStance = getActiveStance(runtimeState, bodyHeight);
+  const activeStancePolicyOptions = policyOptions.filter(option => getPolicyStance(option) === activeStance);
+  const customPolicyCatalog = activeStancePolicyOptions.some(option => !CONTROL_TERRAIN_MODE_OPTIONS.some(mode => mode.id === (option.terrainModeId ?? option.id)));
+  const activeStanceTerrainPolicies = getControlTerrainPolicies(runtimeState, activeStance);
   const terrainPolicies = customPolicyCatalog
-    ? policyOptions.map(option => ({ ...option, profileId: option.id, selected: runtimeState?.currentPolicy?.id === option.id }))
-    : getControlTerrainPolicies(runtimeState);
+    ? activeStancePolicyOptions.map(option => ({ ...option, profileId: option.id, selected: runtimeState?.currentPolicy?.id === option.id }))
+    : activeStanceTerrainPolicies;
   const selectedInputSource = inputSource ?? localInputSource;
   const selectedSourceRef = useRef(selectedInputSource);
   selectedSourceRef.current = selectedInputSource;
@@ -1248,7 +1266,9 @@ export function ControlScreen({
     let active = true;
     const revision = controlPrefsRevisionRef.current;
     void loadControlPreferences().then(saved => {
-      if (!active || controlPrefsLoadedRef.current || revision !== controlPrefsRevisionRef.current) return;
+      if (!active) return;
+      setControlPrefsLoaded(true);
+      if (controlPrefsLoadedRef.current || revision !== controlPrefsRevisionRef.current) return;
       controlPrefsLoadedRef.current = true;
       controlPrefsRef.current = saved;
       setSensitivityPercent(saved.sensitivityPercent);
@@ -1265,6 +1285,8 @@ export function ControlScreen({
       setVoiceBroadcastEnabled(saved.voiceBroadcastEnabled);
       if (saved.docksExpanded !== null && landscapeDocksExpanded !== false) setDocksExpanded(saved.docksExpanded);
       if (saved.dualCameraEnabled !== null) setDualCameraEnabled(saved.dualCameraEnabled);
+    }, () => {
+      if (active) setControlPrefsLoaded(true);
     });
     return () => { active = false; };
   }, []);
@@ -2236,30 +2258,37 @@ export function ControlScreen({
   });
   const terrainSwitchBlock = controlTerrainSwitchBlock(runtimeState);
   const customMotionBlock = controlTerrainMotionBlock(runtimeState);
-  const hudPolicies = customPolicyCatalog
-    ? policyOptions.map(option => {
-      const disabled = !modeReadiness.ready || customMotionBlock !== null;
-      return {
-        id: option.id,
-        label: option.label.replace(/模式$/, ''),
-        disabled,
-        selected: !bodyHeight?.active && runtimeState?.currentPolicy?.id === option.id,
-        hint: disabled ? (!modeReadiness.ready ? modeReadiness.blockedReason : customMotionBlock ?? undefined) : undefined,
-      };
-    })
-    : CONTROL_TERRAIN_MODE_OPTIONS.map(option => {
-      const available = terrainModeOptions.some(candidate => candidate.id === option.id);
-      const profileId = getControlTerrainPolicies(runtimeState).find(mode => mode.id === option.id)?.profileId;
-      const blocked = terrainSwitchBlock !== null || !available || !terrainModeCatalogReady || !profileId || !modeReadiness.ready;
-      const shortLabel = option.id === 'flat' ? '平地' : option.label.replace(/模式$/, '');
-      return {
-        id: option.id,
-        label: shortLabel,
-        disabled: blocked,
-        selected: !bodyHeight?.active && terrainModeCurrent === option.id,
-        hint: blocked ? terrainSwitchBlock ?? modeReadiness.blockedReason ?? terrainModeBlockedReason : undefined,
-      };
-    });
+  const syncedCatalog = runtimeState?.policyCatalogStatus === 'synced';
+  const showBodyHeightCapsule = !syncedCatalog || bodyHeight == null || Boolean(bodyHeight.available || bodyHeight.active);
+  const hudPolicies = !syncedCatalog
+    ? []
+    : customPolicyCatalog
+      ? activeStancePolicyOptions.map(option => {
+        const disabled = !modeReadiness.ready || customMotionBlock !== null;
+        return {
+          id: option.id,
+          label: option.label.replace(/模式$/, ''),
+          disabled,
+          selected: !bodyHeight?.active && runtimeState?.currentPolicy?.id === option.id,
+          hint: disabled ? (!modeReadiness.ready ? modeReadiness.blockedReason : customMotionBlock ?? undefined) : undefined,
+        };
+      })
+      : activeStanceTerrainPolicies
+        .filter(option => {
+          const available = terrainModeOptions.some(candidate => candidate.id === option.id);
+          return Boolean(option.profileId) && available && terrainModeCatalogReady;
+        })
+        .map(option => {
+          const blocked = terrainSwitchBlock !== null || !modeReadiness.ready;
+          const shortLabel = option.id === 'flat' ? '平地' : option.label.replace(/模式$/, '');
+          return {
+            id: option.id,
+            label: shortLabel,
+            disabled: blocked,
+            selected: !bodyHeight?.active && terrainModeCurrent === option.id,
+            hint: blocked ? terrainSwitchBlock ?? modeReadiness.blockedReason ?? terrainModeBlockedReason : undefined,
+          };
+        });
   const handleSelectHudPolicy = (id: string) => {
     setBodyHeightPanelOpen(false);
     if (customPolicyCatalog) {
@@ -2268,8 +2297,19 @@ export function ControlScreen({
       return;
     }
     if ((!bodyHeight?.active && id === terrainModeCurrent) || terrainSwitchBlock) return;
-    const profileId = getControlTerrainPolicies(runtimeState).find(mode => mode.id === id)?.profileId;
+    const profileId = activeStanceTerrainPolicies.find(mode => mode.id === id)?.profileId;
     if (profileId) runOperation('switchPolicy', renderGeneration, profileId, undefined, { skipConfirm: true });
+  };
+  const handleSelectStance = (nextStance: ControlStanceId) => {
+    if (nextStance === activeStance || terrainSwitchBlock || !modeReadiness.ready) return;
+    setBodyHeightPanelOpen(false);
+    const targetProfileId = resolveStanceSwitchTarget(runtimeState, nextStance, terrainModeCurrent);
+    if (targetProfileId) {
+      runOperation('switchPolicy', renderGeneration, targetProfileId, undefined, { skipConfirm: true });
+      animateHudFold();
+      setHudStanceExpanded(false);
+      setHudModesExpanded(true);
+    }
   };
   const hudMotorReadiness = motorTarget
     ? getControlOperationReadiness({
@@ -2871,6 +2911,29 @@ export function ControlScreen({
       recoveryError: recoveryOperator.error,
       policies: hudPolicies,
       onSelectPolicy: handleSelectHudPolicy,
+      activeStance,
+      availableStances,
+      onSelectStance: handleSelectStance,
+      stanceDisabled: Boolean(terrainSwitchBlock || !modeReadiness.ready),
+      showBodyHeightCapsule,
+      hudStanceExpanded,
+      onToggleHudStanceExpanded: () => {
+        animateHudFold();
+        setHudStanceExpanded(prev => {
+          const next = !prev;
+          if (next) setHudModesExpanded(false);
+          return next;
+        });
+      },
+      hudModesExpanded,
+      onToggleHudModesExpanded: () => {
+        animateHudFold();
+        setHudModesExpanded(prev => {
+          const next = !prev;
+          if (next) setHudStanceExpanded(false);
+          return next;
+        });
+      },
       motorEnabled: observedMotorState === 'enabled' ? true : observedMotorState === 'disabled' ? false : null,
       motorBusy: hudMotorBusy,
       motorDisabled: hudMotorDisabled,
@@ -2907,6 +2970,7 @@ export function ControlScreen({
           lingtuControl.setPanelOpen(false);
           setLeftCategory('policy');
           setBodyHeightPanelOpen(false);
+          setHudStanceExpanded(false);
         }
         return next;
       }),
@@ -2948,6 +3012,16 @@ export function ControlScreen({
           updateControlPrefs({ docksExpanded: next });
           return next;
         });
+      },
+      primaryDockExpanded,
+      onTogglePrimaryDock: () => {
+        animateHudFold();
+        setPrimaryDockExpanded(prev => !prev);
+      },
+      cameraDockExpanded,
+      onToggleCameraDock: () => {
+        animateHudFold();
+        setCameraDockExpanded(prev => !prev);
       },
       onOpenSettings: () => {
         if (hudSettingsVisible) {
@@ -3618,6 +3692,7 @@ export function ControlScreen({
         <LingtuModePanel
           accentTone={accentTone}
           controller={lingtuControl}
+          defaultExpanded={false}
           maxHeight={Math.max(180, effectiveSafeHeight - 110)}
           onClose={() => lingtuControl.setPanelOpen(false)}
         />
@@ -3679,6 +3754,7 @@ export function ControlScreen({
       safeInsets: landscapeSafeInsets,
       previewSafeAreaGuides,
       standbyScene,
+      standbyPrefsReady: controlPrefsLoaded,
       standbyPaused: !appActive || leaving,
       accentTone,
       alertsEnabled: hudAlertsEnabled,
@@ -4218,13 +4294,26 @@ export function ControlScreen({
                   <View style={[styles.terrainModeCard, { backgroundColor: colors.background }]} testID="control-terrain-mode">
                     <View style={styles.speedHeading}>
                       <Text style={[styles.label, { color: colors.ink }]}>运动模式</Text>
-                      <Text style={[styles.caption, { color: colors.muted }]}>{terrainModeLabel}</Text>
+                      {availableStances.length > 1 ? (
+                        <View style={styles.portraitStanceRow}>
+                          {CONTROL_STANCE_OPTIONS.filter(s => availableStances.includes(s.id)).map(s => {
+                            const selected = s.id === activeStance;
+                            const disabled = selected || !modeReadiness.ready || Boolean(terrainSwitchBlock);
+                            return <Pressable key={s.id} accessibilityRole="button" accessibilityLabel={`形态${s.label}`} accessibilityState={{ disabled, selected }} disabled={disabled} onPress={() => handleSelectStance(s.id)} style={[styles.portraitStanceBtn, { backgroundColor: selected ? appearance.action : colors.surfaceStrong, borderColor: selected ? appearance.blueInk : appearance.border, opacity: !selected && disabled ? 0.55 : 1 }]} testID={`control-portrait-stance-${s.id}`}>
+                              <Text style={[styles.caption, { color: selected ? appearance.actionInk : colors.ink }]}>{s.label}</Text>
+                            </Pressable>;
+                          })}
+                        </View>
+                      ) : <Text style={[styles.caption, { color: colors.muted }]}>{terrainModeLabel}</Text>}
                     </View>
                     <View style={styles.terrainModeOptions}>
-                      {CONTROL_TERRAIN_MODE_OPTIONS.map(option => {
+                      {(syncedCatalog
+                        ? activeStanceTerrainPolicies.filter(option => Boolean(option.profileId) && terrainModeOptions.some(candidate => candidate.id === option.id))
+                        : CONTROL_TERRAIN_MODE_OPTIONS
+                      ).map(option => {
                         const available = terrainModeOptions.some(candidate => candidate.id === option.id);
                         const selected = terrainModeCurrent === option.id;
-                        const profileId = getControlTerrainPolicies(runtimeState).find(mode => mode.id === option.id)?.profileId;
+                        const profileId = activeStanceTerrainPolicies.find(mode => mode.id === option.id)?.profileId;
                         const unavailable = !available || !terrainModeCatalogReady || !profileId || !modeReadiness.ready;
                         return <Pressable key={option.id} accessibilityRole="button" accessibilityLabel={`运动模式${option.label}`} accessibilityHint={unavailable ? modeReadiness.blockedReason ?? terrainModeBlockedReason : undefined} accessibilityState={{ disabled: unavailable || selected, selected }} disabled={unavailable || selected} onPress={() => { if (profileId) runOperation('switchPolicy', renderGeneration, profileId); }} style={[styles.terrainModeOption, { backgroundColor: selected ? appearance.action : colors.surfaceStrong, borderColor: selected ? appearance.blueInk : appearance.border, opacity: unavailable ? 0.55 : 1 }]} testID={`control-terrain-mode-${option.id}`}>
                           <Text style={[styles.caption, { color: selected ? appearance.actionInk : colors.ink }]}>{option.label}</Text>
@@ -4407,6 +4496,8 @@ const styles = StyleSheet.create({
   inputSourceOptions: { flexDirection: 'row', gap: 6 },
   inputSourceOption: { alignItems: 'center', borderRadius: 14, flex: 1, flexDirection: 'row', gap: 5, justifyContent: 'center', minHeight: 40, paddingHorizontal: 7 },
   terrainModeCard: { borderRadius: 18, gap: 7, padding: 10 },
+  portraitStanceRow: { flexDirection: 'row', gap: 6 },
+  portraitStanceBtn: { alignItems: 'center', borderRadius: 9, borderWidth: StyleSheet.hairlineWidth, justifyContent: 'center', minHeight: 26, paddingHorizontal: 10 },
   terrainModeOptions: { flexDirection: 'row', flexWrap: 'wrap', gap: 6 },
   terrainModeOption: { alignItems: 'center', borderRadius: 12, borderWidth: StyleSheet.hairlineWidth, flexBasis: '31%', flexGrow: 1, justifyContent: 'center', minHeight: 40, paddingHorizontal: 6 },
   sticks: { alignItems: 'center', justifyContent: 'center', paddingVertical: 4 },

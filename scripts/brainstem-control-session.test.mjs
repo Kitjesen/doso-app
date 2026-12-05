@@ -2453,3 +2453,72 @@ test('spin (handstand) and jump slots switch cleanly and scale sticks yaw only i
     f.session.dispose();
   }
 });
+
+test('dual-stance bodyHeight preserves elbow vs x stance on enter/exit and elbow_spin scales yaw to 7.5 rad/s', async () => {
+  const capabilities = [
+    { id: 'flat', kind: 'locomotion', available: true, availability: 'available', label: '', unavailableReason: '', profileId: 'flat_v1' },
+    { id: 'height', kind: 'body-height', available: true, availability: 'available', label: '', unavailableReason: '', profileId: 'height_v1' },
+    { id: 'elbow_flat', kind: 'locomotion', available: true, availability: 'available', label: '', unavailableReason: '', profileId: 'elbow_flat_v1' },
+    { id: 'elbow_spin', kind: 'locomotion', available: true, availability: 'available', label: '', unavailableReason: '', profileId: 'elbow_spin_v1' },
+    { id: 'elbow_jump', kind: 'locomotion', available: true, availability: 'available', label: '', unavailableReason: '', profileId: 'elbow_jump_v1' },
+    { id: 'elbow_height', kind: 'body-height', available: true, availability: 'available', label: '', unavailableReason: '', profileId: 'elbow_height_v1' },
+  ];
+  let activeMode = 'elbow_flat';
+  const makeProfile = () => ({
+    current: `${activeMode}_v1`,
+    available: capabilities.map(c => c.profileId),
+    descriptions: [],
+    currentDescription: '',
+    activeModeId: activeMode,
+    modeCapabilities: capabilities,
+  });
+  const f = fixture(makeProfile());
+  f.transport.action = async (_id, action, slot) => {
+    f.calls.push(['action', action, slot]);
+    if (action === 'switch-profile' && slot) activeMode = slot;
+    return f.reply({ profile: makeProfile() });
+  };
+  f.transport.getBodyHeightStatus = async () => ({
+    supported: activeMode === 'height' || activeMode === 'elbow_height',
+    currentHeightM: activeMode === 'height' || activeMode === 'elbow_height' ? 0.32 : 0.0,
+    targetHeightM: activeMode === 'height' || activeMode === 'elbow_height' ? 0.32 : 0.0,
+    minHeightM: 0.22,
+    maxHeightM: 0.46,
+    rateMps: 0.05,
+  });
+  f.transport.setBodyHeight = async (_id, heightM) => ({
+    ...f.reply({ leaseActive: false, principalVerified: true }),
+    bodyHeight: { supported: true, currentHeightM: heightM, targetHeightM: heightM, minHeightM: 0.22, maxHeightM: 0.46, rateMps: 0.05 },
+  });
+  try {
+    await f.session.connect(endpoint, 'doso-g20@robot');
+    f.set({ fsmKind: 'standing', motorOutputEnabled: true, readyForWalk: true });
+    await f.session.refresh();
+    assert.equal(f.session.runtimeState.currentPolicy?.stance, 'elbow');
+    assert.equal(f.session.bodyHeight.modeId, 'elbow_height');
+
+    await f.session.setBodyHeightMode(true);
+    assert.equal(f.calls.filter(c => c[0] === 'action').at(-1)?.[2], 'elbow_height');
+    assert.equal(f.session.bodyHeight.active, true);
+    assert.equal(f.session.bodyHeight.modeId, 'elbow_height');
+
+    await f.session.setBodyHeightMode(false);
+    assert.equal(f.calls.filter(c => c[0] === 'action').at(-1)?.[2], 'elbow_flat');
+    assert.equal(f.session.bodyHeight.active, false);
+
+    await f.session.setBodyHeightMode(true, 'x');
+    assert.equal(f.calls.filter(c => c[0] === 'action').at(-1)?.[2], 'height');
+    await f.session.setBodyHeightMode(false, 'x');
+    assert.equal(f.calls.filter(c => c[0] === 'action').at(-1)?.[2], 'flat');
+
+    await f.session.action('switch-profile', 'elbow_spin');
+    assert.equal(f.session.runtimeState.currentPolicy?.id, 'elbow_spin');
+    assert.equal(f.session.runtimeState.currentPolicy?.stance, 'elbow');
+    assert.equal(f.session.runtimeState.terrainMode?.current, 'spin');
+    await f.session.acquire();
+    await f.session.sticks({ x: 0, y: 0 }, { x: 1, y: 0 });
+    assert.deepEqual(f.calls.filter(c => c[0] === 'input').at(-1), ['input', 0, 0, -7.5]);
+  } finally {
+    f.session.dispose();
+  }
+});
