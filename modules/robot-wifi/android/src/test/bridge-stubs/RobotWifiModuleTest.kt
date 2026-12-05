@@ -291,7 +291,7 @@ private fun testBackwardsCompatibilityScanAndJoin() {
   assertEq(invokeJoinedHotspotSsid(module), null, "joinedHotspotSsid cleared while unbound")
   assertEq(ctx.connectivity.unregisteredCallbacks, unregisteredBeforeFade, "callback kept alive during grace window")
   assertEq(Looper.main.delayedTasks.size, 1, "grace release scheduled")
-  assertEq(Looper.main.delayedTasks.single().delayMs, 12_000L, "12s grace window scheduled")
+  assertEq(Looper.main.delayedTasks.single().delayMs, 20_000L, "20s grace window scheduled")
   // Duplicate onLost does not stack extra timers
   outdoorCallback.onLost(net1)
   assertEq(Looper.main.delayedTasks.size, 1, "duplicate onLost keeps single grace timer")

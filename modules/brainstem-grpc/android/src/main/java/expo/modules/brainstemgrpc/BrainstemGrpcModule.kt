@@ -881,8 +881,10 @@ class BrainstemGrpcModule : Module() {
         || !requestId.matches(Regex("[A-Za-z0-9_-]{1,80}"))) { reject(promise, "config"); return }
     synchronized(lock) {
       if (destroyed || paused || !isForeground()) { reject(promise, "background"); return }
-      if (control != null || controlOpening != null || active != null || picker != null || identityOperation != null || factoryBusy) { reject(promise, "busy"); return }
+      if (control != null || controlOpening != null || picker != null || identityOperation != null || factoryBusy) { reject(promise, "busy"); return }
       if (!lanDev && (alias == null || approvedIdentities[endpointKey(host, port)] != alias)) { reject(promise, "identity_unavailable"); return }
+      // Control connect/reconnect takes priority over read-only background telemetry probes.
+      active?.let { read -> finish(read, "cancelled") }
       controlPeer = null
       controlOpening = promise
       acquireControlWifiLock()
@@ -898,7 +900,7 @@ class BrainstemGrpcModule : Module() {
           } else null
         }
         if (staleCandidate != null) runCatching { staleCandidate.close() }
-      }, DEADLINE_MS, TimeUnit.MILLISECONDS)
+      }, OPEN_DEADLINE_MS, TimeUnit.MILLISECONDS)
       worker.execute {
         var candidate: ControlSession? = null
         try {
@@ -906,10 +908,11 @@ class BrainstemGrpcModule : Module() {
           val builder = OkHttpChannelBuilder.forAddress(host, port)
             .socketFactory(lowLatencySocketFactory(host))
           if (lanDev) builder.usePlaintext() else builder.useTransportSecurity().sslSocketFactory(tls!!.context.socketFactory)
+          // Avoid aggressive client HTTP/2 PING keepAliveTime: standard gRPC servers enforce >=5m ping
+          // intervals and kick clients with GOAWAY(too_many_pings), while ControlSession already runs
+          // active 500ms status polling & 50Hz motion ACKs for real-time link liveness.
           val channel = builder.maxInboundMessageSize(ControlStatusParser.MAX_BYTES)
             .maxInboundMetadataSize(8192)
-            .keepAliveTime(15, TimeUnit.SECONDS)
-            .keepAliveTimeout(4, TimeUnit.SECONDS)
             .disableRetry().build()
           candidate = ControlSession(channel, principal, lanDev) { cleanup -> if (!worker.isShutdown) worker.execute(cleanup) }
           val abortedEarly = synchronized(lock) {
@@ -1249,6 +1252,7 @@ class BrainstemGrpcModule : Module() {
 
   companion object {
     private const val DEADLINE_MS = 3000L
+    private const val OPEN_DEADLINE_MS = 5000L
     private const val VOICE_SPEECH_REQUEST_CODE = 13149
     // NetworkCapabilities.TRANSPORT_VPN (4) and NET_CAPABILITY_VALIDATED (16).
     private const val TRANSPORT_VPN_COMPAT = 4

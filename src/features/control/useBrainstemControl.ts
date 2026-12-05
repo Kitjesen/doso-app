@@ -87,8 +87,11 @@ export function useBrainstemControl({ ownerKey, ready, autoConnectEndpoint, auto
     void session.refreshRecovery();
     let recoveryPollTick = 0;
     let speedModePollTick = 0;
+    let pollTickInFlight = false;
     const timer = setInterval(() => {
       void recovery.tick();
+      if (pollTickInFlight) return;
+      pollTickInFlight = true;
       void session.refresh().then(async () => {
         if (session.state.connected && session.speedMode !== 'unsupported'
           && (session.speedMode === null || (!session.state.leaseActive && (++speedModePollTick % 10 === 0)))) {
@@ -108,6 +111,8 @@ export function useBrainstemControl({ ownerKey, ready, autoConnectEndpoint, auto
             await session.refreshRecovery();
           }
         }
+      }).finally(() => {
+        pollTickInFlight = false;
       });
     }, 500);
     return () => { mounted.current = false; unsubscribe(); lifecycle.remove(); clearInterval(timer); void recovery.suspend(); };

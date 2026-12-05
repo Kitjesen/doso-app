@@ -123,7 +123,8 @@ export class BrainstemControlSession {
   private bodyHeightStatus: BrainstemBodyHeightStatus | null = null;
   private bodyHeightUnsupported = false;
   private bodyHeightReading: Promise<void> | null = null;
-  private auxReads = 0;
+  private auxPending = new Set<Promise<void>>();
+  private acquirePending: object | null = null;
   private delegatedAvoid = false;
 
   private readonly transport: BrainstemControlTransport;
@@ -171,6 +172,19 @@ export class BrainstemControlSession {
   }
   private sleep(ms: number): Promise<void> {
     return new Promise(resolve => { setTimeout(resolve, ms); });
+  }
+  private trackAux<T>(task: Promise<T>): Promise<T> {
+    const bucket = this.auxPending;
+    const settled = task.then(() => undefined, () => undefined);
+    bucket.add(settled);
+    return task.finally(() => {
+      bucket.delete(settled);
+    });
+  }
+  private async waitForAuxReads(): Promise<void> {
+    while (this.auxPending.size > 0) {
+      await Promise.all(Array.from(this.auxPending));
+    }
   }
   private modeStance(id?: string | null): ControlStanceId {
     return /^elbow([_-]|$)/i.test((id ?? '').trim()) ? 'elbow' : 'x';
@@ -290,12 +304,12 @@ export class BrainstemControlSession {
   async refreshRecovery(): Promise<void> {
     if (!this.sessionId || !this.transport.readRecovery || this.retired || this.recovery?.service === 'missing') return;
     if (this.busy || this.reading || this.inputBusy || this.moving || this.pendingAction !== null
-      || this.auxReads > 0 || (this.state.leaseActive && !this.recoveryHeartbeat)) return;
+      || this.auxPending.size > 0 || this.acquirePending !== null
+      || (this.state.leaseActive && !this.recoveryHeartbeat)) return;
     const epoch = this.epoch;
     const id = this.sessionId;
-    this.auxReads++;
     try {
-      const status = await this.transport.readRecovery(id);
+      const status = await this.trackAux(this.transport.readRecovery(id));
       if (!this.valid(epoch) || this.sessionId !== id) return;
       this.applyRecovery(status);
     } catch (error) {
@@ -303,8 +317,6 @@ export class BrainstemControlSession {
       const code = error && typeof error === 'object' && 'code' in error ? String((error as { code: unknown }).code) : '';
       if (code === 'busy') return;
       this.applyRecovery(emptyRecoveryStatus(code === 'unimplemented' ? 'missing' : 'unavailable'));
-    } finally {
-      this.auxReads = Math.max(0, this.auxReads - 1);
     }
   }
   async refreshSpeedMode(): Promise<void> {
@@ -314,12 +326,12 @@ export class BrainstemControlSession {
       }
       return;
     }
-    if (this.busy || this.reading || this.inputBusy || this.moving || this.pendingAction !== null || this.auxReads > 0 || this.state.leaseActive) return;
+    if (this.busy || this.reading || this.inputBusy || this.moving || this.pendingAction !== null
+      || this.auxPending.size > 0 || this.acquirePending !== null || this.state.leaseActive) return;
     const epoch = this.epoch;
     const id = this.sessionId;
-    this.auxReads++;
     try {
-      const mode = await this.transport.getSpeedMode(id);
+      const mode = await this.trackAux(this.transport.getSpeedMode(id));
       if (!this.valid(epoch) || this.sessionId !== id) return;
       if (this.currentSpeedMode !== mode) {
         this.currentSpeedMode = mode;
@@ -333,8 +345,6 @@ export class BrainstemControlSession {
         this.currentSpeedMode = 'unsupported';
         this.notify();
       }
-    } finally {
-      this.auxReads = Math.max(0, this.auxReads - 1);
     }
   }
   async setSpeedMode(mode: 'normal' | 'high'): Promise<void> {
@@ -353,8 +363,11 @@ export class BrainstemControlSession {
     this.publish({ phase: 'operating', leaseActive: false, manualPrepared: false });
     let dispatched = false;
     try {
-      if (this.readDone) await this.readDone;
-      if (this.inputDone) await this.inputDone;
+      while (this.readDone || this.inputDone || this.auxPending.size > 0) {
+        if (this.readDone) await this.readDone;
+        if (this.inputDone) await this.inputDone;
+        if (this.auxPending.size > 0) await this.waitForAuxReads();
+      }
       if (!this.valid(epoch) || this.sessionId !== id || this.pendingAction !== request) throw new Error('控制连接已变化，请重新操作。');
       const s = this.fresh() ? this.state.status : null;
       if (!s || s.owner === 'yunzhuo' || s.criticalMotorFault || s.fsmKind === 'transitioning' || s.fsmKind === 'damping'
@@ -401,14 +414,14 @@ export class BrainstemControlSession {
       while (true) {
         if (this.readDone) await this.readDone;
         if (!this.valid(epoch) || this.sessionId !== id || this.bodyHeightUnsupported) return;
-        if (this.busy || this.reading || this.inputBusy || this.moving || this.pendingAction !== null || this.auxReads > 0 || this.state.leaseActive) {
+        if (this.busy || this.reading || this.inputBusy || this.moving || this.pendingAction !== null
+          || this.auxPending.size > 0 || this.acquirePending !== null || this.state.leaseActive) {
           if (attempt >= retryDelays.length) return;
           await this.sleep(retryDelays[attempt++]);
           continue;
         }
-        this.auxReads++;
         try {
-          const next = await this.transport.getBodyHeightStatus!(id);
+          const next = await this.trackAux(this.transport.getBodyHeightStatus!(id));
           if (!this.valid(epoch) || this.sessionId !== id) return;
           const changed = !this.sameBodyHeightStatus(this.bodyHeightStatus, next);
           this.bodyHeightStatus = next;
@@ -431,8 +444,6 @@ export class BrainstemControlSession {
             if (changed) this.notify();
           }
           return;
-        } finally {
-          this.auxReads = Math.max(0, this.auxReads - 1);
         }
       }
     })();
@@ -498,9 +509,12 @@ export class BrainstemControlSession {
     this.publish({ phase: 'operating', leaseActive: false, manualPrepared: false });
     let dispatched = false;
     try {
-      if (this.readDone) await this.readDone;
-      if (this.inputDone) await this.inputDone;
-      if (this.bodyHeightReading) await this.bodyHeightReading;
+      while (this.readDone || this.inputDone || this.bodyHeightReading || this.auxPending.size > 0) {
+        if (this.readDone) await this.readDone;
+        if (this.inputDone) await this.inputDone;
+        if (this.bodyHeightReading) await this.bodyHeightReading;
+        if (this.auxPending.size > 0) await this.waitForAuxReads();
+      }
       if (!this.valid(epoch) || this.sessionId !== id || this.pendingAction !== request) {
         throw Object.assign(new Error('控制连接已变化，请重新操作。'), { code: 'cancelled' });
       }
@@ -554,13 +568,16 @@ export class BrainstemControlSession {
     if (!this.sessionId || !this.transport.recoveryCommand) throw new Error('当前安装包尚未包含摔倒恢复。');
     const id = this.sessionId;
     const epoch = this.epoch;
-    if (this.readDone) await this.readDone;
-    if (this.inputDone) await this.inputDone;
-    if (!this.valid(epoch) || this.sessionId !== id) throw new Error('控制连接已变化，请重新操作。');
     let attempt = 0;
     while (true) {
+      while (this.readDone || this.inputDone || this.auxPending.size > 0) {
+        if (this.readDone) await this.readDone;
+        if (this.inputDone) await this.inputDone;
+        if (this.auxPending.size > 0) await this.waitForAuxReads();
+      }
+      if (!this.valid(epoch) || this.sessionId !== id) throw new Error('控制连接已变化，请重新操作。');
       try {
-        const status = await this.transport.recoveryCommand(id, command);
+        const status = await this.trackAux(this.transport.recoveryCommand(id, command));
         if (this.sessionId === id) this.applyRecovery(status);
         return status;
       } catch (error) {
@@ -802,7 +819,8 @@ export class BrainstemControlSession {
     this.bodyHeightStatus = null;
     this.bodyHeightUnsupported = false;
     this.bodyHeightReading = null;
-    this.auxReads = 0;
+    this.auxPending = new Set();
+    this.acquirePending = null;
     this.sessionId = null; this.epoch += 1; this.busy = false; this.pendingAction = null; this.reading = false; this.inputBusy = false; this.acquiring = false;
     this.releaseImu();
     this.releaseHistory();
@@ -834,7 +852,8 @@ export class BrainstemControlSession {
     this.bodyHeightStatus = null;
     this.bodyHeightUnsupported = false;
     this.bodyHeightReading = null;
-    this.auxReads = 0;
+    this.auxPending = new Set();
+    this.acquirePending = null;
     const previousAuthorityTouched = this.authorityTouched;
     this.sessionId = null; this.resetInput();
     const epoch = ++this.epoch;
@@ -885,7 +904,8 @@ export class BrainstemControlSession {
       this.publish({ status: null, profile: null, observedAt: null, manualPrepared: false });
     }
     // WalkChecked ACKs already carry status; polling this serial channel can starve live input.
-    if (!this.sessionId || !this.allowed() || this.retired || this.busy || this.reading || this.inputBusy || this.moving || this.auxReads > 0) return;
+    if (!this.sessionId || !this.allowed() || this.retired || this.busy || this.reading || this.inputBusy || this.moving
+      || this.auxPending.size > 0 || this.acquirePending !== null) return;
     const epoch = this.epoch; const id = this.sessionId; this.reading = true;
     let finishRead: () => void = () => {};
     const done = new Promise<void>(resolve => { finishRead = resolve; });
@@ -1018,19 +1038,20 @@ export class BrainstemControlSession {
     while (true) {
       if (this.readDone) await this.readDone;
       if (this.bodyHeightReading) await this.bodyHeightReading;
+      if (this.auxPending.size > 0) await this.waitForAuxReads();
       if (!this.valid(epoch) || this.sessionId !== id) {
         throw Object.assign(new Error('控制已断开，请重新连接'), { code: 'cancelled' });
       }
-      if (this.busy || this.reading || this.inputBusy || this.moving || this.pendingAction !== null || this.auxReads > 0 || this.state.leaseActive) {
+      if (this.busy || this.reading || this.inputBusy || this.moving || this.pendingAction !== null
+        || this.auxPending.size > 0 || this.acquirePending !== null || this.state.leaseActive) {
         if (attempt >= retryDelays.length) {
           throw Object.assign(new Error('上一项操作正在处理，请等待机器狗响应。'), { code: 'busy' });
         }
         await this.sleep(retryDelays[attempt++]);
         continue;
       }
-      this.auxReads++;
       try {
-        const gestures = await this.transport.listGestures(id);
+        const gestures = await this.trackAux(this.transport.listGestures(id));
         if (!this.valid(epoch) || this.sessionId !== id) {
           throw Object.assign(new Error('控制已断开，请重新连接'), { code: 'cancelled' });
         }
@@ -1045,8 +1066,6 @@ export class BrainstemControlSession {
           continue;
         }
         throw error;
-      } finally {
-        this.auxReads = Math.max(0, this.auxReads - 1);
       }
     }
   }
@@ -1068,8 +1087,11 @@ export class BrainstemControlSession {
     this.publish({ phase: 'operating', manualPrepared: false });
     let dispatched = false;
     try {
-      if (this.readDone) await this.readDone;
-      if (this.inputDone) await this.inputDone;
+      while (this.readDone || this.inputDone || this.auxPending.size > 0) {
+        if (this.readDone) await this.readDone;
+        if (this.inputDone) await this.inputDone;
+        if (this.auxPending.size > 0) await this.waitForAuxReads();
+      }
       if (!this.valid(epoch) || this.sessionId !== id || this.pendingAction !== request) throw new Error('控制连接已变化，请重新操作。');
       if (this.readiness(request, heldOwnLease)[names[action]]?.ready !== true) throw new Error('机器狗当前状态不允许此操作。');
       if (!profileAllowed()) throw new Error('所选策略已不可用，请刷新状态。');
@@ -1160,10 +1182,21 @@ export class BrainstemControlSession {
   }
 
   async acquire(): Promise<void> {
-    if (this.busy) return;
+    if (this.busy || this.acquirePending !== null) return;
     const epoch = this.epoch; const id = this.sessionId;
-    if (this.readDone) await this.readDone;
-    if (!id || !this.valid(epoch) || this.sessionId !== id || !this.canAcquire) return;
+    const pendingToken = {};
+    this.acquirePending = pendingToken;
+    try {
+      while (this.readDone || this.inputDone || this.auxPending.size > 0) {
+        if (this.readDone) await this.readDone;
+        if (this.inputDone) await this.inputDone;
+        if (this.auxPending.size > 0) await this.waitForAuxReads();
+        if (!id || !this.valid(epoch) || this.sessionId !== id || this.busy) return;
+      }
+    } finally {
+      if (this.acquirePending === pendingToken) this.acquirePending = null;
+    }
+    if (!id || !this.valid(epoch) || this.sessionId !== id || this.busy || !this.canAcquire) return;
     this.busy = true; this.acquiring = true;
     this.publish({ phase: 'operating' });
     try {
@@ -1239,7 +1272,7 @@ export class BrainstemControlSession {
   }
 
   private async flushInput(): Promise<void> {
-    if (!this.inputBusy && !this.reading && !this.busy && !this.pendingAction) {
+    if (!this.inputBusy && !this.reading && !this.busy && !this.pendingAction && this.auxPending.size === 0) {
       const input = this.pendingInput;
       if (!input || !this.valid(input.epoch) || this.sessionId !== input.id || !this.canUseManualControl) return;
       const at = this.now();
@@ -1375,7 +1408,8 @@ export class BrainstemControlSession {
     this.bodyHeightStatus = null;
     this.bodyHeightUnsupported = false;
     this.bodyHeightReading = null;
-    this.auxReads = 0;
+    this.auxPending = new Set();
+    this.acquirePending = null;
     this.delegatedAvoid = false;
     this.sessionId = null; this.epoch++;
     this.releaseImu();

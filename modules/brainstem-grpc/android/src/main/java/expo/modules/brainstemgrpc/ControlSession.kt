@@ -386,7 +386,7 @@ internal class ControlSession(
         }
         releasing.set(true)
         try {
-          for (attempt in 0..1) {
+          for (attempt in 0..2) {
             var serverReplied = false
             runCatching {
               val released = ControlStatusParser.parse(rpc("ReleaseControl", ControlWire.stringRequest(held), RELEASE_DEADLINE_MS))
@@ -397,6 +397,14 @@ internal class ControlSession(
               }
             }
             if (releaseConfirmed || serverReplied || channel.isShutdown || closed.get()) break
+            if (attempt < 2) {
+              try {
+                Thread.sleep(RELEASE_RETRY_BACKOFF_MS)
+              } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                break
+              }
+            }
           }
         } finally {
           releasing.set(false)
@@ -778,6 +786,7 @@ internal class ControlSession(
   private fun recoveryRpc(name: String, deadline: Long): ByteArray {
     checkOpen()
     val latch = CountDownLatch(1)
+    val callClosed = AtomicBoolean(false)
     var body: ByteArray? = null
     var result = Status.UNKNOWN
     var duplicate = false
@@ -786,7 +795,7 @@ internal class ControlSession(
       if (closed.get()) throw Failure("cancelled")
       next.start(object : ClientCall.Listener<ByteArray>() {
         override fun onMessage(message: ByteArray) { if (body != null) duplicate = true else body = message }
-        override fun onClose(status: Status, trailers: Metadata) { result = status; latch.countDown() }
+        override fun onClose(status: Status, trailers: Metadata) { result = status; callClosed.set(true); latch.countDown() }
       }, Metadata().apply { if (lanDev) put(DEV_CLIENT, principal) })
       next.request(2)
       next.sendMessage(EMPTY)
@@ -802,30 +811,35 @@ internal class ControlSession(
       })
       if (duplicate) throw Failure("invalid_response")
       return body ?: throw Failure("invalid_response")
-    } finally { next.cancel("Recovery RPC finished", null) }
+    } finally { if (!callClosed.get()) next.cancel("Recovery RPC finished", null) }
   }
 
   private fun readControlStatus(allowTransientRetry: Boolean, epoch: Long = cancellationEpoch.get()): ByteArray {
     if (!allowTransientRetry) return rpc("GetControlStatus", EMPTY, epoch = epoch)
-    return try {
-      rpc("GetControlStatus", EMPTY, STATUS_RETRY_DEADLINE_MS, epoch = epoch)
-    } catch (error: Failure) {
-      if (error.code != "unavailable" && error.code != "timeout") throw error
-      if (closed.get() || channel.isShutdown || armed.get() || stopping.get() || epoch != cancellationEpoch.get()) {
-        throw if (stopping.get() || epoch != cancellationEpoch.get()) Failure("cancelled") else error
-      }
+    var lastError: Failure? = null
+    for (attempt in 0..STATUS_RETRY_BACKOFFS_MS.size) {
       try {
-        Thread.sleep(STATUS_RETRY_BACKOFF_MS)
-      } catch (_: InterruptedException) {
-        Thread.currentThread().interrupt()
-        throw Failure("cancelled")
+        return rpc("GetControlStatus", EMPTY, STATUS_RETRY_DEADLINE_MS, epoch = epoch)
+      } catch (error: Failure) {
+        if (error.code != "unavailable" && error.code != "timeout") throw error
+        lastError = error
+        if (attempt >= STATUS_RETRY_BACKOFFS_MS.size) throw error
+        if (closed.get() || channel.isShutdown || armed.get() || stopping.get() || epoch != cancellationEpoch.get()) {
+          throw if (stopping.get() || epoch != cancellationEpoch.get()) Failure("cancelled") else error
+        }
+        try {
+          Thread.sleep(STATUS_RETRY_BACKOFFS_MS[attempt])
+        } catch (_: InterruptedException) {
+          Thread.currentThread().interrupt()
+          throw Failure("cancelled")
+        }
+        checkOpen()
+        if (armed.get() || stopping.get() || epoch != cancellationEpoch.get()) {
+          throw if (stopping.get() || epoch != cancellationEpoch.get()) Failure("cancelled") else error
+        }
       }
-      checkOpen()
-      if (armed.get() || stopping.get() || epoch != cancellationEpoch.get()) {
-        throw if (stopping.get() || epoch != cancellationEpoch.get()) Failure("cancelled") else error
-      }
-      rpc("GetControlStatus", EMPTY, STATUS_RETRY_DEADLINE_MS, epoch = epoch)
     }
+    throw lastError ?: Failure("unavailable")
   }
 
   private fun checkOpen() { if (closed.get() || channel.isShutdown) throw Failure("cancelled") }
@@ -842,6 +856,7 @@ internal class ControlSession(
     checkOpen()
     val startedAt = SystemClock.elapsedRealtime()
     val latch = CountDownLatch(1)
+    val callClosed = AtomicBoolean(false)
     var body: ByteArray? = null
     var result = Status.UNKNOWN
     var duplicate = false
@@ -860,7 +875,7 @@ internal class ControlSession(
             messageAt.compareAndSet(-1, SystemClock.elapsedRealtime())
             if (body != null) duplicate = true else body = message
           }
-          override fun onClose(status: Status, trailers: Metadata) { result = status; latch.countDown() }
+          override fun onClose(status: Status, trailers: Metadata) { result = status; callClosed.set(true); latch.countDown() }
         }, Metadata().apply { if (lanDev) put(DEV_CLIENT, principal) })
         next.request(2)
         next.sendMessage(request)
@@ -883,7 +898,10 @@ internal class ControlSession(
       if (duplicate) throw Failure("invalid_response")
       if (epoch != null && epoch != cancellationEpoch.get()) throw Failure("cancelled")
       return body ?: throw Failure("invalid_response")
-    } finally { call = null; next.cancel("Control RPC finished", null) }
+    } finally {
+      synchronized(dispatchLock) { if (call === next) call = null }
+      if (!callClosed.get()) next.cancel("Control RPC finished", null)
+    }
   }
 
   private fun recordTimeout(name: String, startedAt: Long, latchExpired: Boolean, headersAt: Long, messageAt: Long) {
@@ -902,9 +920,10 @@ internal class ControlSession(
     const val INPUT_MAX_AGE_MS = 150L
     const val MIN_WIRE_INTERVAL_MS = 20L
     const val MOTION_DEADLINE_MS = 220L
-    const val RELEASE_DEADLINE_MS = 600L
+    const val RELEASE_DEADLINE_MS = 900L
+    private const val RELEASE_RETRY_BACKOFF_MS = 80L
     private const val STATUS_RETRY_DEADLINE_MS = 1_400L
-    private const val STATUS_RETRY_BACKOFF_MS = 120L
+    private val STATUS_RETRY_BACKOFFS_MS = longArrayOf(120L, 280L)
     private const val STREAM_RETRY_MS = 1_500L
     private const val STAND_RECOVERY_POLL_MS = 100L
     private const val STAND_RECOVERY_TIMEOUT_MS = 4_000L

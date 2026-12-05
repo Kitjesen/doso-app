@@ -2522,3 +2522,109 @@ test('dual-stance bodyHeight preserves elbow vs x stance on enter/exit and elbow
     f.session.dispose();
   }
 });
+
+test('single-flight native lock: aux reads and recoveryCommand serialize cleanly with action, acquire, setSpeedMode, and refresh without busy disconnects', async () => {
+  const f = fixture({
+    current: 'flat',
+    available: ['flat'],
+    descriptions: ['flat: 平地'],
+    currentDescription: 'flat: 平地',
+    activeModeId: 'flat',
+    modeCapabilities: [
+      { id: 'flat', kind: 'locomotion', label: '平地', available: true, availability: 'available', profileId: 'flat', unavailableReason: '' },
+      { id: 'height', kind: 'body-height', label: '身高', available: true, availability: 'available', profileId: 'height', unavailableReason: '', bodyHeight: { defaultHeightM: 0.375, minHeightM: 0.2, maxHeightM: 0.45, rateMps: 0.05 } },
+    ],
+  });
+  let inFlight = null;
+  const serialized = (name, fn) => async (...args) => {
+    if (inFlight !== null) throw { code: 'busy', message: `${name} collided with ${inFlight}` };
+    inFlight = name;
+    try {
+      return await fn(...args);
+    } finally {
+      inFlight = null;
+    }
+  };
+
+  let releaseSpeedRead, releaseRecoveryRead, releaseHeightRead, releaseRecoveryCmd;
+  const origRead = f.transport.read.bind(f.transport);
+  const origAction = f.transport.action.bind(f.transport);
+  const origAcquire = f.transport.acquire.bind(f.transport);
+  f.transport.read = serialized('read', origRead);
+  f.transport.action = serialized('action', origAction);
+  f.transport.acquire = serialized('acquire', origAcquire);
+  f.transport.getSpeedMode = serialized('getSpeedMode', () => new Promise(resolve => { releaseSpeedRead = () => resolve('normal'); }));
+  f.transport.setSpeedMode = serialized('setSpeedMode', async (_id, mode) => ({ ...f.reply(), speedMode: mode }));
+  f.transport.readRecovery = serialized('readRecovery', () => new Promise(resolve => {
+    releaseRecoveryRead = () => resolve({
+      service: 'ready', phase: 'idle', modelConfigured: true, enableSequenceVerified: false,
+      sessionSelected: false, stableStand: false, locomotionAvailable: true, activeModeId: 'flat',
+      reason: '', detail: '', heartbeatFresh: false, heartbeatError: null,
+    });
+  }));
+  f.transport.getBodyHeightStatus = serialized('getBodyHeightStatus', () => new Promise(resolve => {
+    releaseHeightRead = () => resolve({ supported: false, currentHeightM: 0, targetHeightM: 0, minHeightM: 0.2, maxHeightM: 0.45, rateMps: 0.05 });
+  }));
+  f.transport.recoveryCommand = serialized('recoveryCommand', () => new Promise(resolve => {
+    releaseRecoveryCmd = () => resolve({
+      service: 'ready', phase: 'ready', modelConfigured: true, enableSequenceVerified: false,
+      sessionSelected: true, stableStand: false, locomotionAvailable: false, activeModeId: 'recovery',
+      reason: '', detail: '', heartbeatFresh: true, heartbeatError: null,
+    });
+  }));
+
+  try {
+    await f.session.connect(endpoint, 'doso-g20@robot');
+    f.set({ fsmKind: 'grounded', motorOutputEnabled: true, readyForWalk: false });
+    await f.session.refresh();
+
+    // 1. action() waits for in-flight refreshSpeedMode() instead of hitting native busy and disconnecting.
+    const speedPoll = f.session.refreshSpeedMode();
+    await tick();
+    assert.equal(inFlight, 'getSpeedMode');
+    const standTask = f.session.action('stand-up');
+    await tick();
+    releaseSpeedRead();
+    await Promise.all([speedPoll, standTask]);
+    assert.equal(f.session.state.connected, true);
+    assert.equal(f.session.state.failureCode, null);
+
+    // 2. acquire() waits for in-flight refreshRecovery() instead of hitting native busy and disconnecting.
+    f.set({ fsmKind: 'standing', motorOutputEnabled: true, readyForWalk: true });
+    await f.session.refresh();
+    const recPoll = f.session.refreshRecovery();
+    await tick();
+    assert.equal(inFlight, 'readRecovery');
+    const acquireTask = f.session.acquire();
+    await tick();
+    releaseRecoveryRead();
+    await Promise.all([recPoll, acquireTask]);
+    assert.equal(f.session.state.connected, true);
+    assert.equal(f.session.state.leaseActive, true);
+    await f.session.interrupt();
+
+    // 3. setSpeedMode() waits for in-flight refreshBodyHeight() instead of hitting native busy.
+    const heightPoll = f.session.refreshBodyHeight();
+    await tick();
+    assert.equal(inFlight, 'getBodyHeightStatus');
+    const setSpeedTask = f.session.setSpeedMode('high');
+    await tick();
+    releaseHeightRead();
+    await Promise.all([heightPoll, setSpeedTask]);
+    assert.equal(f.session.state.connected, true);
+    assert.equal(f.session.speedMode, 'high');
+
+    // 4. 500ms refresh() skips cleanly while recoveryCommand() holds the single-flight lock.
+    const cmdTask = f.session.recoveryCommand('enter');
+    await tick();
+    assert.equal(inFlight, 'recoveryCommand');
+    await f.session.refresh();
+    assert.equal(f.session.state.connected, true);
+    releaseRecoveryCmd();
+    await cmdTask;
+    assert.equal(f.session.state.connected, true);
+    assert.equal(f.session.state.failureCode, null);
+  } finally {
+    await f.session.disconnect();
+  }
+});

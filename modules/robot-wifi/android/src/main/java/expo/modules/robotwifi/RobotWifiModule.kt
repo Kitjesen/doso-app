@@ -2004,7 +2004,7 @@ class RobotWifiModule : Module() {
     private const val ROBOT_HOTSPOT_HOST = "192.168.50.1"
     private const val SCAN_TIMEOUT_MS = 5_000L
     private const val JOIN_DHCP_WAIT_MS = 4_000L
-    private const val JOIN_LOST_GRACE_MS = 12_000L
+    private const val JOIN_LOST_GRACE_MS = 20_000L
     private const val DEFAULT_LAN_TIMEOUT_MS = 5_000
     private const val MIN_LAN_TIMEOUT_MS = 1_500
     private const val MAX_LAN_TIMEOUT_MS = 8_000

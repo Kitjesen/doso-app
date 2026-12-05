@@ -573,11 +573,17 @@ private fun verifyIdleStatusTransientGlitchRetry() {
     check(channel.requests.count { it.first == "GetControlStatus" } == beforeSingle + 2) {
       "Idle status must retry once on transient unavailable"
     }
-    // Two consecutive UNAVAILABLE responses still fail cleanly after one retry.
+    // Two consecutive UNAVAILABLE responses recover cleanly on attempt 3 while idle.
     channel.failStatusCount = 2
     val beforeDouble = channel.requests.count { it.first == "GetControlStatus" }
+    val recoveredDouble = session.status()
+    check((recoveredDouble["status"] as Map<*, *>)["fsmKind"] == "standing")
+    check(channel.requests.count { it.first == "GetControlStatus" } == beforeDouble + 3)
+    // Three consecutive UNAVAILABLE responses still fail cleanly after two retries.
+    channel.failStatusCount = 3
+    val beforeTriple = channel.requests.count { it.first == "GetControlStatus" }
     expectFailure("unavailable") { session.status() }
-    check(channel.requests.count { it.first == "GetControlStatus" } == beforeDouble + 2)
+    check(channel.requests.count { it.first == "GetControlStatus" } == beforeTriple + 3)
     // While armed, GetControlStatus must NEVER retry — fail closed immediately.
     session.acquire()
     channel.failStatusCount = 1
@@ -983,6 +989,23 @@ fun main() {
       "readControlStatus must not fire a second GetControlStatus RPC after haltImmediately"
     }
   } finally { retryAbortSession.close() }
+
+  // Regression: 2 consecutive transient GetControlStatus failures recover cleanly on attempt 3 while idle,
+  // and 2 consecutive transient ReleaseControl timeouts recover cleanly on attempt 3 without false stop_unconfirmed.
+  val doubleFadeChannel = FakeChannel().apply { failStatusCount = 2 }
+  val doubleFadeSession = ControlSession(doubleFadeChannel, PRINCIPAL) { it() }
+  try {
+    doubleFadeChannel.requests.clear()
+    check(doubleFadeSession.status()["leaseActive"] == false)
+    check(doubleFadeChannel.requests.count { it.first == "GetControlStatus" } == 3) {
+      "Idle readControlStatus should retry twice across brief RF fade and succeed on attempt 3"
+    }
+    doubleFadeSession.acquire()
+    doubleFadeChannel.failReleaseCount = 2
+    val released = doubleFadeSession.interrupt()
+    check(released["leaseActive"] == false) { "ReleaseControl should retry twice across brief RF fade and confirm" }
+    check(doubleFadeChannel.requests.count { it.first == "ReleaseControl" } == 3)
+  } finally { doubleFadeSession.close() }
 
   println("PASS: native lease/ACK/cancellation/stop and grounded disabled profile gate")
 }
