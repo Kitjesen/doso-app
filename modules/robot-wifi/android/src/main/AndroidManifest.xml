@@ -3,4 +3,13 @@
   <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
   <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
   <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+  <uses-permission android:name="android.permission.CAMERA" />
+  <uses-feature android:name="android.hardware.camera" android:required="false" />
+  <application>
+    <activity
+      android:name="expo.modules.robotwifi.QrScannerActivity"
+      android:exported="false"
+      android:screenOrientation="sensorLandscape"
+      android:theme="@style/Theme.AppCompat.NoActionBar" />
+  </application>
 </manifest>

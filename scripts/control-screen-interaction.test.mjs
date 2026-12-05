@@ -542,6 +542,9 @@ function mount({ dev = true, initialAppState = 'active', dimensions = { fontScal
       available: false,
       origin: null,
       state: null,
+      controlState: null,
+      controlBadge: null,
+      controlCue: null,
       modeLabel: '避障遥控',
       modeTone: 'normal',
       panelOpen: false,
@@ -550,11 +553,16 @@ function mount({ dev = true, initialAppState = 'active', dimensions = { fontScal
       maps: [],
       mapsLoading: false,
       pickingMap: false,
+      localization: null,
+      mapSave: { phase: 'idle', operationId: null, mapName: null, stageLabel: null, progress: null, error: null },
       setPickingMap() { },
       refreshMaps: async () => [],
       switchMode: async () => { },
       toggleAvoid: async () => { },
       stopMode: async () => { },
+      saveMap: async () => false,
+      cancelMapSave: async () => { },
+      clearMapSave() { },
       onEstop() { },
       resetEstop: async () => { },
       onManualTakeover() { },
@@ -562,6 +570,15 @@ function mount({ dev = true, initialAppState = 'active', dimensions = { fontScal
   };
   dependencies['../components/LingtuModePanel'] = {
     LingtuModePanel: 'LingtuModePanel',
+  };
+  dependencies['../components/LingtuMapPickerModal'] = {
+    LingtuMapPickerModal: 'LingtuMapPickerModal',
+  };
+  dependencies['../components/MediaGalleryModal'] = {
+    MediaGalleryModal: 'MediaGalleryModal',
+  };
+  dependencies['../services/controlMediaGallery'] = {
+    isMediaGalleryAvailable: () => false,
   };
 
   const statusBentoModule = { exports: {} };
@@ -1272,7 +1289,7 @@ test('production control center exposes truthful status and offline preview stic
   for (const entry of ['map', 'tasks', 'routes', 'connection']) assert.ok(screen.find(`control-open-${entry}`));
   assert.equal(screen.find('control-recall').props.disabled, true);
   assert.ok(screen.find('control-terrain-mode'));
-  for (const mode of ['flat', 'stairs', 'platform']) assert.equal(screen.find(`control-terrain-mode-${mode}`).props.disabled, true);
+  for (const mode of ['flat', 'stairs', 'platform', 'spin', 'jump']) assert.equal(screen.find(`control-terrain-mode-${mode}`).props.disabled, true);
   assert.equal(typeof screen.find('control-terrain-mode-recovery').props.onPress, 'function');
   assert.equal(screen.find('control-preview-toggle'), undefined);
   assert.equal(screen.find('control-stop-disabled'), undefined);
@@ -1592,6 +1609,8 @@ test('landscape mode entry opens real policy selection without executing a polic
   assert.equal(screen.find('control-mode-flat').props.disabled, false);
   assert.equal(screen.find('control-mode-stairs').props.disabled, true);
   assert.equal(screen.find('control-mode-platform').props.disabled, true);
+  assert.equal(screen.find('control-mode-spin').props.disabled, true);
+  assert.equal(screen.find('control-mode-jump').props.disabled, true);
   assert.equal(screen.find('control-mode-recovery'), undefined);
   assert.equal(called, 0);
   assert.equal(screen.pair.disabled, true);
@@ -2722,8 +2741,8 @@ test('receiving landscape video renders G20 HUD controls and confirms eligible t
   assert.equal(screen.pair.right.axis, 'x');
   assert.equal(screen.pair.left.axis, 'xy');
   assert.match(screen.copy, /THUNDER-01/); assert.match(screen.copy, /已连接/);
-  assert.match(screen.copy, /本设备控制/);
-  assert.match(screen.copy, /设备已解锁/);
+  assert.equal(screen.find('control-hud-local-control'), undefined, 'Redundant local-control tag is removed from driving HUD');
+  assert.equal(screen.find('control-hud-unlocked'), undefined, 'Redundant unlocked tag is removed from driving HUD');
   assert.match(screen.find('control-hud-battery-bar').props.children ? screen.copy : '', /80%/);
   assert.ok(screen.find('control-hud-terrain-capsule-flat'));
   assert.match(screen.copy, /平地/);
@@ -5547,5 +5566,362 @@ test('G20 physical stop triggers Brainstem emergency stop without local lease, d
     assert.equal(screen.find('control-hud-depth-toggle').props.accessibilityState?.selected, false);
   }
 
+  screen.unmount();
+});
+
+test('HUD hides misleading avoid toggle, shows control_state badge/cue, and maps yunzhuo_avoid to 遥控避障中', async () => {
+  const screen = mount({
+    dev: false,
+    landscapeDocksExpanded: false,
+    dimensions: { width: 960, height: 600, fontScale: 1 },
+    connected: true,
+    manualControlBlockedReason: '其他设备操控中',
+    runtimeState: {
+      controlLink: 'connected',
+      controlAuthority: 'not-held',
+      controlOwner: 'remote',
+      motorState: 'enabled',
+      posture: 'standing',
+      faultStatus: 'clear',
+    },
+    bodyHeight: {
+      available: true,
+      modeId: 'height',
+      active: false,
+      supported: true,
+      currentHeightM: 0.375,
+      targetHeightM: 0.375,
+      defaultHeightM: 0.375,
+      minHeightM: 0.15,
+      maxHeightM: 0.50,
+      rateMps: 0.1,
+    },
+    onSetBodyHeightMode: async () => { },
+    onSetBodyHeight: async () => { },
+    lingtuControl: {
+      available: true,
+      origin: 'http://192.168.66.13:5050',
+      state: {
+        mode: 'teleop_avoid',
+        activeMap: null,
+        teleopAvoid: true,
+        mapSaveAllowed: false,
+        switching: false,
+        estopActive: false,
+        availableModes: ['teleop', 'teleop_avoid', 'map', 'nav', 'explore'],
+        controlState: {
+          owner: 'yunzhuo_avoid',
+          delegated: true,
+          awaitCenterUnlock: true,
+          delegationDegraded: false,
+        },
+      },
+      controlState: {
+        owner: 'yunzhuo_avoid',
+        delegated: true,
+        awaitCenterUnlock: true,
+        delegationDegraded: false,
+      },
+      controlBadge: { label: '遥控避障', tone: 'ok' },
+      controlCue: { label: '摇杆回中解锁', tone: 'warn' },
+      localization: null,
+      mapSave: { phase: 'idle', operationId: null, mapName: null, stageLabel: null, progress: null, error: null },
+      modeLabel: '避障遥控',
+      modeTone: 'normal',
+      panelOpen: false,
+      setPanelOpen() { },
+      busy: false,
+      maps: [],
+      mapsLoading: false,
+      pickingMap: false,
+      setPickingMap() { },
+      refreshMaps: async () => [],
+      switchMode: async () => { },
+      toggleAvoid: async () => { },
+      stopMode: async () => { },
+      saveMap: async () => false,
+      cancelMapSave: async () => { },
+      clearMapSave() { },
+      onEstop() { },
+      resetEstop: async () => { },
+      onManualTakeover() { },
+    },
+  });
+  await screen.settle();
+
+  // User-selected layout: unified LingTu left tick rail (modes + inline 避障) mounts inside left telemetry.
+  const leftTelemetry = screen.find('control-hud-left-telemetry');
+  assert.ok(leftTelemetry);
+  const lingtuOverlay = screen.find('control-lingtu-overlay');
+  assert.ok(lingtuOverlay);
+  assert.equal(lingtuOverlay.props.children?.props?.controller?.state?.mode, 'teleop_avoid');
+  assert.equal(typeof lingtuOverlay.props.children?.props?.controller?.toggleAvoid, 'function');
+
+  // Concise control badge and unlock cue render cleanly.
+  assert.ok(screen.find('control-hud-lingtu-owner'));
+  assert.match(screen.copy, /遥控避障/);
+  assert.ok(screen.find('control-hud-lingtu-cue'));
+  assert.match(screen.copy, /摇杆回中解锁/);
+
+  // Body height rail reports 遥控避障中 instead of misleading 其他设备操控中.
+  screen.find('control-hud-terrain-capsule-height').props.onPress();
+  screen.render();
+  assert.equal(screen.find('control-hud-height-hint').props.children, '遥控避障中');
+  assert.doesNotMatch(screen.copy, /其他设备操控中|需自动充电桩/);
+
+  screen.unmount();
+});
+
+test('P0-A/P0-D: G20 physical stop works in touch mode, overlays block sticks, and autonomous nav takeover gates motion', async () => {
+  const hardware = physicalFixture();
+  let stops = 0;
+  let lingtuEstops = 0;
+  let takeovers = 0;
+  let stickSends = 0;
+  const screen = mount({
+    dev: false,
+    landscapeDocksExpanded: false,
+    dimensions: { width: 960, height: 600, fontScale: 1 },
+    connected: true,
+    inputSource: 'touch',
+    g20Controller: hardware.controller,
+    runtimeState: {
+      controlLink: 'connected',
+      controlAuthority: 'not-held',
+      controlOwner: 'remote',
+      motorState: 'enabled',
+      fsmState: 'walking',
+      posture: 'standing',
+      faultStatus: 'clear',
+    },
+    operationReadiness: {
+      stop: { ready: true },
+    },
+    operationCallbacks: {
+      stop: async () => { stops += 1; },
+    },
+    productionInput: {
+      ready: false,
+      touchReady: false,
+      onDrive() {},
+      onTurn() {},
+      onSticks() { stickSends += 1; },
+      onInterrupt() {},
+    },
+    lingtuControl: {
+      available: true,
+      origin: 'http://192.168.50.1:5050',
+      state: {
+        mode: 'nav',
+        activeMap: 'lab_floor_1',
+        teleopAvoid: false,
+        mapSaveAllowed: false,
+        switching: false,
+        estopActive: false,
+        availableModes: ['teleop', 'nav', 'explore'],
+        controlState: { owner: 'autonomy', delegated: false, awaitCenterUnlock: false, delegationDegraded: false },
+      },
+      controlState: { owner: 'autonomy', delegated: false, awaitCenterUnlock: false, delegationDegraded: false },
+      controlBadge: { label: '自主运行', tone: 'ok' },
+      controlCue: null,
+      localization: null,
+      mapSave: { phase: 'idle', operationId: null, mapName: null, stageLabel: null, progress: null, error: null },
+      modeLabel: '导航',
+      modeTone: 'active',
+      panelOpen: false,
+      setPanelOpen() {},
+      busy: false,
+      maps: ['lab_floor_1'],
+      mapsLoading: false,
+      pickingMap: false,
+      setPickingMap() {},
+      refreshMaps: async () => ['lab_floor_1'],
+      switchMode: async () => true,
+      toggleAvoid: async () => {},
+      stopMode: async () => true,
+      saveMap: async () => false,
+      cancelMapSave: async () => {},
+      clearMapSave() {},
+      onEstop: async () => { lingtuEstops += 1; return 'unconfirmed'; },
+      resetEstop: async () => {},
+      onManualTakeover: async () => { takeovers += 1; return false; },
+    },
+  });
+  await screen.settle();
+
+  // 1. Calibrated fresh G20 physical stop key MUST trigger BOTH Brainstem & LingTu E-STOP even in touch input mode!
+  hardware.sample({ pressed: ['stop'] });
+  await screen.settle();
+  assert.equal(stops, 1, 'G20 physical stop must trigger Brainstem stop in touch mode');
+  assert.equal(lingtuEstops, 1, 'G20 physical stop must trigger LingTu E-STOP in touch mode');
+
+  // 2. Switch to physical mode while LingTu is in autonomous nav & Brainstem controlOwner='remote':
+  //    deflecting stick MUST invoke onManualTakeover without sending non-zero stick commands in the same tick!
+  screen.render({ inputSource: 'physical' });
+  hardware.sample({ neutral: true });
+  hardware.sample({ moving: true });
+  await screen.settle();
+  assert.equal(takeovers, 1, 'physical stick deflection during autonomous nav must trigger takeover even when controlOwner=remote');
+  assert.equal(stickSends, 0, 'non-zero stick samples must not be sent while autonomous exit is unconfirmed');
+
+  // 3. When 3D map picker is open (pickingMap=true), physical sticks are blocked even in teleop!
+  screen.render({
+    inputSource: 'physical',
+    runtimeState: {
+      controlLink: 'connected',
+      controlAuthority: 'held',
+      controlOwner: 'this-device',
+      motorState: 'enabled',
+      fsmState: 'standing',
+      posture: 'standing',
+      faultStatus: 'clear',
+    },
+    lingtuControl: {
+      available: true,
+      origin: 'http://192.168.50.1:5050',
+      state: { mode: 'teleop_avoid', activeMap: null, teleopAvoid: true, mapSaveAllowed: false, switching: false, estopActive: false, availableModes: ['teleop', 'nav'], controlState: null },
+      controlState: null, controlBadge: null, controlCue: null, localization: null,
+      mapSave: { phase: 'idle', operationId: null, mapName: null, stageLabel: null, progress: null, error: null },
+      modeLabel: '避障', modeTone: 'normal', panelOpen: false, setPanelOpen() {}, busy: false, maps: [], mapsLoading: false,
+      pickingMap: true, setPickingMap() {}, refreshMaps: async () => [], switchMode: async () => true, toggleAvoid: async () => {},
+      stopMode: async () => true, saveMap: async () => false, cancelMapSave: async () => {}, clearMapSave() {},
+      onEstop: async () => 'confirmed', resetEstop: async () => {}, onManualTakeover: async () => true,
+    },
+  });
+  hardware.sample({ neutral: true });
+  hardware.sample({ moving: true });
+  await screen.settle();
+  assert.equal(stickSends, 0, 'physical sticks must be blocked while 3D map picker overlay is open');
+  screen.unmount();
+});
+
+test('dual-path E-STOP waits for dispatched LingTu stop even when available=false and portrait stop stays enabled while submitted', async () => {
+  let resolveBrainstemStop;
+  let resolveLingtuStop;
+  const screen = mount({
+    dev: false,
+    dimensions: { width: 390, height: 844, fontScale: 1 },
+    connected: true,
+    runtimeState: {
+      controlLink: 'connected',
+      controlAuthority: 'held',
+      controlOwner: 'this-device',
+      motorState: 'enabled',
+      fsmState: 'standing',
+      posture: 'standing',
+      faultStatus: 'clear',
+    },
+    operationReadiness: {
+      stop: { ready: true },
+    },
+    operationCallbacks: {
+      stop: () => new Promise(resolve => { resolveBrainstemStop = resolve; }),
+    },
+    lingtuControl: {
+      available: false,
+      origin: 'http://192.168.50.1:5050',
+      state: null,
+      controlState: null, controlBadge: null, controlCue: null, localization: null,
+      mapSave: { phase: 'idle', operationId: null, mapName: null, stageLabel: null, progress: null, error: null },
+      modeLabel: '避障', modeTone: 'normal', panelOpen: false, setPanelOpen() {}, busy: false, maps: [], mapsLoading: false,
+      pickingMap: false, setPickingMap() {}, refreshMaps: async () => [], switchMode: async () => true, toggleAvoid: async () => {},
+      stopMode: async () => true, saveMap: async () => false, cancelMapSave: async () => {}, clearMapSave() {},
+      onEstop: () => new Promise(resolve => { resolveLingtuStop = resolve; }),
+      resetEstop: async () => {}, onManualTakeover: async () => true,
+    },
+  });
+  await screen.settle();
+
+  // Trigger E-STOP in portrait layout.
+  const stopBtn = screen.find('control-action-stop');
+  assert.ok(stopBtn);
+  stopBtn.props.onPress();
+  await screen.settle();
+  // While submitted, portrait stop button MUST remain enabled so operator can re-press E-STOP!
+  assert.equal(screen.find('control-action-stop')?.props?.disabled, false, 'portrait E-STOP must remain repeatable while submitted');
+
+  // Brainstem stop resolves and robot reports stopped, while LingTu E-STOP is still pending!
+  resolveBrainstemStop();
+  screen.render({
+    runtimeState: {
+      controlLink: 'connected',
+      controlAuthority: 'not-held',
+      controlOwner: 'none',
+      motorState: 'disabled',
+      fsmState: 'grounded',
+      posture: 'sitting',
+      faultStatus: 'clear',
+    },
+  });
+  await screen.settle();
+  const statusPendingNode = screen.find('control-action-status-stop');
+  const statusPending = Array.isArray(statusPendingNode?.props?.children)
+    ? statusPendingNode.props.children.join('')
+    : String(statusPendingNode?.props?.children ?? '');
+  assert.ok(!statusPending.includes('已完成'), `must not report 已完成 while LingTu E-STOP is still pending, got: ${statusPending}`);
+
+  // LingTu E-STOP resolves unconfirmed -> must surface 停止未确认 (failed).
+  resolveLingtuStop('unconfirmed');
+  await screen.settle();
+  const statusFailedNode = screen.find('control-action-status-stop');
+  const statusFailed = Array.isArray(statusFailedNode?.props?.children)
+    ? statusFailedNode.props.children.join('')
+    : String(statusFailedNode?.props?.children ?? '');
+  assert.ok(statusFailed.includes('停止未确认'), `expected 停止未确认 after LingTu unconfirmed, got: ${statusFailed}`);
+  screen.unmount();
+});
+
+test('landscape HUD and portrait mode list support all 5 slots (flat, stairs, platform, spin/handstand, jump)', async () => {
+  const switched = [];
+  const runtimeWithAll5 = {
+    controlLink: 'connected',
+    controlAuthority: 'held',
+    controlOwner: 'this-device',
+    posture: 'standing',
+    fsmState: 'standing',
+    motorState: 'enabled',
+    faultStatus: 'clear',
+    currentPolicy: { id: 'flat', label: '平地模式', terrainModeId: 'flat' },
+    policyCatalogStatus: 'synced',
+    policyOptions: [
+      { id: 'flat', label: '平地模式', terrainModeId: 'flat' },
+      { id: 'stairs', label: '楼梯模式', terrainModeId: 'stairs' },
+      { id: 'platform', label: '高台模式', terrainModeId: 'platform' },
+      { id: 'handstand', label: '陀螺模式', terrainModeId: 'spin' },
+      { id: 'jump', label: '跳跃模式', terrainModeId: 'jump' },
+    ],
+    terrainMode: {
+      current: 'flat',
+      catalogStatus: 'synced',
+      source: 'device',
+      options: [
+        { id: 'flat', label: '平地模式' },
+        { id: 'stairs', label: '楼梯模式' },
+        { id: 'platform', label: '高台模式' },
+        { id: 'spin', label: '陀螺模式' },
+        { id: 'jump', label: '跳跃模式' },
+      ],
+    },
+  };
+  const screen = mount({
+    dev: false,
+    landscapeDocksExpanded: true,
+    dimensions: { width: 844, height: 390, fontScale: 1 },
+    connected: true,
+    runtimeState: runtimeWithAll5,
+    operationReadiness: { switchPolicy: { ready: true } },
+    operationCallbacks: { switchPolicy: async id => { switched.push(id); } },
+  });
+  await screen.settle();
+  assert.ok(screen.find('control-hud-terrain-capsule-spin'));
+  assert.ok(screen.find('control-hud-terrain-capsule-jump'));
+  assert.match(screen.copy, /陀螺/);
+  assert.match(screen.copy, /跳跃/);
+
+  screen.find('control-hud-terrain-capsule-spin').props.onPress();
+  await screen.settle();
+  screen.find('control-hud-terrain-capsule-jump').props.onPress();
+  await screen.settle();
+  assert.deepEqual(switched, ['handstand', 'jump']);
   screen.unmount();
 });

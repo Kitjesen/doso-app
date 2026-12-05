@@ -1,7 +1,7 @@
 export type ControlOperation = 'stop' | 'stand' | 'sit' | 'enableMotor' | 'disableMotor' | 'switchPolicy' | 'setZero' | 'clearMotorFault' | 'playGesture';
 export type ControlActionReadiness = Readonly<{ ready: boolean; blockedReason?: string }>;
 export type ControlPolicyOption = Readonly<{ id: string; label: string; terrainModeId?: ControlTerrainModeId }>;
-export type ControlTerrainModeId = 'flat' | 'stairs' | 'platform';
+export type ControlTerrainModeId = 'flat' | 'stairs' | 'platform' | 'spin' | 'jump';
 export type ControlTerrainModeOption = Readonly<{ id: ControlTerrainModeId; label: string }>;
 export type ControlTerrainModeState = Readonly<{
   current: ControlTerrainModeId | null;
@@ -28,7 +28,7 @@ export const DEFAULT_BODY_HEIGHT_M = 0.375;
 export type ControlOperationStatus = 'idle' | 'blocked' | 'submitted' | 'accepted' | 'executing' | 'completed' | 'failed' | 'timeout';
 export type ControlOperationState = Readonly<{ status: ControlOperationStatus; detail?: string; updatedAt?: string }>;
 export type ControlInputSource = 'touch' | 'physical';
-export type ControlOwner = 'unknown' | 'none' | 'this-device' | 'remote' | 'robot-remote';
+export type ControlOwner = 'unknown' | 'none' | 'this-device' | 'remote' | 'robot-remote' | 'robot-remote-avoid';
 export type ControlSpeedState = Readonly<{
   linearMps: number | null;
   lateralMps: number | null;
@@ -140,6 +140,8 @@ export const CONTROL_TERRAIN_MODE_OPTIONS: readonly ControlTerrainModeOption[] =
   Object.freeze({ id: 'flat', label: '平地模式' }),
   Object.freeze({ id: 'stairs', label: '楼梯模式' }),
   Object.freeze({ id: 'platform', label: '高台模式' }),
+  Object.freeze({ id: 'spin', label: '陀螺模式' }),
+  Object.freeze({ id: 'jump', label: '跳跃模式' }),
 ]);
 
 // Keep the advertised model ID on the wire; a slot name is only a UI binding.

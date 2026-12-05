@@ -9,8 +9,8 @@ test('terrain modes bind exact advertised profile IDs, not similar filenames or 
     { id: 'stairs_candidate', label: '楼梯' }, { id: 'climb', label: '高台' },
   ] };
   const result = getControlTerrainPolicies(state);
-  assert.deepEqual(result.map(x => x.profileId), ['flat', null, 'platform']);
-  assert.deepEqual(result.map(x => x.selected), [false, false, true]);
+  assert.deepEqual(result.map(x => x.profileId), ['flat', null, 'platform', null, null]);
+  assert.deepEqual(result.map(x => x.selected), [false, false, true, false, false]);
   assert.ok(getControlTerrainPolicies({ ...state, policyCatalogStatus: 'unknown' }).every(x => x.profileId === null && !x.selected));
 });
 
@@ -41,10 +41,26 @@ test('slot bindings keep the actual model ID and reject ambiguous bindings', () 
     { id: 'w5_89999', label: 'flat: W5', terrainModeId: 'flat' },
     { id: 'cts_v39_61128', label: 'stairs: CTS', terrainModeId: 'stairs' },
   ] };
-  assert.deepEqual(getControlTerrainPolicies(state).map(x => x.profileId), ['w5_89999', 'cts_v39_61128', null]);
+  assert.deepEqual(getControlTerrainPolicies(state).map(x => x.profileId), ['w5_89999', 'cts_v39_61128', null, null, null]);
   assert.equal(getControlTerrainPolicies(state)[0].selected, true);
   assert.equal(getControlTerrainPolicies({ ...state, policyOptions: [...state.policyOptions,
     { id: 'other', label: 'flat: duplicate', terrainModeId: 'flat' }] })[0].profileId, null);
+
+  const extendedState = {
+    policyCatalogStatus: 'synced',
+    currentPolicy: { id: 'handstand', label: '陀螺模式' },
+    policyOptions: [
+      { id: 'w5_89999', label: 'flat: W5', terrainModeId: 'flat' },
+      { id: 'cts_v39_61128', label: 'stairs: CTS', terrainModeId: 'stairs' },
+      { id: 'handstand', label: '陀螺模式', terrainModeId: 'spin' },
+      { id: 'jump_v1', label: '跳跃模式', terrainModeId: 'jump' },
+    ],
+  };
+  assert.deepEqual(
+    getControlTerrainPolicies(extendedState).map(x => x.profileId),
+    ['w5_89999', 'cts_v39_61128', null, 'handstand', 'jump_v1'],
+  );
+  assert.equal(getControlTerrainPolicies(extendedState)[3].selected, true);
 });
 
 test('failed and timeout are terminal until a fresh submission, and invalid ACK order is ignored', () => {

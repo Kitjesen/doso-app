@@ -79,6 +79,35 @@ export class BrainstemConnectionRecovery {
     } finally { if (this.running === running) this.running = null; }
   }
 
+  /**
+   * Automatic endpoint reacquire (e.g. SSID/network migration).
+   * Strictly obeys `canReconnectAfterFailure` so an unconfirmed stop lock on the previous robot
+   * can never be silently bypassed by automatic reconnection.
+   */
+  async autoConnect(endpoint: BrainstemGrpcEndpoint, principal: string): Promise<boolean> {
+    if (!this.active || !this.available || !this.automaticEnabled || this.paused || !this.session.canReconnectAfterFailure) {
+      return false;
+    }
+    const generation = ++this.generation;
+    this.target = null; this.initialAttempt = false;
+    this.selectedKey = key({ endpoint, principal }); this.suppressedKey = null; this.blocked = false; this.retryOpenBusy = false;
+    await this.session.disconnect();
+    if (this.running) await this.running;
+    if (generation !== this.generation || !this.active || !this.available || !this.automaticEnabled || this.paused
+      || !this.session.canReconnectAfterFailure) {
+      return false;
+    }
+    const target = { endpoint: { ...endpoint }, principal };
+    const running = this.session.connect(target.endpoint, principal, true);
+    this.running = running;
+    try {
+      const connected = await running;
+      if (generation !== this.generation || !this.active || !this.available || this.paused) return false;
+      if (connected) { this.target = target; this.opened(target); }
+      return connected;
+    } finally { if (this.running === running) this.running = null; }
+  }
+
   async tick(): Promise<void> {
     if (this.session.state.failureCode && !this.retryableFailure()) this.blocked = true;
     if (!this.reconnecting || this.running || !this.target) return;

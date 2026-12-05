@@ -51,8 +51,9 @@ public final class ControlWireTest {
     fail(() -> ControlWire.walk("x", 0, 0, 0, 0));
     fail(() -> ControlWire.walk("x", 1, Double.NaN, 0, 0));
     ControlWire.walk("x", 1, 1, -1, 1);
+    ControlWire.walk("x", 1, 0, 0, 7.5);
     fail(() -> ControlWire.walk("x", 1, 3.01, 0, 0));
-    fail(() -> ControlWire.walk("x", 1, 0, 0, 3.01));
+    fail(() -> ControlWire.walk("x", 1, 0, 0, 12.01));
     byte[] walk = ControlWire.walk("token", 300, .2, -.1, .3);
     byte[] vector = join(new byte[]{9}, ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putDouble(.2).array(),
       new byte[]{17}, ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putDouble(-.1).array(),

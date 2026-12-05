@@ -185,6 +185,9 @@ export function describeBundleItemLabel(
   if (item.artifactType === 'policy_package' || Boolean(item.policySlot) || comp.startsWith('policy-')) {
     if (slot === 'flat') return '平地策略';
     if (slot === 'stairs') return '爬楼策略';
+    if (slot === 'platform' || slot === 'high_platform' || slot === 'high-platform') return '高台策略';
+    if (slot === 'spin' || slot === 'handstand' || slot === 'handstand_spin' || slot === 'handstand-spin' || slot === 'gyro') return '陀螺策略';
+    if (slot === 'jump' || slot === 'jumping') return '跳跃策略';
     if (slot === 'height') return '高度策略';
     if (slot === 'recovery') return '起身策略';
     return '运动策略';
@@ -203,6 +206,9 @@ export function describeReleaseTitle(release: CloudOtaRelease): string {
     const slot = (release.policySlot ?? '').trim().toLowerCase();
     if (slot === 'flat') return '平地运动策略';
     if (slot === 'stairs') return '爬楼越障策略';
+    if (slot === 'platform' || slot === 'high_platform' || slot === 'high-platform') return '高台越障策略';
+    if (slot === 'spin' || slot === 'handstand' || slot === 'handstand_spin' || slot === 'handstand-spin' || slot === 'gyro') return '陀螺运动策略';
+    if (slot === 'jump' || slot === 'jumping') return '跳跃运动策略';
     if (slot === 'height') return '机身高度策略';
     if (slot === 'recovery') return '自主起身策略';
     return '运动控制策略';

@@ -39,7 +39,7 @@ for (const text of [
 ]) assert.ok(control.includes(text), text);
 assert.ok(referenceUi.includes("link('control-open-diagnostics', '电机诊断', p.onDiagnostics)"));
 assert.match(control, /onDiagnostics: onOpenJointStatus \|\| onOpenConnectionDiagnostics/);
-for (const text of ['平地模式', '楼梯模式', '高台模式']) assert.ok(controlOperations.includes(text), text);
+for (const text of ['平地模式', '楼梯模式', '高台模式', '陀螺模式', '跳跃模式']) assert.ok(controlOperations.includes(text), text);
 
 assert.ok(app.includes('allowInteractionPreview={false}'));
 assert.ok(app.includes('canRecall={false}'));

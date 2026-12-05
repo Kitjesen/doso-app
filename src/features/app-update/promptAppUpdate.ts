@@ -27,6 +27,7 @@ type NativeApkInstallerModule = {
     expectedSha256: string,
   ): Promise<{ cacheKey: string; sizeBytes: number; sha256: string }>;
   installCachedApk?: (cacheKey: string) => Promise<'installing' | 'permission_required'>;
+  pruneStaleApks?: (keepCacheKey: string) => Promise<number>;
   getAppUpdateContext?: () => NativeAppUpdateContext;
   canRequestPackageInstalls?: () => boolean;
   addListener?: (
@@ -163,8 +164,19 @@ export async function openApkDownload(
             sub?.remove();
           }
         }
+        // Clean up older cached APKs once the target APK is verified on disk.
+        void nativeMod.pruneStaleApks?.(cacheKey).catch(() => 0);
         const res = await nativeMod.installCachedApk!(cacheKey);
-        pendingPermissionApk = res === 'permission_required' ? { info, onStatus: options?.onStatus } : null;
+        pendingPermissionApk = res === 'permission_required'
+          ? {
+              info,
+              onStatus: (label: string) => {
+                for (const listener of entry.listeners) {
+                  try { listener(label); } catch { /* Ignore UI listener error. */ }
+                }
+              },
+            }
+          : null;
         emitStatus(res === 'permission_required' ? '请允许安装后返回' : '正在安装');
         return res;
       } finally {

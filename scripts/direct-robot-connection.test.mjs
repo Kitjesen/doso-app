@@ -324,3 +324,35 @@ test('modern slots require explicit available enum consistently with Android', (
   const p = motionProfile(); delete p.modeCapabilities[1].availability;
   assert.deepEqual(runtime({ profile: p }).policyOptions.map(option => option.id), ['flat', 'high_platform']);
 });
+
+test('spin aliases (handstand/spin) and jump map cleanly while preserving advertised wire IDs', () => {
+  const modernProfile = {
+    current: 'handstand_spin_v2',
+    available: ['flat_v1', 'stairs_v1', 'high_model_v4', 'handstand_spin_v2', 'jump_v1'],
+    descriptions: ['', '', '', '', ''],
+    currentDescription: '',
+    activeModeId: 'handstand',
+    modeCapabilities: [
+      { id: 'flat', kind: 'locomotion', available: true, availability: 'available', label: '', unavailableReason: '', profileId: 'flat_v1' },
+      { id: 'stairs', kind: 'locomotion', available: true, availability: 'available', label: '', unavailableReason: '', profileId: 'stairs_v1' },
+      { id: 'high_platform', kind: 'locomotion', available: true, availability: 'available', label: '', unavailableReason: '', profileId: 'high_model_v4' },
+      { id: 'handstand', kind: 'locomotion', available: true, availability: 'available', label: '', unavailableReason: '', profileId: 'handstand_spin_v2' },
+      { id: 'jump', kind: 'locomotion', available: true, availability: 'available', label: '', unavailableReason: '', profileId: 'jump_v1' },
+    ],
+  };
+  const modernState = runtime({ profile: modernProfile });
+  assert.deepEqual(modernState.policyOptions.map(o => o.id), ['flat', 'stairs', 'high_platform', 'handstand', 'jump']);
+  assert.deepEqual(modernState.policyOptions.map(o => o.terrainModeId), ['flat', 'stairs', 'platform', 'spin', 'jump']);
+  assert.equal(modernState.currentPolicy?.id, 'handstand');
+  assert.equal(modernState.terrainMode?.current, 'spin');
+
+  const legacyProfile = {
+    current: 'jump_v1',
+    available: ['spin_v1', 'jump_v1'],
+    descriptions: ['spin: 陀螺', 'jump: 跳跃'],
+    currentDescription: 'jump: 跳跃',
+  };
+  const legacyState = runtime({ profile: legacyProfile });
+  assert.deepEqual(legacyState.policyOptions.map(o => o.terrainModeId), ['spin', 'jump']);
+  assert.equal(legacyState.terrainMode?.current, 'jump');
+});

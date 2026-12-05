@@ -8,10 +8,13 @@ import { controlLandscapeHud, deriveHudAlertBanner } from '../components/control
 import { GestureDeckPanel } from '../components/ControlHudPanels';
 import { StatusBentoCard } from '../components/StatusBentoCard';
 import { ControlVoiceChatPanel } from '../components/ControlVoiceChatPanel';
+import { LingtuMapPickerModal } from '../components/LingtuMapPickerModal';
 import { LingtuModePanel } from '../components/LingtuModePanel';
+import { MediaGalleryModal } from '../components/MediaGalleryModal';
+import { isMediaGalleryAvailable, type MediaGalleryItem } from '../services/controlMediaGallery';
 import { useRobotHardwareStatus } from '../features/control/useRobotHardwareStatus';
 import { BatteryAlertMonitor, playBatteryPureTone } from '../features/control/batteryAlertCue';
-import { useLingtuControl } from '../features/control/useLingtuControl';
+import { useLingtuControl, type LingtuEstopOutcome } from '../features/control/useLingtuControl';
 import { useRobotVoiceChat } from '../features/control/useRobotVoiceChat';
 import { clampBodyHeightM, clampSpeedLimitPercent, collectHudFaults, DEFAULT_THUNDER_GESTURES, projectHudGestures, scaleControlVector, type HudBodyHeightState, type HudCameraPosition, type HudForwardDirection, type HudGestureCategoryId, type HudGestureInput, type HudHeadlightMode, type HudJointModuleKind, type HudLeftCategory, type HudLegId } from '../components/controlHudModel';
 import { triggerControlHaptic } from '../utils/haptics';
@@ -165,6 +168,7 @@ type Props = {
   operationStates?: Partial<Record<ControlOperation, ControlOperationState>>;
   operationTargetKey?: string;
   onInputSourceChange?: (source: ControlInputSource) => void;
+  onDelegatedAvoidChange?: (active: boolean) => void;
   onNotifications?: () => void;
   routeModeBlockedReason?: string;
   robotImage?: ImageSourcePropType;
@@ -287,12 +291,12 @@ export function ControlScreen({
   allowInteractionPreview = false, showPlanning = true, prepareWorkspaceLeaveRef, dismissWorkspaceOverlayRef,
   developmentInput, productionInput, controlSession, onBack,
   batteryPercent, connected, directConnection, robotName, robotType, canUseManualControl,
-  canUseRouteMode, canUseTaskMode, manualControlBlockedReason,
+  canUseRouteMode, canUseTaskMode, manualControlBlockedReason: rawManualControlBlockedReason,
   routeModeBlockedReason, taskModeBlockedReason, mapContent, video, videoSurface, videoStream, videoRotation, rearVideo, rearVideoSurface, rearVideoStream, rearVideoRotation, mediaCaptureAdapter, onRearCameraActiveChange, defaultDualCameraEnabled = false, settingsSnapshot, safetyLock, videoProbeHost, landscapeDocksExpanded, previewSafeInsets, previewSafeAreaGuides, recovery,
   onOpenMap, onOpenTasks, onOpenRoutes, onOpenJointStatus, onStatusCardOpenChange, openSettingsSignal, onOpenWorkspaceSettings, onOpenFirmwareUpdate, firmwareUpdateHost, onEnterFirmwareSafeState, firmwareUpdateBadge, onOpenConnection, onOpenConnectionDiagnostics,
   canRecall, recallBlockedReason, onRecall,
-  runtimeState, operationReadiness, operationCallbacks, onListGestures, operationStates, operationTargetKey, brainstemIntegration,
-  inputSource, physicalInputAvailable = false, g20Controller, onInputSourceChange, onNotifications,
+  runtimeState: rawRuntimeState, operationReadiness: rawOperationReadiness, operationCallbacks, onListGestures, operationStates, operationTargetKey, brainstemIntegration,
+  inputSource, physicalInputAvailable = false, g20Controller, onInputSourceChange, onDelegatedAvoidChange, onNotifications,
   stageDimensions, webStageMode, onToggleWebStageMode, speedMode = null, onChangeSpeedMode,
   bodyHeight = null, onSetBodyHeightMode, onSetBodyHeight, onRefreshBodyHeight,
   onReconnect, reconnecting = false, hasDedicatedRearCamera, workspaceSettings,
@@ -312,7 +316,7 @@ export function ControlScreen({
   const [appActive, setAppActive] = useState(AppState.currentState === 'active');
   const [leaving, setLeaving] = useState(false);
   useKeepScreenAwake(appActive && !leaving);
-  const useProbeFallback = video == null || video.phase === 'unconfigured' || video.phase === 'error';
+  const useProbeFallback = video == null || video.phase === 'unconfigured';
   const robotVideo = useControlRobotVideo({
     host: videoProbeHost ?? null,
     enabled: appActive && !leaving && useProbeFallback,
@@ -338,6 +342,8 @@ export function ControlScreen({
   const [standbyScene, setStandbyScene] = useState<StandbySceneId>(() => createDefaultControlPreferences().standbyScene);
   const [accentTone, setAccentTone] = useState<ControlAccentTone>('graphite');
   const [hotspotScanPulse, setHotspotScanPulse] = useState(0);
+  const settingsHotspotReleaseRef = useRef<() => void>(() => {});
+  const settingsHotspotRescanTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [connectionTipsOpen, setConnectionTipsOpen] = useState(false);
   const [appUpdateBusy, setAppUpdateBusy] = useState(false);
   const [appDownloadBusy, setAppDownloadBusy] = useState(false);
@@ -351,6 +357,7 @@ export function ControlScreen({
   const [microphoneActive, setMicrophoneActive] = useState(false);
   const [microphoneError, setMicrophoneError] = useState<string | null>(null);
   const micSessionRef = useRef<LocalMicrophoneSession | null>(null);
+  const micSeqRef = useRef(0);
   const [storageEstimate, setStorageEstimate] = useState<Readonly<{ usedGb: number; totalGb: number }> | null>(null);
   const controlPrefsRef = useRef<ControlUserPreferences>(createDefaultControlPreferences());
   const controlPrefsLoadedRef = useRef(false);
@@ -363,6 +370,15 @@ export function ControlScreen({
   const [tempModuleKind, setTempModuleKind] = useState<HudJointModuleKind>('motor');
   const [faultPanelOpen, setFaultPanelOpen] = useState(false);
   const [statusCardOpen, setStatusCardOpen] = useState(false);
+  const [mediaGalleryOpen, setMediaGalleryOpen] = useState(false);
+  const [mediaGalleryThumbUri, setMediaGalleryThumbUri] = useState<string | null>(null);
+  const handleCloseMediaGallery = useCallback(() => {
+    setMediaGalleryOpen(false);
+  }, []);
+  const handleMediaGalleryItemsChanged = useCallback((items: readonly MediaGalleryItem[]) => {
+    setMediaGalleryThumbUri(items[0]?.thumbnailUri ?? items[0]?.uri ?? null);
+  }, []);
+  const mediaGallerySupported = isMediaGalleryAvailable();
   const [hardwareRefreshSignal, setHardwareRefreshSignal] = useState(0);
   const statusCardOpenRef = useRef(false);
   statusCardOpenRef.current = statusCardOpen;
@@ -374,8 +390,19 @@ export function ControlScreen({
   const voiceChatOpenRef = useRef(false);
   const voiceChatEstopRef = useRef<(() => void) | null>(null);
   const lingtuPanelOpenRef = useRef(false);
-  const lingtuEstopRef = useRef<(() => void) | null>(null);
-  const lingtuTakeoverRef = useRef<(() => void) | null>(null);
+  const lingtuAvailableRef = useRef(false);
+  const lingtuHasTargetRef = useRef(false);
+  const lingtuAutonomousRef = useRef(false);
+  const lastAutonomousOriginRef = useRef<string | null>(null);
+  const lingtuTakeoverPendingRef = useRef(false);
+  const touchTakeoverAllowedRef = useRef(false);
+  const [lingtuStopRevision, setLingtuStopRevision] = useState(0);
+  const lingtuEstopRef = useRef<(() => Promise<LingtuEstopOutcome> | void) | null>(null);
+  const lingtuTakeoverRef = useRef<(() => Promise<boolean> | void) | null>(null);
+  const stopStartedHeldLeaseRef = useRef(false);
+  const lingtuStopPendingRef = useRef(false);
+  const lingtuStopFailedRef = useRef(false);
+  const stopAttemptSeqRef = useRef(0);
   const [bodyHeightPanelOpen, setBodyHeightPanelOpen] = useState(false);
   const [bodyHeightDraftM, setBodyHeightDraftM] = useState<number | null>(null);
   const [bodyHeightBusy, setBodyHeightBusy] = useState(false);
@@ -405,7 +432,7 @@ export function ControlScreen({
   const [selectedGestureName, setSelectedGestureName] = useState<string | null>(null);
   const [gestureGifPreview, setGestureGifPreview] = useState(true);
   const hasGestureCatalogSupport = typeof onListGestures === 'function';
-  const gestureLinkReady = runtimeState?.controlLink === 'connected' && hasGestureCatalogSupport;
+  const gestureLinkReady = rawRuntimeState?.controlLink === 'connected' && hasGestureCatalogSupport;
   const gestureFetchSeqRef = useRef(0);
   const gestureFetchInFlightRef = useRef(false);
   const refreshGestureCatalog = useCallback(() => {
@@ -464,6 +491,8 @@ export function ControlScreen({
   const gestureCatalogSynced = robotGestures.length > 0 && !gestureListUnimplemented;
   const [hudNotice, setHudNotice] = useState<string | null>(null);
   const hudNoticeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [activeDogEarconId, setActiveDogEarconId] = useState<string | null>(null);
+  const dogEarconTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const clearHudNotice = useCallback(() => {
     if (hudNoticeTimer.current) {
       clearTimeout(hudNoticeTimer.current);
@@ -479,6 +508,64 @@ export function ControlScreen({
       if (mountedRef.current) setHudNotice(null);
     }, 3000);
   }, []);
+  const lingtuConnected = (connected && (!directConnection || rawRuntimeState?.controlLink === 'connected'))
+    || Boolean(workspaceSettings?.connection?.readonlyConnected)
+    || Boolean(directConnection?.fresh);
+  const lingtuHost = workspaceSettings?.connection?.host ?? videoProbeHost ?? firmwareUpdateHost ?? null;
+  const lingtuControl = useLingtuControl({
+    appActive: appActive && !leaving,
+    connected: lingtuConnected,
+    endpoint: lingtuEndpoint,
+    host: lingtuHost,
+    onNotice: showHudNotice,
+  });
+  lingtuPanelOpenRef.current = lingtuControl.panelOpen;
+  lingtuAvailableRef.current = lingtuControl.available;
+  lingtuHasTargetRef.current = Boolean(lingtuControl.origin);
+  const lingtuModeExplicitlyAutonomous = lingtuControl.state?.mode === 'nav' || lingtuControl.state?.mode === 'explore';
+  if (!lingtuConnected || !lingtuControl.origin) {
+    lastAutonomousOriginRef.current = null;
+  } else if (lingtuModeExplicitlyAutonomous) {
+    lastAutonomousOriginRef.current = lingtuControl.origin;
+  } else if (lingtuControl.state && !lingtuControl.state.switching) {
+    lastAutonomousOriginRef.current = null;
+  }
+  const lingtuAutonomousSticky = Boolean(
+    lingtuModeExplicitlyAutonomous
+    || (lingtuControl.origin && lastAutonomousOriginRef.current === lingtuControl.origin && !lingtuControl.state),
+  );
+  lingtuAutonomousRef.current = lingtuAutonomousSticky;
+  lingtuEstopRef.current = lingtuControl.onEstop;
+  lingtuTakeoverRef.current = lingtuControl.onManualTakeover;
+  const lingtuControlState = lingtuControl.controlState ?? lingtuControl.state?.controlState ?? null;
+  const lingtuAvoidOwnsRobot = lingtuControlState?.owner === 'yunzhuo_avoid';
+  useEffect(() => {
+    onDelegatedAvoidChange?.(lingtuAvoidOwnsRobot);
+    return () => { onDelegatedAvoidChange?.(false); };
+  }, [lingtuAvoidOwnsRobot, onDelegatedAvoidChange]);
+  const delegatedRemoteOverride = Boolean(rawRuntimeState?.controlOwner === 'remote' && lingtuAvoidOwnsRobot);
+  const runtimeState = useMemo(() => (
+    delegatedRemoteOverride && rawRuntimeState
+      ? { ...rawRuntimeState, controlOwner: 'robot-remote-avoid' as const }
+      : rawRuntimeState
+  ), [delegatedRemoteOverride, rawRuntimeState]);
+  const manualControlBlockedReason = delegatedRemoteOverride && rawManualControlBlockedReason
+    ? '遥控避障中'
+    : rawManualControlBlockedReason;
+  const operationReadiness = useMemo(() => {
+    if (!delegatedRemoteOverride || !rawOperationReadiness) return rawOperationReadiness;
+    const next: Partial<Record<ControlOperation, ControlActionReadiness>> = {};
+    let changed = false;
+    for (const [key, item] of Object.entries(rawOperationReadiness)) {
+      if (item && !item.ready && (key === 'stand' || key === 'switchPolicy') && rawRuntimeState?.motorState === 'enabled') {
+        next[key as ControlOperation] = { ...item, blockedReason: '遥控避障中' };
+        changed = true;
+      } else if (item) {
+        next[key as ControlOperation] = item;
+      }
+    }
+    return changed ? next : rawOperationReadiness;
+  }, [delegatedRemoteOverride, rawOperationReadiness, rawRuntimeState?.motorState]);
   const activeCaptureStream = primaryCamera === 'front' ? effectiveFrontStream : effectiveRearStream;
   const activeCaptureRotation = primaryCamera === 'front' ? effectiveFrontRotation : effectiveRearRotation;
   const activeCaptureReceiving = primaryCamera === 'front'
@@ -550,6 +637,7 @@ export function ControlScreen({
   const [showTelemetry, setShowTelemetry] = useState(true);
   const [gestureLibraryOpen, setGestureLibraryOpen] = useState(false);
   const [postureMenuOpen, setPostureMenuOpen] = useState(false);
+  const g20StopGate = useRef(new G20IntentGate());
   const g20Gate = useRef(new G20IntentGate());
   const g20MotionGate = useRef(new G20IntentGate());
   const physicalStickActiveRef = useRef(false);
@@ -756,8 +844,23 @@ export function ControlScreen({
         || (bodyHeight?.modeId === submittedPolicyRef.current && bodyHeight.active)
       ),
     );
+    const brainstemStopConfirmed = stopStartedHeldLeaseRef.current
+      ? runtimeState.controlAuthority === 'not-held' && runtimeState.controlOwner !== 'this-device'
+      : (
+        runtimeState.motorState === 'disabled'
+        || runtimeState.fsmState === 'damping'
+        || runtimeState.fsmState === 'grounded'
+        || (
+          runtimeState.controlOwner === 'none'
+          && runtimeState.fsmState !== 'walking'
+          && runtimeState.fsmState !== 'transitioning'
+        )
+      );
     const observed: Partial<Record<ControlOperation, boolean>> = {
-      stop: runtimeState.controlAuthority === 'not-held',
+      stop: brainstemStopConfirmed
+        && !lingtuStopPendingRef.current
+        && !lingtuStopFailedRef.current
+        && !lingtuControl.estopUnconfirmed,
       stand: runtimeState.posture === 'standing' || (!standStartedFromWalkingRef.current && runtimeState.fsmState === 'walking'),
       sit: runtimeState.posture === 'sitting',
       enableMotor: runtimeState.motorState === 'enabled', disableMotor: runtimeState.motorState === 'disabled',
@@ -781,7 +884,7 @@ export function ControlScreen({
     if (lastOperationRef.current && completed.includes(lastOperationRef.current as ControlOperation)) {
       setOperationMessage(null);
     }
-  }, [localOperationStates, operationInFlight, runtimeState, bodyHeight?.modeId, bodyHeight?.active, retireOperationResults]);
+  }, [localOperationStates, operationInFlight, runtimeState, bodyHeight?.modeId, bodyHeight?.active, lingtuControl.estopUnconfirmed, lingtuStopRevision, retireOperationResults]);
   useEffect(() => {
     if (inputSource) setLocalInputSource(inputSource);
   }, [inputSource]);
@@ -807,6 +910,7 @@ export function ControlScreen({
       recallRef.current.appActive = state === 'active';
       operationContextRef.current.appActive = state === 'active';
       if (state !== 'active') {
+        micSeqRef.current += 1;
         micSessionRef.current?.stop();
         micSessionRef.current = null;
         setMicrophoneActive(false);
@@ -822,15 +926,24 @@ export function ControlScreen({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      micSeqRef.current += 1;
       micSessionRef.current?.stop();
       micSessionRef.current = null;
       if (hudNoticeTimer.current) {
         clearTimeout(hudNoticeTimer.current);
         hudNoticeTimer.current = null;
       }
+      if (settingsHotspotRescanTimerRef.current) {
+        clearTimeout(settingsHotspotRescanTimerRef.current);
+        settingsHotspotRescanTimerRef.current = null;
+      }
       if (hudFeedbackTimerRef.current) {
         clearTimeout(hudFeedbackTimerRef.current);
         hudFeedbackTimerRef.current = null;
+      }
+      if (dogEarconTimerRef.current) {
+        clearTimeout(dogEarconTimerRef.current);
+        dogEarconTimerRef.current = null;
       }
       cancelPendingResults();
       operationGeneration.current++;
@@ -897,23 +1010,49 @@ export function ControlScreen({
     onBack();
   }, [onBack, prepareWorkspaceLeave, prepareWorkspaceLeaveRef]);
 
+  const fullScreenOverlayBlockingMotion = lingtuControl.pickingMap || mediaGalleryOpen;
+  useEffect(() => {
+    if (!fullScreenOverlayBlockingMotion) return;
+    g20MotionGate.current.reset();
+    physicalStickActiveRef.current = false;
+    interruptInput();
+    resetControls();
+  }, [fullScreenOverlayBlockingMotion, interruptInput, resetControls]);
   const previewControlsEnabled = __DEV__ && allowInteractionPreview && appActive && !leaving;
   const offlinePreview = !connected && runtimeState?.controlLink !== 'connected' && !(__DEV__ && developmentInput?.ready && !productionInput);
-  const controlsEnabled = !offlinePreview && !settingsMenuOpen && !statusCardOpen && !postureMenuOpen && !joystickSettingsOpen && !inputSettingsOpen && !gestureLibraryOpen && !operationInFlight && !visibleConfirmation && !selectingPolicy && (productionInput
+  const controlsEnabled = !offlinePreview && !fullScreenOverlayBlockingMotion && !settingsMenuOpen && !statusCardOpen && !postureMenuOpen && !joystickSettingsOpen && !inputSettingsOpen && !gestureLibraryOpen && !operationInFlight && !visibleConfirmation && !selectingPolicy && (productionInput
     ? connected && runtimeState?.controlLink !== 'disconnected' && (productionInput.touchReady ?? (canUseManualControl && productionInput.ready)) && appActive && !leaving
     : developmentInput
       ? __DEV__ && developmentInput.ready && appActive && !leaving
       : previewControlsEnabled);
-  const previewAvailable = offlinePreview && appActive && !leaving && !settingsMenuOpen && !statusCardOpen && !joystickSettingsOpen
+  const previewAvailable = offlinePreview && !fullScreenOverlayBlockingMotion && appActive && !leaving && !settingsMenuOpen && !statusCardOpen && !joystickSettingsOpen
     && !inputSettingsOpen && !gestureLibraryOpen && !postureMenuOpen && !operationInFlight && !visibleConfirmation && !selectingPolicy;
-  const joystickDisabled = !showVirtualDiscControls || (offlinePreview ? !previewAvailable : !controlsEnabled || selectedInputSource !== 'touch');
-  const nextTouchSnapshot = [selectedInputSource, showVirtualDiscControls, controlsEnabled, offlinePreview, appActive, leaving, inputSettingsOpen, joystickSettingsOpen,
+  const canRequestAutonomousTakeover = Boolean(
+    connected
+    && runtimeState?.controlLink === 'connected'
+    && appActive
+    && !leaving
+    && !fullScreenOverlayBlockingMotion
+    && !settingsMenuOpen && !statusCardOpen && !postureMenuOpen
+    && !joystickSettingsOpen && !inputSettingsOpen && !gestureLibraryOpen
+    && !operationInFlight && !visibleConfirmation && !selectingPolicy
+    && lingtuAutonomousSticky
+    && !lingtuControl.state?.estopActive
+    && runtimeState?.controlOwner !== 'robot-remote'
+    && runtimeState?.controlOwner !== 'robot-remote-avoid'
+    && !lingtuAvoidOwnsRobot,
+  );
+  const joystickDisabled = !showVirtualDiscControls || (offlinePreview
+    ? !previewAvailable
+    : (!controlsEnabled && !canRequestAutonomousTakeover) || selectedInputSource !== 'touch');
+  const nextTouchSnapshot = [selectedInputSource, showVirtualDiscControls, controlsEnabled, canRequestAutonomousTakeover, fullScreenOverlayBlockingMotion, offlinePreview, appActive, leaving, inputSettingsOpen, joystickSettingsOpen,
     mirroredSticks, forwardDirection, isLandscape, width, height, fontScale, viewport.width, viewport.height, renderGeneration,
     productionInput?.onDrive, productionInput?.onTurn, productionInput?.onInterrupt,
     developmentInput?.onDrive, developmentInput?.onTurn, developmentInput?.onInterrupt];
   if (touchSnapshot.current && nextTouchSnapshot.some((value, index) => !Object.is(value, touchSnapshot.current![index]))) touchGeneration.current++;
   touchSnapshot.current = nextTouchSnapshot;
   touchAllowed.current = controlsEnabled && selectedInputSource === 'touch' && showVirtualDiscControls;
+  touchTakeoverAllowedRef.current = canRequestAutonomousTakeover && selectedInputSource === 'touch' && showVirtualDiscControls;
   const renderedTouchGeneration = touchGeneration.current;
   const offlineStandbyDriveRef = useRef({ driveX: 0, driveY: 0, turnX: 0 });
   const previewAvailableRef = useRef(false);
@@ -971,13 +1110,30 @@ export function ControlScreen({
   const heldTouchSides = useRef({ drive: false, turn: false });
   const touchActive = (side: 'drive' | 'turn', active: boolean) => {
     if (active && (!mountedRef.current || renderedTouchGeneration !== touchGeneration.current
-      || !touchAllowed.current || selectedSourceRef.current !== 'touch')) return;
+      || (!touchAllowed.current && !touchTakeoverAllowedRef.current) || selectedSourceRef.current !== 'touch')) return;
     const held = heldTouchSides.current;
     const previouslyHeld = held.drive || held.turn;
+    if (active && (touchAllowed.current || touchTakeoverAllowedRef.current) && !previouslyHeld && (lingtuAutonomousRef.current || lingtuTakeoverPendingRef.current)) {
+      held.drive = false;
+      held.turn = false;
+      resetControls();
+      if (!lingtuTakeoverPendingRef.current) {
+        lingtuTakeoverPendingRef.current = true;
+        const takeoverRes = lingtuTakeoverRef.current?.();
+        if (takeoverRes && typeof (takeoverRes as Promise<unknown>).then === 'function') {
+          void (takeoverRes as Promise<boolean>).finally(() => {
+            lingtuTakeoverPendingRef.current = false;
+          });
+        } else {
+          lingtuTakeoverPendingRef.current = false;
+        }
+      }
+      return;
+    }
+    if (active && !touchAllowed.current) return;
     held[side] = active;
     (side === 'drive' ? setDriveActive : setTurnActive)(active);
     if (active && touchAllowed.current && !previouslyHeld) {
-      lingtuTakeoverRef.current?.();
       productionInputRef.current?.onTouchBegin?.();
     }
     if (!active && previouslyHeld && !held.drive && !held.turn) {
@@ -988,6 +1144,7 @@ export function ControlScreen({
   const handleDrive = useCallback((value: JoystickVector) => {
     if (!mountedRef.current || renderedTouchGeneration !== touchGeneration.current || !touchAllowed.current
       || selectedSourceRef.current !== 'touch' || layoutEditingRef.current) return;
+    if (lingtuAutonomousRef.current || lingtuTakeoverPendingRef.current) return;
     if (inFlightRef.current || confirmationRef.current || policySelectionRef.current !== null || !operationContextRef.current.appActive || operationContextRef.current.leaving) return;
     value = applyForwardDirection(applyJoystickSensitivity(value, sensitivityRef.current), forwardDirectionRef.current);
     value = scaleControlVector(value, speedLimitRef.current);
@@ -997,6 +1154,7 @@ export function ControlScreen({
   const handleTurn = useCallback((value: JoystickVector) => {
     if (!mountedRef.current || renderedTouchGeneration !== touchGeneration.current || !touchAllowed.current
       || selectedSourceRef.current !== 'touch' || layoutEditingRef.current) return;
+    if (lingtuAutonomousRef.current || lingtuTakeoverPendingRef.current) return;
     if (inFlightRef.current || confirmationRef.current || policySelectionRef.current !== null || !operationContextRef.current.appActive || operationContextRef.current.leaving) return;
     value = applyJoystickSensitivity(value, sensitivityRef.current);
     value = scaleControlVector(value, speedLimitRef.current);
@@ -1260,6 +1418,9 @@ export function ControlScreen({
     if (action === 'stand') {
       standStartedFromWalkingRef.current = operationContextRef.current.runtimeState?.fsmState === 'walking';
     }
+    if (action === 'stop') {
+      stopStartedHeldLeaseRef.current = operationContextRef.current.runtimeState?.controlAuthority === 'held';
+    }
     setHudFeedbackDismissed(false);
     setOperationInFlight(action);
     setOperationMessage(null);
@@ -1320,6 +1481,18 @@ export function ControlScreen({
   }, [resetControls, setLocalOperationState]);
   const runOperation = useCallback((action: ControlOperation, expectedGeneration: number, policyId?: string, confirmedIntent?: OperationConfirmation, options?: { skipConfirm?: boolean }) => {
     if (!mountedRef.current || expectedGeneration !== operationGeneration.current) return;
+    if (settingsMenuRef.current) {
+      if (action !== 'stop') return;
+      closeSettingsMenu();
+    }
+    if (action !== 'stop' && (confirmedIntent ? confirmationRef.current !== confirmedIntent : confirmationRef.current !== null)) return;
+    const current = operationContextRef.current;
+    const readiness = getControlOperationReadiness({
+      action, readiness: current.operationReadiness, callbacks: current.operationCallbacks,
+      runtimeState: current.runtimeState, foreground: current.appActive, leaving: current.leaving,
+      inFlight: action === 'stop' ? false : inFlightRef.current !== null, policyId,
+    });
+    if (!readiness.ready) return;
     // Emergency stop preempts a pending confirmation or in-flight posture change.
     // The native interrupt is allowed while another RPC is busy.
     if (action === 'stop' && !confirmedIntent) {
@@ -1328,19 +1501,11 @@ export function ControlScreen({
       setConfirmation(null);
       setPolicySelection(null);
       for (const pending of [...pendingResultsRef.current.values()]) pending.cancel();
-      inFlightRef.current = null;
+      if (inFlightRef.current !== null) {
+        inFlightRef.current = null;
+        setOperationInFlight(null);
+      }
     }
-    if (settingsMenuRef.current) {
-      if (action !== 'stop') return;
-      closeSettingsMenu();
-    }
-    if (confirmedIntent ? confirmationRef.current !== confirmedIntent : confirmationRef.current !== null) return;
-    const current = operationContextRef.current;
-    const readiness = getControlOperationReadiness({
-      action, readiness: current.operationReadiness, callbacks: current.operationCallbacks,
-      runtimeState: current.runtimeState, foreground: current.appActive, leaving: current.leaving, inFlight: inFlightRef.current !== null, policyId
-    });
-    if (!readiness.ready) return;
     if (!confirmedIntent && (action === 'enableMotor' || action === 'disableMotor' || action === 'switchPolicy')) {
       if (__DEV__) developmentInputRef.current?.onInterrupt();
       resetControls();
@@ -1379,7 +1544,40 @@ export function ControlScreen({
     if (action === 'stop') {
       triggerControlHaptic('estop');
       voiceChatEstopRef.current?.();
-      lingtuEstopRef.current?.();
+      const seq = ++stopAttemptSeqRef.current;
+      const lingtuRes = lingtuEstopRef.current?.();
+      const lingtuDispatched = Boolean(
+        (lingtuAvailableRef.current || lingtuHasTargetRef.current)
+        && lingtuRes
+        && typeof (lingtuRes as Promise<unknown>).then === 'function',
+      );
+      lingtuStopPendingRef.current = lingtuDispatched;
+      lingtuStopFailedRef.current = false;
+      if (lingtuDispatched) {
+        void (lingtuRes as Promise<LingtuEstopOutcome>)
+          .then(outcome => {
+            if (!mountedRef.current || stopAttemptSeqRef.current !== seq) return;
+            lingtuStopPendingRef.current = false;
+            if (outcome === 'unconfirmed') {
+              lingtuStopFailedRef.current = true;
+              pendingResultsRef.current.get('stop')?.cancel();
+              setLocalOperationState('stop', 'failed', '停止未确认');
+              setOperationMessage('停止未确认');
+              showHudNotice('停止未确认');
+            }
+            setLingtuStopRevision(v => v + 1);
+          })
+          .catch(() => {
+            if (!mountedRef.current || stopAttemptSeqRef.current !== seq) return;
+            lingtuStopPendingRef.current = false;
+            lingtuStopFailedRef.current = true;
+            pendingResultsRef.current.get('stop')?.cancel();
+            setLocalOperationState('stop', 'failed', '停止未确认');
+            setOperationMessage('停止未确认');
+            showHudNotice('停止未确认');
+            setLingtuStopRevision(v => v + 1);
+          });
+      }
     } else if (
       action === 'stand'
       || action === 'sit'
@@ -1402,70 +1600,117 @@ export function ControlScreen({
           : latest.operationCallbacks?.[action]?.();
     });
   }, [closeSettingsMenu, revokeOperationIntent, startOperation, resetControls]);
-  const physicalContext = useRef({ observing: false, allowed: false, motion: false, offlinePreview: false, controlOwner: runtimeState?.controlOwner, generation: renderGeneration, runOperation, productionInput });
+  const physicalContext = useRef({ observingStop: false, observing: false, allowed: false, motion: false, offlinePreview: false, controlOwner: runtimeState?.controlOwner, generation: renderGeneration, runOperation, productionInput });
+  const observingPhysicalStop = physicalAvailable && appActive && !leaving;
   const observingPhysical = selectedInputSource === 'physical' && physicalAvailable && !inputSettingsOpen && !joystickSettingsOpen && !gestureLibraryOpen && appActive && !leaving;
   physicalContext.current = {
+    observingStop: observingPhysicalStop,
     observing: observingPhysical,
-    allowed: observingPhysical && !settingsMenuOpen && !statusCardOpen && !postureMenuOpen && !operationInFlight && !visibleConfirmation && !selectingPolicy && !confirmingHighSpeed,
+    allowed: observingPhysical && !fullScreenOverlayBlockingMotion && !settingsMenuOpen && !statusCardOpen && !postureMenuOpen && !operationInFlight && !visibleConfirmation && !selectingPolicy && !confirmingHighSpeed,
     motion: controlsEnabled,
     offlinePreview: previewAvailable,
     controlOwner: runtimeState?.controlOwner,
     generation: renderGeneration, runOperation, productionInput
   };
+  g20StopGate.current.setEnabled(observingPhysicalStop, g20Controller?.captureFence);
   g20Gate.current.setEnabled(observingPhysical, g20Controller?.captureFence);
-  g20MotionGate.current.setEnabled(physicalContext.current.allowed && controlsEnabled, g20Controller?.captureFence);
+  g20MotionGate.current.setEnabled(physicalContext.current.allowed && (controlsEnabled || canRequestAutonomousTakeover), g20Controller?.captureFence);
   useEffect(() => {
     if (!g20Controller) return;
     return g20Controller.subscribe(({ sample, frame }) => {
       const context = physicalContext.current;
       if (!sample || !frame) {
         physicalStickActiveRef.current = false;
+        g20StopGate.current.reset();
         g20Gate.current.reset();
         g20MotionGate.current.reset();
         if (selectedSourceRef.current === 'physical') interruptInput();
         return;
       }
-      if (layoutEditingRef.current || !context.observing || selectedSourceRef.current !== 'physical' || !mountedRef.current
-        || !operationContextRef.current.appActive || operationContextRef.current.leaving) return;
+      if (!mountedRef.current || !operationContextRef.current.appActive || operationContextRef.current.leaving) return;
       const fresh = g20Controller.isFresh(sample.generation, sample.sequence);
-      const intent = g20Gate.current.accept(sample, frame, fresh);
-      const motion = g20MotionGate.current.accept(sample, frame, fresh);
-      if (!fresh) { physicalStickActiveRef.current = false; interruptInput(); return; }
-      if (intent.action === 'stop') {
-        // Software revocation remains available during another action or confirmation.
+      // Calibrated fresh G20 physical stop key remains active even in touch input mode,
+      // layout editor, map picker, or media gallery.
+      const stopIntent = g20StopGate.current.accept(sample, frame, fresh);
+      if (fresh && context.observingStop && stopIntent.action === 'stop') {
         physicalStickActiveRef.current = false;
         triggerControlHaptic('estop');
         voiceChatEstopRef.current?.();
-        lingtuEstopRef.current?.();
-        g20MotionGate.current.reset(); revokeOperationIntent(); resetControls(); interruptInput();
+        const lingtuRes = lingtuEstopRef.current?.();
+        if ((lingtuAvailableRef.current || lingtuHasTargetRef.current) && lingtuRes && typeof (lingtuRes as Promise<unknown>).then === 'function') {
+          void (lingtuRes as Promise<LingtuEstopOutcome>)
+            .then(outcome => {
+              if (mountedRef.current && outcome === 'unconfirmed') {
+                showHudNotice('停止未确认');
+              }
+            })
+            .catch(() => {
+              if (mountedRef.current) showHudNotice('停止未确认');
+            });
+        }
+        g20Gate.current.reset(context.observing);
+        g20MotionGate.current.reset();
+        revokeOperationIntent();
+        resetControls();
+        interruptInput();
         const latestOp = operationContextRef.current;
         if (latestOp.operationCallbacks?.stop && latestOp.runtimeState?.controlLink === 'connected') {
-          void Promise.resolve(latestOp.operationCallbacks.stop()).catch(() => undefined);
+          void Promise.resolve(latestOp.operationCallbacks.stop()).catch(() => {
+            if (mountedRef.current) showHudNotice('停止未确认');
+          });
         }
         return;
       }
+      if (layoutEditingRef.current || !context.observing || selectedSourceRef.current !== 'physical') return;
+      const intent = g20Gate.current.accept(sample, frame, fresh);
+      const motion = g20MotionGate.current.accept(sample, frame, fresh);
+      if (!fresh) { physicalStickActiveRef.current = false; interruptInput(); return; }
+      if (frame.pressed.includes('stop')) return;
       if (intent.action === 'toggleJointParams') {
         if (!settingsMenuRef.current) {
-          setStatusCardOpen(current => {
-            if (current) return false;
-            if (!context.allowed) return false;
+          if (statusCardOpenRef.current) {
+            setStatusCardOpen(false);
+          } else if (context.allowed) {
             setLeftCategory('policy');
             setSpeedLimitExpanded(false);
             setBodyHeightPanelOpen(false);
             setFaultPanelOpen(false);
             voiceChat.setOpen(false);
-            return true;
-          });
+            setStatusCardOpen(true);
+          }
         }
         return;
       }
       if (!context.allowed) return;
-      if (intent.action) { context.runOperation(intent.action, context.generation); return; }
+      if (intent.action && intent.action !== 'stop') { context.runOperation(intent.action, context.generation); return; }
       const prod = context.productionInput;
       const canSendSticks = Boolean(prod?.onSticks && (prod.ready || prod.touchReady));
-      const remoteOwnsRobot = context.controlOwner === 'robot-remote' || context.controlOwner === 'remote';
+      const physicalRemoteOwnsRobot = context.controlOwner === 'robot-remote' || context.controlOwner === 'robot-remote-avoid';
+      const lingtuAutonomyActive = lingtuAutonomousRef.current;
+      const remoteOwnsRobot = physicalRemoteOwnsRobot || (context.controlOwner === 'remote' && !lingtuAutonomyActive);
       if (remoteOwnsRobot) {
         physicalStickActiveRef.current = false;
+      } else if (lingtuAutonomyActive || lingtuTakeoverPendingRef.current) {
+        physicalStickActiveRef.current = false;
+        const limit = speedLimitRef.current;
+        const sens = sensitivityRef.current;
+        const rawDrive = applyForwardDirection(applyJoystickSensitivity({ x: frame.vector.leftX, y: frame.vector.leftY }, sens), forwardDirectionRef.current);
+        const rawTurn = applyJoystickSensitivity({ x: frame.vector.rightX, y: frame.vector.rightY }, sens);
+        const scaledDrive = scaleControlVector(rawDrive, limit);
+        const scaledTurn = scaleControlVector(rawTurn, limit);
+        const sticksMoving = scaledDrive.x !== 0 || scaledDrive.y !== 0 || scaledTurn.x !== 0;
+        if (sticksMoving && lingtuAutonomyActive && !lingtuTakeoverPendingRef.current && motion.send && intent.send) {
+          lingtuTakeoverPendingRef.current = true;
+          g20MotionGate.current.reset(context.allowed && context.motion);
+          const takeoverRes = lingtuTakeoverRef.current?.();
+          if (takeoverRes && typeof (takeoverRes as Promise<unknown>).then === 'function') {
+            void (takeoverRes as Promise<boolean>).finally(() => {
+              lingtuTakeoverPendingRef.current = false;
+            });
+          } else {
+            lingtuTakeoverPendingRef.current = false;
+          }
+        }
       } else if (motion.send && intent.send && context.motion && canSendSticks && prod?.onSticks) {
         const limit = speedLimitRef.current;
         const sens = sensitivityRef.current;
@@ -1483,7 +1728,6 @@ export function ControlScreen({
           }
         } else {
           physicalStickActiveRef.current = true;
-          lingtuTakeoverRef.current?.();
           if (!prod.ready) prod.onTouchBegin?.();
           prod.onSticks(scaledDrive, scaledTurn, sample.requestStartedAtMonotonicMs);
         }
@@ -1656,7 +1900,7 @@ export function ControlScreen({
     ? '已验证' : runtimeState?.deviceIdentity === 'bound-unverified'
       ? '待验证' : runtimeState?.deviceIdentity === 'unbound' ? '未绑定' : '未知';
   const faultLabel = runtimeState?.faultStatus === 'clear' ? '无故障' : runtimeState?.faultStatus === 'active' ? '有故障' : '未同步';
-  const controlOwnerLabel = ({ 'none': '就绪', 'this-device': '本机操控', 'remote': '远程操控中', 'robot-remote': '遥控器使用中', 'unknown': '状态未知' } as const)[runtimeState?.controlOwner ?? 'unknown'];
+  const controlOwnerLabel = ({ 'none': '就绪', 'this-device': '本机操控', 'remote': '远程操控中', 'robot-remote': '遥控器使用中', 'robot-remote-avoid': '遥控避障中', 'unknown': '状态未知' } as const)[runtimeState?.controlOwner ?? 'unknown'];
   const postureLabel = runtimeState?.posture === 'standing' ? '当前站立' : runtimeState?.posture === 'sitting' ? '当前坐下' : null;
   const motorLabel = runtimeState?.motorState === 'enabled' ? '电机已使能' : runtimeState?.motorState === 'disabled' ? '电机已失能' : null;
   const statusItems = [
@@ -1757,7 +2001,7 @@ export function ControlScreen({
       onPress={revokeOperationIntent} style={styles.modeMenuDismiss} />
     <ControlPanelMotion testID="control-mode-menu" style={[styles.modeMenu, {
       top: 24 + hudHeaderHeight,
-      width: Math.min(customPolicyCatalog ? 348 : 280, Math.max(0, viewport.width - 32)), backgroundColor: hudSurface, borderColor: hudBorder
+      width: Math.min(348, Math.max(0, viewport.width - 32)), backgroundColor: hudSurface, borderColor: hudBorder
     }]}>
       {glass.backdrop()}
       <ScrollView horizontal={!customPolicyCatalog} style={customPolicyCatalog ? { maxHeight: Math.max(160, (immersiveCanvasHeight || height) - 180), maxWidth: 340 } : undefined}
@@ -1825,12 +2069,12 @@ export function ControlScreen({
   const renderMinimalAction = (action: ControlOperation, label = controlOperationLabels[action]) => {
     const readiness = action !== 'stop' && (visibleConfirmation || selectingPolicy || settingsMenuOpen || postureMenuOpen)
       ? { ready: false, blockedReason: '请先确认或取消当前操作。' }
-      : getControlOperationReadiness({ action, readiness: operationReadiness, callbacks: operationCallbacks, runtimeState, foreground: appActive, leaving, inFlight: operationInFlight !== null });
+      : getControlOperationReadiness({ action, readiness: operationReadiness, callbacks: operationCallbacks, runtimeState, foreground: appActive, leaving, inFlight: action === 'stop' ? false : operationInFlight !== null });
     const state = operationStateFor(action, readiness);
     const statusBusy = ['submitted', 'accepted', 'executing'].includes(state.status);
-    const disabled = !readiness.ready || statusBusy;
-    const detail = state.detail ?? readiness.blockedReason;
     const isStop = action === 'stop';
+    const disabled = isStop ? !readiness.ready : (!readiness.ready || statusBusy);
+    const detail = state.detail ?? readiness.blockedReason;
     const icon = action === 'stand' ? 'arrow-up-outline' : action === 'sit' ? 'arrow-down-outline' : action === 'stop' ? 'stop-circle-outline' : action === 'enableMotor' ? 'flash-outline' : action === 'disableMotor' ? 'flash-off-outline' : 'options-outline';
     const iconColor = isStop ? '#FFFFFF' : readiness.ready && !statusBusy ? hudHeaderInk : hudHeaderMuted;
     const selected = runtimeState?.controlLink === 'connected' && ((action === 'stand' && runtimeState.posture === 'standing') || (action === 'sit' && runtimeState.posture === 'sitting'));
@@ -1890,12 +2134,16 @@ export function ControlScreen({
 
   const renderImmersiveAuthority = () => {
     const owner = runtimeState?.controlOwner;
-    if (owner !== 'robot-remote' && owner !== 'remote') return null;
-    const chipLabel = owner === 'robot-remote' ? '遥控器使用中' : '其他设备操控中';
+    if (owner !== 'robot-remote' && owner !== 'robot-remote-avoid' && owner !== 'remote') return null;
+    const chipLabel = owner === 'robot-remote'
+      ? '遥控器使用中'
+      : owner === 'robot-remote-avoid'
+        ? '遥控避障中'
+        : '其他设备操控中';
     return <View style={styles.referenceAuthority} testID="control-authority">
       <View style={styles.referenceAuthorityChip}>
         {glass.backdrop()}
-        <Ionicons name={owner === 'robot-remote' ? 'radio-outline' : 'laptop-outline'} size={16} color={hudHeaderMuted} />
+        <Ionicons name={owner === 'remote' ? 'laptop-outline' : 'radio-outline'} size={16} color={hudHeaderMuted} />
         <Text style={[styles.referenceAuthorityText, { color: hudHeaderMuted }]}>{chipLabel}</Text>
       </View>
     </View>;
@@ -1960,21 +2208,12 @@ export function ControlScreen({
   });
   voiceChatOpenRef.current = voiceChat.open;
   voiceChatEstopRef.current = voiceChat.onEstopVoice;
-  const lingtuHost = workspaceSettings?.connection?.host ?? videoProbeHost ?? firmwareUpdateHost ?? null;
-  const lingtuControl = useLingtuControl({
-    appActive: appActive && !leaving,
-    connected: voiceChatConnected,
-    endpoint: lingtuEndpoint,
-    host: lingtuHost,
-    onNotice: showHudNotice,
-  });
-  lingtuPanelOpenRef.current = lingtuControl.panelOpen;
-  lingtuEstopRef.current = lingtuControl.onEstop;
-  lingtuTakeoverRef.current = lingtuControl.onManualTakeover;
   useEffect(() => {
     if (!dismissWorkspaceOverlayRef) return;
     dismissWorkspaceOverlayRef.current = () => {
       if (confirmingHighSpeed) setConfirmingHighSpeed(false);
+      else if (mediaGalleryOpen) setMediaGalleryOpen(false);
+      else if (lingtuControl.pickingMap) lingtuControl.setPickingMap(false);
       else if (statusCardOpen) setStatusCardOpen(false);
       else if (lingtuControl.panelOpen) lingtuControl.setPanelOpen(false);
       else if (voiceChat.open) voiceChat.setOpen(false);
@@ -2095,7 +2334,7 @@ export function ControlScreen({
       refreshGestureCatalog();
     }
   };
-  const bodyHeightRemoteBlocked = runtimeState?.controlOwner === 'robot-remote' || runtimeState?.controlOwner === 'remote';
+  const bodyHeightRemoteBlocked = runtimeState?.controlOwner === 'robot-remote' || runtimeState?.controlOwner === 'robot-remote-avoid' || runtimeState?.controlOwner === 'remote';
   const bodyHeightLeased = Boolean(anyJoystickActive);
   const bodyHeightMoving = customMotionBlock !== null;
   const bodyHeightStanding = runtimeState?.posture === 'standing' || runtimeState?.fsmState === 'walking';
@@ -2262,9 +2501,9 @@ export function ControlScreen({
     || (voiceChat.isXiaosuanMode && voiceChat.capabilitiesSupported && voiceChat.capabilities.modules.voice_walk),
   );
   // Keep E-Stop live whenever robot control is connected or voice/LingTu motion is active,
-  // and never lock out repeat E-Stop taps while awaiting an earlier 'accepted'/'executing' poll.
-  const lingtuStopActive = lingtuControl.available;
-  const hudStopDisabled = (!stopReadiness.ready && !voiceStopActive && !lingtuStopActive) || stopState.status === 'submitted';
+  // and never lock out repeat E-Stop taps even while a previous stop RPC is still pending or unconfirmed.
+  const lingtuStopActive = Boolean(lingtuControl.available || lingtuControl.origin);
+  const hudStopDisabled = !stopReadiness.ready && !voiceStopActive && !lingtuStopActive;
   const handleEmergencyStop = () => {
     dismissHudSettingsForAction();
     recoveryOperator.clearError();
@@ -2281,10 +2520,25 @@ export function ControlScreen({
     } else {
       triggerControlHaptic('estop');
       voiceChatEstopRef.current?.();
-      lingtuEstopRef.current?.();
+      const lingtuRes = lingtuEstopRef.current?.();
       resetControls();
       interruptInput();
-      if (voiceStopActive || lingtuStopActive) showHudNotice('已急停');
+      if (lingtuStopActive) {
+        if (lingtuRes && typeof (lingtuRes as Promise<unknown>).then === 'function') {
+          void (lingtuRes as Promise<LingtuEstopOutcome>)
+            .then(outcome => {
+              if (!mountedRef.current) return;
+              showHudNotice(outcome === 'confirmed' ? '已急停' : '停止未确认');
+            })
+            .catch(() => {
+              if (mountedRef.current) showHudNotice('停止未确认');
+            });
+        } else {
+          showHudNotice('停止未确认');
+        }
+      } else if (voiceStopActive) {
+        showHudNotice('已停止语音');
+      }
     }
   };
   const recoveryPanel = recovery ? RobotRecoveryControls({
@@ -2318,37 +2572,38 @@ export function ControlScreen({
   };
   const toggleForwardDirection = () => {
     handleCancel();
-    setForwardDirection(prev => {
-      const next: HudForwardDirection = prev === 'front' ? 'rear' : 'front';
-      const label = next === 'rear' ? '已切换为后向操控' : '已恢复前向操控';
-      showHudNotice(label);
-      playControlFeedbackCue(label, soundVolumePercent, voiceBroadcastEnabled, {
-        speak: speakNativeVoiceText,
-        tone: playNativeFeedbackTone,
-      });
-      return next;
+    const next: HudForwardDirection = forwardDirection === 'front' ? 'rear' : 'front';
+    setForwardDirection(next);
+    const label = next === 'rear' ? '已切换为后向操控' : '已恢复前向操控';
+    showHudNotice(label);
+    playControlFeedbackCue(label, soundVolumePercent, voiceBroadcastEnabled, {
+      speak: speakNativeVoiceText,
+      tone: playNativeFeedbackTone,
     });
   };
   const toggleMicrophone = () => {
     if (micSessionRef.current) {
+      micSeqRef.current += 1;
       micSessionRef.current.stop();
       micSessionRef.current = null;
       setMicrophoneActive(false);
       setMicrophoneError(null);
       return;
     }
+    const seq = ++micSeqRef.current;
     setMicrophoneError(null);
     void startLocalMicrophoneCapture()
       .then(session => {
-        if (!mountedRef.current || !appActive) {
+        if (!mountedRef.current || !operationContextRef.current.appActive || seq !== micSeqRef.current) {
           session.stop();
           return;
         }
+        micSessionRef.current?.stop();
         micSessionRef.current = session;
         setMicrophoneActive(true);
       })
       .catch(caught => {
-        if (mountedRef.current) {
+        if (mountedRef.current && seq === micSeqRef.current) {
           setMicrophoneActive(false);
           setMicrophoneError(caught instanceof Error && caught.message ? caught.message : '麦克风不可用');
         }
@@ -2518,6 +2773,7 @@ export function ControlScreen({
         setBodyHeightPanelOpen(false);
         voiceChat.setOpen(false);
         lingtuControl.setPanelOpen(false);
+        lingtuControl.setPickingMap(false);
       }
       return next;
     });
@@ -2534,7 +2790,7 @@ export function ControlScreen({
     return () => clearTimeout(timer);
   }, [rawSessionError, isCriticalSessionError]);
   const passiveFeedbackSuppressed = Boolean(
-    settingsMenuOpen || statusCardOpen || lingtuControl.panelOpen || leftCategory === 'action' || voiceChat.open
+    settingsMenuOpen || statusCardOpen || lingtuControl.panelOpen || lingtuControl.pickingMap || leftCategory === 'action' || voiceChat.open
     || bodyHeightPanelOpen || speedLimitExpanded || faultPanelOpen || joystickSettingsOpen || inputSettingsOpen,
   );
   const visibleSessionError = rawSessionError
@@ -2558,6 +2814,7 @@ export function ControlScreen({
         ? () => {
           setStatusCardOpen(false);
           lingtuControl.setPanelOpen(false);
+          lingtuControl.setPickingMap(false);
           setFaultPanelOpen(false);
           setSpeedLimitExpanded(false);
           setBodyHeightPanelOpen(false);
@@ -2646,6 +2903,8 @@ export function ControlScreen({
         const next = !value;
         if (next) {
           setStatusCardOpen(false);
+          setMediaGalleryOpen(false);
+          lingtuControl.setPanelOpen(false);
           setLeftCategory('policy');
           setBodyHeightPanelOpen(false);
         }
@@ -2696,6 +2955,8 @@ export function ControlScreen({
           return;
         }
         setStatusCardOpen(false);
+        setMediaGalleryOpen(false);
+        lingtuControl.setPanelOpen(false);
         voiceChat.setOpen(false);
         setFaultPanelOpen(false);
         setSpeedLimitExpanded(false);
@@ -2960,6 +3221,30 @@ export function ControlScreen({
         onChangeDogVolume: voiceChat.isXiaosuanMode ? voiceChat.onSetDogVolume : undefined,
         dogQuietMode: voiceChat.isXiaosuanMode ? voiceChat.quietMode : undefined,
         onToggleDogQuietMode: voiceChat.isXiaosuanMode ? voiceChat.onToggleQuietMode : undefined,
+        dogSoundConfig: voiceChat.isXiaosuanMode ? (voiceChat.soundConfig ?? null) : null,
+        dogSoundConfigBusy: voiceChat.isXiaosuanMode ? Boolean(voiceChat.soundConfigBusy) : false,
+        onUpdateDogSoundConfig: voiceChat.isXiaosuanMode && voiceChat.soundConfig && voiceChat.onUpdateSoundConfig
+          ? (patch) => {
+            void voiceChat.onUpdateSoundConfig(patch).then(ok => {
+              if (mountedRef.current) showHudNotice(ok ? '提示音已更新' : '设置失败');
+            });
+          }
+          : undefined,
+        onPreviewDogEarcon: voiceChat.isXiaosuanMode && voiceChat.soundConfig && voiceChat.onPreviewEarcon
+          ? (earconId) => {
+            triggerControlHaptic('confirm');
+            if (dogEarconTimerRef.current) clearTimeout(dogEarconTimerRef.current);
+            setActiveDogEarconId(earconId);
+            dogEarconTimerRef.current = setTimeout(() => {
+              dogEarconTimerRef.current = null;
+              if (mountedRef.current) setActiveDogEarconId(null);
+            }, 900);
+            void voiceChat.onPreviewEarcon(earconId).then(ok => {
+              if (mountedRef.current) showHudNotice(ok ? '已试听' : '试听失败');
+            });
+          }
+          : undefined,
+        activeDogEarconId,
         voiceBroadcastEnabled,
         onToggleVoiceBroadcast: () => setVoiceBroadcastEnabled(prev => {
           const next = !prev;
@@ -2992,8 +3277,55 @@ export function ControlScreen({
           setBodyHeightPanelOpen(false);
           voiceChat.setOpen(true);
         },
-        robotWifiHost: firmwareUpdateHost ?? videoProbeHost ?? null,
+        robotWifiHost: immersiveConnectionReady ? (firmwareUpdateHost ?? videoProbeHost ?? null) : null,
+        hotspotReleaseRef: settingsHotspotReleaseRef,
+        onHotspotPasswordChanged: (info) => {
+          showHudNotice(info.usingDefaultPassword ? '已恢复默认密码' : '热点密码已更新');
+          const activeHost = firmwareUpdateHost ?? videoProbeHost ?? null;
+          if (activeHost === '192.168.50.1' && info.reloadScheduled) {
+            if (settingsHotspotRescanTimerRef.current) clearTimeout(settingsHotspotRescanTimerRef.current);
+            settingsHotspotRescanTimerRef.current = setTimeout(() => {
+              settingsHotspotRescanTimerRef.current = null;
+              if (!mountedRef.current) return;
+              settingsHotspotReleaseRef.current();
+              setHotspotScanPulse(count => count + 1);
+            }, 1200);
+          }
+        },
+        onHotspotRenamed: (info) => {
+          showHudNotice(`热点已改为 ${info.ssid}`);
+          const activeHost = firmwareUpdateHost ?? videoProbeHost ?? null;
+          if (activeHost === '192.168.50.1' && info.reloadScheduled) {
+            if (settingsHotspotRescanTimerRef.current) clearTimeout(settingsHotspotRescanTimerRef.current);
+            settingsHotspotRescanTimerRef.current = setTimeout(() => {
+              settingsHotspotRescanTimerRef.current = null;
+              if (!mountedRef.current) return;
+              settingsHotspotReleaseRef.current();
+              setHotspotScanPulse(count => count + 1);
+            }, 1200);
+          }
+        },
+        onRobotSingleNicSwitched: (info) => {
+          showHudNotice(`已切换 ${info.ssid}`);
+          settingsHotspotReleaseRef.current();
+          setHotspotScanPulse(count => count + 1);
+        },
         onRobotWifiNotice: showHudNotice,
+        onSwitchRobotWifiIp: workspaceSettings?.connection
+          ? async (nextIp: string) => {
+            const cleanIp = nextIp.trim();
+            if (!cleanIp) return false;
+            settingsHotspotReleaseRef.current();
+            setHostDraft(cleanIp);
+            setPortDraft('13145');
+            const ok = await workspaceSettings.connection!.onConnectControl(cleanIp, 13145);
+            if (ok && mountedRef.current) {
+              closeAllHudSettings();
+              showHudNotice(`已连 ${cleanIp}`);
+            }
+            return ok;
+          }
+          : undefined,
         inlineConnection: workspaceSettings?.connection ? {
           hostDraft,
           portDraft,
@@ -3130,6 +3462,35 @@ export function ControlScreen({
       recordingDurationLabel: mediaCapture.recordingDurationLabel,
       onToggleRecord: () => { void mediaCapture.toggleRecording(); },
       onCapturePhoto: () => { void mediaCapture.capturePhoto(); },
+      mediaGalleryOpen,
+      mediaGalleryThumbUri: mediaCapture.lastSavedUri ?? mediaGalleryThumbUri,
+      onToggleMediaGallery: mediaGallerySupported ? () => {
+        const next = !mediaGalleryOpen;
+        if (next) {
+          setStatusCardOpen(false);
+          lingtuControl.setPanelOpen(false);
+          lingtuControl.setPickingMap(false);
+          voiceChat.setOpen(false);
+          setLeftCategory('policy');
+          setJointTempOpen(false);
+          setJointParamsOpen(false);
+          setFaultPanelOpen(false);
+          setSpeedLimitExpanded(false);
+          setBodyHeightPanelOpen(false);
+        }
+        setMediaGalleryOpen(next);
+      } : undefined,
+      mediaGalleryOverlay: mediaGalleryOpen ? (
+        <MediaGalleryModal
+          accentTone={accentTone}
+          maxHeight={Math.max(220, Math.min(460, effectiveSafeHeight - 108))}
+          maxWidth={Math.max(320, Math.min(760, effectiveSafeWidth - 36))}
+          onClose={handleCloseMediaGallery}
+          onItemsChanged={handleMediaGalleryItemsChanged}
+          onNotice={showHudNotice}
+          refreshToken={mediaCapture.mediaRevision}
+        />
+      ) : null,
       depthActive: depthModeActive,
       onToggleDepth: () => {
         const next = !depthModeActive;
@@ -3145,44 +3506,43 @@ export function ControlScreen({
       ) : null,
       forwardDirection,
       onReverseDirection: toggleForwardDirection,
-      onChargePress: () => showHudNotice('需自动充电桩'),
       jointTempOpen,
-      onToggleJointTemp: () => setJointTempOpen(prev => {
-        const next = !prev;
+      onToggleJointTemp: () => {
+        const next = !jointTempOpen;
         if (next) {
           setStatusCardOpen(false);
           setLeftCategory('policy');
           setBodyHeightPanelOpen(false);
           voiceChat.setOpen(false);
         }
-        return next;
-      }),
+        setJointTempOpen(next);
+      },
       tempModuleKind,
       onTempModuleKindChange: setTempModuleKind,
       jointParamsOpen,
-      onToggleJointParams: () => setJointParamsOpen(prev => {
-        const next = !prev;
+      onToggleJointParams: () => {
+        const next = !jointParamsOpen;
         if (next) {
           setStatusCardOpen(false);
           setLeftCategory('policy');
           setBodyHeightPanelOpen(false);
           voiceChat.setOpen(false);
         }
-        return next;
-      }),
+        setJointParamsOpen(next);
+      },
       selectedLegId,
       onSelectLegId: setSelectedLegId,
       faultPanelOpen,
-      onToggleFaultPanel: () => setFaultPanelOpen(prev => {
-        const next = !prev;
+      onToggleFaultPanel: () => {
+        const next = !faultPanelOpen;
         if (next) {
           setStatusCardOpen(false);
           setLeftCategory('policy');
           setBodyHeightPanelOpen(false);
           voiceChat.setOpen(false);
         }
-        return next;
-      }),
+        setFaultPanelOpen(next);
+      },
       voiceChatOpen: voiceChat.open,
       voiceChatStatusLabel: voiceChat.statusLabel,
       voiceChatActive: voiceChat.listening || voiceChat.busy || voiceChat.phase === 'speaking' || voiceChat.phase === 'awaiting' || Boolean(voiceChat.activeMove?.active),
@@ -3198,6 +3558,7 @@ export function ControlScreen({
         if (next) {
           setStatusCardOpen(false);
           lingtuControl.setPanelOpen(false);
+          lingtuControl.setPickingMap(false);
           setLeftCategory('policy');
           setJointTempOpen(false);
           setJointParamsOpen(false);
@@ -3222,10 +3583,27 @@ export function ControlScreen({
       lingtuModeLabel: lingtuControl.available ? lingtuControl.modeLabel : undefined,
       lingtuModeTone: lingtuControl.available ? lingtuControl.modeTone : undefined,
       lingtuPanelOpen: lingtuControl.available && lingtuControl.panelOpen,
+      lingtuAvoidAvailable: Boolean(
+        lingtuControl.available
+        && lingtuControl.state
+        && !lingtuControl.state.estopActive
+        && (lingtuControl.state.mode === 'teleop' || lingtuControl.state.mode === 'teleop_avoid'),
+      ),
+      lingtuAvoidActive: lingtuControl.state?.mode === 'teleop_avoid',
+      lingtuBusy: lingtuControl.busy || Boolean(lingtuControl.state?.switching),
+      onToggleLingtuAvoid: lingtuControl.available ? () => { void lingtuControl.toggleAvoid(); } : undefined,
+      lingtuControlBadge: lingtuControl.available
+        ? (lingtuControl.controlBadge
+          ?? (runtimeState?.controlOwner === 'this-device' ? { label: '手机手控', tone: 'ok' as const } : null))
+        : null,
+      lingtuControlCue: lingtuControl.available ? lingtuControl.controlCue : null,
+      lingtuLocalizationLabel: lingtuControl.localization?.label ?? null,
+      lingtuLocalizationTone: lingtuControl.localization?.tone ?? 'idle',
       onToggleLingtuPanel: lingtuControl.available ? () => {
         const next = !lingtuControl.panelOpen;
         if (next) {
           setStatusCardOpen(false);
+          setMediaGalleryOpen(false);
           setLeftCategory('policy');
           setJointTempOpen(false);
           setJointParamsOpen(false);
@@ -3236,12 +3614,25 @@ export function ControlScreen({
         }
         lingtuControl.setPanelOpen(next);
       } : undefined,
-      lingtuPanel: lingtuControl.available && lingtuControl.panelOpen ? (
+      lingtuPanel: lingtuControl.available ? (
         <LingtuModePanel
           accentTone={accentTone}
           controller={lingtuControl}
           maxHeight={Math.max(180, effectiveSafeHeight - 110)}
           onClose={() => lingtuControl.setPanelOpen(false)}
+        />
+      ) : null,
+      lingtuMapPickerOpen: lingtuControl.available && lingtuControl.pickingMap,
+      onCloseLingtuMapPicker: () => lingtuControl.setPickingMap(false),
+      lingtuMapPickerOverlay: lingtuControl.available && lingtuControl.pickingMap ? (
+        <LingtuMapPickerModal
+          accentTone={accentTone}
+          controller={lingtuControl}
+          fullScreen
+          maxHeight={effectiveSafeHeight}
+          maxWidth={effectiveSafeWidth}
+          onClose={() => lingtuControl.setPickingMap(false)}
+          safeInsets={landscapeSafeInsets}
         />
       ) : null,
       showVirtualDiscControls,
@@ -3421,6 +3812,34 @@ export function ControlScreen({
           runFromSettings('playGesture', name);
         }
       },
+      dogVolumePercent: voiceChat.isXiaosuanMode ? (voiceChat.dogVolume ?? soundVolumePercent) : undefined,
+      onChangeDogVolume: voiceChat.isXiaosuanMode ? voiceChat.onSetDogVolume : undefined,
+      dogQuietMode: voiceChat.isXiaosuanMode ? voiceChat.quietMode : undefined,
+      onToggleDogQuietMode: voiceChat.isXiaosuanMode ? voiceChat.onToggleQuietMode : undefined,
+      dogSoundConfig: voiceChat.isXiaosuanMode ? (voiceChat.soundConfig ?? null) : null,
+      dogSoundConfigBusy: voiceChat.isXiaosuanMode ? Boolean(voiceChat.soundConfigBusy) : false,
+      onUpdateDogSoundConfig: voiceChat.isXiaosuanMode && voiceChat.soundConfig && voiceChat.onUpdateSoundConfig
+        ? (patch) => {
+          void voiceChat.onUpdateSoundConfig(patch).then(ok => {
+            if (mountedRef.current) showHudNotice(ok ? '提示音已更新' : '设置失败');
+          });
+        }
+        : undefined,
+      onPreviewDogEarcon: voiceChat.isXiaosuanMode && voiceChat.soundConfig && voiceChat.onPreviewEarcon
+        ? (earconId) => {
+          triggerControlHaptic('confirm');
+          if (dogEarconTimerRef.current) clearTimeout(dogEarconTimerRef.current);
+          setActiveDogEarconId(earconId);
+          dogEarconTimerRef.current = setTimeout(() => {
+            dogEarconTimerRef.current = null;
+            if (mountedRef.current) setActiveDogEarconId(null);
+          }, 900);
+          void voiceChat.onPreviewEarcon(earconId).then(ok => {
+            if (mountedRef.current) showHudNotice(ok ? '已试听' : '试听失败');
+          });
+        }
+        : undefined,
+      activeDogEarconId,
     }) : null}
     {renderImmersiveAuthority()}
     {showTelemetry && !settingsMenuOpen ? <View pointerEvents="none" testID="control-telemetry-center" style={styles.referenceCenterTelemetry}>{renderImmersiveTelemetry()}</View> : null}
@@ -3653,10 +4072,12 @@ export function ControlScreen({
                     <Text accessibilityRole="header" style={[styles.label, { color: colors.ink }]}>{group.title}</Text>
                     <View style={[styles.operationRows, layout.useColumns && styles.operationActionsRow]}>
                       {group.actions.map(action => {
-                        const readiness = visibleConfirmation || selectingPolicy ? { ready: false, blockedReason: '请先确认或取消当前操作。' } : getControlOperationReadiness({ action, readiness: operationReadiness, callbacks: operationCallbacks, runtimeState, foreground: appActive, leaving, inFlight: operationInFlight !== null, });
+                        const readiness = action !== 'stop' && (visibleConfirmation || selectingPolicy)
+                          ? { ready: false, blockedReason: '请先确认或取消当前操作。' }
+                          : getControlOperationReadiness({ action, readiness: operationReadiness, callbacks: operationCallbacks, runtimeState, foreground: appActive, leaving, inFlight: action === 'stop' ? false : operationInFlight !== null });
                         const state = operationStateFor(action, readiness);
                         const statusBusy = ['submitted', 'accepted', 'executing'].includes(state.status);
-                        const disabled = !readiness.ready || statusBusy;
+                        const disabled = action === 'stop' ? !readiness.ready : (!readiness.ready || statusBusy);
                         const detail = state.detail ?? readiness.blockedReason;
                         return <View key={action} style={[styles.operationRow, layout.useColumns && styles.operationCell]}>
                           <Pressable accessibilityLabel={controlOperationLabels[action]} accessibilityRole="button"
@@ -3986,8 +4407,8 @@ const styles = StyleSheet.create({
   inputSourceOptions: { flexDirection: 'row', gap: 6 },
   inputSourceOption: { alignItems: 'center', borderRadius: 14, flex: 1, flexDirection: 'row', gap: 5, justifyContent: 'center', minHeight: 40, paddingHorizontal: 7 },
   terrainModeCard: { borderRadius: 18, gap: 7, padding: 10 },
-  terrainModeOptions: { flexDirection: 'row', gap: 6 },
-  terrainModeOption: { alignItems: 'center', borderRadius: 12, borderWidth: StyleSheet.hairlineWidth, flex: 1, justifyContent: 'center', minHeight: 40, paddingHorizontal: 6 },
+  terrainModeOptions: { flexDirection: 'row', flexWrap: 'wrap', gap: 6 },
+  terrainModeOption: { alignItems: 'center', borderRadius: 12, borderWidth: StyleSheet.hairlineWidth, flexBasis: '31%', flexGrow: 1, justifyContent: 'center', minHeight: 40, paddingHorizontal: 6 },
   sticks: { alignItems: 'center', justifyContent: 'center', paddingVertical: 4 },
   recall: { alignItems: 'center', justifyContent: 'center', flexDirection: 'row', gap: 6, minHeight: 48, borderRadius: 18, padding: 8 },
   portraitVideoStage: { aspectRatio: 16 / 9, borderRadius: 18, overflow: 'hidden', backgroundColor: '#121212', marginBottom: 12, width: '100%' },

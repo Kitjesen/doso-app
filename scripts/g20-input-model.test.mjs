@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { beginG20Calibration, G20IntentGate, isG20Calibrated, learnG20Axis, learnG20Button,
+import { beginG20Calibration, G20IntentGate, isG20Calibrated, isG20StopButtonPressed, learnG20Axis, learnG20Button,
   parseG20Sample, projectG20Input } from '../src/features/control/g20InputModel.ts';
 
 function sample(changes = {}, extra = {}) {
@@ -172,4 +172,14 @@ test('authority ABA captures a new fence and stale resets cannot discard it', ()
   assert.equal(gate.accept(sample({}, { sequence: 5, requestStartedAtMonotonicMs: 1101 }), frame([], true), true).send, false);
   gate.accept(sample({}, { sequence: 6, requestStartedAtMonotonicMs: 1102 }), frame(), true);
   assert.equal(gate.accept(sample({}, { sequence: 7, requestStartedAtMonotonicMs: 1103 }), frame([], true), true).send, true);
+});
+
+test('independent G20 stop button detection succeeds even while another normal button is mid-transition', () => {
+  let calibration = calibrated();
+  calibration = learnG20Button(calibration, 'stop', sample({ 8: 1950 }));
+  calibration = learnG20Button(calibration, 'stand', sample({ 5: 1050 }));
+  const mixedTransition = sample({ 8: 1950, 5: 1250 });
+  assert.throws(() => projectG20Input(calibration, mixedTransition), err => err?.ambiguousButton === true);
+  assert.equal(isG20StopButtonPressed(calibration, mixedTransition), true, 'mapped stop button must remain detectable during non-stop button transition');
+  assert.equal(isG20StopButtonPressed(calibration, sample({ 8: 1950, 5: 1250 }, { generation: 99 })), false, 'mismatched config generation must reject stop detection');
 });

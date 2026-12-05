@@ -568,7 +568,7 @@ test('the live control session preserves advertised terrain slots and dispatches
     assert.equal(state.terrainMode.current, 'flat');
     assert.equal(state.terrainMode.source, 'device');
     assert.deepEqual(getControlTerrainModeOptions(state).map(option => option.id), ['flat', 'stairs']);
-    assert.deepEqual(getControlTerrainPolicies(state).map(option => option.profileId), ['w5_89999', 'cts_v39_61128', null]);
+    assert.deepEqual(getControlTerrainPolicies(state).map(option => option.profileId), ['w5_89999', 'cts_v39_61128', null, null, null]);
     await f.session.action('switch-profile', 'cts_v39_61128');
     assert.deepEqual(f.calls.find(call => call[0] === 'action'), ['action', 'switch-profile', 'cts_v39_61128']);
     f.advance(1500);
@@ -1493,7 +1493,7 @@ test('motion slot commands and UI selection remain unchanged after robot model r
     try {
       await f.session.connect(endpoint, 'doso-g20@robot');
       assert.equal(f.session.runtimeState.currentPolicy.id, 'flat');
-      assert.deepEqual(getControlTerrainPolicies(f.session.runtimeState).map(mode => mode.profileId), ['flat', 'stairs', null]);
+      assert.deepEqual(getControlTerrainPolicies(f.session.runtimeState).map(mode => mode.profileId), ['flat', 'stairs', null, null, null]);
       for (const target of ['stairs', 'flat']) {
         await f.session.action('switch-profile', target);
         assert.equal(f.session.runtimeState.currentPolicy.id, target);
@@ -1865,7 +1865,7 @@ test('bodyHeight exposes fallback/advertised bounds, switches height mode cleanl
     await f.session.connect(endpoint, 'doso-g20@robot');
     // Locomotion terrain tabs remain strictly flat/stairs (never height or recovery).
     assert.deepEqual(f.session.runtimeState.policyOptions.map(o => o.id), ['flat', 'stairs']);
-    assert.deepEqual(getControlTerrainPolicies(f.session.runtimeState).map(o => o.profileId), ['flat', 'stairs', null]);
+    assert.deepEqual(getControlTerrainPolicies(f.session.runtimeState).map(o => o.profileId), ['flat', 'stairs', null, null, null]);
     assert.deepEqual(f.session.bodyHeight, {
       available: true, modeId: 'height', active: false, supported: false,
       currentHeightM: null, targetHeightM: null, defaultHeightM: 0.375, minHeightM: 0.25, maxHeightM: 0.50, rateMps: 0.05,
@@ -2353,6 +2353,102 @@ test('slow emergencyStop interrupt keeps controlLink connected while awaiting co
     assert.equal(f.session.runtimeState.controlLink, 'connected', 'in-flight emergencyStop must not flip controlLink to disconnected');
     resolveStop();
     await stopping;
+  } finally {
+    f.session.dispose();
+  }
+});
+
+test('delegated RC avoidance reports robot-remote-avoid and 遥控避障中 instead of 其他设备操控中', async () => {
+  const f = fixture();
+  try {
+    await f.session.connect(endpoint, 'fixture');
+    f.set({ fsmKind: 'standing', motorOutputEnabled: true, owner: 'grpc', grpcLeaseActive: true });
+    await f.session.refresh();
+    assert.equal(f.session.runtimeState.controlOwner, 'remote');
+    assert.equal(f.session.touchBlockedReason, '其他设备操控中');
+    assert.equal(f.session.operationReadiness.switchPolicy.blockedReason, '其他设备操控中');
+
+    f.session.setDelegatedAvoid(true);
+    assert.equal(f.session.runtimeState.controlOwner, 'robot-remote-avoid');
+    assert.equal(f.session.touchBlockedReason, '遥控避障中');
+    assert.equal(f.session.operationReadiness.switchPolicy.blockedReason, '遥控避障中');
+
+    f.session.setDelegatedAvoid(false);
+    assert.equal(f.session.runtimeState.controlOwner, 'remote');
+    assert.equal(f.session.touchBlockedReason, '其他设备操控中');
+  } finally {
+    await f.session.disconnect();
+  }
+});
+
+test('emergencyStop rejecting stop_unconfirmed after background disconnect preserves stop_unconfirmed latch across foreground return', async () => {
+  const f = fixture();
+  try {
+    await f.session.connect(endpoint, 'fixture');
+    // No local lease acquired (authorityTouched === false), e.g., robot moving autonomously.
+    let rejectEmergencyStop;
+    f.transport.emergencyStop = () => new Promise((_, reject) => {
+      rejectEmergencyStop = reject;
+    });
+    const stopPromise = f.session.emergencyStop();
+    // Simulate app backgrounding before emergencyStop settles.
+    await f.session.disconnect();
+    assert.equal(f.session.canReconnectAfterFailure, false, 'in-flight emergencyStop across disconnect must latch stop_unconfirmed');
+    rejectEmergencyStop({ code: 'stop_unconfirmed' });
+    await assert.rejects(stopPromise, /停止请求未确认/);
+    assert.equal(f.session.canReconnectAfterFailure, false, 'late stop_unconfirmed after disconnect must keep automatic reconnect locked');
+    assert.equal(f.session.state.failureCode, 'stop_unconfirmed');
+  } finally {
+    f.session.dispose();
+  }
+});
+
+test('spin (handstand) and jump slots switch cleanly and scale sticks yaw only in spin mode', async () => {
+  const capabilities = ['flat', 'stairs', 'platform', 'handstand', 'jump'].map(id => ({
+    id,
+    kind: 'locomotion',
+    available: true,
+    availability: 'available',
+    label: '',
+    unavailableReason: '',
+    profileId: `${id}_model`,
+  }));
+  const makeProfile = (activeModeId = 'flat') => ({
+    current: `${activeModeId}_model`,
+    available: capabilities.map(c => c.profileId),
+    descriptions: capabilities.map(c => c.id),
+    currentDescription: activeModeId,
+    activeModeId,
+    modeCapabilities: capabilities,
+  });
+  const f = fixture(makeProfile('flat'));
+  let activeSlot = 'flat';
+  f.transport.action = async (id, action, slot) => {
+    f.calls.push(['action', action, slot]);
+    if (action === 'switch-profile' && slot) activeSlot = slot;
+    return f.reply({ profile: makeProfile(activeSlot) });
+  };
+  try {
+    await f.session.connect(endpoint, 'doso-g20@robot');
+    f.set({ fsmKind: 'standing', motorOutputEnabled: true, readyForWalk: true });
+    await f.session.refresh();
+    await f.session.acquire();
+    await f.session.sticks({ x: 0, y: 0 }, { x: -1, y: 0 });
+    assert.deepEqual(f.calls.filter(c => c[0] === 'input').at(-1), ['input', 0, 0, 1]);
+
+    await f.session.action('switch-profile', 'handstand');
+    assert.equal(f.session.runtimeState.currentPolicy?.id, 'handstand');
+    assert.equal(f.session.runtimeState.terrainMode?.current, 'spin');
+    await f.session.acquire();
+    await f.session.sticks({ x: 0, y: 0 }, { x: 1, y: 0 });
+    assert.deepEqual(f.calls.filter(c => c[0] === 'input').at(-1), ['input', 0, 0, -7.5]);
+
+    await f.session.action('switch-profile', 'jump');
+    assert.equal(f.session.runtimeState.currentPolicy?.id, 'jump');
+    assert.equal(f.session.runtimeState.terrainMode?.current, 'jump');
+    await f.session.acquire();
+    await f.session.sticks({ x: 0, y: 0 }, { x: 1, y: 0 });
+    assert.deepEqual(f.calls.filter(c => c[0] === 'input').at(-1), ['input', 0, 0, -1]);
   } finally {
     f.session.dispose();
   }

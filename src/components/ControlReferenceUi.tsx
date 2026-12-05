@@ -15,8 +15,55 @@ import type { HudForwardDirection, HudGestureCategoryId, HudGestureInput } from 
 import { Text } from './AppText';
 import type { ControlInputSource, ControlRuntimeState } from '../features/control/controlOperations';
 import type { ControlAccentTone, StandbySceneId, VideoQualityPreset } from '../features/control/controlPreferences';
+import type { XiaosuanSoundConfigPatch, XiaosuanSoundConfigSnapshot } from '../services/lingtuVoiceChat';
 import { WifiDiscoveryPanel } from '../screens/WifiDiscoveryPanel';
 import { RobotWifiProvisionCard } from './RobotWifiProvisionCard';
+
+const DOG_SOUND_PRESETS = [
+  {
+    id: 'quiet',
+    label: '安静',
+    config: { safetyAlerts: true, voiceCues: false, motionNavMode: 'off' as const, obstacleChimes: false, thinkingCues: false },
+  },
+  {
+    id: 'standard',
+    label: '标准',
+    config: { safetyAlerts: true, voiceCues: true, motionNavMode: 'off' as const, obstacleChimes: false, thinkingCues: false },
+  },
+  {
+    id: 'full',
+    label: '完整',
+    config: { safetyAlerts: true, voiceCues: true, motionNavMode: 'voice' as const, obstacleChimes: true, thinkingCues: true },
+  },
+] as const;
+
+const DOG_EARCON_PREVIEWS = [
+  { id: 'wake_soft', label: '唤醒' },
+  { id: 'ack_ding', label: '确认' },
+  { id: 'goal_reached', label: '到达' },
+  { id: 'obstacle_warn', label: '避障' },
+  { id: 'battery_low', label: '低电' },
+  { id: 'estop_alarm', label: '急停' },
+] as const;
+
+function resolveDogSoundPresetId(
+  cfg: XiaosuanSoundConfigSnapshot | null | undefined,
+): 'quiet' | 'standard' | 'full' | 'custom' {
+  if (!cfg) return 'standard';
+  for (const preset of DOG_SOUND_PRESETS) {
+    const c = preset.config;
+    if (
+      cfg.safetyAlerts === c.safetyAlerts
+      && cfg.voiceCues === c.voiceCues
+      && cfg.motionNavMode === c.motionNavMode
+      && cfg.obstacleChimes === c.obstacleChimes
+      && cfg.thinkingCues === c.thinkingCues
+    ) {
+      return preset.id;
+    }
+  }
+  return 'custom';
+}
 
 export const controlHudColors = {
   ink: '#F2F2F2',
@@ -293,6 +340,11 @@ type SettingsProps = {
   onChangeDogVolume?: (next: number) => void;
   dogQuietMode?: boolean;
   onToggleDogQuietMode?: () => void;
+  dogSoundConfig?: XiaosuanSoundConfigSnapshot | null;
+  dogSoundConfigBusy?: boolean;
+  activeDogEarconId?: string | null;
+  onUpdateDogSoundConfig?: (patch: XiaosuanSoundConfigPatch) => void;
+  onPreviewDogEarcon?: (earconId: string) => void;
   voiceBroadcastEnabled?: boolean;
   onToggleVoiceBroadcast?: () => void;
   onTestAudioCue?: () => void;
@@ -304,7 +356,12 @@ type SettingsProps = {
   inlineConnection?: InlineConnectionSettingsProps;
   robotWifiHost?: string | null;
   onRobotWifiNotice?: (message: string) => void;
+  onSwitchRobotWifiIp?: (ip: string) => Promise<boolean>;
   hotspotScanPulse?: number;
+  hotspotReleaseRef?: { current: () => void };
+  onHotspotRenamed?: (info: { ssid: string; previousSsid: string | null; reloadScheduled: boolean }) => void;
+  onHotspotPasswordChanged?: (info: { ssid: string | null; usingDefaultPassword: boolean; reloadScheduled: boolean }) => void;
+  onRobotSingleNicSwitched?: (info: { ssid: string; ipAddress: string | null }) => void;
   onStopNow?: () => void;
   stopDisabled?: boolean;
   onOpenHudJointParams?: () => void;
@@ -463,7 +520,7 @@ export function renderControlSettings(p: SettingsProps) {
     </Text>
   );
 
-  const toggle = (id: string, val: boolean | undefined, change?: () => void, labelOverride?: string) => (
+  const toggle = (id: string, val: boolean | undefined, change?: () => void, labelOverride?: string, compactToggle = false) => (
     <FsdSwitch
       testID={id}
       accessibilityLabel={
@@ -476,11 +533,16 @@ export function renderControlSettings(p: SettingsProps) {
           'control-setting-latency': '低延迟模式',
           'control-setting-recording': '自动录像',
           'control-setting-quiet-mode': '轻声模式',
+          'control-setting-dog-voice-cues': '交互提示音',
+          'control-setting-dog-safety-alerts': '安全告警音',
+          'control-setting-dog-obstacle-chimes': '避障提示音',
+          'control-setting-dog-thinking-cues': '思考提示音',
           'control-setting-voice': '语音播报',
           'control-setting-alerts': '状态告警',
         }[id] ?? '设备设置')
       }
       checked={val}
+      compact={compactToggle}
       disabled={!change}
       accessibilityState={{ checked: val, disabled: !change }}
       onPress={change}
@@ -489,8 +551,8 @@ export function renderControlSettings(p: SettingsProps) {
     />
   );
 
-  const row = (label: string, valNode: ReactNode, description?: string) => (
-    <View style={st.row}>
+  const row = (label: string, valNode: ReactNode, description?: string, noBorder = false) => (
+    <View style={[st.row, noBorder && st.rowNoBorder]}>
       <View style={st.rowLabelCol}>
         <Text numberOfLines={1} style={text}>{label}</Text>
         {description ? <Text numberOfLines={1} style={small}>{description}</Text> : null}
@@ -519,9 +581,14 @@ export function renderControlSettings(p: SettingsProps) {
     </Pressable>
   );
 
-  const group = (title: string | null, children: ReactNode) => (
-    <View style={st.groupSection}>
-      {title ? <Text accessibilityRole="header" style={st.groupHeading}>{title}</Text> : null}
+  const group = (title: string | null, children: ReactNode, testID?: string, trailingLabel?: string | null) => (
+    <View style={st.groupSection} testID={testID}>
+      {title ? (
+        <View style={st.groupHeaderRow}>
+          <Text accessibilityRole="header" style={st.groupHeading}>{title}</Text>
+          {trailingLabel ? <Text style={st.groupTrailing}>{trailingLabel}</Text> : null}
+        </View>
+      ) : null}
       <View style={st.well}>{children}</View>
     </View>
   );
@@ -572,46 +639,15 @@ export function renderControlSettings(p: SettingsProps) {
     suffix?: string;
     presets?: readonly number[];
     presetLabels?: Readonly<Record<number, string>>;
+    compact?: boolean;
+    inlinePresets?: boolean;
+    noBorder?: boolean;
     onChange: (next: number) => void;
-  }) => (
-    <View style={st.stepperWrap} testID={opts.id}>
-      <View style={st.stepperHeader}>
-        <Text numberOfLines={1} style={text}>{opts.title}</Text>
-        <View style={st.stepperActions}>
-          <Pressable
-            accessibilityLabel={`降低${opts.title}`}
-            accessibilityRole="button"
-            disabled={opts.value <= opts.min}
-            onPress={() => opts.onChange(Math.max(opts.min, opts.value - opts.step))}
-            style={({ pressed }) => [st.stepBtn, opts.value <= opts.min && st.disabled, pressed && st.pressed]}
-            testID={`${opts.id}-dec`}
-          >
-            <Ionicons color={c.ink} name="remove" size={14} />
-          </Pressable>
-          <Text style={st.speedReadout} testID={`${opts.id}-value`}>{`${opts.value}${opts.suffix ?? '%'}`}</Text>
-          <Pressable
-            accessibilityLabel={`提高${opts.title}`}
-            accessibilityRole="button"
-            disabled={opts.value >= opts.max}
-            onPress={() => opts.onChange(Math.min(opts.max, opts.value + opts.step))}
-            style={({ pressed }) => [st.stepBtn, opts.value >= opts.max && st.disabled, pressed && st.pressed]}
-            testID={`${opts.id}-inc`}
-          >
-            <Ionicons color={c.ink} name="add" size={14} />
-          </Pressable>
-        </View>
-      </View>
-      <FsdDetentSlider
-        accessibilityLabel={opts.title}
-        fillColor={accent.switchTrack}
-        max={opts.max}
-        min={opts.min}
-        onChange={opts.onChange}
-        step={opts.step}
-        value={opts.value}
-      />
-      {opts.presets ? (
-        <View style={st.presetRow}>
+  }) => {
+    const showInlinePresets = Boolean(opts.inlinePresets && opts.presets && !narrow);
+    const renderPresetChips = (inline: boolean) =>
+      opts.presets ? (
+        <View style={inline ? st.presetInlineRow : st.presetRow}>
           {opts.presets.map(preset => {
             const active = opts.value === preset;
             const labelText = opts.presetLabels?.[preset] ?? `${preset}${opts.suffix ?? '%'}`;
@@ -622,19 +658,90 @@ export function renderControlSettings(p: SettingsProps) {
                 accessibilityRole="button"
                 accessibilityState={{ selected: active }}
                 onPress={() => opts.onChange(preset)}
-                style={[st.presetChip, active && { backgroundColor: accent.pillBg, borderColor: accent.pillBorder }]}
+                style={[
+                  inline ? st.presetInlineChip : st.presetChip,
+                  opts.compact && !inline && st.presetChipCompact,
+                  active && { backgroundColor: accent.pillBg, borderColor: accent.pillBorder },
+                ]}
                 testID={`${opts.id}-preset-${preset}`}
               >
-                <Text numberOfLines={1} style={[st.presetChipText, active && { color: accent.pillInk, fontWeight: '600' }]}>
+                <Text
+                  numberOfLines={1}
+                  style={[
+                    st.presetChipText,
+                    inline && st.presetInlineChipText,
+                    active && { color: accent.pillInk, fontWeight: '600' },
+                  ]}
+                >
                   {labelText}
                 </Text>
               </Pressable>
             );
           })}
         </View>
-      ) : null}
-    </View>
-  );
+      ) : null;
+
+    return (
+      <View
+        style={[
+          st.stepperWrap,
+          opts.compact && st.stepperWrapCompact,
+          opts.noBorder && st.rowNoBorder,
+        ]}
+        testID={opts.id}
+      >
+        <View style={st.stepperHeader}>
+          <View style={st.stepperTitleGroup}>
+            <Text numberOfLines={1} style={opts.compact ? st.soundBlockTitle : text}>{opts.title}</Text>
+            {showInlinePresets ? renderPresetChips(true) : null}
+          </View>
+          <View style={st.stepperActions}>
+            <Pressable
+              accessibilityLabel={`降低${opts.title}`}
+              accessibilityRole="button"
+              disabled={opts.value <= opts.min}
+              onPress={() => opts.onChange(Math.max(opts.min, opts.value - opts.step))}
+              style={({ pressed }) => [
+                st.stepBtn,
+                opts.compact && st.stepBtnCompact,
+                opts.value <= opts.min && st.disabled,
+                pressed && st.pressed,
+              ]}
+              testID={`${opts.id}-dec`}
+            >
+              <Ionicons color={c.ink} name="remove" size={opts.compact ? 13 : 14} />
+            </Pressable>
+            <Text style={[st.speedReadout, opts.compact && st.speedReadoutCompact]} testID={`${opts.id}-value`}>{`${opts.value}${opts.suffix ?? '%'}`}</Text>
+            <Pressable
+              accessibilityLabel={`提高${opts.title}`}
+              accessibilityRole="button"
+              disabled={opts.value >= opts.max}
+              onPress={() => opts.onChange(Math.min(opts.max, opts.value + opts.step))}
+              style={({ pressed }) => [
+                st.stepBtn,
+                opts.compact && st.stepBtnCompact,
+                opts.value >= opts.max && st.disabled,
+                pressed && st.pressed,
+              ]}
+              testID={`${opts.id}-inc`}
+            >
+              <Ionicons color={c.ink} name="add" size={opts.compact ? 13 : 14} />
+            </Pressable>
+          </View>
+        </View>
+        <FsdDetentSlider
+          accessibilityLabel={opts.title}
+          fillColor={accent.switchTrack}
+          max={opts.max}
+          min={opts.min}
+          onChange={opts.onChange}
+          step={opts.step}
+          value={opts.value}
+        />
+        {!showInlinePresets ? renderPresetChips(false) : null}
+      </View>
+    );
+  };
 
   const layoutLink = () => link('control-open-joystick-layout', '摇杆布局', p.onLayout);
   const inputLink = () => link('control-open-input', '手柄校准', p.onInput, inputLabel);
@@ -724,7 +831,12 @@ export function renderControlSettings(p: SettingsProps) {
   } else if (activeSubview === 'zeroing') {
     const connectedOk = Boolean(observed);
     const groundedOk = observed?.posture === 'sitting';
-    const controlFreeOk = Boolean(observed && !p.controlLeaseActiveForZeroing && observed.controlOwner !== 'robot-remote');
+    const controlFreeOk = Boolean(
+      observed
+      && !p.controlLeaseActiveForZeroing
+      && observed.controlOwner !== 'robot-remote'
+      && observed.controlOwner !== 'robot-remote-avoid',
+    );
     const zeroingSteps = [
       { step: '1', title: '平稳放地并坐下', body: '平放水平地面，切至坐下贴地并保持静止' },
       { step: '2', title: '摆正四腿零点姿态', body: '四腿轻靠机械零点限位，周围无人员障碍' },
@@ -1117,23 +1229,228 @@ export function renderControlSettings(p: SettingsProps) {
               ) : null}
             </>)}
 
-            {group('音频与对话', <>
-              {typeof p.dogVolumePercent === 'number' && p.onChangeDogVolume
-                ? stepperControl({
-                    id: 'control-setting-dog-volume',
-                    title: '机器狗音量',
-                    value: p.dogVolumePercent,
-                    min: 0,
-                    max: 100,
-                    step: 10,
-                    presets: [0, 25, 65, 90],
-                    presetLabels: { 0: '静音', 25: '轻声', 65: '标准', 90: '大声' },
-                    onChange: p.onChangeDogVolume,
-                  })
-                : null}
-              {p.onToggleDogQuietMode
-                ? row('轻声模式', toggle('control-setting-quiet-mode', Boolean(p.dogQuietMode), p.onToggleDogQuietMode))
-                : null}
+            {(() => {
+              const hasDogVolume = typeof p.dogVolumePercent === 'number' && Boolean(p.onChangeDogVolume);
+              const hasDogQuiet = Boolean(p.onToggleDogQuietMode);
+              const hasDogSoundCfg = Boolean(p.dogSoundConfig && p.onUpdateDogSoundConfig);
+              if (!hasDogVolume && !hasDogQuiet && !hasDogSoundCfg) return null;
+              const activePreset = hasDogSoundCfg ? resolveDogSoundPresetId(p.dogSoundConfig) : null;
+              const presetLabelMap = { quiet: '安静', standard: '标准', full: '完整', custom: '自定义' } as const;
+              const trailingStatus = activePreset
+                ? (p.dogQuietMode ? `${presetLabelMap[activePreset]} · 轻声` : presetLabelMap[activePreset])
+                : (p.dogQuietMode ? '轻声' : null);
+              const obstacleDisabled = !p.dogSoundConfig || p.dogSoundConfig.motionNavMode === 'off' || Boolean(p.dogSoundConfigBusy);
+              const thinkingDisabled = !p.dogSoundConfig || !p.dogSoundConfig.voiceCues || Boolean(p.dogSoundConfigBusy);
+              return group(
+                '机器狗音效',
+                <View style={st.dogSoundCardBody}>
+                  {hasDogSoundCfg || hasDogQuiet ? (
+                    <View style={[st.soundTopRow, narrow && st.soundTopRowStacked]}>
+                      {hasDogSoundCfg ? (
+                        <View style={st.soundPresetTrack} testID="control-setting-dog-sound-presets">
+                          {DOG_SOUND_PRESETS.map(preset => {
+                            const selected = activePreset === preset.id;
+                            const disabled = Boolean(p.dogSoundConfigBusy);
+                            return (
+                              <Pressable
+                                key={preset.id}
+                                accessibilityLabel={`音效方案 ${preset.label}`}
+                                accessibilityRole="button"
+                                accessibilityState={{ disabled, selected }}
+                                disabled={disabled}
+                                onPress={() => {
+                                  if (!disabled) p.onUpdateDogSoundConfig?.(preset.config);
+                                }}
+                                style={({ pressed }) => [
+                                  st.soundPresetBtn,
+                                  selected && { backgroundColor: accent.pillBg, borderColor: accent.pillBorder },
+                                  disabled && st.disabled,
+                                  pressed && !disabled && st.pressed,
+                                ]}
+                                testID={`control-setting-dog-preset-${preset.id}`}
+                              >
+                                <Text numberOfLines={1} style={[st.soundPresetText, selected && { color: accent.pillInk, fontWeight: '600' }]}>
+                                  {preset.label}
+                                </Text>
+                              </Pressable>
+                            );
+                          })}
+                        </View>
+                      ) : null}
+                      {hasDogQuiet ? (
+                        <View style={[st.soundQuietTile, !hasDogSoundCfg && st.soundQuietTileFull]}>
+                          <Text numberOfLines={1} style={st.soundTileLabel}>轻声模式</Text>
+                          {toggle('control-setting-quiet-mode', Boolean(p.dogQuietMode), p.onToggleDogQuietMode, undefined, true)}
+                        </View>
+                      ) : null}
+                    </View>
+                  ) : null}
+
+                  {hasDogVolume
+                    ? stepperControl({
+                        id: 'control-setting-dog-volume',
+                        title: '机器狗音量',
+                        value: p.dogVolumePercent!,
+                        min: 0,
+                        max: 100,
+                        step: 10,
+                        presets: [0, 25, 65, 90],
+                        presetLabels: { 0: '静音', 25: '轻声', 65: '标准', 90: '大声' },
+                        compact: true,
+                        inlinePresets: true,
+                        noBorder: true,
+                        onChange: p.onChangeDogVolume!,
+                      })
+                    : null}
+
+                  {hasDogSoundCfg ? (
+                    <>
+                      <View style={[st.soundNavRow, narrow && st.soundNavRowStacked]}>
+                        <Text numberOfLines={1} style={st.soundTileLabel}>运动与导航音</Text>
+                        <View style={[st.soundNavSegTrack, narrow && st.soundNavSegTrackFull]}>
+                          {(
+                            [
+                              { value: 'off', label: '关', testID: 'control-setting-dog-motion-nav-off', accessibilityLabel: '运动与导航音 关' },
+                              { value: 'tone', label: '提示音', testID: 'control-setting-dog-motion-nav-tone', accessibilityLabel: '运动与导航音 提示音' },
+                              { value: 'voice', label: '语音', testID: 'control-setting-dog-motion-nav-voice', accessibilityLabel: '运动与导航音 语音' },
+                            ] as const
+                          ).map(opt => {
+                            const selected = p.dogSoundConfig!.motionNavMode === opt.value;
+                            const disabled = Boolean(p.dogSoundConfigBusy);
+                            return (
+                              <Pressable
+                                key={opt.value}
+                                accessibilityLabel={opt.accessibilityLabel}
+                                accessibilityRole="button"
+                                accessibilityState={{ disabled, selected }}
+                                disabled={disabled}
+                                onPress={() => {
+                                  if (!disabled && !selected) p.onUpdateDogSoundConfig?.({ motionNavMode: opt.value });
+                                }}
+                                style={({ pressed }) => [
+                                  st.soundNavSegBtn,
+                                  selected && { backgroundColor: accent.pillBg, borderColor: accent.pillBorder },
+                                  disabled && st.disabled,
+                                  pressed && !disabled && st.pressed,
+                                ]}
+                                testID={opt.testID}
+                              >
+                                <Text numberOfLines={1} style={[st.soundNavSegText, selected && { color: accent.pillInk, fontWeight: '600' }]}>
+                                  {opt.label}
+                                </Text>
+                              </Pressable>
+                            );
+                          })}
+                        </View>
+                      </View>
+
+                      <View style={st.soundToggleGrid}>
+                        <View style={[st.soundToggleTile, ultraNarrow && st.soundToggleTileFull]}>
+                          <Text numberOfLines={1} style={st.soundTileLabel}>交互提示音</Text>
+                          {toggle(
+                            'control-setting-dog-voice-cues',
+                            p.dogSoundConfig!.voiceCues,
+                            p.dogSoundConfigBusy
+                              ? undefined
+                              : () => p.onUpdateDogSoundConfig?.({ voiceCues: !p.dogSoundConfig!.voiceCues }),
+                            undefined,
+                            true,
+                          )}
+                        </View>
+                        <View style={[st.soundToggleTile, ultraNarrow && st.soundToggleTileFull]}>
+                          <Text numberOfLines={1} style={st.soundTileLabel}>安全告警音</Text>
+                          {toggle(
+                            'control-setting-dog-safety-alerts',
+                            p.dogSoundConfig!.safetyAlerts,
+                            p.dogSoundConfigBusy
+                              ? undefined
+                              : () => p.onUpdateDogSoundConfig?.({ safetyAlerts: !p.dogSoundConfig!.safetyAlerts }),
+                            undefined,
+                            true,
+                          )}
+                        </View>
+                        <View
+                          style={[
+                            st.soundToggleTile,
+                            ultraNarrow && st.soundToggleTileFull,
+                            obstacleDisabled && st.soundToggleTileMuted,
+                          ]}
+                        >
+                          <Text numberOfLines={1} style={st.soundTileLabel}>避障提示音</Text>
+                          {toggle(
+                            'control-setting-dog-obstacle-chimes',
+                            p.dogSoundConfig!.obstacleChimes,
+                            obstacleDisabled
+                              ? undefined
+                              : () => p.onUpdateDogSoundConfig?.({ obstacleChimes: !p.dogSoundConfig!.obstacleChimes }),
+                            undefined,
+                            true,
+                          )}
+                        </View>
+                        <View
+                          style={[
+                            st.soundToggleTile,
+                            ultraNarrow && st.soundToggleTileFull,
+                            thinkingDisabled && st.soundToggleTileMuted,
+                          ]}
+                        >
+                          <Text numberOfLines={1} style={st.soundTileLabel}>思考提示音</Text>
+                          {toggle(
+                            'control-setting-dog-thinking-cues',
+                            p.dogSoundConfig!.thinkingCues,
+                            thinkingDisabled
+                              ? undefined
+                              : () => p.onUpdateDogSoundConfig?.({ thinkingCues: !p.dogSoundConfig!.thinkingCues }),
+                            undefined,
+                            true,
+                          )}
+                        </View>
+                      </View>
+
+                      {p.onPreviewDogEarcon ? (
+                        <View style={[st.earconSection, !narrow && st.earconSectionInline]}>
+                          <Text style={st.earconSectionLabel}>试听</Text>
+                          <View style={[st.earconGrid, !narrow && st.earconGridSingleRow]}>
+                            {DOG_EARCON_PREVIEWS.map(item => {
+                              const active = p.activeDogEarconId === item.id;
+                              return (
+                                <Pressable
+                                  key={item.id}
+                                  accessibilityLabel={`试听${item.label}提示音`}
+                                  accessibilityRole="button"
+                                  accessibilityState={{ selected: active }}
+                                  onPress={() => p.onPreviewDogEarcon?.(item.id)}
+                                  style={({ pressed }) => [
+                                    st.earconBtn,
+                                    !narrow && st.earconBtnInline,
+                                    active && { backgroundColor: accent.pillBg, borderColor: accent.pillBorder },
+                                    pressed && st.pressed,
+                                  ]}
+                                  testID={`control-setting-dog-earcon-${item.id}`}
+                                >
+                                  <Ionicons
+                                    color={active ? accent.pillInk : accent.ink}
+                                    name="volume-medium-outline"
+                                    size={12}
+                                  />
+                                  <Text numberOfLines={1} style={[st.earconBtnText, active && { color: accent.pillInk, fontWeight: '600' }]}>
+                                    {item.label}
+                                  </Text>
+                                </Pressable>
+                              );
+                            })}
+                          </View>
+                        </View>
+                      ) : null}
+                    </>
+                  ) : null}
+                </View>,
+                'control-setting-dog-sound-card',
+                trailingStatus,
+              );
+            })()}
+
+            {group('本机音频与对话', <>
               {typeof activeVolume === 'number' && p.onChangeSoundVolume
                 ? stepperControl({
                     id: 'control-setting-volume',
@@ -1144,10 +1461,23 @@ export function renderControlSettings(p: SettingsProps) {
                     step: 10,
                     presets: [0, 50, 80, 100],
                     presetLabels: { 0: '静音', 50: '50%', 80: '80%', 100: '100%' },
+                    noBorder: !p.onToggleVoiceBroadcast && !p.onTestAudioCue && !p.onOpenVoiceChat,
                     onChange: p.onChangeSoundVolume,
                   })
-                : row('提示音音量', value(typeof activeVolume === 'number' ? `${activeVolume}%` : '未读取'))}
-              {p.onToggleVoiceBroadcast ? row('状态语音播报', toggle('control-setting-voice', Boolean(p.voiceBroadcastEnabled), p.onToggleVoiceBroadcast)) : null}
+                : row(
+                    '提示音音量',
+                    value(typeof activeVolume === 'number' ? `${activeVolume}%` : '未读取'),
+                    undefined,
+                    !p.onToggleVoiceBroadcast && !p.onTestAudioCue && !p.onOpenVoiceChat,
+                  )}
+              {p.onToggleVoiceBroadcast
+                ? row(
+                    '状态语音播报',
+                    toggle('control-setting-voice', Boolean(p.voiceBroadcastEnabled), p.onToggleVoiceBroadcast),
+                    undefined,
+                    !p.onTestAudioCue && !p.onOpenVoiceChat,
+                  )
+                : null}
               {p.onTestAudioCue
                 ? row(
                     '声音测试',
@@ -1161,6 +1491,8 @@ export function renderControlSettings(p: SettingsProps) {
                       <Ionicons color={accent.ink} name="musical-notes-outline" size={14} />
                       <Text numberOfLines={1} style={st.inlineActionText}>试听</Text>
                     </Pressable>,
+                    undefined,
+                    !p.onOpenVoiceChat,
                   )
                 : null}
               {p.onOpenVoiceChat
@@ -1177,6 +1509,7 @@ export function renderControlSettings(p: SettingsProps) {
                       <Text numberOfLines={1} style={[st.inlineActionText, { color: accent.solidInk, fontWeight: '600' }]}>打开对话</Text>
                     </Pressable>,
                     p.voiceChatStatusLabel,
+                    true,
                   )
                 : null}
             </>)}
@@ -1196,7 +1529,9 @@ export function renderControlSettings(p: SettingsProps) {
                 host: ic?.hostDraft || undefined,
               }
             : null);
-        const provisionHost = p.robotWifiHost ?? ic?.connectedRobot?.host ?? (p.connected ? ic?.hostDraft : null);
+        const provisionHost = p.connected
+          ? (p.robotWifiHost ?? ic?.connectedRobot?.host ?? ic?.hostDraft ?? null)
+          : null;
         content = (
           <View style={st.paneStack} testID="control-settings-page-连接与设备">
             {group(null, (
@@ -1215,6 +1550,7 @@ export function renderControlSettings(p: SettingsProps) {
                     }}
                     onDisconnect={ic.onDisconnect}
                     onQuickConnect={ic.onQuickConnect}
+                    releaseRef={p.hotspotReleaseRef}
                     scanTrigger={p.hotspotScanPulse}
                     surfaceTone="dark"
                     testID="control-settings-wifi-discovery"
@@ -1242,12 +1578,19 @@ export function renderControlSettings(p: SettingsProps) {
               <RobotWifiProvisionCard
                 connected={p.connected}
                 host={provisionHost}
+                onHotspotPasswordChanged={p.onHotspotPasswordChanged}
+                onHotspotRenamed={p.onHotspotRenamed}
                 onNotice={p.onRobotWifiNotice}
                 onRobotNetworkSwitched={(info) => {
                   if (info.mode === 'single') {
-                    p.onRobotWifiNotice?.(`已切换 ${info.ssid}`);
+                    if (p.onRobotSingleNicSwitched) {
+                      p.onRobotSingleNicSwitched({ ssid: info.ssid, ipAddress: info.ipAddress });
+                    } else {
+                      p.onRobotWifiNotice?.(`已切换 ${info.ssid}`);
+                    }
                   }
                 }}
+                onSwitchToRobotIp={p.onSwitchRobotWifiIp}
                 surfaceTone="dark"
                 testID="control-settings-robot-wifi"
               />
@@ -1917,13 +2260,25 @@ const st = StyleSheet.create({
   groupSection: {
     gap: 5,
   },
+  groupHeaderRow: {
+    alignItems: 'center',
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    gap: 8,
+    paddingHorizontal: 4,
+  },
   groupHeading: {
     color: controlSettingsColors.muted,
     fontSize: 11.5,
     fontWeight: '600',
     letterSpacing: 0.4,
     lineHeight: 15,
-    paddingHorizontal: 4,
+  },
+  groupTrailing: {
+    color: 'rgba(242, 242, 242, 0.56)',
+    fontSize: 11,
+    fontWeight: '500',
+    lineHeight: 14,
   },
   well: {
     backgroundColor: controlSettingsColors.surface,
@@ -1941,6 +2296,9 @@ const st = StyleSheet.create({
     gap: 10,
     minHeight: 37,
     paddingVertical: 3.5,
+  },
+  rowNoBorder: {
+    borderBottomWidth: 0,
   },
   rowLabelCol: {
     flex: 1,
@@ -2027,10 +2385,42 @@ const st = StyleSheet.create({
     gap: 3,
     paddingVertical: 5,
   },
+  stepperWrapCompact: {
+    gap: 2,
+    paddingVertical: 2,
+  },
   stepperHeader: {
     alignItems: 'center',
     flexDirection: 'row',
+    gap: 8,
     justifyContent: 'space-between',
+  },
+  stepperTitleGroup: {
+    alignItems: 'center',
+    flex: 1,
+    flexDirection: 'row',
+    gap: 8,
+    minWidth: 0,
+  },
+  presetInlineRow: {
+    alignItems: 'center',
+    flexDirection: 'row',
+    gap: 4,
+  },
+  presetInlineChip: {
+    alignItems: 'center',
+    backgroundColor: controlSettingsColors.track,
+    borderColor: controlSettingsColors.lineSoft,
+    borderRadius: 6,
+    borderWidth: 1,
+    height: 22,
+    justifyContent: 'center',
+    minWidth: 38,
+    paddingHorizontal: 7,
+  },
+  presetInlineChipText: {
+    fontSize: 11,
+    lineHeight: 14,
   },
   stepperActions: {
     alignItems: 'center',
@@ -2047,6 +2437,11 @@ const st = StyleSheet.create({
     justifyContent: 'center',
     width: 26,
   },
+  stepBtnCompact: {
+    borderRadius: 11,
+    height: 22,
+    width: 22,
+  },
   speedReadout: {
     color: controlSettingsColors.ink,
     fontSize: 12.5,
@@ -2055,6 +2450,11 @@ const st = StyleSheet.create({
     lineHeight: 17,
     minWidth: 42,
     textAlign: 'center',
+  },
+  speedReadoutCompact: {
+    fontSize: 12,
+    lineHeight: 16,
+    minWidth: 36,
   },
   presetRow: {
     alignItems: 'center',
@@ -2071,6 +2471,9 @@ const st = StyleSheet.create({
     height: 26,
     justifyContent: 'center',
     paddingHorizontal: 6,
+  },
+  presetChipCompact: {
+    height: 24,
   },
   presetChipText: {
     color: controlSettingsColors.muted,
@@ -2509,6 +2912,204 @@ const st = StyleSheet.create({
     gap: 5,
     paddingBottom: 8,
     paddingTop: 4,
+  },
+  /* Dedicated Robot Dog Sound Card */
+  dogSoundCardBody: {
+    gap: 6,
+    paddingVertical: 6,
+  },
+  soundTopRow: {
+    alignItems: 'center',
+    flexDirection: 'row',
+    gap: 6,
+  },
+  soundTopRowStacked: {
+    alignItems: 'stretch',
+    flexDirection: 'column',
+  },
+  soundPresetTrack: {
+    alignItems: 'center',
+    backgroundColor: controlSettingsColors.track,
+    borderColor: controlSettingsColors.lineSoft,
+    borderRadius: 9,
+    borderWidth: 1,
+    flex: 1.55,
+    flexDirection: 'row',
+    gap: 2,
+    height: 30,
+    padding: 2,
+  },
+  soundPresetBtn: {
+    alignItems: 'center',
+    borderColor: 'transparent',
+    borderRadius: 7,
+    borderWidth: 1,
+    flex: 1,
+    height: '100%',
+    justifyContent: 'center',
+  },
+  soundPresetText: {
+    color: controlSettingsColors.muted,
+    fontSize: 11.5,
+    fontWeight: '500',
+    lineHeight: 15,
+  },
+  soundQuietTile: {
+    alignItems: 'center',
+    backgroundColor: controlSettingsColors.track,
+    borderColor: controlSettingsColors.lineSoft,
+    borderRadius: 9,
+    borderWidth: 1,
+    flex: 0.85,
+    flexDirection: 'row',
+    gap: 8,
+    height: 30,
+    justifyContent: 'space-between',
+    paddingHorizontal: 10,
+  },
+  soundQuietTileFull: {
+    flex: 1,
+  },
+  soundBlockTitle: {
+    color: controlSettingsColors.ink,
+    fontSize: 12,
+    fontWeight: '500',
+    lineHeight: 16,
+  },
+  soundTileLabel: {
+    color: controlSettingsColors.ink,
+    flexShrink: 1,
+    fontSize: 12,
+    fontWeight: '500',
+    lineHeight: 16,
+  },
+  soundNavRow: {
+    alignItems: 'center',
+    backgroundColor: controlSettingsColors.track,
+    borderColor: controlSettingsColors.lineSoft,
+    borderRadius: 9,
+    borderWidth: 1,
+    flexDirection: 'row',
+    gap: 10,
+    justifyContent: 'space-between',
+    minHeight: 34,
+    paddingLeft: 10,
+    paddingRight: 4,
+  },
+  soundNavRowStacked: {
+    alignItems: 'stretch',
+    flexDirection: 'column',
+    gap: 6,
+    justifyContent: 'flex-start',
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+  },
+  soundNavSegTrack: {
+    alignItems: 'center',
+    backgroundColor: controlSettingsColors.surface,
+    borderColor: controlSettingsColors.lineSoft,
+    borderRadius: 7,
+    borderWidth: 1,
+    flexDirection: 'row',
+    gap: 2,
+    height: 26,
+    padding: 2,
+    width: 192,
+  },
+  soundNavSegTrackFull: {
+    width: '100%',
+  },
+  soundNavSegBtn: {
+    alignItems: 'center',
+    borderColor: 'transparent',
+    borderRadius: 5,
+    borderWidth: 1,
+    flex: 1,
+    height: '100%',
+    justifyContent: 'center',
+  },
+  soundNavSegText: {
+    color: controlSettingsColors.muted,
+    fontSize: 11.5,
+    fontWeight: '500',
+    lineHeight: 15,
+  },
+  soundToggleGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 5,
+  },
+  soundToggleTile: {
+    alignItems: 'center',
+    backgroundColor: controlSettingsColors.track,
+    borderColor: controlSettingsColors.lineSoft,
+    borderRadius: 9,
+    borderWidth: 1,
+    flexBasis: '48%',
+    flexDirection: 'row',
+    flexGrow: 1,
+    gap: 8,
+    height: 32,
+    justifyContent: 'space-between',
+    paddingHorizontal: 10,
+  },
+  soundToggleTileFull: {
+    flexBasis: '100%',
+  },
+  soundToggleTileMuted: {
+    opacity: 0.45,
+  },
+  earconSection: {
+    gap: 5,
+    paddingTop: 1,
+  },
+  earconSectionInline: {
+    alignItems: 'center',
+    flexDirection: 'row',
+    gap: 8,
+    paddingTop: 1,
+  },
+  earconSectionLabel: {
+    color: controlSettingsColors.muted,
+    fontSize: 11,
+    fontWeight: '600',
+    letterSpacing: 0.3,
+    lineHeight: 14,
+  },
+  earconGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 5,
+  },
+  earconGridSingleRow: {
+    flex: 1,
+    flexWrap: 'nowrap',
+  },
+  earconBtn: {
+    alignItems: 'center',
+    backgroundColor: controlSettingsColors.track,
+    borderColor: controlSettingsColors.line,
+    borderRadius: 8,
+    borderWidth: 1,
+    flexBasis: '31%',
+    flexDirection: 'row',
+    flexGrow: 1,
+    gap: 4,
+    height: 28,
+    justifyContent: 'center',
+    paddingHorizontal: 6,
+  },
+  earconBtnInline: {
+    flex: 1,
+    flexBasis: 0,
+    minWidth: 0,
+    paddingHorizontal: 4,
+  },
+  earconBtnText: {
+    color: controlSettingsColors.ink,
+    fontSize: 11.5,
+    fontWeight: '500',
+    lineHeight: 15,
   },
   disabled: {
     opacity: 0.42,

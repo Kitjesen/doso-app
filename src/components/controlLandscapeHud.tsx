@@ -1,5 +1,5 @@
-import { type ComponentType, type ReactNode, useEffect, useRef, useState } from 'react';
-import { Animated, Platform, Pressable, ScrollView, StyleSheet, View, type LayoutChangeEvent, type ViewStyle } from 'react-native';
+import { type ComponentType, type ReactNode, memo, useEffect, useMemo, useRef, useState } from 'react';
+import { Animated, Image, Platform, Pressable, ScrollView, StyleSheet, View, type LayoutChangeEvent, type ViewStyle } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 
 import { Text } from './AppText';
@@ -46,6 +46,37 @@ function getLinearGradient(): LinearGradientComponent | null {
   }
   return cachedLinearGradient;
 }
+
+type BlurViewComponent = ComponentType<{
+  blurMethod?: string;
+  intensity?: number;
+  pointerEvents?: 'none' | 'auto' | 'box-none' | 'box-only';
+  style?: unknown;
+  tint?: 'light' | 'dark' | 'default';
+}>;
+
+let cachedBlurView: BlurViewComponent | null | undefined;
+function getBlurView(): BlurViewComponent | null {
+  if (cachedBlurView !== undefined) return cachedBlurView;
+  if (Platform?.OS === 'web') {
+    cachedBlurView = null;
+    return null;
+  }
+  try {
+    const mod = require('expo-blur') as { BlurView?: BlurViewComponent };
+    cachedBlurView = mod.BlurView ?? null;
+  } catch {
+    cachedBlurView = null;
+  }
+  return cachedBlurView;
+}
+
+const WEB_GLASS_PILL = Platform?.OS === 'web'
+  ? ({
+    backdropFilter: 'blur(18px) saturate(150%)',
+    WebkitBackdropFilter: 'blur(18px) saturate(150%)',
+  } as object)
+  : null;
 
 const FSD_BLUE = '#3E6AE1';
 const FSD_BLUE_BG = 'rgba(62, 106, 225, 0.28)';
@@ -162,12 +193,16 @@ export type ControlLandscapeHudProps = Readonly<{
   recordingDurationLabel?: string | null;
   onToggleRecord: () => void;
   onCapturePhoto: () => void;
+  mediaGalleryOpen?: boolean;
+  mediaGalleryThumbUri?: string | null;
+  onToggleMediaGallery?: () => void;
+  mediaGalleryOverlay?: ReactNode;
   depthActive?: boolean;
   onToggleDepth?: () => void;
   depthPreview?: ReactNode;
   forwardDirection: HudForwardDirection;
   onReverseDirection: () => void;
-  onChargePress: () => void;
+  onChargePress?: () => void;
   jointTempOpen: boolean;
   onToggleJointTemp: () => void;
   tempModuleKind: HudJointModuleKind;
@@ -200,6 +235,17 @@ export type ControlLandscapeHudProps = Readonly<{
   lingtuPanelOpen?: boolean;
   onToggleLingtuPanel?: () => void;
   lingtuPanel?: ReactNode;
+  lingtuAvoidAvailable?: boolean;
+  lingtuAvoidActive?: boolean;
+  lingtuBusy?: boolean;
+  onToggleLingtuAvoid?: () => void;
+  lingtuControlBadge?: Readonly<{ label: string; tone: 'ok' | 'warn' | 'error' | 'idle' }> | null;
+  lingtuControlCue?: Readonly<{ label: string; tone: 'ok' | 'warn' | 'error' | 'idle' }> | null;
+  lingtuLocalizationLabel?: string | null;
+  lingtuLocalizationTone?: 'ok' | 'warn' | 'error' | 'idle';
+  lingtuMapPickerOpen?: boolean;
+  onCloseLingtuMapPicker?: () => void;
+  lingtuMapPickerOverlay?: ReactNode;
   showVirtualDiscControls?: boolean;
   onToggleVirtualDiscControls?: () => void;
   bodyHeightPanelOpen?: boolean;
@@ -260,21 +306,55 @@ const voiceOrbHoldGesture = {
   startY: null as number | null,
 };
 
-function LivingBotOrbFace({
+function clearVoiceOrbHoldGesture(onFinishHoldVoice?: (cancelled: boolean) => void) {
+  if (voiceOrbHoldGesture.timer) {
+    clearTimeout(voiceOrbHoldGesture.timer);
+    voiceOrbHoldGesture.timer = null;
+  }
+  if (voiceOrbHoldGesture.suppressResetTimer) {
+    clearTimeout(voiceOrbHoldGesture.suppressResetTimer);
+    voiceOrbHoldGesture.suppressResetTimer = null;
+  }
+  const wasHolding = voiceOrbHoldGesture.holding;
+  voiceOrbHoldGesture.holding = false;
+  voiceOrbHoldGesture.cancelled = false;
+  voiceOrbHoldGesture.suppressNextTap = false;
+  voiceOrbHoldGesture.startY = null;
+  if (wasHolding) {
+    onFinishHoldVoice?.(true);
+  }
+}
+
+function LivingBotOrbFaceImpl({
   mode,
   offline,
+  paused = false,
   scale = 1,
+  onCancelStuckHold,
 }: {
   mode: 'idle' | 'listening' | 'thinking' | 'speaking' | 'moving';
   offline: boolean;
+  paused?: boolean;
   scale?: number;
+  onCancelStuckHold?: (cancelled: boolean) => void;
 }) {
   const breathe = useRef(new Animated.Value(0)).current;
   const blink = useRef(new Animated.Value(1)).current;
   const ripple = useRef(new Animated.Value(0)).current;
+  const onCancelHoldRef = useRef(onCancelStuckHold);
+  onCancelHoldRef.current = onCancelStuckHold;
 
   useEffect(() => {
-    if (offline || typeof Animated.loop !== 'function' || typeof Animated.sequence !== 'function' || typeof Animated.timing !== 'function') {
+    if (paused) {
+      clearVoiceOrbHoldGesture(onCancelHoldRef.current);
+    }
+    return () => {
+      clearVoiceOrbHoldGesture(onCancelHoldRef.current);
+    };
+  }, [paused]);
+
+  useEffect(() => {
+    if (paused || offline || typeof Animated.loop !== 'function' || typeof Animated.sequence !== 'function' || typeof Animated.timing !== 'function') {
       return;
     }
     const breatheAnim = Animated.loop(
@@ -298,10 +378,10 @@ function LivingBotOrbFace({
       breatheAnim.stop();
       blinkAnim?.stop();
     };
-  }, [blink, breathe, offline]);
+  }, [blink, breathe, offline, paused]);
 
   useEffect(() => {
-    if ((mode !== 'listening' && mode !== 'speaking' && mode !== 'moving') || typeof Animated.loop !== 'function' || typeof Animated.timing !== 'function') {
+    if (paused || (mode !== 'listening' && mode !== 'speaking' && mode !== 'moving') || typeof Animated.loop !== 'function' || typeof Animated.timing !== 'function') {
       ripple.setValue(0);
       return;
     }
@@ -311,14 +391,18 @@ function LivingBotOrbFace({
     );
     wave.start();
     return () => wave.stop();
-  }, [mode, ripple]);
+  }, [mode, paused, ripple]);
 
-  const rippleScale = typeof ripple.interpolate === 'function'
-    ? ripple.interpolate({ inputRange: [0, 1], outputRange: [1, 1.56] })
-    : 1;
-  const rippleOpacity = typeof ripple.interpolate === 'function'
-    ? ripple.interpolate({ inputRange: [0, 0.3, 1], outputRange: [0.42, 0.24, 0] })
-    : 0;
+  const computeRippleScale = () =>
+    typeof ripple.interpolate === 'function'
+      ? ripple.interpolate({ inputRange: [0, 1], outputRange: [1, 1.56] })
+      : 1;
+  const computeRippleOpacity = () =>
+    typeof ripple.interpolate === 'function'
+      ? ripple.interpolate({ inputRange: [0, 0.3, 1], outputRange: [0.42, 0.24, 0] })
+      : 0;
+  const rippleScale = typeof useMemo === 'function' ? useMemo(computeRippleScale, [ripple]) : computeRippleScale();
+  const rippleOpacity = typeof useMemo === 'function' ? useMemo(computeRippleOpacity, [ripple]) : computeRippleOpacity();
 
   const isListening = mode === 'listening';
   const isSpeaking = mode === 'speaking';
@@ -376,6 +460,8 @@ function LivingBotOrbFace({
     </View>
   );
 }
+
+const LivingBotOrbFace = typeof memo === 'function' ? memo(LivingBotOrbFaceImpl) : LivingBotOrbFaceImpl;
 
 const POSTURE_RAIL_ITEMS = [
   { id: 'P', label: '停' },
@@ -570,6 +656,10 @@ export function controlLandscapeHud({
   recordingDurationLabel,
   onToggleRecord,
   onCapturePhoto,
+  mediaGalleryOpen = false,
+  mediaGalleryThumbUri = null,
+  onToggleMediaGallery,
+  mediaGalleryOverlay,
   depthActive = false,
   onToggleDepth,
   depthPreview,
@@ -607,6 +697,17 @@ export function controlLandscapeHud({
   lingtuPanelOpen = false,
   onToggleLingtuPanel,
   lingtuPanel,
+  lingtuAvoidAvailable = false,
+  lingtuAvoidActive = false,
+  lingtuBusy = false,
+  onToggleLingtuAvoid,
+  lingtuControlBadge = null,
+  lingtuControlCue = null,
+  lingtuLocalizationLabel = null,
+  lingtuLocalizationTone = 'idle',
+  lingtuMapPickerOpen = false,
+  onCloseLingtuMapPicker,
+  lingtuMapPickerOverlay,
   bodyHeightPanelOpen = false,
   onToggleBodyHeightPanel,
   bodyHeight = null,
@@ -751,18 +852,24 @@ export function controlLandscapeHud({
       { id: 'flat', label: '平地', disabled: true, selected: false, hint: '暂无可用模式' },
       { id: 'stairs', label: '楼梯', disabled: true, selected: false, hint: '暂无可用模式' },
       { id: 'platform', label: '高台', disabled: true, selected: false, hint: '暂无可用模式' },
+      { id: 'spin', label: '陀螺', disabled: true, selected: false, hint: '暂无可用模式' },
+      { id: 'jump', label: '跳跃', disabled: true, selected: false, hint: '暂无可用模式' },
     ];
   const hasVoiceOverlay = Boolean(voiceChatOpen && voiceChatPanel);
   const hasLingtuOverlay = Boolean(lingtuPanelOpen && lingtuPanel);
+  const hasLingtuLeftRail = Boolean(lingtuPanel);
+  const hasLingtuMapPickerOverlay = Boolean(lingtuMapPickerOpen && lingtuMapPickerOverlay);
+  const hasMediaGalleryOverlay = Boolean(mediaGalleryOpen && mediaGalleryOverlay);
   const anyCenterFloatingPanel = (faultPanelOpen && faults.length > 0) || Boolean(recovery);
   const anyFloatingPanel = anyCenterFloatingPanel || bodyHeightPanelOpen;
-  const centerModalOpen = Boolean(settingsMenu || statusCardOpen || hasLingtuOverlay || leftCategory === 'action' || anyFloatingPanel);
-  const leftTelemetryVisible = !settingsMenu && !statusCardOpen && leftCategory !== 'action' && !(narrowStage && anyCenterFloatingPanel);
-  const pipVisible = dualCameraEnabled && !settingsMenu && !statusCardOpen && leftCategory !== 'action' && !(narrowStage && anyCenterFloatingPanel);
+  const centerModalOpen = Boolean(settingsMenu || statusCardOpen || hasMediaGalleryOverlay || hasLingtuMapPickerOverlay || leftCategory === 'action' || anyFloatingPanel);
+  const leftTelemetryVisible = !settingsMenu && !statusCardOpen && !hasMediaGalleryOverlay && !hasLingtuMapPickerOverlay && leftCategory !== 'action' && !(narrowStage && anyCenterFloatingPanel);
+  const pipVisible = dualCameraEnabled && !settingsMenu && !statusCardOpen && !hasMediaGalleryOverlay && !hasLingtuMapPickerOverlay && leftCategory !== 'action' && !(narrowStage && anyCenterFloatingPanel);
   const hideSticksForOverlay = Boolean(
     settingsMenu
     || statusCardOpen
-    || hasLingtuOverlay
+    || hasMediaGalleryOverlay
+    || hasLingtuMapPickerOverlay
     || leftCategory === 'action'
     || anyCenterFloatingPanel
     || (bodyHeightPanelOpen && effectiveStageH < 560)
@@ -774,7 +881,7 @@ export function controlLandscapeHud({
     Math.max(edgeTop + (shortStage ? 114 : compactStage ? 126 : sp(134)), edgeTop + 108),
     Math.max(edgeTop + 108, effectiveStageH - bottomBarClearance - (shortStage ? 196 : 234)),
   );
-  const suppressEmptyVideo = anyFloatingPanel || hasVoiceOverlay || hasLingtuOverlay || leftCategory !== 'policy' || Boolean(settingsMenu) || statusCardOpen;
+  const suppressEmptyVideo = anyFloatingPanel || hasVoiceOverlay || hasMediaGalleryOverlay || hasLingtuMapPickerOverlay || leftCategory !== 'policy' || Boolean(settingsMenu) || statusCardOpen;
   const showAlertBanner = Boolean(alertsEnabled && alertBanner && !centerModalOpen && !confirmation && leftCategory === 'policy');
   const duplicateFaultFeedback = Boolean(
     showAlertBanner
@@ -813,6 +920,7 @@ export function controlLandscapeHud({
     ? `${bodyHeight.currentHeightM.toFixed(2)}m`
     : null;
   const remoteControlled = runtimeState?.controlOwner === 'robot-remote';
+  const remoteAvoidControlled = runtimeState?.controlOwner === 'robot-remote-avoid';
   const otherDeviceControlled = runtimeState?.controlOwner === 'remote';
   const battery = resolveBatterySummary(batteryPercent, voltageV);
   const inlineTempText = tempSummary.maxTempC !== null ? `${Math.round(tempSummary.maxTempC)}°C` : null;
@@ -866,6 +974,7 @@ export function controlLandscapeHud({
     && !settingsMenu
     && !statusCardOpen
     && !hasLingtuOverlay
+    && !hasLingtuMapPickerOverlay
     && !confirmation
     && !voiceChatOpen
     && !faultPanelOpen
@@ -949,7 +1058,7 @@ export function controlLandscapeHud({
         ) : null}
 
         {/* Optional Upper-Right Dual Camera / Depth PiP Window */}
-        {dualCameraEnabled && !settingsMenu && !statusCardOpen && leftCategory !== 'action' && !(narrowStage && anyFloatingPanel) ? (
+        {pipVisible ? (
           <Pressable
             accessibilityLabel={`切换${depthActive ? '深度图' : showMainFront ? '后视角' : '前视角'}画面`}
             accessibilityRole="button"
@@ -1113,7 +1222,13 @@ export function controlLandscapeHud({
                     ]}
                     testID="control-hud-voice-toggle"
                   >
-                    <LivingBotOrbFace mode={orbMode} offline={!voiceChatConnected && !voiceBusyState} scale={orbFaceScale} />
+                    <LivingBotOrbFace
+                      mode={orbMode}
+                      offline={!voiceChatConnected && !voiceBusyState}
+                      onCancelStuckHold={onFinishHoldVoice}
+                      paused={Boolean(standbyPaused)}
+                      scale={orbFaceScale}
+                    />
                     <View
                       style={[
                         styles.botPresenceDot,
@@ -1371,6 +1486,35 @@ export function controlLandscapeHud({
                 {showCameraLabels ? <Text numberOfLines={1} style={[styles.cardItemText, { fontSize: dockFont, lineHeight: dockLine }, recordingActive && styles.cardItemTextActive]}>录屏</Text> : null}
               </Pressable>
 
+              {onToggleMediaGallery ? (
+                <Pressable
+                  accessibilityLabel={mediaGalleryOpen ? '关闭相册' : '打开相册'}
+                  accessibilityRole="button"
+                  accessibilityState={{ expanded: mediaGalleryOpen, selected: mediaGalleryOpen }}
+                  onPress={onToggleMediaGallery}
+                  style={({ pressed }) => [
+                    styles.cardItemBtn,
+                    { gap: sp(3), minHeight: shortStage ? 26 : sp(30), paddingHorizontal: camPadX },
+                    mediaGalleryOpen && { backgroundColor: activeItemBg },
+                    pressed && styles.pressed,
+                  ]}
+                  testID="control-hud-media-gallery"
+                >
+                  {mediaGalleryThumbUri ? (
+                    <Image
+                      resizeMode="cover"
+                      source={{ uri: mediaGalleryThumbUri }}
+                      style={{ borderRadius: 3, height: narrowStage ? 14 : sp(15), width: narrowStage ? 14 : sp(15) }}
+                    />
+                  ) : (
+                    <Ionicons color={mediaGalleryOpen ? activeIconTint : INK} name="images-outline" size={narrowStage ? 13 : sp(14)} />
+                  )}
+                  {showCameraLabels && !narrowStage ? (
+                    <Text numberOfLines={1} style={[styles.cardItemText, { fontSize: dockFont, lineHeight: dockLine }, mediaGalleryOpen && styles.cardItemTextActive]}>相册</Text>
+                  ) : null}
+                </Pressable>
+              ) : null}
+
               <Pressable
                 accessibilityLabel={depthActive ? '关闭深度图叠层' : '开启深度图预览'}
                 accessibilityRole="button"
@@ -1425,12 +1569,12 @@ export function controlLandscapeHud({
         ) : null}
 
         {/* Top-Left Vertical Spatial Telemetry Column (Own HUD layer at zIndex 7 / elevation 7 so modals & voice wing NEVER sit underneath it) */}
-        {!settingsMenu && !statusCardOpen && leftCategory !== 'action' && !(narrowStage && anyFloatingPanel) ? (
+        {leftTelemetryVisible ? (
           <View
             pointerEvents="box-none"
             style={[
               styles.leftTelemetryCol,
-              { left: edgeX, top: edgeTop, gap: voiceWingCompactTelemetry ? sp(2) : sp(4), maxWidth: Math.round(effectiveStageW * 0.46) },
+              { left: edgeX, top: edgeTop, gap: voiceWingCompactTelemetry ? sp(2) : sp(4), maxWidth: Math.round(effectiveStageW * 0.54) },
             ]}
             testID="control-hud-left-telemetry"
           >
@@ -1491,7 +1635,7 @@ export function controlLandscapeHud({
               <Text style={[styles.heroSpeedUnit, { fontSize: Math.max(10, sp(11.5)), lineHeight: sp(15) }]}>m/s</Text>
             </View>
 
-            {/* Row 3: FSD-Style Active Mode Pill + Peer Motion Modes (平地 / 楼梯 / 高台 / 升降) */}
+            {/* Row 3: FSD-Style Active Mode Pill + Peer Motion Modes (平地 / 楼梯 / 高台 / 陀螺 / 跳跃 / 升降) */}
             <View style={[styles.modeTerrainRow, { gap: sp(6) }]}>
               <Pressable
                 accessibilityLabel={recoveryModeSelected ? '恢复模式' : `当前模式 ${activeModeLabel}`}
@@ -1527,7 +1671,7 @@ export function controlLandscapeHud({
                     }}
                     style={({ pressed }) => [
                       styles.terrainGhostBtn,
-                      { paddingHorizontal: sp(6), paddingVertical: sp(2) },
+                      { paddingHorizontal: narrowStage ? 4 : sp(5.5), paddingVertical: sp(2) },
                       option.selected && styles.terrainGhostBtnSelected,
                       option.disabled && !option.selected && styles.disabled,
                       pressed && styles.pressed,
@@ -1607,28 +1751,67 @@ export function controlLandscapeHud({
                       {motorEnabled === true ? '电机已使能' : motorEnabled === false ? '电机未使能' : '待连接'}
                     </Text>
                   </View>
-                  {showLocalControl || showUnlocked || inputSource === 'physical' ? (
+                  {inputSource === 'physical' ? (
                     <View style={[styles.microStatusRow, { gap: sp(6) }]}>
-                      {showLocalControl ? (
-                        <View style={styles.microTag} testID="control-hud-local-control">
-                          <Text numberOfLines={1} style={[styles.microTagText, { fontSize: Math.max(9.5, sp(10.5)), lineHeight: sp(13) }]}>本设备控制</Text>
-                        </View>
-                      ) : null}
-                      {showUnlocked ? (
-                        <View style={styles.microTag} testID="control-hud-unlocked">
-                          <Ionicons color={EMERALD_INK} name="lock-open-outline" size={sp(10)} />
-                          <Text numberOfLines={1} style={[styles.microTagText, { fontSize: Math.max(9.5, sp(10.5)), lineHeight: sp(13) }]}>设备已解锁</Text>
-                        </View>
-                      ) : null}
-                      {inputSource === 'physical' ? (
-                        <View style={styles.microTag} testID="control-hud-physical-mode">
-                          <Ionicons color={INK} name="game-controller-outline" size={sp(10)} />
-                          <Text numberOfLines={1} style={[styles.microTagText, { fontSize: Math.max(9.5, sp(10.5)), lineHeight: sp(13) }]}>实体摇杆</Text>
-                        </View>
-                      ) : null}
+                      <View style={styles.microTag} testID="control-hud-physical-mode">
+                        <Ionicons color={INK} name="game-controller-outline" size={sp(10)} />
+                        <Text numberOfLines={1} style={[styles.microTagText, { fontSize: Math.max(9.5, sp(10.5)), lineHeight: sp(13) }]}>实体摇杆</Text>
+                      </View>
                     </View>
                   ) : null}
                 </View>
+              </View>
+            ) : null}
+
+            {!voiceWingCompactTelemetry && !speedLimitExpanded && (lingtuControlBadge || lingtuControlCue) ? (
+              <View style={[styles.microStatusRow, { gap: sp(6), marginTop: sp(4) }]} testID="control-hud-lingtu-state">
+                {lingtuControlBadge ? (
+                  <View
+                    style={[
+                      styles.microTag,
+                      lingtuControlBadge.tone === 'error' && styles.microTagDanger,
+                      lingtuControlBadge.tone === 'warn' && styles.microTagWarn,
+                    ]}
+                    testID="control-hud-lingtu-owner"
+                  >
+                    <View
+                      style={[
+                        styles.microDot,
+                        lingtuControlBadge.tone === 'error'
+                          ? styles.microDotError
+                          : lingtuControlBadge.tone === 'warn'
+                            ? styles.microDotWarn
+                            : lingtuControlBadge.tone === 'ok'
+                              ? styles.microDotArmed
+                              : styles.microDotOff,
+                      ]}
+                    />
+                    <Text
+                      numberOfLines={1}
+                      style={[
+                        styles.microTagText,
+                        { fontSize: Math.max(9.5, sp(10.5)), lineHeight: sp(13) },
+                        lingtuControlBadge.tone === 'error' && { color: '#FCA5A5' },
+                        lingtuControlBadge.tone === 'warn' && { color: '#FDE68A' },
+                      ]}
+                    >
+                      {lingtuControlBadge.label}
+                    </Text>
+                  </View>
+                ) : null}
+                {lingtuControlCue ? (
+                  <View style={[styles.microTag, styles.microTagWarn]} testID="control-hud-lingtu-cue">
+                    <Text numberOfLines={1} style={[styles.microTagText, { color: '#FDE68A', fontSize: Math.max(9.5, sp(10.5)), lineHeight: sp(13) }]}>
+                      {lingtuControlCue.label}
+                    </Text>
+                  </View>
+                ) : null}
+              </View>
+            ) : null}
+
+            {!voiceWingCompactTelemetry && !speedLimitExpanded && hasLingtuLeftRail && !hasVoiceOverlay && !anyFloatingPanel && !confirmation ? (
+              <View pointerEvents="box-none" style={{ marginTop: sp(12) }} testID="control-lingtu-overlay">
+                {lingtuPanel}
               </View>
             ) : null}
           </View>
@@ -1740,6 +1923,7 @@ export function controlLandscapeHud({
               faulted: runtimeState?.faultStatus === 'active',
               leased: bodyHeightLeased,
               remoteControlled,
+              remoteAvoidControlled,
               otherDeviceControlled,
               moving: bodyHeightMoving,
               busy: bodyHeightBusy,
@@ -1775,7 +1959,7 @@ export function controlLandscapeHud({
         ) : null}
 
         {/* Flush-Left Airy Liquid-Glass Voice Wing (Stationary Background, Strictly Below Top Telemetry & Above Bottom Dock) */}
-        {hasVoiceOverlay && !settingsMenu && !statusCardOpen ? (
+        {hasVoiceOverlay && !settingsMenu && !statusCardOpen && !hasMediaGalleryOverlay && !hasLingtuMapPickerOverlay ? (
           <View
             pointerEvents="box-none"
             style={[
@@ -1884,25 +2068,42 @@ export function controlLandscapeHud({
           </>
         ) : null}
 
-        {hasLingtuOverlay && !settingsMenu && !statusCardOpen ? (
+        {hasMediaGalleryOverlay && !settingsMenu && !statusCardOpen ? (
           <>
             <Pressable
-              accessibilityLabel="关闭导航模式背景"
+              accessibilityLabel="关闭相册背景"
               accessibilityRole="button"
               onPress={event => {
-                if (!event || event.target === event.currentTarget) onToggleLingtuPanel?.();
+                if (!event || event.target === event.currentTarget) onToggleMediaGallery?.();
               }}
               style={styles.statusBackdrop}
-              testID="control-lingtu-backdrop"
+              testID="control-media-gallery-backdrop"
             />
             <View
               pointerEvents="box-none"
-              style={[styles.lingtuPanelOverlay, { right: edgeX, top: topBarClearance + sp(4) }]}
-              testID="control-lingtu-overlay"
+              style={[styles.statusCardOverlay, { bottom: statusOverlayBottom, top: statusOverlayTop }]}
+              testID="control-media-gallery-overlay"
             >
-              {lingtuPanel}
+              {mediaGalleryOverlay}
             </View>
           </>
+        ) : null}
+
+        {hasLingtuMapPickerOverlay && !settingsMenu && !statusCardOpen && !hasMediaGalleryOverlay ? (
+          <View
+            style={[
+              styles.mapPickerFullScreenOverlay,
+              {
+                top: -insets.top,
+                right: -insets.right,
+                bottom: -insets.bottom,
+                left: -insets.left,
+              },
+            ]}
+            testID="control-lingtu-map-picker-overlay"
+          >
+            {lingtuMapPickerOverlay}
+          </View>
         ) : null}
 
         {settingsMenu ? (
@@ -2093,6 +2294,8 @@ export function controlLandscapeHud({
             ]}
             testID="control-telemetry"
           >
+            {!hasLingtuMapPickerOverlay ? (
+              <>
             <Pressable
               accessibilityLabel={connection === 'connected' ? `${cleanRobotName} 已连接` : isConnecting ? '正在连接机器狗' : '连接机器狗'}
               accessibilityRole="button"
@@ -2188,57 +2391,6 @@ export function controlLandscapeHud({
               </View>
             ) : null}
 
-            {onToggleLingtuPanel ? (
-              <Pressable
-                accessibilityLabel={`导航模式 ${lingtuModeLabel ?? '避障遥控'}`}
-                accessibilityRole="button"
-                accessibilityState={{ expanded: lingtuPanelOpen }}
-                onPress={onToggleLingtuPanel}
-                style={({ pressed }) => [
-                  styles.statusEntryPill,
-                  {
-                    borderRadius: sp(14),
-                    gap: sp(4),
-                    minHeight: sp(28),
-                    paddingHorizontal: ultraNarrowStage ? sp(7) : sp(9),
-                    paddingVertical: sp(3),
-                  },
-                  lingtuModeTone === 'estop' && styles.lingtuPillEstop,
-                  (lingtuPanelOpen || lingtuModeTone === 'active') && lingtuModeTone !== 'estop' && {
-                    backgroundColor: activeItemBg,
-                    borderColor: activeBadgeBorder,
-                  },
-                  pressed && styles.pressed,
-                ]}
-                testID="control-hud-lingtu-mode"
-              >
-                <View
-                  style={[
-                    styles.statusEntryDot,
-                    {
-                      backgroundColor: lingtuModeTone === 'estop'
-                        ? RED_ESTOP
-                        : lingtuModeTone === 'active'
-                          ? (isBlueAccent ? FSD_BLUE : EMERALD_DOT)
-                          : EMERALD_DOT,
-                    },
-                  ]}
-                />
-                <Text
-                  numberOfLines={1}
-                  style={[
-                    styles.statusEntryLabel,
-                    { fontSize: fMeta, lineHeight: fMetaLine },
-                    lingtuModeTone === 'estop' && { color: '#FCA5A5' },
-                    lingtuPanelOpen && lingtuModeTone !== 'estop' && { color: activeIconTint },
-                  ]}
-                >
-                  {lingtuModeLabel ?? '避障遥控'}
-                </Text>
-                <Ionicons color={lingtuPanelOpen ? activeIconTint : MUTED} name={lingtuPanelOpen ? 'chevron-up' : 'chevron-down'} size={sp(12)} />
-              </Pressable>
-            ) : null}
-
             {/* Prominent Frosted Status Card Trigger (状态 · 55.4V · 36°C ▾) — toggles floating Status Bento Card */}
             <Pressable
               accessibilityLabel={`设备状态 ${statusMetricText}`}
@@ -2290,6 +2442,8 @@ export function controlLandscapeHud({
               ) : null}
               <Ionicons color={statusCardOpen ? activeIconTint : MUTED} name={statusCardOpen ? 'chevron-up' : 'chevron-down'} size={sp(12)} />
             </Pressable>
+              </>
+            ) : null}
 
             {/* Isolated High-Contrast Unobstructed Red E-Stop Safety Pill (NEVER occluded, separated from Status/Settings!) */}
             <Pressable
@@ -2385,7 +2539,7 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   fsdModeText: { color: '#F2F2F2', fontWeight: '700', ...TEXT_SHADOW },
-  terrainInlineRow: { alignItems: 'center', flexDirection: 'row', gap: 2 },
+  terrainInlineRow: { alignItems: 'center', flexDirection: 'row', flexShrink: 1, flexWrap: 'wrap', gap: 2 },
   terrainGhostBtn: { alignItems: 'center', borderRadius: 6, justifyContent: 'center' },
   terrainGhostBtnSelected: { backgroundColor: 'rgba(255, 255, 255, 0.18)' },
   terrainGhostText: { color: 'rgba(255, 255, 255, 0.64)', fontWeight: '500', ...TEXT_SHADOW },
@@ -2411,6 +2565,8 @@ const styles = StyleSheet.create({
   microStatusRow: { alignItems: 'center', flexDirection: 'row', gap: 5 },
   microDot: { borderRadius: 3.5, height: 7, width: 7 },
   microDotArmed: { backgroundColor: EMERALD_DOT },
+  microDotWarn: { backgroundColor: '#F59E0B' },
+  microDotError: { backgroundColor: RED_ESTOP },
   microDotOff: { backgroundColor: 'rgba(255, 255, 255, 0.36)' },
   microStatusText: { color: 'rgba(255, 255, 255, 0.86)', fontWeight: '500', ...TEXT_SHADOW },
   microTag: {
@@ -2423,6 +2579,14 @@ const styles = StyleSheet.create({
     gap: 3,
     paddingHorizontal: 5,
     paddingVertical: 1,
+  },
+  microTagWarn: {
+    backgroundColor: 'rgba(180, 83, 9, 0.34)',
+    borderColor: 'rgba(245, 158, 11, 0.45)',
+  },
+  microTagDanger: {
+    backgroundColor: 'rgba(185, 28, 28, 0.34)',
+    borderColor: 'rgba(239, 68, 68, 0.50)',
   },
   microTagText: { color: '#EAEAEA', fontWeight: '500' },
 
@@ -2439,6 +2603,19 @@ const styles = StyleSheet.create({
     flexShrink: 0,
     gap: 4,
     justifyContent: 'center',
+  },
+  glassModePill: {
+    alignItems: 'center',
+    backgroundColor: 'rgba(15, 17, 20, 0.56)',
+    borderRadius: 14,
+    flexDirection: 'row',
+    flexShrink: 0,
+    gap: 4,
+    justifyContent: 'center',
+    overflow: 'hidden',
+  },
+  glassModePillEstop: {
+    backgroundColor: 'rgba(217, 45, 32, 0.38)',
   },
   statusEntryDot: { borderRadius: 3, height: 6, width: 6 },
   statusEntryLabel: { color: '#FFFFFF', fontWeight: '600', ...TEXT_SHADOW },
@@ -2542,9 +2719,9 @@ const styles = StyleSheet.create({
   dashboardOverlay: { ...StyleSheet.absoluteFill, elevation: 7, zIndex: 7 },
   hiddenBehindPopover: { opacity: 0 },
   statusBackdrop: { backgroundColor: 'rgba(12, 12, 12, 0.44)', bottom: 0, elevation: 12, left: 0, position: 'absolute', right: 0, top: 0, zIndex: 12 },
+  transparentBackdrop: { backgroundColor: 'transparent', bottom: 0, elevation: 12, left: 0, position: 'absolute', right: 0, top: 0, zIndex: 12 },
   statusCardOverlay: { alignItems: 'center', elevation: 13, justifyContent: 'center', left: 0, overflow: 'hidden', paddingHorizontal: 12, position: 'absolute', right: 0, zIndex: 13 },
-  lingtuPanelOverlay: { elevation: 13, position: 'absolute', zIndex: 13 },
-  lingtuPillEstop: { backgroundColor: 'rgba(217, 45, 32, 0.24)', borderColor: 'rgba(239, 68, 68, 0.55)' },
+  mapPickerFullScreenOverlay: { ...StyleSheet.absoluteFill, backgroundColor: '#000000', elevation: 14, zIndex: 14 },
   settingsLayer: { ...StyleSheet.absoluteFill, elevation: 15, zIndex: 15 },
   settingsBackdrop: { backgroundColor: 'rgba(12, 12, 12, 0.44)', bottom: 0, elevation: 1, left: 0, position: 'absolute', right: 0, top: 0, zIndex: 1 },
 

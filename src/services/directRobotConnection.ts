@@ -7,7 +7,28 @@ const TERRAIN_MODE_OPTIONS: readonly ControlTerrainModeOption[] = [
   { id: 'flat', label: '平地模式' },
   { id: 'stairs', label: '楼梯模式' },
   { id: 'platform', label: '高台模式' },
+  { id: 'spin', label: '陀螺模式' },
+  { id: 'jump', label: '跳跃模式' },
 ];
+
+const TERRAIN_SLOT_ALIASES: Readonly<Record<string, ControlTerrainModeId>> = {
+  flat: 'flat',
+  stairs: 'stairs',
+  platform: 'platform',
+  high_platform: 'platform',
+  'high-platform': 'platform',
+  spin: 'spin',
+  handstand: 'spin',
+  handstand_spin: 'spin',
+  'handstand-spin': 'spin',
+  gyro: 'spin',
+  jump: 'jump',
+  jumping: 'jump',
+};
+
+function normalizeTerrainSlotKey(raw: string): ControlTerrainModeId | null {
+  return TERRAIN_SLOT_ALIASES[raw.trim().toLowerCase()] ?? null;
+}
 // Brainstem JointsMatrix: 12 leg joints first, then the four foot motors.
 const JOINT_LABELS = ['前右髋', '前右大腿', '前右小腿', '前左髋', '前左大腿', '前左小腿', '后右髋', '后右大腿', '后右小腿', '后左髋', '后左大腿', '后左小腿', '前右足轮', '前左足轮', '后右足轮', '后左足轮'];
 
@@ -138,7 +159,7 @@ export function profileOptions(profile: BrainstemGrpcProfile): readonly ControlP
   if (motion?.length) {
     return motion.filter(mode => mode.available && mode.availability === 'available' &&
       profile.modeCapabilities!.filter(other => other.id === mode.id).length === 1).map(mode => {
-      const key = mode.id === 'high_platform' ? 'platform' : mode.id;
+      const key = normalizeTerrainSlotKey(mode.id);
       const terrain = TERRAIN_MODE_OPTIONS.find(option => option.id === key);
       return { id: mode.id, label: mode.label || terrain?.label || mode.id, ...(terrain ? { terrainModeId: terrain.id } : {}) };
     });
@@ -148,7 +169,8 @@ export function profileOptions(profile: BrainstemGrpcProfile): readonly ControlP
   const seen = new Set<string>();
   return profile.available.map((id, index) => {
     // Slot-enabled Brainstem prefixes descriptions with the configured slot key.
-    const key = /^(flat|stairs|platform):/.exec(descriptions[index] ?? '')?.[1] ?? id;
+    const prefix = /^(flat|stairs|platform|high_platform|high-platform|spin|handstand|handstand_spin|handstand-spin|gyro|jump|jumping):/i.exec(descriptions[index] ?? '')?.[1];
+    const key = normalizeTerrainSlotKey(prefix ?? id);
     const terrainModeId = TERRAIN_MODE_OPTIONS.find(option => option.id === key)?.id;
     return { id, label: descriptions[index] || id, ...(terrainModeId ? { terrainModeId } : {}),
       recovery: id.trim().toLowerCase() === 'recovery' || /^recovery:/i.test(descriptions[index] ?? '') };

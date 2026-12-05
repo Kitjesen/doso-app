@@ -55,10 +55,11 @@ function isLegacyArityError(error: unknown): boolean {
 }
 
 export function createIosWifiDiscoveryAdapter(module: NativeRobotWifi | null = nativeModule): WifiDiscoveryAdapter {
+  const hasJoinHotspot = typeof module?.joinKnownSsid === 'function';
   const hasLanDiscovery = typeof module?.discoverLanRobots === 'function';
   return {
     platform: 'ios-current',
-    canJoinKnownHotspot: true,
+    canJoinKnownHotspot: hasJoinHotspot,
     canDiscoverLan: hasLanDiscovery,
     async hasHotspotScanPermission() {
       return false;

@@ -445,6 +445,10 @@ test('ReleaseBundle atomic preference, policy component keys, and minAppVersion 
   assert.equal(describeBundleItemLabel({ component: 'voice', artifactType: 'component_release' }), '语音');
   assert.equal(describeBundleItemLabel({ component: 'policy-flat', artifactType: 'policy_package', policySlot: 'flat' }), '平地策略');
   assert.equal(describeBundleItemLabel({ component: 'policy-stairs', policySlot: 'stairs' }), '爬楼策略');
+  assert.equal(describeBundleItemLabel({ component: 'policy-platform', policySlot: 'high_platform' }), '高台策略');
+  assert.equal(describeBundleItemLabel({ component: 'policy-spin', policySlot: 'spin' }), '陀螺策略');
+  assert.equal(describeBundleItemLabel({ component: 'policy-handstand', policySlot: 'handstand' }), '陀螺策略');
+  assert.equal(describeBundleItemLabel({ component: 'policy-jump', policySlot: 'jump' }), '跳跃策略');
 
   const bundleRel = {
     releaseId: 'bundle-2.0.0-stable',
@@ -725,6 +729,8 @@ test('safety gate scope, legacy/CAN bootstrap guardrails, and changelog/batch re
   assert.equal(releaseRequiresSafetyGate({ artifactType: 'component_release', component: 'voice' }), false);
   assert.equal(releaseRequiresSafetyGate({ artifactType: 'component_release', component: 'cloud-link' }), false);
   assert.equal(releaseRequiresSafetyGate({ artifactType: 'policy_package', policySlot: 'flat' }), true);
+  assert.equal(releaseRequiresSafetyGate({ artifactType: 'policy_package', policySlot: 'spin' }), true);
+  assert.equal(releaseRequiresSafetyGate({ artifactType: 'policy_package', policySlot: 'jump' }), true);
   assert.equal(releaseRequiresSafetyGate({ artifactType: 'policy_package', policySlot: 'recovery' }), false);
   assert.equal(
     packagesRequireSafetyGate([
@@ -884,4 +890,167 @@ test('low-voltage lockout, kill-switch errors, and recovery_required UX align wi
   const screenSrc = await readFile(new URL('../src/screens/FirmwareUpdateScreen.tsx', import.meta.url), 'utf8');
   assert.ok(screenSrc.includes('回滚异常，需人工恢复'));
   assert.ok(screenSrc.includes('自检异常，正在回滚'));
+});
+
+test('directFirmwareOta runtime falsification: metadata concurrency lock, single-package clear APK/shared-agent safety, and corrupted-cache auto-eviction before push', async () => {
+  const { createRequire } = await import('node:module');
+  const vm = await import('node:vm');
+  const ts = createRequire(import.meta.url)('typescript');
+  const [directSrc, coreSrc] = await Promise.all([
+    readFile(new URL('../src/services/directFirmwareOta.ts', import.meta.url), 'utf8'),
+    readFile(new URL('../src/services/directFirmwareOtaCore.ts', import.meta.url), 'utf8'),
+  ]);
+
+  const compiledCore = ts.transpileModule(coreSrc, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
+  const coreMod = { exports: {} };
+  vm.runInNewContext(compiledCore, { module: coreMod, exports: coreMod.exports, URL, URLSearchParams, Date, Buffer, AbortController, setTimeout, clearTimeout });
+
+  // Stateful mock native cache with artificial async jitter to expose read-modify-write races!
+  let metaJson = null;
+  const files = new Map(); // cacheKey -> { size, sha, corrupted }
+  files.set('doso-app-18-keepapk1.apk', { size: 99_000_000, sha: 'f'.repeat(64), corrupted: false });
+  let clearCacheCalls = 0;
+  let uploadCalls = 0;
+  const lanCalls = [];
+  const cancelledIds = [];
+
+  const fakeNative = {
+    async readMetadata() {
+      await new Promise(r => setTimeout(r, 12));
+      return metaJson;
+    },
+    async writeMetadata(json) {
+      await new Promise(r => setTimeout(r, 12));
+      metaJson = json;
+      return true;
+    },
+    async hasFile(key, size) {
+      const f = files.get(key);
+      return Boolean(f && f.size === size);
+    },
+    async hasVerifiedFile(key, size, sha) {
+      const f = files.get(key);
+      return Boolean(f && f.size === size && f.sha === sha.toLowerCase() && !f.corrupted);
+    },
+    async deleteFile(key) {
+      return files.delete(key);
+    },
+    async clearCache() {
+      clearCacheCalls += 1;
+      metaJson = null;
+      for (const key of Array.from(files.keys())) {
+        if (!key.startsWith('doso-app-')) files.delete(key);
+      }
+      return true;
+    },
+    async downloadFile(_url, key, size, sha) {
+      await new Promise(r => setTimeout(r, 5));
+      files.set(key, { size, sha: sha.toLowerCase(), corrupted: false });
+      return { cacheKey: key, sizeBytes: size, sha256: sha.toLowerCase() };
+    },
+    async uploadFile() {
+      uploadCalls += 1;
+      return { status: 200, body: '{}' };
+    },
+    async lanRequest(method, url) {
+      lanCalls.push({ method, url });
+      return { status: 200, body: '{}' };
+    },
+    async lanRequestCancellable(reqId, method, url) {
+      lanCalls.push({ reqId, method, url });
+      return { status: 200, body: '{}' };
+    },
+    async cancelLanRequest(reqId) {
+      cancelledIds.push(reqId);
+      return true;
+    },
+  };
+
+  const compiledDirect = ts.transpileModule(directSrc, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
+  const directMod = { exports: {} };
+  vm.runInNewContext(compiledDirect, {
+    module: directMod,
+    exports: directMod.exports,
+    URL,
+    Date,
+    Math,
+    Set,
+    Map,
+    Promise,
+    Object,
+    Array,
+    JSON,
+    Error,
+    process: { env: {} },
+    require(name) {
+      if (name === 'expo-modules-core') return { requireOptionalNativeModule: () => fakeNative };
+      if (name === './directFirmwareOtaCore') return coreMod.exports;
+      throw new Error(`Unexpected dep: ${name}`);
+    },
+  });
+
+  const makePayload = (releaseId, shaChar, agentShaChar = 'e') => ({
+    release: {
+      releaseId,
+      version: '1.2.0',
+      sequence: 120,
+      channel: 'stable',
+      model: 'THUNDER 01',
+      hardwareRevision: 'arm64-universal',
+      artifactSizeBytes: 8192,
+      artifactSha256: shaChar.repeat(64),
+      artifactType: 'brainstem_release',
+    },
+    manifest: { payload: 'eyJ2IjoxfQ', signature: 'sig1' },
+    manifestExpiresAtMs: Date.now() + 86_400_000,
+    downloadUrl: `https://api.dosorobotics.com/ota/${releaseId}`,
+    artifacts: [{
+      version: '1.2.0',
+      artifactSizeBytes: 8192,
+      artifactSha256: shaChar.repeat(64),
+      downloadUrl: `https://api.dosorobotics.com/ota/${releaseId}`,
+    }],
+    bootstrapAgent: {
+      version: '0.1.0',
+      arch: 'aarch64',
+      sizeBytes: 4096,
+      sha256: agentShaChar.repeat(64),
+      downloadUrl: 'https://api.dosorobotics.com/ota/bootstrap',
+      verifyKeyPem: '-----BEGIN PUBLIC KEY-----\nMCow\n-----END PUBLIC KEY-----',
+    },
+    availableReleases: [],
+  });
+
+  // 1. Download rel-A, then concurrently update rel-A's manifest AND download rel-B -> zero lost updates!
+  await directMod.exports.downloadFirmwareToPhone(makePayload('rel-A', 'a'));
+  await Promise.all([
+    directMod.exports.updateCachedPackageManifest('rel-A', { payload: 'eyJ2IjoyfQ', signature: 'sig2' }, Date.now() + 99_999_999),
+    directMod.exports.downloadFirmwareToPhone(makePayload('rel-B', 'b')),
+  ]);
+  const afterConcurrent = await directMod.exports.loadCachedFirmwarePackages();
+  assert.ok(afterConcurrent['rel-A'] && afterConcurrent['rel-B'], 'concurrent metadata mutations must not clobber each other');
+  assert.equal(afterConcurrent['rel-A'].manifest.signature, 'sig2', 'rel-A manifest update must survive concurrent rel-B download');
+
+  // 2. clearCachedFirmwarePackage('rel-A') MUST NOT call clearCache(), preserves APK & shared bootstrapAgent!
+  const sharedAgentKey = makeBootstrapAgentCacheKey('e'.repeat(64));
+  await directMod.exports.clearCachedFirmwarePackage('rel-A');
+  assert.equal(clearCacheCalls, 0, 'single-package clear must never invoke clearCache()');
+  assert.equal(files.has('doso-app-18-keepapk1.apk'), true, 'App APK must remain untouched');
+  assert.equal(files.has(makeArtifactCacheKey('rel-A')), false, 'rel-A artifact must be deleted');
+  assert.equal(files.has(sharedAgentKey), true, 'shared bootstrapAgent still referenced by rel-B must remain');
+
+  // 3. Silently corrupt rel-B on disk -> pushCachedFirmwareToRobot MUST reject BEFORE scheduling/uploading AND auto-evict stale cache!
+  const relBKey = makeArtifactCacheKey('rel-B');
+  files.get(relBKey).corrupted = true;
+  await assert.rejects(
+    () => directMod.exports.pushCachedFirmwareToRobot('192.168.50.1', afterConcurrent['rel-B']),
+    /artifact_hash_mismatch/,
+  );
+  assert.equal(lanCalls.length, 0, 'corrupted cache must abort BEFORE scheduling a robot OTA job');
+  assert.equal(uploadCalls, 0, 'corrupted cache must abort BEFORE uploading over Wi-Fi');
+  assert.equal(files.has(relBKey), false, 'corrupted file must be deleted on mismatch');
+  assert.equal(files.has(sharedAgentKey), false, 'now-unreferenced bootstrapAgent must also be cleaned up');
+  assert.equal(files.has('doso-app-18-keepapk1.apk'), true, 'App APK must still remain untouched');
+  const afterEvict = await directMod.exports.loadCachedFirmwarePackages();
+  assert.equal(Object.keys(afterEvict).length, 0, 'corrupted package metadata must be evicted to prevent zombie loop');
 });

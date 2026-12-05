@@ -1,375 +1,629 @@
-import { Ionicons } from '@expo/vector-icons';
-import { Pressable, ScrollView, StyleSheet, View } from 'react-native';
+import { useEffect, useState, type ComponentType } from 'react';
+import { KeyboardAvoidingView, Platform, Pressable, StyleSheet, View } from 'react-native';
 
-import { Text } from './AppText';
+import { Text, TextInput } from './AppText';
 import type { ControlAccentTone } from '../features/control/controlPreferences';
 import type { LingtuControlController } from '../features/control/useLingtuControl';
 import {
   isAutonomousLingtuMode,
   LINGTU_MODE_LABELS,
+  suggestDefaultMapName,
+  type LingtuLocalizationTone,
   type LingtuRuntimeMode,
 } from '../services/lingtuControl';
 
-const PANEL_BG = 'rgba(24, 24, 24, 0.96)';
-const WELL_BG = '#222222';
-const ACTIVE_GRAPHITE_BG = '#323232';
-const ACTIVE_BLUE_BG = '#3E6AE1';
-const PANEL_BORDER = 'rgba(255, 255, 255, 0.10)';
-const SUBTLE_BORDER = 'rgba(255, 255, 255, 0.08)';
-const INK = '#F2F2F2';
-const MUTED = '#9A9A9A';
-const RED = '#EF4444';
+type IoniconsComponent = ComponentType<{
+  color?: string;
+  name: string;
+  size?: number;
+}>;
+
+let cachedIonicons: IoniconsComponent | null | undefined;
+function getIonicons(): IoniconsComponent | null {
+  if (cachedIonicons !== undefined) return cachedIonicons;
+  try {
+    const mod = require('@expo/vector-icons') as { Ionicons?: IoniconsComponent };
+    cachedIonicons = mod.Ionicons ?? null;
+  } catch {
+    cachedIonicons = null;
+  }
+  return cachedIonicons;
+}
+
+const DOCK_BG = 'rgba(20, 20, 22, 0.84)';
+const DOCK_BORDER = 'rgba(255, 255, 255, 0.10)';
+const DOCK_WELL = 'rgba(255, 255, 255, 0.08)';
+const INK = '#FFFFFF';
+const MUTED = 'rgba(255, 255, 255, 0.56)';
 const GREEN = '#34D399';
+const BLUE = '#60A5FA';
+const AMBER = '#F59E0B';
+const RED = '#EF4444';
+const TEXT_SHADOW = {
+  textShadowColor: 'rgba(0, 0, 0, 0.88)',
+  textShadowOffset: { width: 0, height: 1 },
+  textShadowRadius: 5,
+} as const;
+
+const SWITCHER_MODES: readonly LingtuRuntimeMode[] = ['teleop', 'map', 'nav', 'explore'];
+
+const MODE_ICONS: Readonly<Record<LingtuRuntimeMode, string>> = {
+  teleop: 'radio-button-on-outline',
+  teleop_avoid: 'shield-checkmark-outline',
+  map: 'map-outline',
+  nav: 'navigate-outline',
+  explore: 'compass-outline',
+};
+
+function locDotColor(tone?: LingtuLocalizationTone | null): string {
+  if (tone === 'ok') return GREEN;
+  if (tone === 'warn') return AMBER;
+  if (tone === 'error') return RED;
+  return 'rgba(255, 255, 255, 0.38)';
+}
 
 export type LingtuModePanelProps = Readonly<{
   controller: LingtuControlController;
   accentTone?: ControlAccentTone;
   maxHeight?: number;
-  onClose: () => void;
+  onClose?: () => void;
 }>;
 
 export function LingtuModePanel({
   controller,
   accentTone = 'graphite',
-  maxHeight = 320,
-  onClose,
 }: LingtuModePanelProps) {
-  const { state, busy, maps, mapsLoading, pickingMap } = controller;
+  const { state, localization, mapSave, busy, mapsLoading, pickingMap } = controller;
+  const [mapNameDraft, setMapNameDraft] = useState(() => suggestDefaultMapName());
+  const [saveInputOpen, setSaveInputOpen] = useState(false);
+  const [confirmingEstopReset, setConfirmingEstopReset] = useState(false);
+
+  useEffect(() => {
+    if (state?.mapSaveAllowed && mapSave.phase === 'idle') {
+      setMapNameDraft(prev => (prev.trim() ? prev : suggestDefaultMapName()));
+    }
+    if (!state?.mapSaveAllowed && mapSave.phase === 'idle') {
+      setSaveInputOpen(false);
+    }
+  }, [mapSave.phase, state?.mapSaveAllowed]);
+
+  useEffect(() => {
+    if (!state?.estopActive) setConfirmingEstopReset(false);
+  }, [state?.estopActive]);
+
   if (!state) return null;
 
   const isBlue = accentTone === 'fsdBlue';
-  const activeBg = isBlue ? ACTIVE_BLUE_BG : ACTIVE_GRAPHITE_BG;
-  const activeBorder = isBlue ? 'rgba(147, 197, 253, 0.56)' : 'rgba(255, 255, 255, 0.30)';
-  const canStop = isAutonomousLingtuMode(state.mode) || state.mode === 'map';
+  const accentColor = isBlue ? BLUE : GREEN;
+  const Icon = getIonicons();
+  const visibleModes = SWITCHER_MODES.filter(mode => (
+    state.availableModes.includes(mode)
+    || (mode === 'teleop' && state.availableModes.includes('teleop_avoid'))
+  ));
+  const renderedModes = visibleModes.length > 0 ? visibleModes : SWITCHER_MODES;
+  const inTeleop = state.mode === 'teleop' || state.mode === 'teleop_avoid';
+  const avoidActive = state.mode === 'teleop_avoid';
+  const estopUncertain = state.estopStateKnown === false || controller.estopUnconfirmed;
+  const showAvoidToggle = !state.estopActive && !estopUncertain && inTeleop;
+  const showSaveChip = state.mapSaveAllowed || mapSave.phase !== 'idle';
+  const savingMap = mapSave.phase === 'saving';
+
+  const isModeSelected = (mode: LingtuRuntimeMode) => (
+    mode === 'teleop' ? inTeleop : state.mode === mode
+  );
+
+  const openMapPicker = () => {
+    setSaveInputOpen(false);
+    controller.setPickingMap(true);
+    void controller.refreshMaps();
+  };
 
   const handleModePress = (mode: LingtuRuntimeMode) => {
-    if (busy || state.switching) return;
-    if (mode === state.mode && mode !== 'nav') return;
+    if (busy || state.switching || state.estopActive || estopUncertain) return;
+    if (isModeSelected(mode)) {
+      if (mode === 'nav') openMapPicker();
+      return;
+    }
+    setSaveInputOpen(false);
     void controller.switchMode(mode);
   };
 
   return (
-    <View style={[styles.card, { maxHeight }]} testID="lingtu-mode-panel">
-      <View style={styles.header}>
-        <View style={styles.titleRow}>
-          <View
-            style={[
-              styles.statusDot,
-              {
-                backgroundColor: state.estopActive
-                  ? RED
-                  : canStop
-                    ? (isBlue ? '#60A5FA' : GREEN)
-                    : GREEN,
-              },
-            ]}
-          />
-          <Text numberOfLines={1} style={styles.title}>导航模式</Text>
-          <Text numberOfLines={1} style={[styles.badge, state.estopActive && styles.badgeDanger]}>
-            {busy || state.switching ? '切换中' : controller.modeLabel}
-          </Text>
-        </View>
-        <Pressable
-          accessibilityLabel="关闭导航模式"
-          accessibilityRole="button"
-          onPress={onClose}
-          style={({ pressed }) => [styles.closeBtn, pressed && styles.pressed]}
-          testID="lingtu-mode-panel-close"
-        >
-          <Ionicons color={MUTED} name="close" size={16} />
-        </Pressable>
-      </View>
-
+    <KeyboardAvoidingView
+      behavior={Platform?.OS === 'ios' ? 'padding' : undefined}
+      pointerEvents="box-none"
+      style={styles.root}
+      testID="lingtu-mode-panel"
+    >
+      {/* E-STOP 2-step confirmation chip */}
       {state.estopActive ? (
-        <View style={styles.estopRow} testID="lingtu-estop-banner">
-          <Text style={styles.estopText}>已急停</Text>
-          <Pressable
-            accessibilityLabel="解除急停"
-            accessibilityRole="button"
-            disabled={busy}
-            onPress={() => { void controller.resetEstop(); }}
-            style={({ pressed }) => [styles.estopResetBtn, busy && styles.disabled, pressed && styles.pressed]}
-            testID="lingtu-estop-reset"
-          >
-            <Text style={styles.estopResetText}>解除急停</Text>
-          </Pressable>
+        <View style={styles.estopChip} testID="lingtu-estop-banner">
+          <View style={[styles.dot, { backgroundColor: RED }]} />
+          <Text style={styles.estopText}>{confirmingEstopReset ? '确认解除急停' : '已急停'}</Text>
+          {confirmingEstopReset ? (
+            <>
+              <Pressable
+                accessibilityLabel="取消解除急停"
+                accessibilityRole="button"
+                disabled={busy}
+                onPress={() => setConfirmingEstopReset(false)}
+                style={({ pressed }) => [styles.miniGhostBtn, busy && styles.disabled, pressed && styles.pressed]}
+                testID="lingtu-estop-reset-cancel"
+              >
+                <Text style={styles.miniGhostText}>取消</Text>
+              </Pressable>
+              <Pressable
+                accessibilityLabel="确认解除急停"
+                accessibilityRole="button"
+                disabled={busy}
+                onPress={() => {
+                  setConfirmingEstopReset(false);
+                  void controller.resetEstop();
+                }}
+                style={({ pressed }) => [styles.estopConfirmBtn, busy && styles.disabled, pressed && styles.pressed]}
+                testID="lingtu-estop-reset-confirm"
+              >
+                <Text style={styles.miniGhostText}>确认解除</Text>
+              </Pressable>
+            </>
+          ) : (
+            <Pressable
+              accessibilityLabel="解除急停"
+              accessibilityRole="button"
+              disabled={busy}
+              onPress={() => setConfirmingEstopReset(true)}
+              style={({ pressed }) => [styles.miniGhostBtn, busy && styles.disabled, pressed && styles.pressed]}
+              testID="lingtu-estop-reset"
+            >
+              <Text style={styles.miniGhostText}>解除</Text>
+            </Pressable>
+          )}
         </View>
       ) : null}
 
-      <View style={styles.modeGrid}>
-        {state.availableModes.map(mode => {
-          const selected = state.mode === mode;
+      {/* Left Frameless Vertical Tick + Icon Mode Rail */}
+      <View pointerEvents="box-none" style={styles.railCol}>
+        {renderedModes.map(mode => {
+          const selected = isModeSelected(mode);
+          const showInlineAvoid = mode === 'teleop' && selected && showAvoidToggle;
+          const showInlineSave = mode === 'map' && (selected || mapSave.phase !== 'idle') && showSaveChip;
+          const showInlineNav = mode === 'nav' && (selected || pickingMap);
+          const showInlineExploreLoc = mode === 'explore' && selected && Boolean(localization?.label);
+
           return (
-            <Pressable
-              key={mode}
-              accessibilityLabel={`切换${LINGTU_MODE_LABELS[mode]}`}
-              accessibilityRole="button"
-              accessibilityState={{ disabled: busy || state.switching, selected }}
-              disabled={busy || state.switching}
-              onPress={() => handleModePress(mode)}
-              style={({ pressed }) => [
-                styles.modeBtn,
-                selected && { backgroundColor: activeBg, borderColor: activeBorder },
-                (busy || state.switching) && styles.disabled,
-                pressed && styles.pressed,
-              ]}
-              testID={`lingtu-mode-btn-${mode}`}
-            >
-              <Text numberOfLines={1} style={[styles.modeBtnText, selected && styles.modeBtnTextActive]}>
-                {LINGTU_MODE_LABELS[mode]}
-              </Text>
-            </Pressable>
+            <View key={mode} pointerEvents="box-none" style={styles.railRowWrap}>
+              <View pointerEvents="box-none" style={styles.railRow}>
+                <Pressable
+                  accessibilityLabel={`切换${LINGTU_MODE_LABELS[mode]}`}
+                  accessibilityRole="button"
+                  accessibilityState={{ disabled: busy || state.switching, selected }}
+                  disabled={busy || state.switching}
+                  hitSlop={6}
+                  onPress={() => handleModePress(mode)}
+                  style={({ pressed }) => [
+                    styles.modeItem,
+                    (busy || state.switching) && styles.disabled,
+                    pressed && styles.pressed,
+                  ]}
+                  testID={`lingtu-mode-btn-${mode}`}
+                >
+                  <View
+                    style={[
+                      styles.tickBar,
+                      selected
+                        ? { backgroundColor: accentColor }
+                        : styles.tickBarIdle,
+                    ]}
+                  />
+                  {Icon ? (
+                    <Icon
+                      color={selected ? INK : MUTED}
+                      name={MODE_ICONS[mode]}
+                      size={12.5}
+                    />
+                  ) : null}
+                  <Text numberOfLines={1} style={[styles.modeText, selected && styles.modeTextActive]}>
+                    {LINGTU_MODE_LABELS[mode]}
+                  </Text>
+                </Pressable>
+
+                {/* Inline frameless 避障 toggle right beside 手动 */}
+                {showInlineAvoid ? (
+                  <Pressable
+                    accessibilityLabel={avoidActive ? '关闭避障' : '开启避障'}
+                    accessibilityRole="switch"
+                    accessibilityState={{ checked: avoidActive, disabled: busy || state.switching }}
+                    disabled={busy || state.switching}
+                    hitSlop={8}
+                    onPress={() => { void controller.toggleAvoid(); }}
+                    style={({ pressed }) => [
+                      styles.avoidInlineBtn,
+                      (busy || state.switching) && styles.disabled,
+                      pressed && styles.pressed,
+                    ]}
+                    testID="control-hud-lingtu-avoid"
+                  >
+                    <View
+                      style={[
+                        styles.dot,
+                        { backgroundColor: avoidActive ? GREEN : 'rgba(255, 255, 255, 0.36)' },
+                      ]}
+                    />
+                    <Text
+                      numberOfLines={1}
+                      style={[
+                        styles.avoidInlineText,
+                        avoidActive && styles.avoidInlineTextActive,
+                      ]}
+                    >
+                      避障
+                    </Text>
+                  </Pressable>
+                ) : null}
+
+                {/* Inline 存图 / 保存进度 / 去导航 chip right beside 建图 */}
+                {showInlineSave ? (
+                  savingMap ? (
+                    <View style={styles.actionChip} testID="lingtu-map-save-status">
+                      <Text numberOfLines={1} style={styles.actionChipText}>
+                        {mapSave.progress !== null
+                          ? `${mapSave.stageLabel ?? '保存中'} ${mapSave.progress}%`
+                          : (mapSave.stageLabel ?? '保存中')}
+                      </Text>
+                      <Pressable
+                        accessibilityLabel="取消保存地图"
+                        accessibilityRole="button"
+                        onPress={() => { void controller.cancelMapSave(); }}
+                        style={({ pressed }) => [styles.chipSubAction, pressed && styles.pressed]}
+                        testID="lingtu-map-save-cancel"
+                      >
+                        <Text style={styles.chipSubActionText}>取消</Text>
+                      </Pressable>
+                    </View>
+                  ) : mapSave.phase === 'saved' && mapSave.mapName ? (
+                    <View style={styles.actionChip} testID="lingtu-map-save-done-row">
+                      <View style={[styles.dot, { backgroundColor: GREEN }]} />
+                      <Text numberOfLines={1} style={styles.actionChipSavedText} testID="lingtu-map-save-status">已存</Text>
+                      <Pressable
+                        accessibilityLabel={`使用 ${mapSave.mapName} 导航`}
+                        accessibilityRole="button"
+                        disabled={busy}
+                        onPress={() => {
+                          const target = mapSave.mapName;
+                          controller.clearMapSave();
+                          void controller.switchMode('nav', target);
+                        }}
+                        style={({ pressed }) => [styles.chipSubAction, pressed && styles.pressed]}
+                        testID="lingtu-map-save-go-nav"
+                      >
+                        <Text style={styles.chipSubActionText}>去导航</Text>
+                      </Pressable>
+                    </View>
+                  ) : mapSave.phase === 'unknown' || mapSave.phase === 'failed' ? (
+                    <View style={styles.actionChip} testID="lingtu-map-save-status">
+                      <View style={[styles.dot, { backgroundColor: mapSave.phase === 'failed' ? RED : AMBER }]} />
+                      <Text numberOfLines={1} style={styles.actionChipText}>
+                        {mapSave.phase === 'unknown' ? '结果未知' : (mapSave.error ?? '保存失败')}
+                      </Text>
+                      <Pressable
+                        accessibilityLabel="清除保存提示"
+                        accessibilityRole="button"
+                        onPress={() => controller.clearMapSave()}
+                        style={({ pressed }) => [styles.chipSubAction, pressed && styles.pressed]}
+                        testID="lingtu-map-save-dismiss"
+                      >
+                        <Text style={styles.chipSubActionText}>知道了</Text>
+                      </Pressable>
+                    </View>
+                  ) : saveInputOpen && state.mapSaveAllowed ? (
+                    <View style={styles.inlineSaveForm} testID="lingtu-map-save-section">
+                      <TextInput
+                        accessibilityLabel="地图名称"
+                        autoCapitalize="none"
+                        autoCorrect={false}
+                        editable={!busy}
+                        onChangeText={setMapNameDraft}
+                        placeholder="地图名称"
+                        placeholderTextColor="rgba(255, 255, 255, 0.45)"
+                        returnKeyType="done"
+                        style={styles.saveInput}
+                        testID="lingtu-map-save-input"
+                        value={mapNameDraft}
+                      />
+                      <Pressable
+                        accessibilityLabel="保存当前地图"
+                        accessibilityRole="button"
+                        disabled={busy || !state.mapSaveAllowed}
+                        onPress={() => {
+                          setSaveInputOpen(false);
+                          void controller.saveMap(mapNameDraft);
+                        }}
+                        style={({ pressed }) => [
+                          styles.saveSubmitBtn,
+                          isBlue && { backgroundColor: '#3E6AE1' },
+                          (busy || !state.mapSaveAllowed) && styles.disabled,
+                          pressed && styles.pressed,
+                        ]}
+                        testID="lingtu-map-save-submit"
+                      >
+                        <Text style={[styles.saveSubmitText, isBlue && { color: '#FFFFFF' }]}>保存</Text>
+                      </Pressable>
+                      <Pressable
+                        accessibilityLabel="收起存图"
+                        accessibilityRole="button"
+                        onPress={() => setSaveInputOpen(false)}
+                        style={({ pressed }) => [styles.iconCloseBtn, pressed && styles.pressed]}
+                        testID="lingtu-map-save-close"
+                      >
+                        <Text style={styles.iconCloseText}>✕</Text>
+                      </Pressable>
+                    </View>
+                  ) : (
+                    <Pressable
+                      accessibilityLabel="保存当前地图"
+                      accessibilityRole="button"
+                      disabled={busy || !state.mapSaveAllowed}
+                      onPress={() => setSaveInputOpen(true)}
+                      style={({ pressed }) => [
+                        styles.actionChip,
+                        (busy || !state.mapSaveAllowed) && styles.disabled,
+                        pressed && styles.pressed,
+                      ]}
+                      testID="lingtu-map-save-trigger"
+                    >
+                      <View style={[styles.dot, { backgroundColor: locDotColor(localization?.tone) }]} />
+                      <Text numberOfLines={1} style={styles.actionChipText}>
+                        {localization?.label && localization.tone !== 'ok' ? `${localization.label} · 存图` : '存图'}
+                      </Text>
+                    </Pressable>
+                  )
+                ) : null}
+
+                {/* Inline map selector chip right beside 导航 — opens dedicated map preview modal */}
+                {showInlineNav ? (
+                  <Pressable
+                    accessibilityLabel="选择导航地图"
+                    accessibilityRole="button"
+                    disabled={busy || mapsLoading}
+                    onPress={openMapPicker}
+                    style={({ pressed }) => [
+                      styles.actionChip,
+                      pickingMap && styles.actionChipActive,
+                      pressed && styles.pressed,
+                    ]}
+                    testID="lingtu-map-picker-toggle"
+                  >
+                    <View style={[styles.dot, { backgroundColor: locDotColor(localization?.tone) }]} />
+                    <Text numberOfLines={1} style={styles.actionChipText}>
+                      {state.activeMap ? state.activeMap : '选图'}
+                    </Text>
+                  </Pressable>
+                ) : null}
+
+                {/* Inline localization chip right beside 探索 */}
+                {showInlineExploreLoc && localization ? (
+                  <View style={styles.actionChip} testID="lingtu-localization-label">
+                    <View style={[styles.dot, { backgroundColor: locDotColor(localization.tone) }]} />
+                    <Text numberOfLines={1} style={styles.actionChipText}>{localization.label}</Text>
+                  </View>
+                ) : null}
+
+                {/* Normal non-emergency stop task chip during active autonomous nav/explore */}
+                {selected && isAutonomousLingtuMode(mode) && !state.estopActive ? (
+                  <Pressable
+                    accessibilityLabel="结束任务"
+                    accessibilityRole="button"
+                    disabled={busy || state.switching}
+                    onPress={() => { void controller.stopMode(); }}
+                    style={({ pressed }) => [
+                      styles.actionChip,
+                      (busy || state.switching) && styles.disabled,
+                      pressed && styles.pressed,
+                    ]}
+                    testID="lingtu-mode-stop"
+                  >
+                    <Text numberOfLines={1} style={styles.actionChipText}>结束任务</Text>
+                  </Pressable>
+                ) : null}
+              </View>
+            </View>
           );
         })}
       </View>
-
-      {canStop ? (
-        <Pressable
-          accessibilityLabel="停止自主任务"
-          accessibilityRole="button"
-          disabled={busy}
-          onPress={() => { void controller.stopMode(); }}
-          style={({ pressed }) => [styles.stopBtn, busy && styles.disabled, pressed && styles.pressed]}
-          testID="lingtu-mode-stop"
-        >
-          <Ionicons color="#FCA5A5" name="stop-circle-outline" size={15} />
-          <Text style={styles.stopBtnText}>停止</Text>
-        </Pressable>
-      ) : null}
-
-      {(state.activeMap || state.mode === 'nav' || pickingMap) ? (
-        <View style={styles.mapSection}>
-          <View style={styles.mapHeader}>
-            <Text numberOfLines={1} style={styles.mapLabel}>
-              {state.activeMap ? `地图：${state.activeMap}` : '选择地图'}
-            </Text>
-            <Pressable
-              accessibilityLabel="切换地图"
-              accessibilityRole="button"
-              disabled={busy || mapsLoading}
-              onPress={() => {
-                const next = !pickingMap;
-                controller.setPickingMap(next);
-                if (next) void controller.refreshMaps();
-              }}
-              style={({ pressed }) => [styles.mapToggleBtn, pressed && styles.pressed]}
-              testID="lingtu-map-picker-toggle"
-            >
-              <Text style={styles.mapToggleText}>{pickingMap ? '收起' : '换图'}</Text>
-            </Pressable>
-          </View>
-
-          {pickingMap ? (
-            <ScrollView style={styles.mapList} showsVerticalScrollIndicator={false}>
-              {mapsLoading ? (
-                <Text style={styles.mapEmpty}>加载中</Text>
-              ) : maps.length === 0 ? (
-                <Text style={styles.mapEmpty}>暂无地图</Text>
-              ) : (
-                maps.map(name => {
-                  const selected = state.activeMap === name;
-                  return (
-                    <Pressable
-                      key={name}
-                      accessibilityLabel={`选择地图 ${name}`}
-                      accessibilityRole="button"
-                      disabled={busy}
-                      onPress={() => { void controller.switchMode('nav', name); }}
-                      style={({ pressed }) => [
-                        styles.mapItem,
-                        selected && { backgroundColor: activeBg, borderColor: activeBorder },
-                        pressed && styles.pressed,
-                      ]}
-                      testID={`lingtu-map-item-${name}`}
-                    >
-                      <Text numberOfLines={1} style={[styles.mapItemText, selected && styles.modeBtnTextActive]}>
-                        {name}
-                      </Text>
-                    </Pressable>
-                  );
-                })
-              )}
-            </ScrollView>
-          ) : null}
-        </View>
-      ) : null}
-    </View>
+    </KeyboardAvoidingView>
   );
 }
 
 const styles = StyleSheet.create({
-  card: {
-    backgroundColor: PANEL_BG,
-    borderColor: PANEL_BORDER,
-    borderRadius: 14,
-    borderWidth: 1,
-    gap: 10,
-    padding: 12,
-    width: 264,
-  },
-  header: {
-    alignItems: 'center',
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    gap: 8,
-  },
-  titleRow: {
-    alignItems: 'center',
-    flexDirection: 'row',
-    flexShrink: 1,
+  root: {
+    alignItems: 'flex-start',
     gap: 6,
   },
-  statusDot: {
-    borderRadius: 3.5,
-    height: 7,
-    width: 7,
+  railCol: {
+    alignItems: 'flex-start',
+    gap: 7,
   },
-  title: {
-    color: INK,
-    fontSize: 13,
-    fontWeight: '700',
+  railRowWrap: {
+    alignItems: 'flex-start',
+    gap: 5,
   },
-  badge: {
+  railRow: {
+    alignItems: 'center',
+    flexDirection: 'row',
+    gap: 9,
+  },
+  modeItem: {
+    alignItems: 'center',
+    flexDirection: 'row',
+    gap: 6,
+    paddingLeft: 8,
+    paddingVertical: 1.5,
+  },
+  tickBar: {
+    borderRadius: 99,
+    bottom: 2,
+    left: 0,
+    position: 'absolute',
+    top: 2,
+    width: 2,
+  },
+  tickBarIdle: {
+    backgroundColor: 'rgba(255, 255, 255, 0.20)',
+  },
+  modeText: {
     color: MUTED,
     fontSize: 11.5,
-    fontWeight: '600',
+    fontWeight: '500',
+    letterSpacing: 0.3,
+    ...TEXT_SHADOW,
   },
-  badgeDanger: {
-    color: '#FCA5A5',
-  },
-  closeBtn: {
-    alignItems: 'center',
-    borderRadius: 8,
-    height: 24,
-    justifyContent: 'center',
-    width: 24,
-  },
-  estopRow: {
-    alignItems: 'center',
-    backgroundColor: 'rgba(239, 68, 68, 0.16)',
-    borderColor: 'rgba(239, 68, 68, 0.42)',
-    borderRadius: 10,
-    borderWidth: 1,
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-  },
-  estopText: {
-    color: '#FCA5A5',
-    fontSize: 12,
+  modeTextActive: {
+    color: INK,
     fontWeight: '700',
   },
-  estopResetBtn: {
-    backgroundColor: 'rgba(255, 255, 255, 0.14)',
-    borderRadius: 7,
-    paddingHorizontal: 9,
-    paddingVertical: 4,
-  },
-  estopResetText: {
-    color: INK,
-    fontSize: 11.5,
-    fontWeight: '600',
-  },
-  modeGrid: {
+  avoidInlineBtn: {
+    alignItems: 'center',
     flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: 6,
+    gap: 4,
+    paddingHorizontal: 3,
+    paddingVertical: 1.5,
   },
-  modeBtn: {
-    alignItems: 'center',
-    backgroundColor: WELL_BG,
-    borderColor: SUBTLE_BORDER,
-    borderRadius: 9,
-    borderWidth: 1,
-    justifyContent: 'center',
-    minHeight: 34,
-    paddingHorizontal: 11,
-    paddingVertical: 6,
+  avoidInlineText: {
+    color: 'rgba(255, 255, 255, 0.72)',
+    fontSize: 10.5,
+    fontWeight: '500',
+    ...TEXT_SHADOW,
   },
-  modeBtnText: {
-    color: '#D4D4D4',
-    fontSize: 12,
+  avoidInlineTextActive: {
+    color: INK,
     fontWeight: '600',
   },
-  modeBtnTextActive: {
-    color: '#FFFFFF',
+  dot: {
+    borderRadius: 3,
+    height: 5,
+    width: 5,
   },
-  stopBtn: {
+  actionChip: {
     alignItems: 'center',
-    backgroundColor: 'rgba(239, 68, 68, 0.18)',
-    borderColor: 'rgba(239, 68, 68, 0.40)',
-    borderRadius: 9,
+    backgroundColor: DOCK_BG,
+    borderColor: DOCK_BORDER,
+    borderRadius: 7,
     borderWidth: 1,
     flexDirection: 'row',
     gap: 5,
-    justifyContent: 'center',
-    minHeight: 34,
-    paddingHorizontal: 12,
-  },
-  stopBtnText: {
-    color: '#FCA5A5',
-    fontSize: 12.5,
-    fontWeight: '700',
-  },
-  mapSection: {
-    borderTopColor: SUBTLE_BORDER,
-    borderTopWidth: 1,
-    gap: 6,
-    paddingTop: 8,
-  },
-  mapHeader: {
-    alignItems: 'center',
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    gap: 8,
-  },
-  mapLabel: {
-    color: MUTED,
-    flexShrink: 1,
-    fontSize: 11.5,
-    fontWeight: '500',
-  },
-  mapToggleBtn: {
-    backgroundColor: WELL_BG,
-    borderColor: SUBTLE_BORDER,
-    borderRadius: 7,
-    borderWidth: 1,
+    height: 22,
+    maxWidth: 140,
     paddingHorizontal: 8,
-    paddingVertical: 3,
   },
-  mapToggleText: {
-    color: INK,
-    fontSize: 11,
+  actionChipActive: {
+    borderColor: 'rgba(255, 255, 255, 0.28)',
+  },
+  actionChipText: {
+    color: '#F2F2F2',
+    flexShrink: 1,
+    fontSize: 10.5,
     fontWeight: '600',
   },
-  mapList: {
-    maxHeight: 116,
+  actionChipSavedText: {
+    color: GREEN,
+    fontSize: 10.5,
+    fontWeight: '600',
   },
-  mapItem: {
-    backgroundColor: WELL_BG,
-    borderColor: SUBTLE_BORDER,
+  chipSubAction: {
+    backgroundColor: DOCK_WELL,
+    borderRadius: 5,
+    paddingHorizontal: 6,
+    paddingVertical: 1.5,
+  },
+  chipSubActionText: {
+    color: INK,
+    fontSize: 10,
+    fontWeight: '600',
+  },
+  inlineSaveForm: {
+    alignItems: 'center',
+    backgroundColor: DOCK_BG,
+    borderColor: DOCK_BORDER,
     borderRadius: 8,
     borderWidth: 1,
-    marginBottom: 5,
-    paddingHorizontal: 10,
-    paddingVertical: 7,
+    flexDirection: 'row',
+    gap: 5,
+    padding: 3,
+    width: 204,
   },
-  mapItemText: {
-    color: '#D4D4D4',
-    fontSize: 12,
-    fontWeight: '500',
+  saveInput: {
+    backgroundColor: DOCK_WELL,
+    borderRadius: 6,
+    color: INK,
+    flex: 1,
+    fontSize: 11,
+    height: 24,
+    includeFontPadding: false,
+    paddingHorizontal: 7,
+    paddingVertical: 0,
+    textAlignVertical: 'center',
   },
-  mapEmpty: {
-    color: MUTED,
-    fontSize: 11.5,
-    paddingVertical: 6,
-    textAlign: 'center',
+  saveSubmitBtn: {
+    alignItems: 'center',
+    backgroundColor: '#F2F2F2',
+    borderRadius: 6,
+    height: 24,
+    justifyContent: 'center',
+    paddingHorizontal: 9,
+  },
+  saveSubmitText: {
+    color: '#141414',
+    fontSize: 10.5,
+    fontWeight: '700',
+  },
+  iconCloseBtn: {
+    alignItems: 'center',
+    height: 22,
+    justifyContent: 'center',
+    width: 20,
+  },
+  iconCloseText: {
+    color: 'rgba(255, 255, 255, 0.56)',
+    fontSize: 10.5,
+    fontWeight: '600',
+  },
+  estopChip: {
+    alignItems: 'center',
+    backgroundColor: 'rgba(127, 29, 29, 0.88)',
+    borderColor: 'rgba(239, 68, 68, 0.45)',
+    borderRadius: 8,
+    borderWidth: 1,
+    flexDirection: 'row',
+    gap: 6,
+    paddingHorizontal: 8,
+    paddingVertical: 3.5,
+  },
+  estopText: {
+    color: '#FCA5A5',
+    fontSize: 10.5,
+    fontWeight: '700',
+  },
+  miniGhostBtn: {
+    backgroundColor: 'rgba(255, 255, 255, 0.14)',
+    borderRadius: 5,
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+  },
+  estopConfirmBtn: {
+    backgroundColor: 'rgba(239, 68, 68, 0.62)',
+    borderRadius: 5,
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+  },
+  miniGhostText: {
+    color: INK,
+    fontSize: 10,
+    fontWeight: '600',
   },
   disabled: {
     opacity: 0.45,
   },
   pressed: {
-    opacity: 0.78,
+    opacity: 0.72,
   },
 });

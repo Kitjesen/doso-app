@@ -84,6 +84,7 @@ jobs:
             scripts/robot-hardware-status.test.mjs \
             scripts/brainstem-history.test.mjs \
             scripts/lingtu-control.test.mjs \
+            scripts/media-gallery.test.mjs \
             scripts/g20-input-model.test.mjs \
             scripts/g20-input-invariants.test.mjs
           node --test \

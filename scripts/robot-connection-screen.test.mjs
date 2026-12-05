@@ -95,6 +95,8 @@ function mount({
     'react/jsx-runtime': require('react/jsx-runtime'),
     'react-native': {
       AppState: appState,
+      KeyboardAvoidingView: 'KeyboardAvoidingView',
+      Platform: { OS: 'android' },
       ScrollView: 'ScrollView',
       View: 'View',
       StyleSheet: { create: value => value },

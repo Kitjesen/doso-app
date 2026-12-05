@@ -24,6 +24,8 @@ export type RobotWifiStatus = Readonly<{
   signalPercent: number | null;
   security: string | null;
   savedSsids: readonly string[];
+  sameSsidConflict: boolean;
+  conflictingStaSsids: readonly string[];
 }>;
 
 export type RobotWifiScanResult = Readonly<{
@@ -38,6 +40,87 @@ export type RobotWifiActionResult = Readonly<{
   rolledBackToHotspot: boolean;
   status: RobotWifiStatus | null;
 }>;
+
+export type RobotHotspotRenameResult = Readonly<{
+  ok: boolean;
+  errorCode: string | null;
+  message: string | null;
+  ssid: string | null;
+  previousSsid: string | null;
+  reloadScheduled: boolean;
+}>;
+
+export type RobotHotspotStatus = Readonly<{
+  available: boolean;
+  active: boolean;
+  mode: RobotWifiMode;
+  ssid: string | null;
+  ipAddress: string | null;
+  band: string | null;
+  channel: number | null;
+  secured: boolean;
+  usingDefaultPassword: boolean;
+  minPasswordLength: number;
+  maxPasswordLength: number;
+}>;
+
+export type RobotHotspotPasswordResult = Readonly<{
+  ok: boolean;
+  errorCode: string | null;
+  message: string | null;
+  ssid: string | null;
+  usingDefaultPassword: boolean;
+  reloadScheduled: boolean;
+  status: RobotHotspotStatus | null;
+}>;
+
+export const MIN_ROBOT_HOTSPOT_PASSWORD_LEN = 8;
+export const MAX_ROBOT_HOTSPOT_PASSWORD_LEN = 63;
+
+const HOTSPOT_SUFFIX_PATTERN = /^[A-Za-z0-9_-]{2,24}$/;
+const HOTSPOT_PREFIX_PATTERN = /^DOSO([-_])([A-Za-z0-9_-]{2,24})$/i;
+
+export function validateRobotHotspotPassword(raw: string | null | undefined): string | null {
+  if (typeof raw !== 'string') return null;
+  if (raw.length < MIN_ROBOT_HOTSPOT_PASSWORD_LEN || raw.length > MAX_ROBOT_HOTSPOT_PASSWORD_LEN) {
+    return null;
+  }
+  if (raw.startsWith(' ') || raw.endsWith(' ')) {
+    return null;
+  }
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i);
+    if (code < 0x20 || code > 0x7e) return null;
+  }
+  return raw;
+}
+
+/**
+ * Normalizes user input into a discoverable `DOSO-*` hotspot SSID.
+ * Accepts either bare suffix (`01`, `Alpha`) or prefixed (`DOSO-01`, `doso_02`).
+ */
+export function normalizeRobotHotspotSsidInput(raw: string | null | undefined): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const prefixed = HOTSPOT_PREFIX_PATTERN.exec(trimmed);
+  if (prefixed) {
+    return `DOSO${prefixed[1]}${prefixed[2]}`;
+  }
+  if (/^DOSO[-_]/i.test(trimmed)) {
+    return null;
+  }
+  if (!HOTSPOT_SUFFIX_PATTERN.test(trimmed)) {
+    return null;
+  }
+  return `DOSO-${trimmed}`;
+}
+
+export function extractRobotHotspotSuffix(ssid: string | null | undefined): string {
+  if (typeof ssid !== 'string') return '';
+  const match = HOTSPOT_PREFIX_PATTERN.exec(ssid.trim());
+  return match ? match[2] : '';
+}
 
 export type RobotWifiLanTransport = (
   method: 'GET' | 'POST',
@@ -56,6 +139,30 @@ function asTrimmedString(value: unknown): string | null {
   if (typeof value !== 'string') return null;
   const trimmed = value.trim();
   return trimmed.length > 0 ? trimmed : null;
+}
+
+function asCleanIp(value: unknown): string | null {
+  const raw = asTrimmedString(value);
+  if (!raw) return null;
+  const slashIdx = raw.indexOf('/');
+  const bare = (slashIdx > 0 ? raw.slice(0, slashIdx) : raw).trim();
+  return bare.length > 0 ? bare : null;
+}
+
+export function resolveProvisionedRobotIp(
+  status: RobotWifiStatus | null | undefined,
+  currentHost?: string | null,
+): string | null {
+  if (!status?.connected) return null;
+  const candidate = asCleanIp(status.ipAddress);
+  if (!candidate || !isPrivateLanOrLoopbackHost(candidate)) return null;
+  const cleanHost = currentHost?.trim() ?? '';
+  // When provisioning over the robot's own hotspot (192.168.50.1) in dual-NIC mode,
+  // never mistake the hotspot AP address for the newly assigned router LAN IP.
+  if (cleanHost === '192.168.50.1' && status.mode !== 'single' && candidate === '192.168.50.1') {
+    return null;
+  }
+  return candidate;
 }
 
 function asMode(value: unknown): RobotWifiMode {
@@ -77,15 +184,35 @@ export function parseRobotWifiStatus(raw: unknown): RobotWifiStatus | null {
     const s = asTrimmedString(item);
     if (s && !savedSsids.includes(s)) savedSsids.push(s);
   }
+  const hotspotSsid = asTrimmedString(obj.hotspotSsid);
+  const conflictRaw = Array.isArray(obj.conflictingStaSsids) ? obj.conflictingStaSsids : [];
+  const conflictingStaSsids: string[] = [];
+  for (const item of conflictRaw) {
+    const s = asTrimmedString(item);
+    if (s && !conflictingStaSsids.includes(s)) conflictingStaSsids.push(s);
+  }
+  if (hotspotSsid) {
+    const hsLower = hotspotSsid.toLowerCase();
+    for (const saved of savedSsids) {
+      if (saved.toLowerCase() === hsLower && !conflictingStaSsids.includes(saved)) {
+        conflictingStaSsids.push(saved);
+      }
+    }
+  }
+  const sameSsidConflict = Boolean(obj.sameSsidConflict) || conflictingStaSsids.length > 0;
   return {
     mode: asMode(obj.mode),
-    hotspotSsid: asTrimmedString(obj.hotspotSsid),
+    hotspotSsid,
     connected: Boolean(obj.connected),
     ssid: asTrimmedString(obj.ssid),
-    ipAddress: asTrimmedString(obj.ipAddress),
+    ipAddress: asCleanIp(
+      obj.ipAddress ?? obj.ip_address ?? obj.staIp ?? obj.sta_ip ?? obj.lanIp ?? obj.lan_ip ?? obj.ip,
+    ),
     signalPercent: asSignal(obj.signalPercent),
     security: asTrimmedString(obj.security),
     savedSsids,
+    sameSsidConflict,
+    conflictingStaSsids,
   };
 }
 
@@ -135,6 +262,18 @@ export function mapRobotWifiErrorMessage(
       return '不能连自身热点';
     case 'cannot_forget_hotspot':
       return '不能移除热点';
+    case 'invalid_hotspot_ssid':
+      return '名称格式无效';
+    case 'invalid_hotspot_password':
+      return '密码须 8-63 位字符';
+    case 'missing_hotspot_password':
+      return '请输入新密码';
+    case 'hotspot_ssid_conflicts_wifi':
+      return '与已存网络同名';
+    case 'hotspot_not_configured':
+      return '未找到热点';
+    case 'hotspot_modify_failed':
+      return '修改失败';
     case 'wifi_operation_in_progress':
       return '正在配置';
     case 'nmcli_unavailable':
@@ -364,6 +503,214 @@ export async function forgetRobotWifi(
       errorCode: 'unreachable',
       message: mapRobotWifiErrorMessage('unreachable'),
       rolledBackToHotspot: false,
+      status: null,
+    };
+  }
+}
+
+export async function renameRobotHotspotSsid(
+  host: string,
+  rawSsid: string,
+  transport: RobotWifiLanTransport = createFetchRobotWifiTransport(),
+  timeoutMs = 10_000,
+): Promise<RobotHotspotRenameResult> {
+  const cleanHost = host.trim();
+  const normalizedSsid = normalizeRobotHotspotSsidInput(rawSsid);
+  if (!normalizedSsid) {
+    return {
+      ok: false,
+      errorCode: 'invalid_hotspot_ssid',
+      message: mapRobotWifiErrorMessage('invalid_hotspot_ssid'),
+      ssid: null,
+      previousSsid: null,
+      reloadScheduled: false,
+    };
+  }
+  if (!isPrivateLanOrLoopbackHost(cleanHost)) {
+    return {
+      ok: false,
+      errorCode: 'unreachable',
+      message: mapRobotWifiErrorMessage('unreachable'),
+      ssid: null,
+      previousSsid: null,
+      reloadScheduled: false,
+    };
+  }
+  const origin = buildRobotOtaOrigin(cleanHost, DEFAULT_ROBOT_OTA_PORT);
+  try {
+    const res = await transport(
+      'POST',
+      `${origin}/v1/hotspot/ssid`,
+      JSON.stringify({ ssid: normalizedSsid }),
+      timeoutMs,
+    );
+    if (res.status === 404 || res.status === 405) {
+      return {
+        ok: false,
+        errorCode: 'unsupported',
+        message: mapRobotWifiErrorMessage('unsupported'),
+        ssid: null,
+        previousSsid: null,
+        reloadScheduled: false,
+      };
+    }
+    const obj = asRecord(tryParseJson(res.body));
+    const ok = res.status >= 200 && res.status < 300 && Boolean(obj?.ok);
+    const errorCode = asTrimmedString(obj?.errorCode ?? obj?.error);
+    return {
+      ok,
+      errorCode: ok ? null : (errorCode ?? 'hotspot_modify_failed'),
+      message: ok ? null : mapRobotWifiErrorMessage(errorCode, asTrimmedString(obj?.message)),
+      ssid: ok ? (asTrimmedString(obj?.ssid) ?? normalizedSsid) : null,
+      previousSsid: asTrimmedString(obj?.previousSsid),
+      reloadScheduled: Boolean(obj?.reloadScheduled),
+    };
+  } catch {
+    return {
+      ok: false,
+      errorCode: 'timeout',
+      message: mapRobotWifiErrorMessage('timeout'),
+      ssid: null,
+      previousSsid: null,
+      reloadScheduled: false,
+    };
+  }
+}
+
+export function parseRobotHotspotStatus(raw: unknown): RobotHotspotStatus | null {
+  const obj = asRecord(raw);
+  if (!obj) return null;
+  const channelRaw = obj.channel;
+  const channel = typeof channelRaw === 'number' && Number.isFinite(channelRaw) && channelRaw > 0
+    ? Math.round(channelRaw)
+    : null;
+  const minRaw = obj.minPasswordLength;
+  const maxRaw = obj.maxPasswordLength;
+  return {
+    available: Boolean(obj.available),
+    active: Boolean(obj.active),
+    mode: asMode(obj.mode),
+    ssid: asTrimmedString(obj.ssid),
+    ipAddress: asTrimmedString(obj.ipAddress),
+    band: asTrimmedString(obj.band),
+    channel,
+    secured: Boolean(obj.secured),
+    usingDefaultPassword: Boolean(obj.usingDefaultPassword),
+    minPasswordLength: typeof minRaw === 'number' && Number.isFinite(minRaw) && minRaw > 0
+      ? Math.round(minRaw)
+      : MIN_ROBOT_HOTSPOT_PASSWORD_LEN,
+    maxPasswordLength: typeof maxRaw === 'number' && Number.isFinite(maxRaw) && maxRaw >= MIN_ROBOT_HOTSPOT_PASSWORD_LEN
+      ? Math.round(maxRaw)
+      : MAX_ROBOT_HOTSPOT_PASSWORD_LEN,
+  };
+}
+
+export async function readRobotHotspotStatus(
+  host: string,
+  transport: RobotWifiLanTransport = createFetchRobotWifiTransport(),
+  timeoutMs = 4_000,
+): Promise<{ status: RobotHotspotStatus | null; errorCode: string | null }> {
+  const cleanHost = host.trim();
+  if (!isPrivateLanOrLoopbackHost(cleanHost)) {
+    return { status: null, errorCode: 'unreachable' };
+  }
+  const origin = buildRobotOtaOrigin(cleanHost, DEFAULT_ROBOT_OTA_PORT);
+  try {
+    const res = await transport('GET', `${origin}/v1/hotspot/status`, null, timeoutMs);
+    if (res.status === 404 || res.status === 405) {
+      return { status: null, errorCode: 'unsupported' };
+    }
+    if (res.status < 200 || res.status >= 300) {
+      return { status: null, errorCode: 'unreachable' };
+    }
+    const parsed = parseRobotHotspotStatus(tryParseJson(res.body));
+    return parsed
+      ? { status: parsed, errorCode: null }
+      : { status: null, errorCode: 'unreachable' };
+  } catch {
+    return { status: null, errorCode: 'unreachable' };
+  }
+}
+
+export async function updateRobotHotspotPassword(
+  host: string,
+  options: { password?: string | null; resetToDefault?: boolean },
+  transport: RobotWifiLanTransport = createFetchRobotWifiTransport(),
+  timeoutMs = 10_000,
+): Promise<RobotHotspotPasswordResult> {
+  const cleanHost = host.trim();
+  const resetToDefault = Boolean(options.resetToDefault);
+  let bodyPayload: string;
+  if (resetToDefault) {
+    bodyPayload = JSON.stringify({ resetToDefault: true });
+  } else {
+    const valid = validateRobotHotspotPassword(options.password);
+    if (!valid) {
+      return {
+        ok: false,
+        errorCode: 'invalid_hotspot_password',
+        message: mapRobotWifiErrorMessage('invalid_hotspot_password'),
+        ssid: null,
+        usingDefaultPassword: false,
+        reloadScheduled: false,
+        status: null,
+      };
+    }
+    bodyPayload = JSON.stringify({ password: valid });
+  }
+  if (!isPrivateLanOrLoopbackHost(cleanHost)) {
+    return {
+      ok: false,
+      errorCode: 'unreachable',
+      message: mapRobotWifiErrorMessage('unreachable'),
+      ssid: null,
+      usingDefaultPassword: false,
+      reloadScheduled: false,
+      status: null,
+    };
+  }
+  const origin = buildRobotOtaOrigin(cleanHost, DEFAULT_ROBOT_OTA_PORT);
+  try {
+    const res = await transport(
+      'POST',
+      `${origin}/v1/hotspot/password`,
+      bodyPayload,
+      timeoutMs,
+    );
+    if (res.status === 404 || res.status === 405) {
+      return {
+        ok: false,
+        errorCode: 'unsupported',
+        message: mapRobotWifiErrorMessage('unsupported'),
+        ssid: null,
+        usingDefaultPassword: false,
+        reloadScheduled: false,
+        status: null,
+      };
+    }
+    const obj = asRecord(tryParseJson(res.body));
+    const ok = res.status >= 200 && res.status < 300 && Boolean(obj?.ok);
+    const errorCode = asTrimmedString(obj?.errorCode ?? obj?.error);
+    const parsedStatus = parseRobotHotspotStatus(obj?.status);
+    return {
+      ok,
+      errorCode: ok ? null : (errorCode ?? 'hotspot_modify_failed'),
+      message: ok ? null : mapRobotWifiErrorMessage(errorCode, asTrimmedString(obj?.message)),
+      ssid: asTrimmedString(obj?.ssid) ?? parsedStatus?.ssid ?? null,
+      usingDefaultPassword: ok
+        ? (typeof obj?.usingDefaultPassword === 'boolean' ? obj.usingDefaultPassword : resetToDefault)
+        : false,
+      reloadScheduled: ok && Boolean(obj?.reloadScheduled),
+      status: parsedStatus,
+    };
+  } catch {
+    return {
+      ok: false,
+      errorCode: 'timeout',
+      message: mapRobotWifiErrorMessage('timeout'),
+      ssid: null,
+      usingDefaultPassword: false,
+      reloadScheduled: false,
       status: null,
     };
   }

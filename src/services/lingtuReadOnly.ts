@@ -8,7 +8,7 @@ export type LingtuReadOnlySnapshot = Readonly<{
   product: string | null;
   productSessionId: string | null;
   robotModel: string | null;
-  robotOnline: null;
+  robotOnline: boolean | null;
   motionAuthorized: false;
   localizationState: string | null;
   localizationReady: boolean | null;

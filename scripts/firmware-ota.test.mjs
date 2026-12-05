@@ -58,6 +58,10 @@ test('partitionFirmwareReleases prioritizes release_bundle and isolates adminOnl
   assert.deepEqual(adminHardwareReleases.map((r) => r.releaseId), ['rel-esp32']);
   assert.equal(describeReleaseTitle(releases[1]), '整机固件包');
   assert.equal(describeReleaseTitle(releases[2]), '外设控制板固件');
+  assert.equal(describeReleaseTitle({ ...releases[0], policySlot: 'high_platform' }), '高台越障策略');
+  assert.equal(describeReleaseTitle({ ...releases[0], policySlot: 'spin' }), '陀螺运动策略');
+  assert.equal(describeReleaseTitle({ ...releases[0], policySlot: 'handstand-spin' }), '陀螺运动策略');
+  assert.equal(describeReleaseTitle({ ...releases[0], policySlot: 'jumping' }), '跳跃运动策略');
 });
 
 test('phase, byte, and online helpers format cleanly', () => {
