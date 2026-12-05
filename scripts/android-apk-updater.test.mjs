@@ -147,7 +147,9 @@ test('APK OTA native manifest, DosoApkFileProvider, dedicated OTA executor, HTTP
       'utf8',
     ),
     readFile(new URL('../src/features/app-update/promptAppUpdate.ts', import.meta.url), 'utf8'),
-    readFile(new URL('../android/app/src/main/AndroidManifest.xml', import.meta.url), 'utf8'),
+    readFile(new URL('../android/app/src/main/AndroidManifest.xml', import.meta.url), 'utf8').catch(err => (
+      err && typeof err === 'object' && err.code === 'ENOENT' ? null : Promise.reject(err)
+    )),
   ]);
 
   // 1. Durable module manifest owns REQUEST_INSTALL_PACKAGES and dedicated FileProvider subclass.
@@ -157,11 +159,13 @@ test('APK OTA native manifest, DosoApkFileProvider, dedicated OTA executor, HTTP
   assert.ok(moduleManifest.includes('@xml/doso_apk_file_paths'));
   assert.ok(pathsXml.includes('path="doso-firmware-cache/"'));
   assert.ok(providerKt.includes('class DosoApkFileProvider : FileProvider()'));
-  assert.equal(
-    appManifest.includes('.apkprovider'),
-    false,
-    'gitignored android/app/AndroidManifest.xml must not duplicate .apkprovider',
-  );
+  if (appManifest !== null) {
+    assert.equal(
+      appManifest.includes('.apkprovider'),
+      false,
+      'gitignored android/app/AndroidManifest.xml must not duplicate .apkprovider',
+    );
+  }
 
   // 2. Native module isolates OTA I/O onto otaTransferExecutor and delegates Range 206 / locking / APK isolation to FirmwareCacheCore.
   assert.ok(cacheKt.includes('private val otaTransferExecutor: ExecutorService'));
