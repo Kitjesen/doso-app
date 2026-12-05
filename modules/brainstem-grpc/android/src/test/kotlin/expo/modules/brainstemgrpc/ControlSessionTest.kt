@@ -50,6 +50,7 @@ private class FakeChannel(val expectedPrincipal: String = PRINCIPAL) : ManagedCh
   var dropWalkReply = false
   var failRelease = false
   var failReleaseCount = 0
+  var failStatusCount = 0
   var releaseKeepsLease = false
   var delayRelease = false
   val releaseEntered = CountDownLatch(1)
@@ -100,6 +101,11 @@ private class FakeChannel(val expectedPrincipal: String = PRINCIPAL) : ManagedCh
             if (!releaseKeepsLease) { lease = false; owner = 0 }
             complete(state())
           }.apply { isDaemon = true }.start()
+          return
+        }
+        if (name == "GetControlStatus" && failStatusCount > 0) {
+          failStatusCount--
+          if (done.compareAndSet(false, true)) listener.onClose(Status.UNAVAILABLE, Metadata())
           return
         }
         if (name == "GetControlStatus" && delayStatus) {
@@ -553,6 +559,45 @@ private fun verifyYunzhuoPreemptionYieldsCleanly() {
   println("PASS: YunZhuo preemption yields local lease cleanly without disconnecting")
 }
 
+private fun verifyIdleStatusTransientGlitchRetry() {
+  val channel = FakeChannel().apply { kind = 2; enabled = true }
+  val session = ControlSession(channel, PRINCIPAL) { it() }
+  try {
+    // Prime initial profile read.
+    session.initialStatus()
+    // Single transient UNAVAILABLE while idle retries once and keeps the channel alive.
+    channel.failStatusCount = 1
+    val beforeSingle = channel.requests.count { it.first == "GetControlStatus" }
+    val recovered = session.status()
+    check((recovered["status"] as Map<*, *>)["fsmKind"] == "standing")
+    check(channel.requests.count { it.first == "GetControlStatus" } == beforeSingle + 2) {
+      "Idle status must retry once on transient unavailable"
+    }
+    // Two consecutive UNAVAILABLE responses recover cleanly on attempt 3 while idle.
+    channel.failStatusCount = 2
+    val beforeDouble = channel.requests.count { it.first == "GetControlStatus" }
+    val recoveredDouble = session.status()
+    check((recoveredDouble["status"] as Map<*, *>)["fsmKind"] == "standing")
+    check(channel.requests.count { it.first == "GetControlStatus" } == beforeDouble + 3)
+    // Three consecutive UNAVAILABLE responses still fail cleanly after two retries.
+    channel.failStatusCount = 3
+    val beforeTriple = channel.requests.count { it.first == "GetControlStatus" }
+    expectFailure("unavailable") { session.status() }
+    check(channel.requests.count { it.first == "GetControlStatus" } == beforeTriple + 3)
+    // While armed, GetControlStatus must NEVER retry — fail closed immediately.
+    session.acquire()
+    channel.failStatusCount = 1
+    val beforeArmed = channel.requests.count { it.first == "GetControlStatus" }
+    expectFailure("unavailable") { session.status() }
+    check(channel.requests.count { it.first == "GetControlStatus" } == beforeArmed + 1) {
+      "Armed status read must fail immediately without retry"
+    }
+  } finally {
+    session.close()
+  }
+  println("PASS: idle status absorbs a single transient unavailable while armed status fails closed")
+}
+
 fun main() {
   val catalogChannel = FakeChannel()
   val catalog = ControlSession(catalogChannel, PRINCIPAL) { it() }
@@ -580,6 +625,7 @@ fun main() {
   verifyCalibrationFaultGestureAndSpeedMode()
   verifyBodyHeight()
   verifyYunzhuoPreemptionYieldsCleanly()
+  verifyIdleStatusTransientGlitchRetry()
   val channel = FakeChannel()
   val cleanup = ConcurrentLinkedQueue<() -> Unit>()
   val session = ControlSession(channel, PRINCIPAL) { cleanup.add(it) }
@@ -900,6 +946,66 @@ fun main() {
     // Subsequent read-only status calls continue working cleanly without reconnecting the session.
     check(preemptSession.status()["leaseActive"] == false)
   } finally { preemptSession.close() }
+
+  // Regression P0-A: emergencyStop without local lease when GetControlStatus times out MUST attempt Damp
+  // (never blind Disable) and throw stop_unconfirmed if post-stop status cannot be confirmed.
+  val unconfirmedChannel = FakeChannel().apply { kind = 3; enabled = true; owner = 1; lease = true; failStatusCount = 10 }
+  val unconfirmedSession = ControlSession(unconfirmedChannel, PRINCIPAL) { it() }
+  try {
+    unconfirmedChannel.requests.clear()
+    expectFailure("stop_unconfirmed") { unconfirmedSession.emergencyStop() }
+    check(unconfirmedChannel.requests.any { it.first == "Damp" }) {
+      "emergencyStop must attempt safe soft-stop Damp when pre-stop GetControlStatus fails"
+    }
+    check(unconfirmedChannel.requests.none { it.first == "Disable" }) {
+      "emergencyStop must not blindly Disable when robot posture/status is unknown"
+    }
+  } finally { unconfirmedSession.close() }
+
+  // Regression P0-B: haltImmediately cancels a transient readControlStatus retry backoff before firing a second RPC.
+  val retryAbortChannel = FakeChannel().apply { failStatusCount = 1 }
+  val retryAbortSession = ControlSession(retryAbortChannel, PRINCIPAL) { it() }
+  try {
+    retryAbortChannel.requests.clear()
+    val retryDone = CountDownLatch(1)
+    var retryError: Throwable? = null
+    val statusThread = Thread {
+      try {
+        retryAbortSession.status()
+      } catch (t: Throwable) {
+        retryError = t
+      } finally {
+        retryDone.countDown()
+      }
+    }
+    statusThread.start()
+    Thread.sleep(30)
+    retryAbortSession.haltImmediately()
+    check(retryDone.await(2, TimeUnit.SECONDS))
+    check((retryError as? ControlSession.Failure)?.code == "cancelled") {
+      "haltImmediately during status backoff must abort retry with cancelled, got: $retryError"
+    }
+    check(retryAbortChannel.requests.count { it.first == "GetControlStatus" } == 1) {
+      "readControlStatus must not fire a second GetControlStatus RPC after haltImmediately"
+    }
+  } finally { retryAbortSession.close() }
+
+  // Regression: 2 consecutive transient GetControlStatus failures recover cleanly on attempt 3 while idle,
+  // and 2 consecutive transient ReleaseControl timeouts recover cleanly on attempt 3 without false stop_unconfirmed.
+  val doubleFadeChannel = FakeChannel().apply { failStatusCount = 2 }
+  val doubleFadeSession = ControlSession(doubleFadeChannel, PRINCIPAL) { it() }
+  try {
+    doubleFadeChannel.requests.clear()
+    check(doubleFadeSession.status()["leaseActive"] == false)
+    check(doubleFadeChannel.requests.count { it.first == "GetControlStatus" } == 3) {
+      "Idle readControlStatus should retry twice across brief RF fade and succeed on attempt 3"
+    }
+    doubleFadeSession.acquire()
+    doubleFadeChannel.failReleaseCount = 2
+    val released = doubleFadeSession.interrupt()
+    check(released["leaseActive"] == false) { "ReleaseControl should retry twice across brief RF fade and confirm" }
+    check(doubleFadeChannel.requests.count { it.first == "ReleaseControl" } == 3)
+  } finally { doubleFadeSession.close() }
 
   println("PASS: native lease/ACK/cancellation/stop and grounded disabled profile gate")
 }

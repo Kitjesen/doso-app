@@ -103,6 +103,7 @@ test('control channel requires explicit endpoint-approved KeyChain identity, sco
   assert.match(module, /if \(!isLocalControlBuild\(\)/);
   assert.match(module, /packageName == "com\.doso\.robot\.dev"[\s\S]*?ApplicationInfo\.FLAG_DEBUGGABLE/);
   assert.match(module, /OnActivityEntersBackground[\s\S]*?retireControl\("background"\)/);
+  assert.doesNotMatch(module, /\.keepAliveTime\(/, 'client HTTP/2 PING keepalive triggers server GOAWAY(too_many_pings)');
   assert.match(module, /registerReceiver\(receiver, IntentFilter\(action\), "android\.permission\.MANAGE_DEBUGGING"/);
   assert.match(module, /intent\.`package` != context\.packageName/);
 });
@@ -140,6 +141,7 @@ test('real Expo bridge admits only same-peer telemetry and keeps its executor se
     const result = run('java', ['-cp', classpath, 'expo.modules.brainstemgrpc.BrainstemGrpcModuleTestKt', identity, localKey]);
     t.diagnostic(result.trim());
     for (const name of ['same-peer-four-reads-and-rejections', 'slow-read-independent-control-executor',
+      'open-control-preempts-read-only-telemetry',
       'close-background-destroy-cancellation', 'failed-open-clears-peer-without-bypassing-mtls',
       'factory-permission-target-generation-and-cancellation', 'lan-private-ipv4-qa-and-transport-peer-guards',
       'new-control-and-diagnostic-functions-use-control-executor']) {

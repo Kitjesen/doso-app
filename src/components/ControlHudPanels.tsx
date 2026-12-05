@@ -723,6 +723,7 @@ export function BodyHeightPanel({
   faulted,
   leased,
   remoteControlled = false,
+  remoteAvoidControlled = false,
   otherDeviceControlled = false,
   moving,
   busy = false,
@@ -741,6 +742,7 @@ export function BodyHeightPanel({
   faulted: boolean;
   leased: boolean;
   remoteControlled?: boolean;
+  remoteAvoidControlled?: boolean;
   otherDeviceControlled?: boolean;
   moving: boolean;
   busy?: boolean;
@@ -760,6 +762,7 @@ export function BodyHeightPanel({
     faulted,
     leased,
     remoteControlled,
+    remoteAvoidControlled,
     otherDeviceControlled,
     moving,
     busy,

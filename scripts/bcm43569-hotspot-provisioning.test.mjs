@@ -14,6 +14,7 @@ const provisionScriptPath = path.join(repoRoot, "iot", "robot-provisioning", "pr
 const watchdogScriptPath = path.join(repoRoot, "iot", "robot-provisioning", "configs", "doso-hotspot-watchdog.sh");
 const watchdogServicePath = path.join(repoRoot, "iot", "robot-provisioning", "configs", "doso-hotspot-watchdog.service");
 const watchdogTimerPath = path.join(repoRoot, "iot", "robot-provisioning", "configs", "doso-hotspot-watchdog.timer");
+const selfLoopHookPath = path.join(repoRoot, "iot", "robot-provisioning", "configs", "99-doso-prevent-self-loop");
 const provisioningReadmePath = path.join(repoRoot, "iot", "robot-provisioning", "README.md");
 const runbookPath = path.join(repoRoot, "docs", "runbooks", "ROBOT_DOG_STANDARD_PROVISIONING.md");
 
@@ -22,6 +23,7 @@ const provisionScript = fs.readFileSync(provisionScriptPath, "utf8");
 const watchdogScript = fs.readFileSync(watchdogScriptPath, "utf8");
 const watchdogService = fs.readFileSync(watchdogServicePath, "utf8");
 const watchdogTimer = fs.readFileSync(watchdogTimerPath, "utf8");
+const selfLoopHook = fs.readFileSync(selfLoopHookPath, "utf8");
 
 test("robot-provisioning shell scripts and watchdog units use LF line endings without CRLF", () => {
   assert.equal(fixScript.includes("\r\n"), false, "fix-bcm43569-hotspot.sh must use LF endings");
@@ -29,6 +31,23 @@ test("robot-provisioning shell scripts and watchdog units use LF line endings wi
   assert.equal(watchdogScript.includes("\r\n"), false, "doso-hotspot-watchdog.sh must use LF endings");
   assert.equal(watchdogService.includes("\r\n"), false, "doso-hotspot-watchdog.service must use LF endings");
   assert.equal(watchdogTimer.includes("\r\n"), false, "doso-hotspot-watchdog.timer must use LF endings");
+  assert.equal(selfLoopHook.includes("\r\n"), false, "99-doso-prevent-self-loop must use LF endings");
+});
+
+test("anti-self-loop NetworkManager guard prevents dual-NIC same-SSID outdoor routing loops", () => {
+  assert.match(selfLoopHook, /type AP/);
+  assert.match(selfLoopHook, /AP_MAC/);
+  assert.match(selfLoopHook, /STA_BSSID/);
+  assert.match(selfLoopHook, /station dump/);
+  assert.match(selfLoopHook, /GENERAL\.CON-UUID/);
+  assert.match(selfLoopHook, /NOT a self-loop/);
+  assert.match(selfLoopHook, /connection\.autoconnect no/);
+  assert.match(selfLoopHook, /nmcli dev disconnect/);
+  assert.match(fixScript, /shlex\.quote/);
+  assert.match(fixScript, /99-doso-prevent-self-loop/);
+  assert.match(fixScript, /guard_same_ssid_sta_profiles/);
+  assert.match(provisionScript, /99-doso-prevent-self-loop/);
+  assert.match(provisionScript, /connection\.autoconnect no/);
 });
 
 test("fix-bcm43569-hotspot.sh builds, strips before signing, and installs paired brcmutil + brcmfmac", () => {
@@ -362,4 +381,33 @@ test("watchdog behavioral flows (POSIX environments)", { skip: process.platform 
   assert.equal(checkFail.status, 1);
   assert.equal(checkFail.actions.trim(), "");
   assert.match(checkFail.stdout, /Silent beacon stall/);
+});
+
+test("fix-bcm43569-hotspot.sh safely POSIX-quotes hotspot passwords with quotes and $ characters", () => {
+  const pyCheck = spawnSync("python3", ["--version"], { encoding: "utf8" });
+  const pyBin = pyCheck.status === 0 ? "python3" : "python";
+  const tmpEnv = path.join(os.tmpdir(), `doso-hs-id-${process.pid}.env`);
+  try {
+    fs.writeFileSync(tmpEnv, "DOSO_HOTSPOT_SSID='DOSO-TEST'\nDOSO_HOTSPOT_PSK='Ab'\"'\"'$c\"d 99'\n", "utf8");
+    const m = fixScript.match(/def parse_env_value\(raw\):[\s\S]*?return shlex\.quote\(val\)/);
+    assert.ok(m, "fix-bcm43569-hotspot.sh must define parse_env_value and format_env_value");
+    const script = [
+      "import pathlib, re, shlex",
+      m[0],
+      `lines = pathlib.Path(${JSON.stringify(tmpEnv)}).read_text(encoding='utf-8').splitlines()`,
+      "vals = dict(line.split('=', 1) for line in lines if '=' in line)",
+      "psk = parse_env_value(vals['DOSO_HOTSPOT_PSK'])",
+      "assert psk == \"Ab'$c\\\"d 99\", repr(psk)",
+      "encoded = format_env_value(psk)",
+      "assert parse_env_value(encoded) == psk",
+      "edge = \"'quoted' and $(id)'\"",
+      "assert parse_env_value(format_env_value(edge)) == edge",
+      "print('ENV_QUOTE_OK')",
+    ].join("\n");
+    const res = spawnSync(pyBin, ["-c", script], { encoding: "utf8" });
+    assert.equal(res.status, 0, `python env roundtrip failed: ${res.stderr}`);
+    assert.match(res.stdout, /ENV_QUOTE_OK/);
+  } finally {
+    fs.rmSync(tmpEnv, { force: true });
+  }
 });

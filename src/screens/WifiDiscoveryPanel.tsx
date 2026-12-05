@@ -154,16 +154,16 @@ export function RobotDiscoveryPanel({
     firmwareVersion?: string;
   }) => Promise<void>>(async () => {});
 
-  const handleConnectHost = async (host: string, port: number, meta: ConnectRobotMeta) => {
+  const handleConnectHost = async (host: string, port: number, meta: ConnectRobotMeta): Promise<boolean> => {
     setConnectFeedback(null);
     onApplyAddress?.(host, port);
-    if (!onQuickConnect) return;
+    if (!onQuickConnect) return true;
     try {
       const result = await Promise.resolve(onQuickConnect(host, port, meta));
-      if (!mountedRef.current) return;
+      if (!mountedRef.current) return false;
       if (result === false) {
         setConnectFeedback(ROBOT_DISCOVERY_COPY.connectFailed);
-        return;
+        return false;
       }
       setConnectFeedback(null);
       await recordRecentRef.current({
@@ -176,10 +176,12 @@ export function RobotDiscoveryPanel({
         hotspotSsid: meta.hotspotSsid,
         firmwareVersion: meta.firmwareVersion,
       });
+      return true;
     } catch {
       if (mountedRef.current) {
         setConnectFeedback(ROBOT_DISCOVERY_COPY.connectFailed);
       }
+      return false;
     }
   };
 
@@ -225,8 +227,9 @@ export function RobotDiscoveryPanel({
     }
   }, [discovery.startScan, scanTrigger]);
 
-  const busyConnecting = discovery.connectingCandidateId !== null || discovery.switchingHotspot;
+  const busyConnecting = discovery.connectingCandidateId !== null || discovery.switchingHotspot || discovery.scanningQr;
   const isActionBusy = disabled || disconnecting || busyConnecting;
+  const [qrNeedsSettings, setQrNeedsSettings] = useState(false);
 
   useEffect(() => {
     if (!HAS_RN_ANIMATED || !pulseARef.current || !pulseBRef.current) return undefined;
@@ -285,10 +288,23 @@ export function RobotDiscoveryPanel({
   const handleManualConnect = async () => {
     if (isActionBusy) return;
     setConnectFeedback(null);
+    setQrNeedsSettings(false);
     const raw = manualDraft.trim() || currentHost.trim();
     const ok = await discovery.connectManualAddress(raw);
     if (!ok && mountedRef.current) {
       setConnectFeedback(ROBOT_DISCOVERY_COPY.invalidAddress);
+    }
+  };
+
+  const handleScanQr = async () => {
+    if (isActionBusy || !discovery.canScanQr) return;
+    setConnectFeedback(null);
+    setQrNeedsSettings(false);
+    const res = await discovery.scanQrAndConnect();
+    if (!mountedRef.current) return;
+    if (!res.ok && res.message) {
+      setConnectFeedback(res.message);
+      setQrNeedsSettings(Boolean(res.openSettings));
     }
   };
 
@@ -569,7 +585,7 @@ export function RobotDiscoveryPanel({
             </Pressable>
           ) : null}
 
-          {discovery.canOpenSettings ? (
+          {discovery.canOpenSettings || qrNeedsSettings ? (
             <Pressable
               accessibilityLabel={ROBOT_DISCOVERY_COPY.openSettings}
               accessibilityRole="button"
@@ -579,6 +595,28 @@ export function RobotDiscoveryPanel({
             >
               <Text numberOfLines={1} style={[styles.headerGhostText, { color: inkColor }]}>
                 {ROBOT_DISCOVERY_COPY.openSettings}
+              </Text>
+            </Pressable>
+          ) : null}
+
+          {discovery.canScanQr ? (
+            <Pressable
+              accessibilityLabel={ROBOT_DISCOVERY_COPY.scanQr}
+              accessibilityRole="button"
+              accessibilityState={{ disabled: isActionBusy, busy: discovery.scanningQr }}
+              disabled={isActionBusy}
+              onPress={() => { void handleScanQr(); }}
+              style={({ pressed }) => [
+                styles.headerActionBtn,
+                { backgroundColor: ghostBg },
+                isActionBusy && styles.disabled,
+                pressed && !isActionBusy && styles.pressed,
+              ]}
+              testID="wifi-discovery-scan-qr"
+            >
+              <Ionicons color={inkColor} name="qr-code-outline" size={14} />
+              <Text numberOfLines={1} style={[styles.headerActionText, { color: inkColor }]}>
+                {ROBOT_DISCOVERY_COPY.scanQr}
               </Text>
             </Pressable>
           ) : null}

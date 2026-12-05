@@ -27,7 +27,7 @@ export type ControlHudDashboardProps = Readonly<{
   jointParamsOpen: boolean;
   onToggleJointTemp: () => void;
   onToggleJointParams: () => void;
-  onChargePress: () => void;
+  onChargePress?: () => void;
   onReverseDirection: () => void;
 }>;
 

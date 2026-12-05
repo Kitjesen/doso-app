@@ -163,14 +163,14 @@ test('product fonts select real face files instead of synthesized bold', () => {
   assert.equal(ios.module.exports.productFont({ fontWeight: '600' }), undefined);
 });
 
-test('font provider waits for local faces and falls back on a loading error', () => {
+test('font provider renders immediately without blocking and upgrades once local faces load', () => {
   for (const [loaded, error] of [[false, null], [true, null], [false, Error('load failed')]]) {
     const module = { exports: {} };
     vm.runInNewContext(compile('src/fonts/FontProvider.tsx'), {
       module, exports: module.exports, require(name) {
         if (name === 'react/jsx-runtime') return { jsx: (type, props) => ({ type, props }) };
         if (name === 'react') return { useState: initial => [initial, () => { }], useEffect() { } };
-        if (name === 'react-native') return { Platform: { OS: 'android' }, ActivityIndicator: 'Spinner', View: 'View', StyleSheet: { create: value => value } };
+        if (name === 'react-native') return { Platform: { OS: 'android' }, View: 'View', StyleSheet: { create: value => value } };
         if (name === 'expo-font') return { useFonts: () => [loaded, error] };
         if (name === '@expo/vector-icons') return { Feather: { font: {} }, Ionicons: { font: {} } };
         if (name === './home') return { ProductFontContext: { Provider: 'FontContext' } };
@@ -179,22 +179,42 @@ test('font provider waits for local faces and falls back on a loading error', ()
       },
     });
     const node = module.exports.FontProvider({ children: 'app' });
-    if (!loaded && !error) assert.equal(node.props.children.type, 'Spinner');
-    else { assert.equal(node.props.value, loaded); assert.equal(node.props.children.props.children, 'app'); }
+    assert.equal(node.type, 'FontContext');
+    assert.equal(node.props.value, loaded);
+    assert.equal(node.props.children.props.children, 'app');
   }
+
+  // iOS skips bundling/loading the unused MiSans .otf faces altogether.
+  const iosModule = { exports: {} };
+  const iosRequested = [];
+  vm.runInNewContext(compile('src/fonts/FontProvider.tsx'), {
+    module: iosModule, exports: iosModule.exports, require(name) {
+      if (name === 'react/jsx-runtime') return { jsx: (type, props) => ({ type, props }) };
+      if (name === 'react') return { useState: initial => [initial, () => { }], useEffect() { } };
+      if (name === 'react-native') return { Platform: { OS: 'ios' }, View: 'View', StyleSheet: { create: value => value } };
+      if (name === 'expo-font') return { useFonts: map => { iosRequested.push(...Object.keys(map)); return [true, null]; } };
+      if (name === '@expo/vector-icons') return { Feather: { font: { feather: 1 } }, Ionicons: { font: { ionicons: 2 } } };
+      if (name === './home') return { ProductFontContext: { Provider: 'FontContext' } };
+      throw Error(`iOS should not require ${name}`);
+    },
+  });
+  const iosNode = iosModule.exports.FontProvider({ children: 'app' });
+  assert.deepEqual(iosRequested, ['feather', 'ionicons']);
+  assert.equal(iosNode.props.value, false);
+  assert.equal(iosNode.props.children.props.children, 'app');
 });
 
-test('web waits for glyph loading and preserves a usable fallback on failure', async () => {
+test('web renders immediately with system fallback and upgrades after glyph loading', async () => {
   for (const fail of [false, true]) {
     const module = { exports: {} }, effects = [], faces = [];
-    let state = null;
+    let state = false;
     vm.runInNewContext(compile('src/fonts/FontProvider.tsx'), {
       module, exports: module.exports,
       document: { fonts: { load(face) { faces.push(face); return fail ? Promise.reject(Error('font unavailable')) : Promise.resolve([]); } } },
       require(name) {
-        if (name === 'react') return { useState: () => [state, value => { state = value; }], useEffect: effect => effects.push(effect) };
+        if (name === 'react') return { useState: initial => [state, value => { state = value; }], useEffect: effect => effects.push(effect) };
         if (name === 'react/jsx-runtime') return { jsx: (type, props) => ({ type, props }) };
-        if (name === 'react-native') return { Platform: { OS: 'web' }, ActivityIndicator: 'Spinner', View: 'View', StyleSheet: { create: value => value } };
+        if (name === 'react-native') return { Platform: { OS: 'web' }, View: 'View', StyleSheet: { create: value => value } };
         if (name === 'expo-font') return { useFonts: () => [true, null] };
         if (name === '@expo/vector-icons') return { Feather: { font: {} }, Ionicons: { font: {} } };
         if (name === './home') return { ProductFontContext: { Provider: 'FontContext' } };
@@ -202,7 +222,10 @@ test('web waits for glyph loading and preserves a usable fallback on failure', a
         throw Error(name);
       },
     });
-    assert.equal(module.exports.FontProvider({ children: 'app' }).props.children.type, 'Spinner');
+    const initial = module.exports.FontProvider({ children: 'app' });
+    assert.equal(initial.type, 'FontContext');
+    assert.equal(initial.props.value, false);
+    assert.equal(initial.props.children.props.children, 'app');
     const cleanup = effects.shift()();
     for (let i = 0; i < 8; i++) await Promise.resolve();
     const node = module.exports.FontProvider({ children: 'app' });

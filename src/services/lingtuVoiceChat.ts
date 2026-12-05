@@ -106,11 +106,97 @@ export type RobotCapabilitiesSnapshot = Readonly<{
   hasOverrides: boolean;
 }>;
 
+export type XiaosuanMotionNavSoundMode = 'off' | 'tone' | 'voice';
+
+export type XiaosuanSoundConfigSnapshot = Readonly<{
+  safetyAlerts: boolean;
+  voiceCues: boolean;
+  motionNavMode: XiaosuanMotionNavSoundMode;
+  obstacleChimes: boolean;
+  thinkingCues: boolean;
+}>;
+
+export type XiaosuanSoundConfigPatch = Readonly<Partial<XiaosuanSoundConfigSnapshot>>;
+
+export type XiaosuanEarconPreviewOption = Readonly<{
+  id: string;
+  label: string;
+}>;
+
+export const DEFAULT_XIAOSUAN_SOUND_CONFIG: XiaosuanSoundConfigSnapshot = Object.freeze({
+  safetyAlerts: true,
+  voiceCues: true,
+  motionNavMode: 'off',
+  obstacleChimes: false,
+  thinkingCues: false,
+});
+
+export const XIAOSUAN_MOTION_NAV_MODE_LABELS: Readonly<Record<XiaosuanMotionNavSoundMode, string>> = Object.freeze({
+  off: '关',
+  tone: '提示音',
+  voice: '语音',
+});
+
+export type XiaosuanSoundPresetId = 'quiet' | 'standard' | 'full';
+
+export const XIAOSUAN_SOUND_PRESETS: Readonly<Record<XiaosuanSoundPresetId, XiaosuanSoundConfigSnapshot>> = Object.freeze({
+  quiet: Object.freeze({
+    safetyAlerts: true,
+    voiceCues: false,
+    motionNavMode: 'off',
+    obstacleChimes: false,
+    thinkingCues: false,
+  }),
+  standard: Object.freeze({
+    safetyAlerts: true,
+    voiceCues: true,
+    motionNavMode: 'off',
+    obstacleChimes: false,
+    thinkingCues: false,
+  }),
+  full: Object.freeze({
+    safetyAlerts: true,
+    voiceCues: true,
+    motionNavMode: 'voice',
+    obstacleChimes: true,
+    thinkingCues: true,
+  }),
+});
+
+export function resolveXiaosuanSoundPresetId(
+  cfg: XiaosuanSoundConfigSnapshot | null | undefined,
+): XiaosuanSoundPresetId | 'custom' {
+  if (!cfg) return 'standard';
+  for (const id of ['quiet', 'standard', 'full'] as const) {
+    const preset = XIAOSUAN_SOUND_PRESETS[id];
+    if (
+      cfg.safetyAlerts === preset.safetyAlerts
+      && cfg.voiceCues === preset.voiceCues
+      && cfg.motionNavMode === preset.motionNavMode
+      && cfg.obstacleChimes === preset.obstacleChimes
+      && cfg.thinkingCues === preset.thinkingCues
+    ) {
+      return id;
+    }
+  }
+  return 'custom';
+}
+
+export const XIAOSUAN_EARCON_PREVIEW_OPTIONS: readonly XiaosuanEarconPreviewOption[] = Object.freeze([
+  { id: 'wake_soft', label: '唤醒' },
+  { id: 'ack_ding', label: '确认' },
+  { id: 'goal_reached', label: '到达' },
+  { id: 'obstacle_warn', label: '避障' },
+  { id: 'battery_low', label: '低电' },
+  { id: 'estop_alarm', label: '急停' },
+]);
+
 export type XiaosuanStatusSnapshot = Readonly<{
   ok: boolean;
   liveState: XiaosuanLiveState;
   emotion: XiaosuanEmotion;
   quietMode: boolean;
+  soundConfig: XiaosuanSoundConfigSnapshot | null;
   volume: number | null;
   role: string;
   roleName: string;
@@ -379,6 +465,7 @@ export const DEFAULT_XIAOSUAN_STATUS: XiaosuanStatusSnapshot = Object.freeze({
   liveState: 'idle',
   emotion: 'neutral',
   quietMode: false,
+  soundConfig: null,
   volume: null,
   role: 'xiaosuan',
   roleName: '伙伴',
@@ -884,6 +971,41 @@ export function parseRobotCapabilitiesPayload(
   };
 }
 
+function normalizeMotionNavSoundMode(value: unknown, fallback: XiaosuanMotionNavSoundMode = 'off'): XiaosuanMotionNavSoundMode {
+  const raw = typeof value === 'string' ? value.trim().toLowerCase() : '';
+  if (raw === 'off' || raw === 'tone' || raw === 'voice') return raw;
+  return fallback;
+}
+
+export function parseXiaosuanSoundConfigPayload(raw: unknown): XiaosuanSoundConfigSnapshot | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const hasField = (
+    'safety_alerts' in obj
+    || 'voice_cues' in obj
+    || 'motion_nav_mode' in obj
+    || 'obstacle_chimes' in obj
+    || 'thinking_cues' in obj
+    || 'safetyAlerts' in obj
+    || 'voiceCues' in obj
+    || 'motionNavMode' in obj
+    || 'obstacleChimes' in obj
+    || 'thinkingCues' in obj
+  );
+  if (!hasField) return null;
+  const pickBool = (snake: unknown, camel: unknown, fallback: boolean): boolean => {
+    const val = snake !== undefined ? snake : camel;
+    return typeof val === 'boolean' ? val : fallback;
+  };
+  return {
+    safetyAlerts: pickBool(obj.safety_alerts, obj.safetyAlerts, DEFAULT_XIAOSUAN_SOUND_CONFIG.safetyAlerts),
+    voiceCues: pickBool(obj.voice_cues, obj.voiceCues, DEFAULT_XIAOSUAN_SOUND_CONFIG.voiceCues),
+    motionNavMode: normalizeMotionNavSoundMode(obj.motion_nav_mode ?? obj.motionNavMode, DEFAULT_XIAOSUAN_SOUND_CONFIG.motionNavMode),
+    obstacleChimes: pickBool(obj.obstacle_chimes, obj.obstacleChimes, DEFAULT_XIAOSUAN_SOUND_CONFIG.obstacleChimes),
+    thinkingCues: pickBool(obj.thinking_cues, obj.thinkingCues, DEFAULT_XIAOSUAN_SOUND_CONFIG.thinkingCues),
+  };
+}
+
 export function parseXiaosuanStatusPayload(data: Record<string, unknown> | null): XiaosuanStatusSnapshot {
   if (!data) return DEFAULT_XIAOSUAN_STATUS;
   const rawRoleObj = data.role && typeof data.role === 'object' && !Array.isArray(data.role)
@@ -938,6 +1060,7 @@ export function parseXiaosuanStatusPayload(data: Record<string, unknown> | null)
     liveState: normalizeLiveState(liveRaw),
     emotion: normalizeEmotion(data.emotion),
     quietMode: quietRaw === true,
+    soundConfig: parseXiaosuanSoundConfigPayload(data.sound_config ?? data.soundConfig),
     volume: normalizeVolume(data.volume),
     role: roleId,
     roleName: formatXiaosuanRoleShortName(roleNameRaw),
@@ -960,6 +1083,8 @@ function hasStatusFields(data: Record<string, unknown> | null): boolean {
     || 'emotion' in data
     || 'quiet_mode' in data
     || 'quiet' in data
+    || 'sound_config' in data
+    || 'soundConfig' in data
     || 'volume' in data
     || 'role' in data
     || 'voice' in data
@@ -1109,6 +1234,52 @@ function shouldUseWebDevLanProxy(origin: string, customFetch?: typeof fetch): bo
   return true;
 }
 
+type NativeLanTransport = {
+  lanRequest?: (
+    method: 'GET' | 'POST' | 'PATCH' | 'DELETE',
+    url: string,
+    jsonBody: string | null,
+    timeoutMs: number | null,
+  ) => Promise<{ status: number; body: string }>;
+  lanRequestCancellable?: (
+    requestId: string,
+    method: 'GET' | 'POST' | 'PATCH' | 'DELETE',
+    url: string,
+    jsonBody: string | null,
+    timeoutMs: number | null,
+  ) => Promise<{ status: number; body: string }>;
+  cancelLanRequest?: (requestId: string) => Promise<boolean>;
+};
+
+let voiceLanRequestSeq = 0;
+
+function resolveNativeLanTransport(): NativeLanTransport | null {
+  if (Platform.OS !== 'android') return null;
+  const expoModules = (globalThis as { expo?: { modules?: Record<string, unknown> } }).expo?.modules;
+  const mod = expoModules?.DosoFirmwareCache as NativeLanTransport | undefined;
+  if (!mod) return null;
+  const lanRequestCancellable = typeof mod.lanRequestCancellable === 'function' ? mod.lanRequestCancellable.bind(mod) : undefined;
+  const cancelLanRequest = typeof mod.cancelLanRequest === 'function' ? mod.cancelLanRequest.bind(mod) : undefined;
+  const lanRequest = typeof mod.lanRequest === 'function' ? mod.lanRequest.bind(mod) : undefined;
+  if (!lanRequestCancellable && !lanRequest) return null;
+  return { lanRequest, lanRequestCancellable, cancelLanRequest };
+}
+
+function isPrivateLanOrigin(origin: string): boolean {
+  try {
+    const parsed = new URL(origin);
+    if (parsed.protocol !== 'http:') return false;
+    const host = parsed.hostname;
+    const parts = host.split('.').map(Number);
+    if (parts.length !== 4 || parts.some(n => !Number.isInteger(n) || n < 0 || n > 255)) return false;
+    return parts[0] === 10
+      || (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31)
+      || (parts[0] === 192 && parts[1] === 168);
+  } catch {
+    return false;
+  }
+}
+
 async function requestVoiceJson(
   target: VoiceTargetOptions,
   method: 'GET' | 'POST' | 'PATCH' | 'DELETE',
@@ -1158,6 +1329,45 @@ async function requestVoiceJson(
         ? (bridgeBody.data.payload as Record<string, unknown>)
         : null;
       return { status: upstreamStatus, data: upstreamPayload };
+    }
+
+    if (!target.fetchImpl && isPrivateLanOrigin(origin)) {
+      const nativeLan = resolveNativeLanTransport();
+      if (nativeLan) {
+        const bodyStr = payload !== undefined ? JSON.stringify(payload) : null;
+        let res: { status: number; body: string };
+        if (nativeLan.lanRequestCancellable && nativeLan.cancelLanRequest) {
+          const reqId = `voice-${++voiceLanRequestSeq}-${Date.now().toString(36)}`;
+          const onNativeAbort = () => { void nativeLan.cancelLanRequest?.(reqId).catch(() => undefined); };
+          controller.signal.addEventListener('abort', onNativeAbort, { once: true });
+          try {
+            res = await nativeLan.lanRequestCancellable(reqId, method, `${origin}${path}`, bodyStr, timeoutMs);
+          } catch (err) {
+            if (target.signal?.aborted) throw new LingtuVoiceChatError('cancelled', '已取消');
+            if (controller.signal.aborted) throw new LingtuVoiceChatError('timeout', '响应超时');
+            throw err;
+          } finally {
+            controller.signal.removeEventListener('abort', onNativeAbort);
+          }
+        } else {
+          res = await nativeLan.lanRequest!(method, `${origin}${path}`, bodyStr, timeoutMs);
+        }
+        if (target.signal?.aborted) {
+          throw new LingtuVoiceChatError('cancelled', '已取消');
+        }
+        let parsedData: Record<string, unknown> | null = null;
+        if (res.body) {
+          try {
+            const raw = JSON.parse(res.body);
+            if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+              parsedData = raw as Record<string, unknown>;
+            }
+          } catch {
+            parsedData = null;
+          }
+        }
+        return { status: res.status, data: parsedData };
+      }
     }
 
     const fetchFn = target.fetchImpl ?? (typeof fetch === 'function' ? fetch : globalThis.fetch.bind(globalThis));
@@ -1436,6 +1646,77 @@ export async function setXiaosuanQuietMode(
     enabled: resolved,
     volume: normalizeVolume(res.data.volume),
     message: resolved ? '轻声已开' : '轻声已关',
+  };
+}
+
+export async function fetchXiaosuanSoundConfig(
+  target: VoiceTargetOptions,
+): Promise<XiaosuanSoundConfigSnapshot> {
+  const xsTarget = resolveXiaosuanTarget(target);
+  const res = await requestVoiceJson(xsTarget, 'GET', '/api/sound_config', undefined, 3_500);
+  if (res.status < 200 || res.status >= 300 || !res.data) {
+    throw extractErrorMessage(res.status, res.data);
+  }
+  return parseXiaosuanSoundConfigPayload(res.data) ?? DEFAULT_XIAOSUAN_SOUND_CONFIG;
+}
+
+export async function updateXiaosuanSoundConfig(
+  target: VoiceTargetOptions,
+  patch: XiaosuanSoundConfigPatch,
+): Promise<Readonly<{ ok: boolean; config: XiaosuanSoundConfigSnapshot; message: string }>> {
+  const payload: Record<string, unknown> = {};
+  if (typeof patch.safetyAlerts === 'boolean') payload.safety_alerts = patch.safetyAlerts;
+  if (typeof patch.voiceCues === 'boolean') payload.voice_cues = patch.voiceCues;
+  if (patch.motionNavMode !== undefined) payload.motion_nav_mode = patch.motionNavMode;
+  if (typeof patch.obstacleChimes === 'boolean') payload.obstacle_chimes = patch.obstacleChimes;
+  if (typeof patch.thinkingCues === 'boolean') payload.thinking_cues = patch.thinkingCues;
+  if (Object.keys(payload).length === 0) {
+    throw new LingtuVoiceChatError('config', '参数无效');
+  }
+  const xsTarget = resolveXiaosuanTarget(target);
+  const res = await requestVoiceJson(xsTarget, 'POST', '/api/sound_config', payload, 4_500);
+  if (res.status < 200 || res.status >= 300 || !res.data || res.data.ok === false) {
+    throw extractErrorMessage(res.status, res.data);
+  }
+  const parsed = parseXiaosuanSoundConfigPayload(res.data) ?? {
+    ...DEFAULT_XIAOSUAN_SOUND_CONFIG,
+    ...patch,
+  };
+  return {
+    ok: true,
+    config: parsed,
+    message: '提示音已更新',
+  };
+}
+
+export async function playXiaosuanEarcon(
+  target: VoiceTargetOptions,
+  earconId: string,
+  options?: { preview?: boolean },
+): Promise<Readonly<{ ok: boolean; skipped: boolean; message: string }>> {
+  const cleanId = earconId.trim();
+  if (!cleanId) {
+    throw new LingtuVoiceChatError('config', '参数无效');
+  }
+  const xsTarget = resolveXiaosuanTarget(target);
+  const res = await requestVoiceJson(
+    xsTarget,
+    'POST',
+    '/api/earcon',
+    { id: cleanId, preview: options?.preview !== false },
+    3_500,
+  );
+  if (res.status < 200 || res.status >= 300 || !res.data) {
+    throw extractErrorMessage(res.status, res.data);
+  }
+  const skipped = res.data.skipped === true;
+  if (res.data.ok === false && !skipped) {
+    throw extractErrorMessage(res.status, res.data);
+  }
+  return {
+    ok: res.data.ok === true || skipped,
+    skipped,
+    message: skipped ? '当前静音' : '已试听',
   };
 }
 
@@ -2176,6 +2457,9 @@ export async function readXiaosuanVoiceTranscript(
     if ('capabilities' in res.data && parsedStatus.capabilities) {
       patch.capabilities = parsedStatus.capabilities;
     }
+    if ('sound_config' in res.data || 'soundConfig' in res.data) {
+      patch.soundConfig = parsedStatus.soundConfig;
+    }
     statusPatch = patch as Partial<XiaosuanStatusSnapshot>;
   }
 
@@ -2618,12 +2902,15 @@ export function startSpeechInputCapture(callbacks: {
       if (result?.isFinal) finalText += chunk;
       else interimText += chunk;
     }
+    const combined = `${finalText}${interimText}`.trim();
     if (finalText.trim()) {
       latestFinal = finalText.trim();
-      callbacks.onInterim?.(latestFinal);
-    } else if (interimText.trim()) {
-      latestInterim = interimText.trim();
-      callbacks.onInterim?.(latestInterim);
+    }
+    if (interimText.trim()) {
+      latestInterim = combined;
+    }
+    if (combined) {
+      callbacks.onInterim?.(combined);
     }
   };
 

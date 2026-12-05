@@ -828,9 +828,42 @@ export function mountStandby3dScene(
   renderer.shadowMap.enabled = !lowPerf;
   if (!lowPerf) {
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    // Dirty-driven shadows: only re-rasterize 2048x2048 shadow maps when robot/scene pose changes!
+    renderer.shadowMap.autoUpdate = false;
+    renderer.shadowMap.needsUpdate = true;
   }
   const hostDpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
   renderer.setPixelRatio(lowPerf ? Math.min(hostDpr, 1.25) : Math.min(hostDpr, 2));
+
+  const disposeObject3DTree = (root: THREE.Object3D) => {
+    const seenGeos = new Set<THREE.BufferGeometry>();
+    const seenMats = new Set<THREE.Material>();
+    const seenTex = new Set<THREE.Texture>();
+    const texKeys = ['map', 'normalMap', 'roughnessMap', 'metalnessMap', 'aoMap', 'emissiveMap', 'alphaMap', 'bumpMap'] as const;
+    root.traverse(obj => {
+      const mesh = obj as THREE.Mesh;
+      if (mesh.geometry && !seenGeos.has(mesh.geometry)) {
+        seenGeos.add(mesh.geometry);
+        mesh.geometry.dispose();
+      }
+      if (mesh.material) {
+        const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+        for (const mat of mats) {
+          if (!mat || seenMats.has(mat)) continue;
+          seenMats.add(mat);
+          const rec = mat as unknown as Record<string, unknown>;
+          for (const k of texKeys) {
+            const t = rec[k];
+            if (t instanceof THREE.Texture && !seenTex.has(t)) {
+              seenTex.add(t);
+              t.dispose();
+            }
+          }
+          mat.dispose();
+        }
+      }
+    });
+  };
 
   const scene = new THREE.Scene();
   const initialPalette = THEME_PALETTES[sceneId];
@@ -839,7 +872,11 @@ export function mountStandby3dScene(
   scene.fog = fog;
 
   const pmrem = new THREE.PMREMGenerator(renderer);
-  const studioEnvTex = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+  const roomEnv = new RoomEnvironment();
+  const studioEnvRT = pmrem.fromScene(roomEnv, 0.04);
+  roomEnv.dispose();
+  const studioEnvTex = studioEnvRT.texture;
+  let forestEnvRT: THREE.WebGLRenderTarget | null = null;
   let forestEnvTex: THREE.Texture | null = null;
   let realForestSkyTex: THREE.Texture | null = null;
   scene.environment = studioEnvTex;
@@ -1012,13 +1049,19 @@ export function mountStandby3dScene(
   let currentSkyTex: THREE.Texture | null = null;
   let currentFloorTex: THREE.Texture | null = null;
   let currentPedestalTex: THREE.Texture | null = null;
+  let lastStudioTexKey = '';
+  let lastSkyKey = '';
 
   const applyThemeVisuals = () => {
     const palette = THEME_PALETTES[sceneId];
     const isFsdBlue = accentTone === 'fsdBlue';
     const isForest = sceneId === 'forest';
 
-    scene.background = new THREE.Color(palette.bgHex);
+    if (scene.background instanceof THREE.Color) {
+      scene.background.setHex(palette.bgHex);
+    } else {
+      scene.background = new THREE.Color(palette.bgHex);
+    }
     fog.color.setHex(palette.bgHex);
     fog.density = palette.fogDensity;
 
@@ -1066,37 +1109,48 @@ export function mountStandby3dScene(
     galleryGroup.visible = palette.showGalleryWalls;
     hangarGroup.visible = palette.showHangarRibs;
 
-    const nextSky = isForest
-      ? (realForestSkyTex ?? createForestSkyTexture())
-      : sceneId === 'gallery'
-        ? createStudioSkyTexture('#3b4552', '#414c5a', '#45505e')
-        : sceneId === 'hangar'
-          ? createStudioSkyTexture('#465b69', '#4f6473', '#566c7a')
-          : createStudioSkyTexture('#232a34', '#28303b', '#2c3440');
-    if (currentSkyTex && currentSkyTex !== realForestSkyTex) currentSkyTex.dispose();
-    currentSkyTex = nextSky;
-    skyMat.map = nextSky;
-    skyMat.needsUpdate = true;
+    const nextSkyKey = `${sceneId}:${realForestSkyTex ? 'real' : 'proc'}`;
+    if (nextSkyKey !== lastSkyKey) {
+      lastSkyKey = nextSkyKey;
+      const nextSky = isForest
+        ? (realForestSkyTex ?? createForestSkyTexture())
+        : sceneId === 'gallery'
+          ? createStudioSkyTexture('#3b4552', '#414c5a', '#45505e')
+          : sceneId === 'hangar'
+            ? createStudioSkyTexture('#465b69', '#4f6473', '#566c7a')
+            : createStudioSkyTexture('#232a34', '#28303b', '#2c3440');
+      if (currentSkyTex && currentSkyTex !== realForestSkyTex) currentSkyTex.dispose();
+      currentSkyTex = nextSky;
+      skyMat.map = nextSky;
+      skyMat.needsUpdate = true;
+    }
     skyDome.rotation.y = isForest ? 0.95 : 0;
 
     scene.environment = isForest && forestEnvTex ? forestEnvTex : studioEnvTex;
 
-    const nextFloor = createFloorGridTexture(
-      isFsdBlue ? 'rgba(92, 168, 255, 0.14)' : palette.floorGridColor,
-      palette.floorFineColor,
-    );
-    if (currentFloorTex) currentFloorTex.dispose();
-    currentFloorTex = nextFloor;
-    floorMat.map = nextFloor;
-    floorMat.needsUpdate = true;
+    // Skip rebuilding hidden 1024x1024 pedestal + 512x512 studio floor textures in forest mode or on duplicate calls.
+    if (!isForest) {
+      const studioKey = `${sceneId}:${accentTone}`;
+      if (studioKey !== lastStudioTexKey) {
+        lastStudioTexKey = studioKey;
+        const nextFloor = createFloorGridTexture(
+          isFsdBlue ? 'rgba(92, 168, 255, 0.14)' : palette.floorGridColor,
+          palette.floorFineColor,
+        );
+        if (currentFloorTex) currentFloorTex.dispose();
+        currentFloorTex = nextFloor;
+        floorMat.map = nextFloor;
+        floorMat.needsUpdate = true;
 
-    const ringPrimary = isFsdBlue ? 'rgba(130, 198, 255, 0.96)' : palette.ringPrimary;
-    const ringSecondary = isFsdBlue ? 'rgba(66, 154, 255, 0.68)' : palette.ringSecondary;
-    const nextPedestal = createPedestalTexture(ringPrimary, ringSecondary, sceneId === 'hangar');
-    if (currentPedestalTex) currentPedestalTex.dispose();
-    currentPedestalTex = nextPedestal;
-    pedestalMat.map = nextPedestal;
-    pedestalMat.needsUpdate = true;
+        const ringPrimary = isFsdBlue ? 'rgba(130, 198, 255, 0.96)' : palette.ringPrimary;
+        const ringSecondary = isFsdBlue ? 'rgba(66, 154, 255, 0.68)' : palette.ringSecondary;
+        const nextPedestal = createPedestalTexture(ringPrimary, ringSecondary, sceneId === 'hangar');
+        if (currentPedestalTex) currentPedestalTex.dispose();
+        currentPedestalTex = nextPedestal;
+        pedestalMat.map = nextPedestal;
+        pedestalMat.needsUpdate = true;
+      }
+    }
 
     const effectiveEnvIntensity = isForest && !forestEnvTex ? 0.46 : palette.envIntensity;
     robotModelAnchor.traverse(obj => {
@@ -1110,6 +1164,7 @@ export function mountStandby3dScene(
         }
       }
     });
+    if (!lowPerf) renderer.shadowMap.needsUpdate = true;
   };
 
   applyThemeVisuals();
@@ -1339,8 +1394,16 @@ export function mountStandby3dScene(
   };
 
   const onVisibilityChange = () => {
-    if (typeof document !== 'undefined' && document.hidden) {
+    if (typeof document === 'undefined') return;
+    if (document.hidden) {
       clearActivePointers();
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+    } else if (!disposed && !paused) {
+      lastFrameTs = performance.now();
+      wakeRender(2);
     }
   };
 
@@ -1425,11 +1488,12 @@ export function mountStandby3dScene(
     }
   };
 
-  // Load articulated 16-DOF robot GLB (Meshopt-compressed) + photoreal forest kit, 360° sky & HDRI IBL in parallel
+  // Load articulated 16-DOF robot GLB (Meshopt-compressed) + lazy forest kit/sky/HDRI only when entering forest scene
   const loader = new GLTFLoader();
   loader.setMeshoptDecoder(MeshoptDecoder);
   let robotLoaded = false;
   let pendingForestLoads = 0;
+  let forestAssetsRequested = false;
 
   const tryFinalizeReady = () => {
     if (disposed || ready || !robotLoaded || pendingForestLoads > 0) return;
@@ -1452,90 +1516,108 @@ export function mountStandby3dScene(
     }
   };
 
-  // 1. Load photoreal Blender forest kit GLB (skip on lowPerf Android to save ~100MB RAM & GPU stalls)
-  if (!lowPerf && (options.forestKitBase64 || options.forestKitUrl)) {
-    pendingForestLoads += 1;
-    const onKitOk = (gltf: { scene: THREE.Group }) => {
-      if (!disposed) ensureForestWorld().applyPhotorealKit(gltf.scene);
-      finishOptionalForestLoad();
-    };
-    const onKitErr = () => finishOptionalForestLoad();
-    if (options.forestKitBase64) {
-      try {
-        const buf = decodeBase64ToArrayBuffer(options.forestKitBase64);
-        loader.parse(buf, '', onKitOk, onKitErr);
-      } catch {
-        onKitErr();
-      }
-    } else if (options.forestKitUrl) {
-      loader.load(options.forestKitUrl, onKitOk, undefined, onKitErr);
-    }
-  }
+  const loadForestAssetsOnce = () => {
+    if (forestAssetsRequested || lowPerf) return;
+    forestAssetsRequested = true;
 
-  // 2. Load real 360° misty_pines equirectangular photograph for forest sky dome
-  if (!lowPerf && options.forestSkyUrl) {
-    pendingForestLoads += 1;
-    const texLoader = new THREE.TextureLoader();
-    texLoader.load(
-      options.forestSkyUrl,
-      tex => {
+    // 1. Load photoreal Blender forest kit GLB (only when actually entering forest scene)
+    if (options.forestKitBase64 || options.forestKitUrl) {
+      pendingForestLoads += 1;
+      const onKitOk = (gltf: { scene: THREE.Group }) => {
         if (disposed) {
-          tex.dispose();
+          disposeObject3DTree(gltf.scene);
           return;
         }
-        tex.colorSpace = THREE.SRGBColorSpace;
-        tex.mapping = THREE.EquirectangularReflectionMapping;
-        tex.needsUpdate = true;
-        realForestSkyTex = tex;
+        ensureForestWorld().applyPhotorealKit(gltf.scene);
         finishOptionalForestLoad();
-      },
-      undefined,
-      () => finishOptionalForestLoad(),
-    );
-  }
+      };
+      const onKitErr = () => finishOptionalForestLoad();
+      if (options.forestKitBase64) {
+        try {
+          const buf = decodeBase64ToArrayBuffer(options.forestKitBase64);
+          loader.parse(buf, '', onKitOk, onKitErr);
+        } catch {
+          onKitErr();
+        }
+      } else if (options.forestKitUrl) {
+        loader.load(options.forestKitUrl, onKitOk, undefined, onKitErr);
+      }
+    }
 
-  // 3. Load real floating-point 256x128 misty_pines HDRI for authentic IBL metallic reflections on R50
-  if (!lowPerf && (options.forestHdrBase64 || options.forestHdrUrl)) {
-    pendingForestLoads += 1;
-    const rgbeLoader = new RGBELoader();
-    const applyHdrData = (hdrTex: THREE.DataTexture) => {
-      if (disposed) {
-        hdrTex.dispose();
-        return;
-      }
-      hdrTex.mapping = THREE.EquirectangularReflectionMapping;
-      const pmremRT = pmrem.fromEquirectangular(hdrTex);
-      hdrTex.dispose();
-      forestEnvTex = pmremRT.texture;
-      finishOptionalForestLoad();
-    };
-    if (options.forestHdrBase64) {
-      try {
-        const buf = decodeBase64ToArrayBuffer(options.forestHdrBase64);
-        const parsed = rgbeLoader.parse(buf);
-        const hdrTex = new THREE.DataTexture(parsed.data, parsed.width, parsed.height);
-        hdrTex.type = parsed.type;
-        hdrTex.minFilter = THREE.LinearFilter;
-        hdrTex.magFilter = THREE.LinearFilter;
-        hdrTex.generateMipmaps = false;
-        hdrTex.flipY = true;
-        hdrTex.needsUpdate = true;
-        applyHdrData(hdrTex);
-      } catch {
-        finishOptionalForestLoad();
-      }
-    } else if (options.forestHdrUrl) {
-      rgbeLoader.load(
-        options.forestHdrUrl,
-        tex => applyHdrData(tex),
+    // 2. Load real 360° misty_pines equirectangular photograph for forest sky dome
+    if (options.forestSkyUrl) {
+      pendingForestLoads += 1;
+      const texLoader = new THREE.TextureLoader();
+      texLoader.load(
+        options.forestSkyUrl,
+        tex => {
+          if (disposed) {
+            tex.dispose();
+            return;
+          }
+          tex.colorSpace = THREE.SRGBColorSpace;
+          tex.mapping = THREE.EquirectangularReflectionMapping;
+          tex.needsUpdate = true;
+          realForestSkyTex = tex;
+          finishOptionalForestLoad();
+        },
         undefined,
         () => finishOptionalForestLoad(),
       );
     }
+
+    // 3. Load real floating-point 256x128 misty_pines HDRI for authentic IBL metallic reflections on R50
+    if (options.forestHdrBase64 || options.forestHdrUrl) {
+      pendingForestLoads += 1;
+      const rgbeLoader = new RGBELoader();
+      const applyHdrData = (hdrTex: THREE.DataTexture) => {
+        if (disposed) {
+          hdrTex.dispose();
+          return;
+        }
+        hdrTex.mapping = THREE.EquirectangularReflectionMapping;
+        const pmremRT = pmrem.fromEquirectangular(hdrTex);
+        hdrTex.dispose();
+        if (forestEnvRT) forestEnvRT.dispose();
+        forestEnvRT = pmremRT;
+        forestEnvTex = pmremRT.texture;
+        finishOptionalForestLoad();
+      };
+      if (options.forestHdrBase64) {
+        try {
+          const buf = decodeBase64ToArrayBuffer(options.forestHdrBase64);
+          const parsed = rgbeLoader.parse(buf);
+          const hdrTex = new THREE.DataTexture(parsed.data, parsed.width, parsed.height);
+          hdrTex.type = parsed.type;
+          hdrTex.minFilter = THREE.LinearFilter;
+          hdrTex.magFilter = THREE.LinearFilter;
+          hdrTex.generateMipmaps = false;
+          hdrTex.flipY = true;
+          hdrTex.needsUpdate = true;
+          applyHdrData(hdrTex);
+        } catch {
+          finishOptionalForestLoad();
+        }
+      } else if (options.forestHdrUrl) {
+        rgbeLoader.load(
+          options.forestHdrUrl,
+          tex => applyHdrData(tex),
+          undefined,
+          () => finishOptionalForestLoad(),
+        );
+      }
+    }
+  };
+
+  if (sceneId === 'forest') {
+    loadForestAssetsOnce();
   }
 
   const handleModelLoaded = (gltf: { scene: THREE.Group }) => {
-    if (disposed) return;
+    if (disposed) {
+      disposeObject3DTree(gltf.scene);
+      return;
+    }
     const model = gltf.scene;
     const palette = THEME_PALETTES[sceneId];
     model.traverse(node => {
@@ -1802,11 +1884,14 @@ export function mountStandby3dScene(
       forestSun.position.set(robotX + 4.8, robotY + 9.2, robotZ - 5.4);
       forestWorld.update(dt, now, robotX, robotZ);
     }
+    if (!lowPerf && (Math.abs(actualFwdDist) > 0.0005 || Math.abs(actualLatDist) > 0.0005 || Math.abs(dYaw) > 0.0005 || Math.abs(targetBodyHeightOffset - currentBodyHeightOffset) > 0.0005)) {
+      renderer.shadowMap.needsUpdate = true;
+    }
   };
 
   // Animation loop: in lowPerf (Android/G20), cap at 30fps while moving and STOP completely (0% GPU) when idle!
   const renderTick = (now: number) => {
-    if (disposed || paused) {
+    if (disposed || paused || (typeof document !== 'undefined' && document.hidden)) {
       rafId = 0;
       return;
     }
@@ -1895,7 +1980,8 @@ export function mountStandby3dScene(
       || Math.abs(turnRoll) > 0.001
       || Math.abs(robotX - camFocus.x) > 0.002
       || Math.abs(targetFocusY - camFocus.y) > 0.002
-      || Math.abs(robotZ - camFocus.z) > 0.002;
+      || Math.abs(robotZ - camFocus.z) > 0.002
+      || Boolean(sceneId === 'forest' && forestWorld?.hasActiveTransitions());
 
     if (isStillAnimating) {
       rafId = requestAnimationFrame(renderTick);
@@ -1908,7 +1994,7 @@ export function mountStandby3dScene(
   };
 
   scheduleRenderFrame = () => {
-    if (!disposed && !paused && !rafId) {
+    if (!disposed && !paused && !rafId && !(typeof document !== 'undefined' && document.hidden)) {
       rafId = requestAnimationFrame(renderTick);
     }
   };
@@ -1923,6 +2009,9 @@ export function mountStandby3dScene(
       if (normalized === sceneId) return;
       const wasForest = sceneId === 'forest';
       sceneId = normalized;
+      if (sceneId === 'forest') {
+        loadForestAssetsOnce();
+      }
       applyThemeVisuals();
       if (wasForest !== (sceneId === 'forest')) {
         resetRobot();
@@ -2027,14 +2116,24 @@ export function mountStandby3dScene(
         document.removeEventListener('visibilitychange', onVisibilityChange);
       }
       forestWorld?.dispose();
+      disposeObject3DTree(robotModelAnchor);
+      disposeObject3DTree(propsGroup);
+      disposeObject3DTree(galleryGroup);
+      disposeObject3DTree(hangarGroup);
+      contactShadowMesh.geometry.dispose();
+      (contactShadowMesh.material as THREE.Material).dispose();
+      headlightMesh.geometry.dispose();
+      (headlightMesh.material as THREE.Material).dispose();
+      heroSpot.dispose();
+      forestSun.dispose();
       if (currentSkyTex && currentSkyTex !== realForestSkyTex) currentSkyTex.dispose();
       if (realForestSkyTex) realForestSkyTex.dispose();
       if (currentFloorTex) currentFloorTex.dispose();
       if (currentPedestalTex) currentPedestalTex.dispose();
       contactShadowTex.dispose();
       headlightTex.dispose();
-      studioEnvTex.dispose();
-      if (forestEnvTex) forestEnvTex.dispose();
+      studioEnvRT.dispose();
+      if (forestEnvRT) forestEnvRT.dispose();
       pmrem.dispose();
       skyGeo.dispose();
       skyMat.dispose();

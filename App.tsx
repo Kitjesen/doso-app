@@ -14,7 +14,13 @@ import { useBrainstemTelemetry } from './src/features/control/useBrainstemTeleme
 import { useG20Input } from './src/features/control/useG20Input';
 import { useRememberedBrainstemConnection } from './src/features/control/useRememberedBrainstemConnection';
 import { useRobotHardwareStatus } from './src/features/control/useRobotHardwareStatus';
-import { pickAutoReacquireTarget } from './src/features/robot-lifecycle/autoReacquireRobot';
+import {
+  evaluateSsidPollTransition,
+  INITIAL_SSID_POLL_STATE,
+  pickAutoReacquireTarget,
+  type SsidPollState,
+} from './src/features/robot-lifecycle/autoReacquireRobot';
+import { ROBOT_HOTSPOT_HOST } from './src/features/robot-lifecycle/robotHotspotRules';
 import { saveRecentRobot } from './src/features/robot-lifecycle/recentRobotsStore';
 import { createRobotDiagnosticsGateway } from './src/features/robot-lifecycle/robotDiagnosticsGateway';
 import { useDirectRobotConnection } from './src/features/robot-lifecycle/useDirectRobotConnection';
@@ -32,8 +38,10 @@ import { RobotConnectionScreen } from './src/screens/RobotConnectionScreen';
 import { VideoViewerScreen } from './src/screens/VideoViewerScreen';
 import type { ConnectedRobotSummary, RobotDiscoveryConnectMeta } from './src/screens/WifiDiscoveryPanel';
 import {
+  getBrainstemLocalClientIdentity,
   isBrainstemGrpcAvailable,
   isBrainstemLanAvailable,
+  isBrainstemLocalIdentityAvailable,
   validateBrainstemEndpoint,
   type BrainstemGrpcEndpoint,
 } from './src/services/brainstemGrpc';
@@ -432,11 +440,82 @@ export default function App() {
     ? `${directEndpoint.host.includes(':') ? `[${directEndpoint.host}]` : directEndpoint.host}:${directEndpoint.port}`
     : 'DOSO 机器狗';
 
+  const connectedHotspotSsidRef = useRef<string | null>(null);
+  const ssidPollStateRef = useRef<SsidPollState>(INITIAL_SSID_POLL_STATE);
+  const ssidReacquireInFlightRef = useRef(false);
+  const ssidMigrationEpochRef = useRef(0);
+  const appMountedRef = useRef(true);
+  const robotConnectionVisibleRef = useRef(robotConnectionVisible);
+  robotConnectionVisibleRef.current = robotConnectionVisible;
+
+  useEffect(() => {
+    appMountedRef.current = true;
+    return () => {
+      appMountedRef.current = false;
+      ssidMigrationEpochRef.current += 1;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (robotConnectionVisible) {
+      ssidMigrationEpochRef.current += 1;
+    }
+  }, [robotConnectionVisible]);
+
+  const resolveEndpointForConnect = useCallback(async (
+    nextHost: string,
+    nextPort: number,
+    robotIdCandidate?: string | null,
+  ): Promise<{ endpoint: BrainstemGrpcEndpoint; principal: string } | null> => {
+    const wireTransport: 'lan-dev' | 'tls' = isBrainstemLanAvailable() ? 'lan-dev' : 'tls';
+    if (wireTransport === 'lan-dev') {
+      const checked = validateBrainstemEndpoint(nextHost, String(nextPort), 'lan-dev');
+      return {
+        endpoint: { ...checked, transport: 'lan-dev' },
+        principal: '',
+      };
+    }
+    const cleanRobotId = robotIdCandidate?.trim() ?? '';
+    if (cleanRobotId && /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(cleanRobotId) && isBrainstemLocalIdentityAvailable()) {
+      try {
+        const localId = await getBrainstemLocalClientIdentity({
+          host: nextHost,
+          port: nextPort,
+          robotId: cleanRobotId,
+        });
+        if (localId?.status === 'ready') {
+          const checked = validateBrainstemEndpoint(nextHost, String(nextPort), 'tls', localId.identityAlias);
+          return {
+            endpoint: { ...checked, transport: 'tls', clientIdentityAlias: localId.identityAlias },
+            principal: localId.principal,
+          };
+        }
+      } catch {
+        // Fall through to remembered non-local alias check below.
+      }
+    }
+    const tlsAlias = controlEndpoint?.clientIdentityAlias ?? rememberedControl.connection?.endpoint.clientIdentityAlias;
+    const tlsPrincipal = rememberedControl.connection?.principal ?? '';
+    if (!tlsAlias || !tlsPrincipal) {
+      return null;
+    }
+    // Local aliases (`local:...`) require native endpoint approval populated via getBrainstemLocalClientIdentity above.
+    if (tlsAlias.startsWith('local:')) {
+      return null;
+    }
+    const checked = validateBrainstemEndpoint(nextHost, String(nextPort), 'tls', tlsAlias);
+    return {
+      endpoint: { ...checked, transport: 'tls', clientIdentityAlias: tlsAlias },
+      principal: tlsPrincipal,
+    };
+  }, [controlEndpoint?.clientIdentityAlias, rememberedControl.connection?.endpoint.clientIdentityAlias, rememberedControl.connection?.principal]);
+
   const recordConnectedRobot = useCallback((endpoint: BrainstemGrpcEndpoint, meta?: RobotDiscoveryConnectMeta) => {
     const channel: 'wifi' | 'hotspot' = meta?.channel
-      ?? (endpoint.host === '192.168.50.1' ? 'hotspot' : 'wifi');
+      ?? (endpoint.host === ROBOT_HOTSPOT_HOST ? 'hotspot' : 'wifi');
     const cleanName = meta?.name?.trim()
       || (channel === 'hotspot' ? '机器狗热点' : 'DOSO 机器狗');
+    connectedHotspotSsidRef.current = meta?.hotspotSsid?.trim() || null;
     const summary: ConnectedRobotSummary = {
       ...(meta?.id ? { id: meta.id } : {}),
       name: cleanName,
@@ -459,87 +538,99 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (Platform.OS !== 'android' || !controlEndpoint || brainstemControl.state.connected || robotConnectionVisible) {
+    if (
+      Platform.OS !== 'android'
+      || !controlEndpoint
+      || brainstemControl.state.connected
+      || brainstemControl.state.failureCode === 'stop_unconfirmed'
+      || robotConnectionVisible
+    ) {
       return undefined;
     }
-    let cancelled = false;
-    let lastSsid: string | null | undefined;
-    let reacquireInFlight = false;
+    let pollStopped = false;
     const checkSsid = async () => {
-      if (cancelled || reacquireInFlight || AppState.currentState !== 'active') return;
+      if (pollStopped || ssidReacquireInFlightRef.current || AppState.currentState !== 'active') return;
+      if (!brainstemControlRef.current.canReconnectAfterFailure) return;
       const ssid = await wifiDiscoveryAdapter.currentSsid().catch(() => null);
-      if (cancelled) return;
-      if (lastSsid === undefined) {
-        lastSsid = ssid;
-        return;
-      }
-      if (ssid && ssid !== lastSsid) {
-        lastSsid = ssid;
-        reacquireInFlight = true;
-        try {
-          let target = pickAutoReacquireTarget({
-            currentSsid: ssid,
-            previousHost: controlEndpoint.host,
-            previousRobotId: connectedRobotMeta?.id ?? robotOtaProfile?.deviceId ?? null,
-          });
-          if (!target && typeof wifiDiscoveryAdapter.discoverLanRobots === 'function') {
-            const payload = await wifiDiscoveryAdapter.discoverLanRobots(3000, [controlEndpoint.host]).catch(() => null);
-            if (!cancelled && payload) {
-              target = pickAutoReacquireTarget({
-                currentSsid: ssid,
-                discoveredRobots: payload.robots,
-                previousHost: controlEndpoint.host,
-                previousRobotId: connectedRobotMeta?.id ?? robotOtaProfile?.deviceId ?? null,
-              });
-            }
-          }
-          if (cancelled) return;
-          if (target && target.host !== controlEndpoint.host) {
-            const wireTransport: 'lan-dev' | 'tls' = isBrainstemLanAvailable() ? 'lan-dev' : 'tls';
-            const nextEp = validateBrainstemEndpoint(target.host, String(target.port), wireTransport);
-            const resolvedEp: BrainstemGrpcEndpoint = wireTransport === 'lan-dev' ? { ...nextEp, transport: 'lan-dev' } : nextEp;
-            const ok = await brainstemControl.connect(resolvedEp, '');
-            if (!cancelled && ok) {
-              rememberedControl.remember(resolvedEp, '');
-              setControlEndpoint(resolvedEp);
-              recordConnectedRobot(resolvedEp, {
-                id: target.id,
-                name: target.name,
-                model: target.model,
-                channel: target.channel,
-                hotspotSsid: target.hotspotSsid,
-                firmwareVersion: target.firmwareVersion,
-              });
-              controlVideo.reconnect();
-              return;
-            }
-          }
-          if (!cancelled) {
-            brainstemControl.retryNow();
-            controlVideo.reconnect();
-          }
-        } finally {
-          reacquireInFlight = false;
+      if (pollStopped) return;
+      const decision = evaluateSsidPollTransition(ssidPollStateRef.current, {
+        ssid,
+        currentHost: controlEndpoint.host,
+        now: Date.now(),
+      });
+      ssidPollStateRef.current = decision.nextState;
+      if (decision.action !== 'reacquire' || !ssid) return;
+      ssidReacquireInFlightRef.current = true;
+      const migrationEpoch = ssidMigrationEpochRef.current;
+      try {
+        const previousRobotId = connectedRobotMeta?.id ?? robotOtaProfile?.deviceId ?? null;
+        const previousHotspotSsid = connectedHotspotSsidRef.current;
+        let discoveredRobots: Parameters<typeof pickAutoReacquireTarget>[0]['discoveredRobots'];
+        if (typeof wifiDiscoveryAdapter.discoverLanRobots === 'function') {
+          const hintHosts = Array.from(new Set([ROBOT_HOTSPOT_HOST, controlEndpoint.host]));
+          const payload = await wifiDiscoveryAdapter.discoverLanRobots(3000, hintHosts).catch(() => null);
+          discoveredRobots = payload?.robots ?? [];
         }
-      } else {
-        lastSsid = ssid;
+        if (pollStopped || ssidMigrationEpochRef.current !== migrationEpoch || !brainstemControlRef.current.canReconnectAfterFailure) return;
+        const target = pickAutoReacquireTarget({
+          currentSsid: ssid,
+          discoveredRobots,
+          previousHost: controlEndpoint.host,
+          previousRobotId,
+          previousHotspotSsid,
+        });
+        if (target && target.host !== controlEndpoint.host) {
+          const resolved = await resolveEndpointForConnect(target.host, target.port, target.id ?? previousRobotId);
+          if (!resolved) return;
+          if (pollStopped || ssidMigrationEpochRef.current !== migrationEpoch || !brainstemControlRef.current.canReconnectAfterFailure) return;
+          const ok = await brainstemControl.autoConnect(resolved.endpoint, resolved.principal);
+          // Commit UI/remembered endpoint atomically using migrationEpoch (NOT pollStopped, which flips
+          // when autoConnect itself updates busy/connected state before this promise settles).
+          if (ok && appMountedRef.current && ssidMigrationEpochRef.current === migrationEpoch && !robotConnectionVisibleRef.current) {
+            rememberedControl.remember(resolved.endpoint, resolved.principal);
+            setControlEndpoint(resolved.endpoint);
+            recordConnectedRobot(resolved.endpoint, {
+              id: target.id,
+              name: target.name,
+              model: target.model,
+              channel: target.channel,
+              hotspotSsid: target.hotspotSsid,
+              firmwareVersion: target.firmwareVersion,
+            });
+            controlVideo.reconnect();
+            return;
+          }
+          if (ok && (ssidMigrationEpochRef.current !== migrationEpoch || robotConnectionVisibleRef.current)) {
+            void brainstemControl.disconnect();
+            return;
+          }
+        }
+        if (!pollStopped && ssidMigrationEpochRef.current === migrationEpoch && decision.reason === 'ssid-changed' && brainstemControlRef.current.canReconnectAfterFailure) {
+          brainstemControl.retryNow();
+          controlVideo.reconnect();
+        }
+      } finally {
+        ssidReacquireInFlightRef.current = false;
       }
     };
     void checkSsid();
     const timer = setInterval(() => { void checkSsid(); }, 2500);
     return () => {
-      cancelled = true;
+      pollStopped = true;
       clearInterval(timer);
     };
   }, [
     controlEndpoint,
     brainstemControl.state.connected,
-    brainstemControl.connect,
+    brainstemControl.state.failureCode,
+    brainstemControl.autoConnect,
+    brainstemControl.disconnect,
     brainstemControl.retryNow,
     connectedRobotMeta?.id,
     controlVideo.reconnect,
     recordConnectedRobot,
-    rememberedControl,
+    rememberedControl.remember,
+    resolveEndpointForConnect,
     robotOtaProfile?.deviceId,
     robotConnectionVisible,
     setControlEndpoint,
@@ -585,8 +676,12 @@ export default function App() {
       const revision = controlExitRevision.current;
       const resume = prepareControlExit.current?.();
       try {
-        if (brainstemControl.state.connected || brainstemControl.state.failureCode === 'stop_unconfirmed') {
-          await brainstemControl.operationCallbacks.stop();
+        if (brainstemControl.state.failureCode === 'stop_unconfirmed') {
+          resume?.();
+          return;
+        }
+        if (brainstemControl.state.connected) {
+          await brainstemControl.releaseControl();
         }
         if (diagnosticNavigation.current !== diagnosticNavigationOwner || revision !== controlExitRevision.current || AppState.currentState !== 'active') {
           resume?.();
@@ -610,7 +705,7 @@ export default function App() {
     setProfileDeviceOpen(false);
     setStage(destination);
     if (tab === 'settings') setOpenSettingsSignal(n => n + 1);
-  }, [workspaceTab, stage, diagnosticNavigationOwner, brainstemControl.state.connected, brainstemControl.state.failureCode, brainstemControl.operationCallbacks.stop]);
+  }, [workspaceTab, stage, diagnosticNavigationOwner, brainstemControl.state.connected, brainstemControl.state.failureCode, brainstemControl.releaseControl]);
 
   const returnToDeviceSettings = useCallback(() => {
     setProfileDeviceOpen(true);
@@ -619,9 +714,10 @@ export default function App() {
   }, []);
 
   const handleDisconnectRobot = useCallback(async () => {
+    ssidMigrationEpochRef.current += 1;
     try {
-      if (brainstemControl.state.connected || brainstemControl.state.failureCode === 'stop_unconfirmed') {
-        await brainstemControl.operationCallbacks.stop();
+      if (brainstemControl.state.connected) {
+        await brainstemControl.releaseControl();
       }
       await brainstemControl.disconnect();
       await wifiDiscoveryAdapter.releaseJoinedNetwork().catch(() => undefined);
@@ -813,15 +909,20 @@ export default function App() {
     });
   }, []);
 
+  if (viewportWidth <= 0 || viewportHeight <= 0 || (portraitGuardActive && Platform.OS === 'android' && !androidPortraitSettled)) {
+    return (
+      <SafeAreaProvider>
+        <StatusBar hidden style="light" />
+        <View style={[styles.screen, { backgroundColor: FSD_CHARCOAL_BG }]} testID="landscape-settling-curtain" />
+      </SafeAreaProvider>
+    );
+  }
+
   if (portraitGuardActive) {
     return (
       <SafeAreaProvider>
         <StatusBar style="light" />
-        {Platform.OS === 'android' && !androidPortraitSettled ? (
-          <View style={[styles.screen, { backgroundColor: FSD_CHARCOAL_BG }]} />
-        ) : (
-          <LandscapeGuard />
-        )}
+        <LandscapeGuard />
       </SafeAreaProvider>
     );
   }
@@ -845,6 +946,7 @@ export default function App() {
       <SafeAreaProvider>
         <RobotConnectionScreen
           initialEndpoint={connectionVideoDraft.current?.endpoint ?? controlEndpoint ?? directConnection.snapshot?.endpoint}
+          initialPrincipal={rememberedControl.connection?.principal ?? null}
           connectedRobot={activeConnectedRobot}
           onDisconnect={handleDisconnectRobot}
           onBack={() => setRobotConnectionVisible(false)}
@@ -937,13 +1039,18 @@ export default function App() {
             robotHost={directEndpoint?.host ?? null}
             onEnterSafeState={brainstemControl.state.connected ? handleEnterFirmwareSafeState : undefined}
             onQuickConnectRobot={async (nextHost, nextPort = 13145, meta) => {
-              const ep = validateBrainstemEndpoint(nextHost, String(nextPort), isBrainstemLanAvailable() ? 'lan-dev' : 'tls');
-              const endpoint: BrainstemGrpcEndpoint = isBrainstemLanAvailable() ? { ...ep, transport: 'lan-dev' } : ep;
-              const ok = await brainstemControl.connect(endpoint, '');
+              const metaId = (meta as { id?: string } | undefined)?.id;
+              const resolved = await resolveEndpointForConnect(nextHost, nextPort, metaId ?? connectedRobotMeta?.id ?? robotOtaProfile?.deviceId);
+              if (!resolved) {
+                setRobotConnectionVisible(true);
+                return false;
+              }
+              ssidMigrationEpochRef.current += 1;
+              const ok = await brainstemControl.connect(resolved.endpoint, resolved.principal);
               if (ok) {
-                rememberedControl.remember(endpoint, '');
-                setControlEndpoint(endpoint);
-                recordConnectedRobot(endpoint, meta);
+                rememberedControl.remember(resolved.endpoint, resolved.principal);
+                setControlEndpoint(resolved.endpoint);
+                recordConnectedRobot(resolved.endpoint, meta);
               }
               return ok;
             }}
@@ -1059,9 +1166,10 @@ export default function App() {
                     diagnosticsDeviceClass="physical"
                     diagnosticsGateway={robotDiagnosticsGateway}
                     onBack={() => openRobotPage('status')}
-                    onOpenConnection={() => { void brainstemControl.suspend(); setRobotConnectionVisible(true); }}
+                    onOpenConnection={() => { void brainstemControl.interrupt(); setRobotConnectionVisible(true); }}
                     onOpenJointStatus={() => openRobotPage('status')}
                     onStatusCardOpenChange={setControlStatusCardOpen}
+                    onDelegatedAvoidChange={brainstemControl.setDelegatedAvoid}
                     openSettingsSignal={openSettingsSignal}
                     onOpenWorkspaceSettings={() => openRobotPage('settings')}
                     onOpenFirmwareUpdate={() => setStage('firmware-update')}
@@ -1106,13 +1214,18 @@ export default function App() {
                         lastSyncLabel: workspaceLastSync,
                         firmwareVersion: workspaceRobotVersion,
                         onConnectControl: async (nextHost, nextPort, meta) => {
-                          const ep = validateBrainstemEndpoint(nextHost, String(nextPort), isBrainstemLanAvailable() ? 'lan-dev' : 'tls');
-                          const endpoint: BrainstemGrpcEndpoint = isBrainstemLanAvailable() ? { ...ep, transport: 'lan-dev' } : ep;
-                          const ok = await brainstemControl.connect(endpoint, '');
+                          const metaId = (meta as { id?: string } | undefined)?.id;
+                          const resolved = await resolveEndpointForConnect(nextHost, nextPort, metaId ?? connectedRobotMeta?.id ?? robotOtaProfile?.deviceId);
+                          if (!resolved) {
+                            setRobotConnectionVisible(true);
+                            return false;
+                          }
+                          ssidMigrationEpochRef.current += 1;
+                          const ok = await brainstemControl.connect(resolved.endpoint, resolved.principal);
                           if (ok) {
-                            rememberedControl.remember(endpoint, '');
-                            setControlEndpoint(endpoint);
-                            recordConnectedRobot(endpoint, meta);
+                            rememberedControl.remember(resolved.endpoint, resolved.principal);
+                            setControlEndpoint(resolved.endpoint);
+                            recordConnectedRobot(resolved.endpoint, meta);
                           }
                           return ok;
                         },

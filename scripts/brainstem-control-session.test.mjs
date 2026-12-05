@@ -568,7 +568,7 @@ test('the live control session preserves advertised terrain slots and dispatches
     assert.equal(state.terrainMode.current, 'flat');
     assert.equal(state.terrainMode.source, 'device');
     assert.deepEqual(getControlTerrainModeOptions(state).map(option => option.id), ['flat', 'stairs']);
-    assert.deepEqual(getControlTerrainPolicies(state).map(option => option.profileId), ['w5_89999', 'cts_v39_61128', null]);
+    assert.deepEqual(getControlTerrainPolicies(state).map(option => option.profileId), ['w5_89999', 'cts_v39_61128', null, null, null]);
     await f.session.action('switch-profile', 'cts_v39_61128');
     assert.deepEqual(f.calls.find(call => call[0] === 'action'), ['action', 'switch-profile', 'cts_v39_61128']);
     f.advance(1500);
@@ -1493,7 +1493,7 @@ test('motion slot commands and UI selection remain unchanged after robot model r
     try {
       await f.session.connect(endpoint, 'doso-g20@robot');
       assert.equal(f.session.runtimeState.currentPolicy.id, 'flat');
-      assert.deepEqual(getControlTerrainPolicies(f.session.runtimeState).map(mode => mode.profileId), ['flat', 'stairs', null]);
+      assert.deepEqual(getControlTerrainPolicies(f.session.runtimeState).map(mode => mode.profileId), ['flat', 'stairs', null, null, null]);
       for (const target of ['stairs', 'flat']) {
         await f.session.action('switch-profile', target);
         assert.equal(f.session.runtimeState.currentPolicy.id, target);
@@ -1865,7 +1865,7 @@ test('bodyHeight exposes fallback/advertised bounds, switches height mode cleanl
     await f.session.connect(endpoint, 'doso-g20@robot');
     // Locomotion terrain tabs remain strictly flat/stairs (never height or recovery).
     assert.deepEqual(f.session.runtimeState.policyOptions.map(o => o.id), ['flat', 'stairs']);
-    assert.deepEqual(getControlTerrainPolicies(f.session.runtimeState).map(o => o.profileId), ['flat', 'stairs', null]);
+    assert.deepEqual(getControlTerrainPolicies(f.session.runtimeState).map(o => o.profileId), ['flat', 'stairs', null, null, null]);
     assert.deepEqual(f.session.bodyHeight, {
       available: true, modeId: 'height', active: false, supported: false,
       currentHeightM: null, targetHeightM: null, defaultHeightM: 0.375, minHeightM: 0.25, maxHeightM: 0.50, rateMps: 0.05,
@@ -2355,5 +2355,276 @@ test('slow emergencyStop interrupt keeps controlLink connected while awaiting co
     await stopping;
   } finally {
     f.session.dispose();
+  }
+});
+
+test('delegated RC avoidance reports robot-remote-avoid and 遥控避障中 instead of 其他设备操控中', async () => {
+  const f = fixture();
+  try {
+    await f.session.connect(endpoint, 'fixture');
+    f.set({ fsmKind: 'standing', motorOutputEnabled: true, owner: 'grpc', grpcLeaseActive: true });
+    await f.session.refresh();
+    assert.equal(f.session.runtimeState.controlOwner, 'remote');
+    assert.equal(f.session.touchBlockedReason, '其他设备操控中');
+    assert.equal(f.session.operationReadiness.switchPolicy.blockedReason, '其他设备操控中');
+
+    f.session.setDelegatedAvoid(true);
+    assert.equal(f.session.runtimeState.controlOwner, 'robot-remote-avoid');
+    assert.equal(f.session.touchBlockedReason, '遥控避障中');
+    assert.equal(f.session.operationReadiness.switchPolicy.blockedReason, '遥控避障中');
+
+    f.session.setDelegatedAvoid(false);
+    assert.equal(f.session.runtimeState.controlOwner, 'remote');
+    assert.equal(f.session.touchBlockedReason, '其他设备操控中');
+  } finally {
+    await f.session.disconnect();
+  }
+});
+
+test('emergencyStop rejecting stop_unconfirmed after background disconnect preserves stop_unconfirmed latch across foreground return', async () => {
+  const f = fixture();
+  try {
+    await f.session.connect(endpoint, 'fixture');
+    // No local lease acquired (authorityTouched === false), e.g., robot moving autonomously.
+    let rejectEmergencyStop;
+    f.transport.emergencyStop = () => new Promise((_, reject) => {
+      rejectEmergencyStop = reject;
+    });
+    const stopPromise = f.session.emergencyStop();
+    // Simulate app backgrounding before emergencyStop settles.
+    await f.session.disconnect();
+    assert.equal(f.session.canReconnectAfterFailure, false, 'in-flight emergencyStop across disconnect must latch stop_unconfirmed');
+    rejectEmergencyStop({ code: 'stop_unconfirmed' });
+    await assert.rejects(stopPromise, /停止请求未确认/);
+    assert.equal(f.session.canReconnectAfterFailure, false, 'late stop_unconfirmed after disconnect must keep automatic reconnect locked');
+    assert.equal(f.session.state.failureCode, 'stop_unconfirmed');
+  } finally {
+    f.session.dispose();
+  }
+});
+
+test('spin (handstand) and jump slots switch cleanly and scale sticks yaw only in spin mode', async () => {
+  const capabilities = ['flat', 'stairs', 'platform', 'handstand', 'jump'].map(id => ({
+    id,
+    kind: 'locomotion',
+    available: true,
+    availability: 'available',
+    label: '',
+    unavailableReason: '',
+    profileId: `${id}_model`,
+  }));
+  const makeProfile = (activeModeId = 'flat') => ({
+    current: `${activeModeId}_model`,
+    available: capabilities.map(c => c.profileId),
+    descriptions: capabilities.map(c => c.id),
+    currentDescription: activeModeId,
+    activeModeId,
+    modeCapabilities: capabilities,
+  });
+  const f = fixture(makeProfile('flat'));
+  let activeSlot = 'flat';
+  f.transport.action = async (id, action, slot) => {
+    f.calls.push(['action', action, slot]);
+    if (action === 'switch-profile' && slot) activeSlot = slot;
+    return f.reply({ profile: makeProfile(activeSlot) });
+  };
+  try {
+    await f.session.connect(endpoint, 'doso-g20@robot');
+    f.set({ fsmKind: 'standing', motorOutputEnabled: true, readyForWalk: true });
+    await f.session.refresh();
+    await f.session.acquire();
+    await f.session.sticks({ x: 0, y: 0 }, { x: -1, y: 0 });
+    assert.deepEqual(f.calls.filter(c => c[0] === 'input').at(-1), ['input', 0, 0, 1]);
+
+    await f.session.action('switch-profile', 'handstand');
+    assert.equal(f.session.runtimeState.currentPolicy?.id, 'handstand');
+    assert.equal(f.session.runtimeState.terrainMode?.current, 'spin');
+    await f.session.acquire();
+    await f.session.sticks({ x: 0, y: 0 }, { x: 1, y: 0 });
+    assert.deepEqual(f.calls.filter(c => c[0] === 'input').at(-1), ['input', 0, 0, -7.5]);
+
+    await f.session.action('switch-profile', 'jump');
+    assert.equal(f.session.runtimeState.currentPolicy?.id, 'jump');
+    assert.equal(f.session.runtimeState.terrainMode?.current, 'jump');
+    await f.session.acquire();
+    await f.session.sticks({ x: 0, y: 0 }, { x: 1, y: 0 });
+    assert.deepEqual(f.calls.filter(c => c[0] === 'input').at(-1), ['input', 0, 0, -1]);
+  } finally {
+    f.session.dispose();
+  }
+});
+
+test('dual-stance bodyHeight preserves elbow vs x stance on enter/exit and elbow_spin scales yaw to 7.5 rad/s', async () => {
+  const capabilities = [
+    { id: 'flat', kind: 'locomotion', available: true, availability: 'available', label: '', unavailableReason: '', profileId: 'flat_v1' },
+    { id: 'height', kind: 'body-height', available: true, availability: 'available', label: '', unavailableReason: '', profileId: 'height_v1' },
+    { id: 'elbow_flat', kind: 'locomotion', available: true, availability: 'available', label: '', unavailableReason: '', profileId: 'elbow_flat_v1' },
+    { id: 'elbow_spin', kind: 'locomotion', available: true, availability: 'available', label: '', unavailableReason: '', profileId: 'elbow_spin_v1' },
+    { id: 'elbow_jump', kind: 'locomotion', available: true, availability: 'available', label: '', unavailableReason: '', profileId: 'elbow_jump_v1' },
+    { id: 'elbow_height', kind: 'body-height', available: true, availability: 'available', label: '', unavailableReason: '', profileId: 'elbow_height_v1' },
+  ];
+  let activeMode = 'elbow_flat';
+  const makeProfile = () => ({
+    current: `${activeMode}_v1`,
+    available: capabilities.map(c => c.profileId),
+    descriptions: [],
+    currentDescription: '',
+    activeModeId: activeMode,
+    modeCapabilities: capabilities,
+  });
+  const f = fixture(makeProfile());
+  f.transport.action = async (_id, action, slot) => {
+    f.calls.push(['action', action, slot]);
+    if (action === 'switch-profile' && slot) activeMode = slot;
+    return f.reply({ profile: makeProfile() });
+  };
+  f.transport.getBodyHeightStatus = async () => ({
+    supported: activeMode === 'height' || activeMode === 'elbow_height',
+    currentHeightM: activeMode === 'height' || activeMode === 'elbow_height' ? 0.32 : 0.0,
+    targetHeightM: activeMode === 'height' || activeMode === 'elbow_height' ? 0.32 : 0.0,
+    minHeightM: 0.22,
+    maxHeightM: 0.46,
+    rateMps: 0.05,
+  });
+  f.transport.setBodyHeight = async (_id, heightM) => ({
+    ...f.reply({ leaseActive: false, principalVerified: true }),
+    bodyHeight: { supported: true, currentHeightM: heightM, targetHeightM: heightM, minHeightM: 0.22, maxHeightM: 0.46, rateMps: 0.05 },
+  });
+  try {
+    await f.session.connect(endpoint, 'doso-g20@robot');
+    f.set({ fsmKind: 'standing', motorOutputEnabled: true, readyForWalk: true });
+    await f.session.refresh();
+    assert.equal(f.session.runtimeState.currentPolicy?.stance, 'elbow');
+    assert.equal(f.session.bodyHeight.modeId, 'elbow_height');
+
+    await f.session.setBodyHeightMode(true);
+    assert.equal(f.calls.filter(c => c[0] === 'action').at(-1)?.[2], 'elbow_height');
+    assert.equal(f.session.bodyHeight.active, true);
+    assert.equal(f.session.bodyHeight.modeId, 'elbow_height');
+
+    await f.session.setBodyHeightMode(false);
+    assert.equal(f.calls.filter(c => c[0] === 'action').at(-1)?.[2], 'elbow_flat');
+    assert.equal(f.session.bodyHeight.active, false);
+
+    await f.session.setBodyHeightMode(true, 'x');
+    assert.equal(f.calls.filter(c => c[0] === 'action').at(-1)?.[2], 'height');
+    await f.session.setBodyHeightMode(false, 'x');
+    assert.equal(f.calls.filter(c => c[0] === 'action').at(-1)?.[2], 'flat');
+
+    await f.session.action('switch-profile', 'elbow_spin');
+    assert.equal(f.session.runtimeState.currentPolicy?.id, 'elbow_spin');
+    assert.equal(f.session.runtimeState.currentPolicy?.stance, 'elbow');
+    assert.equal(f.session.runtimeState.terrainMode?.current, 'spin');
+    await f.session.acquire();
+    await f.session.sticks({ x: 0, y: 0 }, { x: 1, y: 0 });
+    assert.deepEqual(f.calls.filter(c => c[0] === 'input').at(-1), ['input', 0, 0, -7.5]);
+  } finally {
+    f.session.dispose();
+  }
+});
+
+test('single-flight native lock: aux reads and recoveryCommand serialize cleanly with action, acquire, setSpeedMode, and refresh without busy disconnects', async () => {
+  const f = fixture({
+    current: 'flat',
+    available: ['flat'],
+    descriptions: ['flat: 平地'],
+    currentDescription: 'flat: 平地',
+    activeModeId: 'flat',
+    modeCapabilities: [
+      { id: 'flat', kind: 'locomotion', label: '平地', available: true, availability: 'available', profileId: 'flat', unavailableReason: '' },
+      { id: 'height', kind: 'body-height', label: '身高', available: true, availability: 'available', profileId: 'height', unavailableReason: '', bodyHeight: { defaultHeightM: 0.375, minHeightM: 0.2, maxHeightM: 0.45, rateMps: 0.05 } },
+    ],
+  });
+  let inFlight = null;
+  const serialized = (name, fn) => async (...args) => {
+    if (inFlight !== null) throw { code: 'busy', message: `${name} collided with ${inFlight}` };
+    inFlight = name;
+    try {
+      return await fn(...args);
+    } finally {
+      inFlight = null;
+    }
+  };
+
+  let releaseSpeedRead, releaseRecoveryRead, releaseHeightRead, releaseRecoveryCmd;
+  const origRead = f.transport.read.bind(f.transport);
+  const origAction = f.transport.action.bind(f.transport);
+  const origAcquire = f.transport.acquire.bind(f.transport);
+  f.transport.read = serialized('read', origRead);
+  f.transport.action = serialized('action', origAction);
+  f.transport.acquire = serialized('acquire', origAcquire);
+  f.transport.getSpeedMode = serialized('getSpeedMode', () => new Promise(resolve => { releaseSpeedRead = () => resolve('normal'); }));
+  f.transport.setSpeedMode = serialized('setSpeedMode', async (_id, mode) => ({ ...f.reply(), speedMode: mode }));
+  f.transport.readRecovery = serialized('readRecovery', () => new Promise(resolve => {
+    releaseRecoveryRead = () => resolve({
+      service: 'ready', phase: 'idle', modelConfigured: true, enableSequenceVerified: false,
+      sessionSelected: false, stableStand: false, locomotionAvailable: true, activeModeId: 'flat',
+      reason: '', detail: '', heartbeatFresh: false, heartbeatError: null,
+    });
+  }));
+  f.transport.getBodyHeightStatus = serialized('getBodyHeightStatus', () => new Promise(resolve => {
+    releaseHeightRead = () => resolve({ supported: false, currentHeightM: 0, targetHeightM: 0, minHeightM: 0.2, maxHeightM: 0.45, rateMps: 0.05 });
+  }));
+  f.transport.recoveryCommand = serialized('recoveryCommand', () => new Promise(resolve => {
+    releaseRecoveryCmd = () => resolve({
+      service: 'ready', phase: 'ready', modelConfigured: true, enableSequenceVerified: false,
+      sessionSelected: true, stableStand: false, locomotionAvailable: false, activeModeId: 'recovery',
+      reason: '', detail: '', heartbeatFresh: true, heartbeatError: null,
+    });
+  }));
+
+  try {
+    await f.session.connect(endpoint, 'doso-g20@robot');
+    f.set({ fsmKind: 'grounded', motorOutputEnabled: true, readyForWalk: false });
+    await f.session.refresh();
+
+    // 1. action() waits for in-flight refreshSpeedMode() instead of hitting native busy and disconnecting.
+    const speedPoll = f.session.refreshSpeedMode();
+    await tick();
+    assert.equal(inFlight, 'getSpeedMode');
+    const standTask = f.session.action('stand-up');
+    await tick();
+    releaseSpeedRead();
+    await Promise.all([speedPoll, standTask]);
+    assert.equal(f.session.state.connected, true);
+    assert.equal(f.session.state.failureCode, null);
+
+    // 2. acquire() waits for in-flight refreshRecovery() instead of hitting native busy and disconnecting.
+    f.set({ fsmKind: 'standing', motorOutputEnabled: true, readyForWalk: true });
+    await f.session.refresh();
+    const recPoll = f.session.refreshRecovery();
+    await tick();
+    assert.equal(inFlight, 'readRecovery');
+    const acquireTask = f.session.acquire();
+    await tick();
+    releaseRecoveryRead();
+    await Promise.all([recPoll, acquireTask]);
+    assert.equal(f.session.state.connected, true);
+    assert.equal(f.session.state.leaseActive, true);
+    await f.session.interrupt();
+
+    // 3. setSpeedMode() waits for in-flight refreshBodyHeight() instead of hitting native busy.
+    const heightPoll = f.session.refreshBodyHeight();
+    await tick();
+    assert.equal(inFlight, 'getBodyHeightStatus');
+    const setSpeedTask = f.session.setSpeedMode('high');
+    await tick();
+    releaseHeightRead();
+    await Promise.all([heightPoll, setSpeedTask]);
+    assert.equal(f.session.state.connected, true);
+    assert.equal(f.session.speedMode, 'high');
+
+    // 4. 500ms refresh() skips cleanly while recoveryCommand() holds the single-flight lock.
+    const cmdTask = f.session.recoveryCommand('enter');
+    await tick();
+    assert.equal(inFlight, 'recoveryCommand');
+    await f.session.refresh();
+    assert.equal(f.session.state.connected, true);
+    releaseRecoveryCmd();
+    await cmdTask;
+    assert.equal(f.session.state.connected, true);
+    assert.equal(f.session.state.failureCode, null);
+  } finally {
+    await f.session.disconnect();
   }
 });

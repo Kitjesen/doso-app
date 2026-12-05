@@ -1,7 +1,15 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { transitionControlOperationState, getControlTerrainPolicies, controlTerrainMotionBlock, controlTerrainSwitchBlock } from '../src/features/control/controlOperations.ts';
+import {
+  transitionControlOperationState,
+  getControlTerrainPolicies,
+  controlTerrainMotionBlock,
+  controlTerrainSwitchBlock,
+  getAvailableStances,
+  getActiveStance,
+  resolveStanceSwitchTarget,
+} from '../src/features/control/controlOperations.ts';
 
 test('terrain modes bind exact advertised profile IDs, not similar filenames or descriptions', () => {
   const state = { policyCatalogStatus: 'synced', currentPolicy: { id: 'platform', label: 'device' }, policyOptions: [
@@ -9,8 +17,8 @@ test('terrain modes bind exact advertised profile IDs, not similar filenames or 
     { id: 'stairs_candidate', label: '楼梯' }, { id: 'climb', label: '高台' },
   ] };
   const result = getControlTerrainPolicies(state);
-  assert.deepEqual(result.map(x => x.profileId), ['flat', null, 'platform']);
-  assert.deepEqual(result.map(x => x.selected), [false, false, true]);
+  assert.deepEqual(result.map(x => x.profileId), ['flat', null, 'platform', null, null]);
+  assert.deepEqual(result.map(x => x.selected), [false, false, true, false, false]);
   assert.ok(getControlTerrainPolicies({ ...state, policyCatalogStatus: 'unknown' }).every(x => x.profileId === null && !x.selected));
 });
 
@@ -41,10 +49,26 @@ test('slot bindings keep the actual model ID and reject ambiguous bindings', () 
     { id: 'w5_89999', label: 'flat: W5', terrainModeId: 'flat' },
     { id: 'cts_v39_61128', label: 'stairs: CTS', terrainModeId: 'stairs' },
   ] };
-  assert.deepEqual(getControlTerrainPolicies(state).map(x => x.profileId), ['w5_89999', 'cts_v39_61128', null]);
+  assert.deepEqual(getControlTerrainPolicies(state).map(x => x.profileId), ['w5_89999', 'cts_v39_61128', null, null, null]);
   assert.equal(getControlTerrainPolicies(state)[0].selected, true);
   assert.equal(getControlTerrainPolicies({ ...state, policyOptions: [...state.policyOptions,
     { id: 'other', label: 'flat: duplicate', terrainModeId: 'flat' }] })[0].profileId, null);
+
+  const extendedState = {
+    policyCatalogStatus: 'synced',
+    currentPolicy: { id: 'handstand', label: '陀螺模式' },
+    policyOptions: [
+      { id: 'w5_89999', label: 'flat: W5', terrainModeId: 'flat' },
+      { id: 'cts_v39_61128', label: 'stairs: CTS', terrainModeId: 'stairs' },
+      { id: 'handstand', label: '陀螺模式', terrainModeId: 'spin' },
+      { id: 'jump_v1', label: '跳跃模式', terrainModeId: 'jump' },
+    ],
+  };
+  assert.deepEqual(
+    getControlTerrainPolicies(extendedState).map(x => x.profileId),
+    ['w5_89999', 'cts_v39_61128', null, 'handstand', 'jump_v1'],
+  );
+  assert.equal(getControlTerrainPolicies(extendedState)[3].selected, true);
 });
 
 test('failed and timeout are terminal until a fresh submission, and invalid ACK order is ignored', () => {
@@ -68,5 +92,40 @@ test('blocked UI can return to idle or submit only after readiness changes', () 
   assert.equal(idle.accepted, true);
   const submitted = transitionControlOperationState(idle.state, 'submitted');
   assert.equal(submitted.accepted, true);
+});
+
+test('dual-stance (x and elbow) resolves activated stances, filters stance slots cleanly, and picks stance switch targets', () => {
+  const dualState = {
+    policyCatalogStatus: 'synced',
+    currentPolicy: { id: 'elbow_stairs', label: '全肘楼梯', terrainModeId: 'stairs', stance: 'elbow' },
+    policyOptions: [
+      { id: 'flat', label: '平地模式', terrainModeId: 'flat' },
+      { id: 'elbow_flat', label: '全肘平地', terrainModeId: 'flat', stance: 'elbow' },
+      { id: 'elbow_stairs', label: '全肘楼梯', terrainModeId: 'stairs', stance: 'elbow' },
+      { id: 'elbow_jump', label: '全肘跳跃', terrainModeId: 'jump', stance: 'elbow' },
+    ],
+  };
+
+  assert.deepEqual(getAvailableStances(dualState), ['x', 'elbow']);
+  assert.equal(getActiveStance(dualState), 'elbow');
+
+  const xPolicies = getControlTerrainPolicies(dualState, 'x');
+  assert.deepEqual(xPolicies.map(p => p.profileId), ['flat', null, null, null, null]);
+  assert.equal(xPolicies.some(p => p.selected), false);
+
+  const elbowPolicies = getControlTerrainPolicies(dualState, 'elbow');
+  assert.deepEqual(elbowPolicies.map(p => p.profileId), ['elbow_flat', 'elbow_stairs', null, null, 'elbow_jump']);
+  assert.equal(elbowPolicies[1].selected, true);
+
+  assert.equal(resolveStanceSwitchTarget(dualState, 'x', 'stairs'), 'flat');
+  assert.equal(resolveStanceSwitchTarget({ ...dualState, currentPolicy: { id: 'flat', label: '平地模式', terrainModeId: 'flat' } }, 'elbow', 'stairs'), 'elbow_stairs');
+  assert.equal(resolveStanceSwitchTarget({ ...dualState, currentPolicy: { id: 'flat', label: '平地模式', terrainModeId: 'flat' } }, 'elbow', 'platform'), 'elbow_flat');
+
+  const elbowWithHeightOnly = {
+    policyCatalogStatus: 'synced',
+    currentPolicy: { id: 'flat', label: '平地模式', terrainModeId: 'flat' },
+    policyOptions: [{ id: 'flat', label: '平地模式', terrainModeId: 'flat' }],
+  };
+  assert.deepEqual(getAvailableStances(elbowWithHeightOnly, { available: true }, ['elbow']), ['x', 'elbow']);
 });
 

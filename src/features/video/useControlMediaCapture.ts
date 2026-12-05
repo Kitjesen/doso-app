@@ -40,6 +40,8 @@ export type ControlMediaCaptureState = Readonly<{
   snapshotCount: number;
   recordingCount: number;
   lastSavedLabel: string | null;
+  lastSavedUri: string | null;
+  mediaRevision: number;
   storageTargetLabel: string;
   mediaStatusLabel: string;
   capturePhoto: () => Promise<void>;
@@ -64,11 +66,14 @@ export function useControlMediaCapture({
   const [snapshotCount, setSnapshotCount] = useState(0);
   const [recordingCount, setRecordingCount] = useState(0);
   const [lastSavedLabel, setLastSavedLabel] = useState<string | null>(null);
+  const [lastSavedUri, setLastSavedUri] = useState<string | null>(null);
+  const [mediaRevision, setMediaRevision] = useState(0);
 
   const mountedRef = useRef(true);
   const sessionRef = useRef<{
     session: ActiveRecordingSession;
     camera: MediaCameraId;
+    stream: unknown;
     targetKey?: string;
   } | null>(null);
   const startingRef = useRef(false);
@@ -119,15 +124,17 @@ export function useControlMediaCapture({
           setRecordingDurationSec(0);
           setRecordingCount(prev => prev + 1);
           setLastSavedLabel(result.fileName);
+          if (result.uri) setLastSavedUri(result.uri);
+          setMediaRevision(prev => prev + 1);
         }
         const suffix = reason === 'background'
-          ? '（切至后台自动保存）'
+          ? ' · 后台自动保存'
           : reason === 'disconnected'
-            ? '（视频流中断已保存）'
+            ? ' · 断流已保存'
             : reason === 'camera-switched'
-              ? '（切换视角已保存）'
+              ? ' · 切镜已保存'
               : '';
-        notify(`已保存录屏：${result.fileName}${suffix} · ${result.locationLabel}`);
+        notify(`已保存录屏 ${result.fileName}${suffix}`);
       } catch (caught) {
         try {
           await activeSession.session.cancel();
@@ -165,7 +172,7 @@ export function useControlMediaCapture({
       void stopActiveRecording('disconnected');
       return;
     }
-    if (current.camera !== camera) {
+    if (current.camera !== camera && current.stream !== stream) {
       void stopActiveRecording('camera-switched');
     }
   }, [active, camera, receiving, stopActiveRecording, stream, targetKey]);
@@ -195,10 +202,12 @@ export function useControlMediaCapture({
       if (mountedRef.current) {
         setSnapshotCount(prev => prev + 1);
         setLastSavedLabel(result.fileName);
+        if (result.uri) setLastSavedUri(result.uri);
+        setMediaRevision(prev => prev + 1);
       }
-      notify(`已保存抓拍：${result.fileName}（${result.locationLabel}）`);
+      notify(`已抓拍 ${result.fileName}`);
     } catch (caught) {
-      notify(caught instanceof Error && caught.message ? caught.message : '当前视频画面抓拍失败');
+      notify(caught instanceof Error && caught.message ? caught.message : '抓拍失败');
     } finally {
       captureBusyRef.current = false;
       if (mountedRef.current) setCapturing(false);
@@ -212,11 +221,11 @@ export function useControlMediaCapture({
       return;
     }
     if (!safeAdapter.supported) {
-      notify('当前平台暂不支持端侧录屏');
+      notify('录屏不可用');
       return;
     }
     if (!active || !receiving || !stream) {
-      notify('当前暂无可录制的实时视频画面');
+      notify('暂无可录制的实时视频画面');
       return;
     }
     startingRef.current = true;
@@ -226,13 +235,13 @@ export function useControlMediaCapture({
         await session.cancel();
         return;
       }
-      sessionRef.current = { session, camera, targetKey };
+      sessionRef.current = { session, camera, stream, targetKey };
       setRecordingDurationSec(0);
       setRecordingActive(true);
-      notify(`开始录制当前画面（${session.fileName}）`);
+      notify('开始录屏');
     } catch (caught) {
       if (mountedRef.current) setRecordingActive(false);
-      notify(caught instanceof Error && caught.message ? caught.message : '无法开启端侧录屏');
+      notify(caught instanceof Error && caught.message ? caught.message : '录屏失败');
     } finally {
       startingRef.current = false;
     }
@@ -260,6 +269,8 @@ export function useControlMediaCapture({
     snapshotCount,
     recordingCount,
     lastSavedLabel,
+    lastSavedUri,
+    mediaRevision,
     storageTargetLabel: safeAdapter.storageTargetLabel,
     mediaStatusLabel,
     capturePhoto,

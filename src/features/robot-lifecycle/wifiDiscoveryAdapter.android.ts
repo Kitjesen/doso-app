@@ -17,6 +17,7 @@ import {
   type LanDiscoveryPayload,
   type LanRobotFoundSubscription,
   type NativeLanRobotEvent,
+  type QrScanResult,
   type WifiDiscoveryAdapter,
   type WifiJoinResult,
   type WifiScanPayload,
@@ -30,6 +31,7 @@ type NativeRobotWifi = {
   joinedHotspotSsid?: () => Promise<unknown>;
   joinKnownSsid(ssid: string, passphrase?: string | null): Promise<unknown>;
   openWifiSettings?: () => Promise<boolean>;
+  scanRobotQrCode?: () => Promise<unknown>;
   releaseJoinedNetwork(): Promise<void>;
   discoverLanRobots?: (timeoutMs?: number, seedHosts?: string[]) => Promise<unknown>;
   stopLanDiscovery?: () => Promise<void>;
@@ -107,10 +109,12 @@ export function createAndroidWifiDiscoveryAdapter(options?: {
   const requestPermission = options?.requestPermission ?? (() => requestAndroidWifiScanPermission());
   const module = options && 'nativeModule' in options ? options.nativeModule ?? null : nativeModule;
   const hasLanDiscovery = typeof module?.discoverLanRobots === 'function';
+  const hasQrScanner = typeof module?.scanRobotQrCode === 'function';
   return {
     platform: 'android-scan',
     canJoinKnownHotspot: true,
     canDiscoverLan: hasLanDiscovery,
+    canScanQr: hasQrScanner,
     hasHotspotScanPermission() {
       return checkPermission();
     },
@@ -255,6 +259,36 @@ export function createAndroidWifiDiscoveryAdapter(options?: {
         return Boolean(await module.openWifiSettings());
       } catch {
         return false;
+      }
+    },
+    async scanRobotQrCode(): Promise<QrScanResult> {
+      if (!module || typeof module.scanRobotQrCode !== 'function') {
+        return { status: 'unavailable' };
+      }
+      try {
+        const cameraPerm = PermissionsAndroid.PERMISSIONS.CAMERA;
+        const already = await PermissionsAndroid.check(cameraPerm);
+        if (!already) {
+          const res = await PermissionsAndroid.request(cameraPerm);
+          if (res === PermissionsAndroid.RESULTS.NEVER_ASK_AGAIN) {
+            return { status: 'permission_blocked' };
+          }
+          if (res !== PermissionsAndroid.RESULTS.GRANTED) {
+            return { status: 'permission_denied' };
+          }
+        }
+        const raw = await module.scanRobotQrCode();
+        if (raw && typeof raw === 'object') {
+          const obj = raw as { status?: unknown; payload?: unknown };
+          if (obj.status === 'scanned' && typeof obj.payload === 'string' && obj.payload.trim()) {
+            return { status: 'scanned', payload: obj.payload.trim() };
+          }
+          if (obj.status === 'permission_denied') return { status: 'permission_denied' };
+          if (obj.status === 'unavailable') return { status: 'unavailable' };
+        }
+        return { status: 'cancelled' };
+      } catch {
+        return { status: 'unavailable' };
       }
     },
     async releaseJoinedNetwork() {

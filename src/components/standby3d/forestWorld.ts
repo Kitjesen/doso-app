@@ -12,6 +12,7 @@ export type ForestWorldHandle = Readonly<{
   isPhotorealLoaded: () => boolean;
   getDiscoveredBeacons: () => number;
   getTotalBeacons: () => number;
+  hasActiveTransitions: () => boolean;
   update: (dt: number, now: number, robotX: number, robotZ: number) => void;
   dispose: () => void;
 }>;
@@ -128,6 +129,14 @@ function tileableFbm(u: number, v: number, basePeriod: number, octaves: number, 
   return sum / norm;
 }
 
+// Precomputed trig for fixed static world features (eliminates 10+ Math.cos/sin & 6 object allocs per height sample)
+const BRIDGE_COS = Math.cos(BRIDGE_YAW);
+const BRIDGE_SIN = Math.sin(BRIDGE_YAW);
+const RIDGE_COS = Math.cos(RIDGE_YAW);
+const RIDGE_SIN = Math.sin(RIDGE_YAW);
+const LOGS_COS = Math.cos(LOGS_YAW);
+const LOGS_SIN = Math.sin(LOGS_YAW);
+
 // Exact right-handed Three.js Y-axis rotation inverse: world (wx, wz) -> local (lx, lz)
 function worldToLocalY(wx: number, wz: number, cx: number, cz: number, yaw: number): { lx: number; lz: number } {
   const dx = wx - cx;
@@ -150,15 +159,26 @@ function localToWorldY(lx: number, lz: number, cx: number, cz: number, yaw: numb
 }
 
 function worldToBridgeLocal(wx: number, wz: number): { lx: number; lz: number } {
-  return worldToLocalY(wx, wz, BRIDGE_CENTER_X, BRIDGE_CENTER_Z, BRIDGE_YAW);
+  const dx = wx - BRIDGE_CENTER_X;
+  const dz = wz - BRIDGE_CENTER_Z;
+  return {
+    lx: dx * BRIDGE_COS - dz * BRIDGE_SIN,
+    lz: dx * BRIDGE_SIN + dz * BRIDGE_COS,
+  };
 }
 
 function bridgeLocalToWorld(lx: number, lz: number): { wx: number; wz: number } {
-  return localToWorldY(lx, lz, BRIDGE_CENTER_X, BRIDGE_CENTER_Z, BRIDGE_YAW);
+  return {
+    wx: BRIDGE_CENTER_X + lx * BRIDGE_COS + lz * BRIDGE_SIN,
+    wz: BRIDGE_CENTER_Z - lx * BRIDGE_SIN + lz * BRIDGE_COS,
+  };
 }
 
 function sampleCreekSignedDist(wx: number, wz: number): { dist: number; along: number } {
-  const { lx, lz } = worldToBridgeLocal(wx, wz);
+  const dx = wx - BRIDGE_CENTER_X;
+  const dz = wz - BRIDGE_CENTER_Z;
+  const lx = dx * BRIDGE_COS - dz * BRIDGE_SIN;
+  const lz = dx * BRIDGE_SIN + dz * BRIDGE_COS;
   const meander = 0.68 * Math.sin(lz * 0.30) + 0.22 * Math.sin(lz * 0.68 + 0.9);
   return { dist: lx - meander, along: lz };
 }
@@ -173,7 +193,10 @@ function sampleBridgeDeckY(lx: number, lz: number): number | null {
 }
 
 function sampleRidgeHeight(wx: number, wz: number): number {
-  const { lx, lz } = worldToLocalY(wx, wz, RIDGE_CENTER_X, RIDGE_CENTER_Z, RIDGE_YAW);
+  const dx = wx - RIDGE_CENTER_X;
+  const dz = wz - RIDGE_CENTER_Z;
+  const lx = dx * RIDGE_COS - dz * RIDGE_SIN;
+  const lz = dx * RIDGE_SIN + dz * RIDGE_COS;
   const absX = Math.abs(lx);
   const absZ = Math.abs(lz);
   if (absX >= RIDGE_FLAT_L + RIDGE_SLOPE_L || absZ >= RIDGE_FLAT_W + RIDGE_SLOPE_W) return 0;
@@ -185,7 +208,10 @@ function sampleRidgeHeight(wx: number, wz: number): number {
 }
 
 function sampleCorduroyHeight(wx: number, wz: number): number {
-  const { lx, lz } = worldToLocalY(wx, wz, LOGS_CENTER_X, LOGS_CENTER_Z, LOGS_YAW);
+  const dx = wx - LOGS_CENTER_X;
+  const dz = wz - LOGS_CENTER_Z;
+  const lx = dx * LOGS_COS - dz * LOGS_SIN;
+  const lz = dx * LOGS_SIN + dz * LOGS_COS;
   if (Math.abs(lx) > LOGS_HALF_L || Math.abs(lz) > LOGS_HALF_W) return 0;
   const wave = 0.5 * (1 + Math.cos((lx / LOGS_HALF_L) * Math.PI * 6));
   const envX = Math.max(0, Math.cos((lx / LOGS_HALF_L) * (Math.PI * 0.5)));
@@ -204,15 +230,19 @@ function sampleForestGroundOnly(wx: number, wz: number): number {
 
   let h = (hill1 + hill2 + micro) * clearingMask + bowlRise;
 
-  // Carve meandering shallow forest brook bed
-  const creek = sampleCreekSignedDist(wx, wz);
+  // Single scalar bridge-local projection reused for creek carving & approach embankments (0 allocs)
+  const bdx = wx - BRIDGE_CENTER_X;
+  const bdz = wz - BRIDGE_CENTER_Z;
+  const blx = bdx * BRIDGE_COS - bdz * BRIDGE_SIN;
+  const blz = bdx * BRIDGE_SIN + bdz * BRIDGE_COS;
+  const creekDist = blx - (0.68 * Math.sin(blz * 0.30) + 0.22 * Math.sin(blz * 0.68 + 0.9));
+  const creekDistSq = creekDist * creekDist;
   const creekBankMask = smoothstep(2.35, 3.6, r);
-  const creekCut = Math.exp(-(creek.dist * creek.dist) / (2 * 0.78 * 0.78));
-  const valleyFade = Math.exp(-(creek.dist * creek.dist) / (2 * 1.75 * 1.75));
+  const creekCut = Math.exp(-creekDistSq / (2 * 0.78 * 0.78));
+  const valleyFade = Math.exp(-creekDistSq / (2 * 1.75 * 1.75));
   h = h * (1 - 0.68 * valleyFade * creekBankMask) - 0.25 * creekCut * creekBankMask;
 
   // Sculpt smooth earthen approach embankments at BOTH ends of the cedar bridge so planks meet soil 100% flush!
-  const { lx: blx, lz: blz } = worldToBridgeLocal(wx, wz);
   const absBlx = Math.abs(blx);
   const absBlz = Math.abs(blz);
   if (absBlx >= BRIDGE_HALF_L - 0.35 && absBlx <= BRIDGE_HALF_L + 1.45 && absBlz <= BRIDGE_HALF_W + 0.85) {
@@ -230,8 +260,11 @@ function sampleForestGroundOnly(wx: number, wz: number): number {
 
 export function sampleForestTerrainHeight(wx: number, wz: number): number {
   const ground = sampleForestGroundOnly(wx, wz);
-  const { lx, lz } = worldToBridgeLocal(wx, wz);
-  const deckY = sampleBridgeDeckY(lx, lz);
+  const bdx = wx - BRIDGE_CENTER_X;
+  const bdz = wz - BRIDGE_CENTER_Z;
+  const blx = bdx * BRIDGE_COS - bdz * BRIDGE_SIN;
+  const blz = bdx * BRIDGE_SIN + bdz * BRIDGE_COS;
+  const deckY = sampleBridgeDeckY(blx, blz);
   if (deckY !== null) {
     return Math.max(ground, deckY);
   }
@@ -244,12 +277,18 @@ function sampleTrailFactor(wx: number, wz: number): number {
     * smoothstep(-0.4, 1.3, wx) * smoothstep(7.2, 4.8, wx);
 
   // Trail 2: clearing -> timber bridge -> across creek
-  const { lx, lz } = worldToBridgeLocal(wx, wz);
-  const t2 = Math.exp(-(lz * lz) / (2 * 0.82 * 0.82))
-    * smoothstep(-4.4, -2.5, lx) * smoothstep(4.6, 2.4, lx);
+  const bdx = wx - BRIDGE_CENTER_X;
+  const bdz = wz - BRIDGE_CENTER_Z;
+  const blx = bdx * BRIDGE_COS - bdz * BRIDGE_SIN;
+  const blz = bdx * BRIDGE_SIN + bdz * BRIDGE_COS;
+  const t2 = Math.exp(-(blz * blz) / (2 * 0.82 * 0.82))
+    * smoothstep(-4.4, -2.5, blx) * smoothstep(4.6, 2.4, blx);
 
   // Trail 3: clearing -> corduroy log path (SW)
-  const { lx: llx, lz: llz } = worldToLocalY(wx, wz, LOGS_CENTER_X, LOGS_CENTER_Z, LOGS_YAW);
+  const ldx = wx - LOGS_CENTER_X;
+  const ldz = wz - LOGS_CENTER_Z;
+  const llx = ldx * LOGS_COS - ldz * LOGS_SIN;
+  const llz = ldx * LOGS_SIN + ldz * LOGS_COS;
   const t3 = Math.exp(-(llz * llz) / (2 * 0.75 * 0.75))
     * smoothstep(-2.6, -1.0, llx) * smoothstep(4.2, 2.0, llx);
 
@@ -1474,6 +1513,7 @@ export function createForestWorld(options: ForestWorldOptions = {}): ForestWorld
   canopyInstA.receiveShadow = true;
   canopyInstB.castShadow = true;
   canopyInstB.receiveShadow = true;
+  disposables.push(trunkInst, canopyInstA, canopyInstB);
 
   const dummy = new THREE.Object3D();
   const instColor = new THREE.Color();
@@ -1585,6 +1625,7 @@ export function createForestWorld(options: ForestWorldOptions = {}): ForestWorld
   const boulderInst = new THREE.InstancedMesh(boulderGeo, boulderMat, boulderList.length);
   boulderInst.castShadow = true;
   boulderInst.receiveShadow = true;
+  disposables.push(boulderInst);
   boulderList.forEach((b, idx) => {
     const gy = sampleForestGroundOnly(b.x, b.z);
     dummy.position.set(b.x, gy + b.sy * 0.08, b.z);
@@ -1639,6 +1680,7 @@ export function createForestWorld(options: ForestWorldOptions = {}): ForestWorld
 
   const fernInst = new THREE.InstancedMesh(fernGeo, fernMat, Math.max(1, fernEntries.length));
   fernInst.receiveShadow = true;
+  disposables.push(fernInst);
   fernEntries.forEach((f, idx) => {
     dummy.position.set(f.x, f.y, f.z);
     dummy.rotation.set(0, f.yaw, 0);
@@ -1899,19 +1941,52 @@ export function createForestWorld(options: ForestWorldOptions = {}): ForestWorld
 
   const configureRepeatingMap = (tex: THREE.Texture | null | undefined, rx: number, ry: number): THREE.Texture | null => {
     if (!tex) return null;
-    const cloned = tex.clone();
-    cloned.wrapS = THREE.RepeatWrapping;
-    cloned.wrapT = THREE.RepeatWrapping;
-    cloned.repeat.set(rx, ry);
-    cloned.anisotropy = 4;
-    cloned.needsUpdate = true;
-    disposables.push(cloned);
-    return cloned;
+    tex.wrapS = THREE.RepeatWrapping;
+    tex.wrapT = THREE.RepeatWrapping;
+    tex.repeat.set(rx, ry);
+    tex.anisotropy = 4;
+    tex.needsUpdate = true;
+    return tex;
+  };
+
+  let activeKitRoot: THREE.Group | null = null;
+  const disposeKitResources = (root: THREE.Group) => {
+    const seenGeos = new Set<THREE.BufferGeometry>();
+    const seenMats = new Set<THREE.Material>();
+    const seenTex = new Set<THREE.Texture>();
+    const texKeys = ['map', 'normalMap', 'roughnessMap', 'metalnessMap', 'aoMap', 'emissiveMap', 'alphaMap', 'bumpMap'] as const;
+    root.traverse(obj => {
+      const mesh = obj as THREE.Mesh;
+      if (mesh.geometry && !seenGeos.has(mesh.geometry)) {
+        seenGeos.add(mesh.geometry);
+        mesh.geometry.dispose();
+      }
+      if (mesh.material) {
+        const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+        for (const mat of mats) {
+          if (!mat || seenMats.has(mat)) continue;
+          seenMats.add(mat);
+          const rec = mat as unknown as Record<string, unknown>;
+          for (const k of texKeys) {
+            const t = rec[k];
+            if (t instanceof THREE.Texture && !seenTex.has(t)) {
+              seenTex.add(t);
+              t.dispose();
+            }
+          }
+          mat.dispose();
+        }
+      }
+    });
   };
 
   const applyPhotorealKit = (kitRoot: THREE.Group) => {
-    if (photorealLoaded) return;
+    if (photorealLoaded) {
+      disposeKitResources(kitRoot);
+      return;
+    }
     photorealLoaded = true;
+    activeKitRoot = kitRoot;
     proceduralFloraGroup.visible = false;
 
     // 1. Upgrade terrain to REAL Poly Haven photoscanned mossy forest floor (forest_leaves_02 Diffuse+Normal+ARM!)
@@ -2072,6 +2147,7 @@ export function createForestWorld(options: ForestWorldOptions = {}): ForestWorld
         });
         inst.instanceMatrix.needsUpdate = true;
         photorealGroup.add(inst);
+        disposables.push(inst);
         created.push(inst);
       }
       return created;
@@ -2218,10 +2294,12 @@ export function createForestWorld(options: ForestWorldOptions = {}): ForestWorld
         { castShadow: false, receiveShadow: true, isFoliage: true, normalizeMaxSpan: normSpan },
       );
       if (meshes.length > 0) {
-        // Compute normScale for breeze updates
+        // Compute union bounding box across ALL primitives (matches instanceKitAsset normScale without scale jump!)
         const bb = new THREE.Box3();
-        meshes[0].geometry.computeBoundingBox();
-        if (meshes[0].geometry.boundingBox) bb.copy(meshes[0].geometry.boundingBox);
+        for (const m of meshes) {
+          m.geometry.computeBoundingBox();
+          if (m.geometry.boundingBox) bb.union(m.geometry.boundingBox);
+        }
         const sz = new THREE.Vector3();
         bb.getSize(sz);
         const ns = normSpan / Math.max(sz.x, sz.y, sz.z, 0.01);
@@ -2340,7 +2418,8 @@ export function createForestWorld(options: ForestWorldOptions = {}): ForestWorld
           b.rippleMat.opacity = 0;
         } else {
           const s = 1 + b.ripplePhase * 4.0;
-          b.rippleMesh.scale.set(s, s, 1);
+          // Ring geometry was baked into XZ plane via rotateX(-PI/2), so radial expansion scales (X, Z) not (X, Y).
+          b.rippleMesh.scale.set(s, 1, s);
           b.rippleMat.opacity = (1 - b.ripplePhase) * 0.80;
         }
       }
@@ -2357,10 +2436,15 @@ export function createForestWorld(options: ForestWorldOptions = {}): ForestWorld
     isPhotorealLoaded: () => photorealLoaded,
     getDiscoveredBeacons: () => beacons.reduce((acc, b) => acc + (b.discovered ? 1 : 0), 0),
     getTotalBeacons: () => beacons.length,
+    hasActiveTransitions: () => beacons.some(b => b.ripplePhase > 0 || (b.discovered && b.activation < 0.99)),
     update,
     dispose: () => {
       for (const item of disposables) {
         item.dispose();
+      }
+      if (activeKitRoot) {
+        disposeKitResources(activeKitRoot);
+        activeKitRoot = null;
       }
     },
   };

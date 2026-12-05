@@ -1,7 +1,18 @@
 export type ControlOperation = 'stop' | 'stand' | 'sit' | 'enableMotor' | 'disableMotor' | 'switchPolicy' | 'setZero' | 'clearMotorFault' | 'playGesture';
 export type ControlActionReadiness = Readonly<{ ready: boolean; blockedReason?: string }>;
-export type ControlPolicyOption = Readonly<{ id: string; label: string; terrainModeId?: ControlTerrainModeId }>;
-export type ControlTerrainModeId = 'flat' | 'stairs' | 'platform';
+export type ControlStanceId = 'x' | 'elbow';
+export type ControlStanceOption = Readonly<{ id: ControlStanceId; label: string }>;
+export const CONTROL_STANCE_OPTIONS: readonly ControlStanceOption[] = Object.freeze([
+  Object.freeze({ id: 'x', label: 'X式' }),
+  Object.freeze({ id: 'elbow', label: '全肘' }),
+]);
+export type ControlPolicyOption = Readonly<{
+  id: string;
+  label: string;
+  terrainModeId?: ControlTerrainModeId;
+  stance?: ControlStanceId;
+}>;
+export type ControlTerrainModeId = 'flat' | 'stairs' | 'platform' | 'spin' | 'jump';
 export type ControlTerrainModeOption = Readonly<{ id: ControlTerrainModeId; label: string }>;
 export type ControlTerrainModeState = Readonly<{
   current: ControlTerrainModeId | null;
@@ -28,7 +39,7 @@ export const DEFAULT_BODY_HEIGHT_M = 0.375;
 export type ControlOperationStatus = 'idle' | 'blocked' | 'submitted' | 'accepted' | 'executing' | 'completed' | 'failed' | 'timeout';
 export type ControlOperationState = Readonly<{ status: ControlOperationStatus; detail?: string; updatedAt?: string }>;
 export type ControlInputSource = 'touch' | 'physical';
-export type ControlOwner = 'unknown' | 'none' | 'this-device' | 'remote' | 'robot-remote';
+export type ControlOwner = 'unknown' | 'none' | 'this-device' | 'remote' | 'robot-remote' | 'robot-remote-avoid';
 export type ControlSpeedState = Readonly<{
   linearMps: number | null;
   lateralMps: number | null;
@@ -140,11 +151,70 @@ export const CONTROL_TERRAIN_MODE_OPTIONS: readonly ControlTerrainModeOption[] =
   Object.freeze({ id: 'flat', label: '平地模式' }),
   Object.freeze({ id: 'stairs', label: '楼梯模式' }),
   Object.freeze({ id: 'platform', label: '高台模式' }),
+  Object.freeze({ id: 'spin', label: '陀螺模式' }),
+  Object.freeze({ id: 'jump', label: '跳跃模式' }),
 ]);
 
-// Keep the advertised model ID on the wire; a slot name is only a UI binding.
-export function getControlTerrainPolicies(state?: ControlRuntimeState) {
+export function getPolicyStance(option?: Pick<ControlPolicyOption, 'id' | 'stance'> | null): ControlStanceId {
+  if (option?.stance === 'elbow') return 'elbow';
+  return /^elbow([_-]|$)/i.test((option?.id ?? '').trim()) ? 'elbow' : 'x';
+}
+
+export function getBodyHeightStance(bodyHeight?: Pick<ControlBodyHeightState, 'modeId'> | null): ControlStanceId {
+  return /^elbow([_-]|$)/i.test((bodyHeight?.modeId ?? '').trim()) ? 'elbow' : 'x';
+}
+
+export function getAvailableStances(
+  state?: ControlRuntimeState,
+  bodyHeight?: Pick<ControlBodyHeightState, 'available' | 'modeId' | 'active'> | null,
+  extraStances?: readonly ControlStanceId[],
+): readonly ControlStanceId[] {
+  const present = new Set<ControlStanceId>();
+  for (const opt of getControlPolicyOptions(state)) {
+    present.add(getPolicyStance(opt));
+  }
+  if (bodyHeight?.available || bodyHeight?.active) {
+    present.add(getBodyHeightStance(bodyHeight));
+  }
+  if (extraStances) {
+    for (const s of extraStances) present.add(s);
+  }
+  return CONTROL_STANCE_OPTIONS.map(s => s.id).filter(id => present.has(id));
+}
+
+export function getActiveStance(
+  state?: ControlRuntimeState,
+  bodyHeight?: Pick<ControlBodyHeightState, 'available' | 'modeId' | 'active'> | null,
+): ControlStanceId {
+  if (bodyHeight?.active) return getBodyHeightStance(bodyHeight);
   const policies = getControlPolicyOptions(state);
+  if (state?.currentPolicy) {
+    const matched = policies.find(opt => opt.id === state.currentPolicy!.id);
+    if (matched) return getPolicyStance(matched);
+    return getPolicyStance(state.currentPolicy);
+  }
+  return getAvailableStances(state, bodyHeight)[0] ?? 'x';
+}
+
+export function resolveStanceSwitchTarget(
+  state: ControlRuntimeState | undefined,
+  targetStance: ControlStanceId,
+  preferredTerrain?: ControlTerrainModeId | null,
+): string | null {
+  const candidates = getControlPolicyOptions(state).filter(opt => getPolicyStance(opt) === targetStance);
+  if (candidates.length === 0) return null;
+  if (preferredTerrain) {
+    const prefMatches = candidates.filter(opt => (opt.terrainModeId ?? opt.id) === preferredTerrain);
+    if (prefMatches.length === 1) return prefMatches[0].id;
+  }
+  const flatMatch = candidates.find(opt => (opt.terrainModeId ?? opt.id) === 'flat');
+  return flatMatch?.id ?? candidates[0].id;
+}
+
+// Keep the advertised model ID on the wire; a slot name is only a UI binding.
+export function getControlTerrainPolicies(state?: ControlRuntimeState, stance?: ControlStanceId) {
+  const targetStance = stance ?? getActiveStance(state);
+  const policies = getControlPolicyOptions(state).filter(candidate => getPolicyStance(candidate) === targetStance);
   return CONTROL_TERRAIN_MODE_OPTIONS.map(mode => {
     const matches = policies.filter(candidate => (candidate.terrainModeId ?? candidate.id) === mode.id);
     const policy = matches.length === 1 ? matches[0] : undefined;

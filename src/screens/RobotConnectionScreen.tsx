@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { AppState, ScrollView, StyleSheet, View } from 'react-native';
+import { AppState, KeyboardAvoidingView, Platform, ScrollView, StyleSheet, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { Text } from '../components/AppText';
@@ -10,8 +10,10 @@ import type { RecentRobotsStore } from '../features/robot-lifecycle/recentRobots
 import type { WifiDiscoveryAdapter } from '../features/robot-lifecycle/wifiDiscoverySession';
 import { isBrainstemControlAvailable } from '../services/brainstemControl';
 import {
+  getBrainstemLocalClientIdentity,
   isBrainstemGrpcAvailable,
   isBrainstemLanAvailable,
+  isBrainstemLocalIdentityAvailable,
   validateBrainstemEndpoint,
   type BrainstemGrpcEndpoint,
 } from '../services/brainstemGrpc';
@@ -37,6 +39,7 @@ type Props = {
   media?: ControlSetupMedia;
   onBack: () => void;
   initialEndpoint?: Readonly<BrainstemGrpcEndpoint>;
+  initialPrincipal?: string | null;
   connectedRobot?: ConnectedRobotSummary | null;
   onDisconnect?: () => Promise<void> | void;
   onOpenControl?: (
@@ -62,6 +65,7 @@ export function RobotConnectionScreen({
   media: _media,
   onBack,
   initialEndpoint,
+  initialPrincipal = null,
   connectedRobot = null,
   onDisconnect,
   onOpenControl,
@@ -80,6 +84,7 @@ export function RobotConnectionScreen({
   const operationRef = useRef(0);
   const requestRef = useRef<AbortController | null>(null);
   const releaseHotspotRef = useRef<() => void>(() => {});
+  const hotspotRescanTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const interrupt = () => {
     operationRef.current += 1;
@@ -98,6 +103,10 @@ export function RobotConnectionScreen({
     });
     return () => {
       mountedRef.current = false;
+      if (hotspotRescanTimerRef.current) {
+        clearTimeout(hotspotRescanTimerRef.current);
+        hotspotRescanTimerRef.current = null;
+      }
       interrupt();
       sub.remove();
     };
@@ -126,15 +135,6 @@ export function RobotConnectionScreen({
     }
 
     const wireTransport: 'lan-dev' | 'tls' = isBrainstemLanAvailable() ? 'lan-dev' : 'tls';
-    let endpoint: BrainstemGrpcEndpoint;
-    try {
-      const validated = validateBrainstemEndpoint(nextHost, String(nextPort), wireTransport);
-      endpoint = wireTransport === 'lan-dev' ? { ...validated, transport: 'lan-dev' } : validated;
-    } catch {
-      if (mountedRef.current) setFeedback('地址无效');
-      return false;
-    }
-
     if (!onOpenControl) {
       return false;
     }
@@ -147,7 +147,58 @@ export function RobotConnectionScreen({
     setFeedback(null);
 
     try {
-      const opened = await onOpenControl(endpoint, '', controller.signal, meta);
+      let endpoint: BrainstemGrpcEndpoint;
+      let principal = '';
+      if (wireTransport === 'lan-dev') {
+        try {
+          const validated = validateBrainstemEndpoint(nextHost, String(nextPort), 'lan-dev');
+          endpoint = { ...validated, transport: 'lan-dev' };
+        } catch {
+          if (isCurrent(id)) setFeedback('地址无效');
+          return false;
+        }
+      } else {
+        // Production TLS requires a verified local pairing certificate & principal; never pass empty principal.
+        // Local keystore aliases (`local:...`) must also be re-loaded via getBrainstemLocalClientIdentity on cold start
+        // or endpoint change so native `approvedIdentities[host:port]` is populated before open().
+        let alias = initialEndpoint?.transport !== 'lan-dev' && initialEndpoint?.host === nextHost && initialEndpoint?.port === nextPort
+          ? initialEndpoint.clientIdentityAlias
+          : undefined;
+        principal = alias && initialPrincipal ? initialPrincipal.trim() : '';
+        const rawCandidateId = meta?.id?.trim() ?? '';
+        const candidateRobotId = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(rawCandidateId) ? rawCandidateId : '';
+        const needsLocalApproval = !alias || !principal || alias.startsWith('local:');
+        if (needsLocalApproval && candidateRobotId && isBrainstemLocalIdentityAvailable()) {
+          const localId = await getBrainstemLocalClientIdentity({
+            host: nextHost,
+            port: nextPort,
+            robotId: candidateRobotId,
+            signal: controller.signal,
+          }).catch(() => null);
+          if (localId?.status === 'ready') {
+            alias = localId.identityAlias;
+            principal = localId.principal;
+          } else if (alias?.startsWith('local:')) {
+            alias = undefined;
+            principal = '';
+          }
+        } else if (alias?.startsWith('local:') && !candidateRobotId) {
+          alias = undefined;
+          principal = '';
+        }
+        if (!alias || !principal) {
+          if (isCurrent(id)) setFeedback('请先完成设备认证');
+          return false;
+        }
+        try {
+          endpoint = { ...validateBrainstemEndpoint(nextHost, String(nextPort), 'tls', alias), transport: 'tls', clientIdentityAlias: alias };
+        } catch {
+          if (isCurrent(id)) setFeedback('地址无效');
+          return false;
+        }
+      }
+
+      const opened = await onOpenControl(endpoint, principal, controller.signal, meta);
       if (opened) {
         // Live session now belongs to App; do not abort it on unmount.
         requestRef.current = null;
@@ -172,6 +223,10 @@ export function RobotConnectionScreen({
   return (
     <SafeAreaView style={styles.safe}>
       <OfficialSheet title="连接机器狗" onBack={handleBack} backTestID="robot-connection-back">
+        <KeyboardAvoidingView
+          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+          style={styles.scroll}
+        >
         <ScrollView
           keyboardShouldPersistTaps="handled"
           contentInsetAdjustmentBehavior="automatic"
@@ -216,7 +271,34 @@ export function RobotConnectionScreen({
               <RobotWifiProvisionCard
                 connected
                 host={connectedRobot.host}
+                onHotspotPasswordChanged={(info) => {
+                  setFeedback(info.usingDefaultPassword ? '已恢复默认密码' : '热点密码已更新');
+                  if (connectedRobot.host === '192.168.50.1' && info.reloadScheduled) {
+                    if (hotspotRescanTimerRef.current) clearTimeout(hotspotRescanTimerRef.current);
+                    hotspotRescanTimerRef.current = setTimeout(() => {
+                      hotspotRescanTimerRef.current = null;
+                      if (!mountedRef.current) return;
+                      releaseHotspotRef.current();
+                      setScanPulse(n => n + 1);
+                    }, 1200);
+                  }
+                }}
+                onHotspotRenamed={(info) => {
+                  setFeedback(`热点已改为 ${info.ssid}`);
+                  if (connectedRobot.host === '192.168.50.1' && info.reloadScheduled) {
+                    if (hotspotRescanTimerRef.current) clearTimeout(hotspotRescanTimerRef.current);
+                    hotspotRescanTimerRef.current = setTimeout(() => {
+                      hotspotRescanTimerRef.current = null;
+                      if (!mountedRef.current) return;
+                      releaseHotspotRef.current();
+                      setScanPulse(n => n + 1);
+                    }, 1200);
+                  }
+                }}
                 onRobotNetworkSwitched={(info) => {
+                  if (info.ipAddress) {
+                    setFeedback(`已连 ${info.ssid} · ${info.ipAddress}`);
+                  }
                   if (info.mode === 'single') {
                     releaseHotspotRef.current();
                     setScanPulse(n => n + 1);
@@ -237,6 +319,7 @@ export function RobotConnectionScreen({
             ) : null}
           </View>
         </ScrollView>
+        </KeyboardAvoidingView>
       </OfficialSheet>
     </SafeAreaView>
   );
