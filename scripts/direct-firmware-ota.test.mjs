@@ -9,9 +9,11 @@ import {
   compareFirmwareVersions,
   DEFAULT_ROBOT_HW_REV,
   describeRobotServiceLabel,
+  extractDirectOtaErrorReason,
   extractSignedManifestHardwareRevision,
   fetchPublicStableFirmwareWithFetch,
   formatDirectOtaError,
+  formatDirectOtaJobStatusMessage,
   formatDirectOtaPhaseLabel,
   formatRobotServiceState,
   formatSafePrepStepLabel,
@@ -35,6 +37,7 @@ import {
   policyBundleComponentKey,
   readRobotLocalOtaStatusWithFetch,
   releaseRequiresSafetyGate,
+  resolveDirectOtaJobTitle,
   resolveDownloadHardwareRevision,
   runRobotSafePrepSequence,
   shouldDisplayRobotService,
@@ -402,7 +405,8 @@ test('Control settings expose firmware update entry and FirmwareUpdateScreen sta
   assert.ok(screenSrc.includes('testID="firmware-offline-ready"'));
   assert.ok(screenSrc.includes('testID="firmware-history-toggle"'));
   assert.ok(screenSrc.includes('趴下失能并升级'));
-  assert.ok(screenSrc.includes('启动异常，已自动退回原版本'));
+  assert.ok(screenSrc.includes('formatDirectOtaJobStatusMessage'));
+  assert.ok(screenSrc.includes('testID="firmware-batch-completed-note"'));
   assert.doesNotMatch(
     screenSrc,
     /Ed25519|SHA-256|13147|doso-ota|Supabase|HTTP|gRPC|JSON|LAN|SSH|SFTP|systemd|暂未接入|仅作预览|暂不可用/,
@@ -882,6 +886,88 @@ test('low-voltage lockout, kill-switch errors, and recovery_required UX align wi
   );
 
   const screenSrc = await readFile(new URL('../src/screens/FirmwareUpdateScreen.tsx', import.meta.url), 'utf8');
-  assert.ok(screenSrc.includes('回滚异常，需人工恢复'));
-  assert.ok(screenSrc.includes('自检异常，正在回滚'));
+  assert.ok(screenSrc.includes('formatDirectOtaJobStatusMessage'));
+  assert.ok(screenSrc.includes('testID="firmware-batch-completed-note"'));
+});
+
+test('direct OTA job status message identifies target firmware, reason, and completed batch siblings', () => {
+  const knownReleases = [
+    {
+      releaseId: 'voice-v0.1.3',
+      version: '0.1.3',
+      sequence: 20,
+      channel: 'stable',
+      model: 'THUNDER 01',
+      hardwareRevision: 'rk3588',
+      artifactSizeBytes: 1024,
+      artifactSha256: 'a'.repeat(64),
+      artifactType: 'component_release',
+      component: 'voice',
+    },
+    {
+      releaseId: 'bundle-v0.0.19',
+      version: '0.0.19',
+      sequence: 19,
+      channel: 'stable',
+      model: 'THUNDER 01',
+      hardwareRevision: 'rk3588',
+      artifactSizeBytes: 2048,
+      artifactSha256: 'b'.repeat(64),
+      artifactType: 'release_bundle',
+    },
+  ];
+
+  assert.equal(resolveDirectOtaJobTitle({ releaseId: 'voice-v0.1.3', version: '0.1.3' }, knownReleases), '语音交互固件');
+  assert.equal(resolveDirectOtaJobTitle({ releaseId: 'bundle-v0.0.19', version: '0.0.19' }, knownReleases), '整机固件包');
+  assert.equal(resolveDirectOtaJobTitle({ releaseId: 'voice-v0.1.3', version: '0.1.3' }), '语音交互固件');
+  assert.equal(resolveDirectOtaJobTitle({ releaseId: 'bundle-v0.0.19', version: '0.0.19' }), '整机固件包');
+  assert.equal(resolveDirectOtaJobTitle({ releaseId: 'brainstem-1.2.0', version: '1.2.0' }), '主控固件');
+  assert.equal(resolveDirectOtaJobTitle({ releaseId: 'policy-flat-1.0.0', version: '1.0.0' }), '平地运动策略');
+  assert.equal(resolveDirectOtaJobTitle({ releaseId: 'lingtu-0.2.0', version: '0.2.0' }), '定位导航固件');
+  assert.equal(resolveDirectOtaJobTitle({ releaseId: 'ota-0.1.1', version: '0.1.1' }), '升级服务固件');
+
+  assert.equal(extractDirectOtaErrorReason('health_version_mismatch'), '版本校验未通过');
+  assert.equal(extractDirectOtaErrorReason('bundle_item_policy_failed(policy-flat): bad'), '子项「平地策略」安装异常');
+
+  const rollingMsg = formatDirectOtaJobStatusMessage(
+    { releaseId: 'voice-v0.1.3', version: '0.1.3', phase: 'rolling_back', error: 'health_version_mismatch' },
+    { knownReleases, completedBatchLabels: ['整机固件包 v0.0.19'] },
+  );
+  assert.equal(rollingMsg.headerTitle, '语音交互固件 · 回滚中');
+  assert.match(rollingMsg.detailText ?? '', /语音交互固件 v0\.1\.3/);
+  assert.match(rollingMsg.detailText ?? '', /版本校验未通过/);
+  assert.match(rollingMsg.detailText ?? '', /正在回滚/);
+  assert.match(rollingMsg.detailText ?? '', /仅影响该固件/);
+  assert.match(rollingMsg.batchNote ?? '', /已成功升级：整机固件包 v0\.0\.19/);
+  assert.match(rollingMsg.batchNote ?? '', /不受本次异常影响/);
+
+  const rolledBackMsg = formatDirectOtaJobStatusMessage(
+    { releaseId: 'voice-v0.1.3', version: '0.1.3', phase: 'rolled_back', error: 'health_version_mismatch' },
+    { knownReleases },
+  );
+  assert.match(rolledBackMsg.detailText ?? '', /语音交互固件 v0\.1\.3/);
+  assert.match(rolledBackMsg.detailText ?? '', /版本校验未通过/);
+  assert.match(rolledBackMsg.detailText ?? '', /已自动退回原版本/);
+  assert.match(rolledBackMsg.detailText ?? '', /不影响其他固件/);
+
+  const bundleFailMsg = formatDirectOtaJobStatusMessage(
+    { releaseId: 'bundle-v0.0.19', version: '0.0.19', phase: 'rolled_back', error: 'bundle_item_policy_failed(policy-flat): bad' },
+    { knownReleases },
+  );
+  assert.match(bundleFailMsg.detailText ?? '', /整机固件包 v0\.0\.19/);
+  assert.match(bundleFailMsg.detailText ?? '', /子项「平地策略」安装异常/);
+
+  const recoveryMsg = formatDirectOtaJobStatusMessage(
+    { releaseId: 'brainstem-1.2.0', version: '1.2.0', phase: 'recovery_required', error: 'rollback_health_mismatch' },
+  );
+  assert.match(recoveryMsg.detailText ?? '', /主控固件 v1\.2\.0/);
+  assert.match(recoveryMsg.detailText ?? '', /回滚后自检未通过/);
+  assert.match(recoveryMsg.detailText ?? '', /需人工恢复/);
+
+  const failedMsg = formatDirectOtaJobStatusMessage(
+    { releaseId: 'voice-v0.1.3', version: '0.1.3', phase: 'failed', error: 'artifact_hash_mismatch' },
+    { knownReleases },
+  );
+  assert.match(failedMsg.detailText ?? '', /语音交互固件 v0\.1\.3/);
+  assert.match(failedMsg.detailText ?? '', /固件包校验失败/);
 });

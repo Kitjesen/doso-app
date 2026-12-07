@@ -19,7 +19,9 @@ import {
   downloadFirmwareToPhone,
   fetchPublicStableFirmware,
   formatDirectOtaError,
+  formatDirectOtaJobStatusMessage,
   formatDirectOtaPhaseLabel,
+  formatDirectOtaTargetLabel,
   formatRobotServiceState,
   formatSafePrepStepLabel,
   formatTransferSpeed,
@@ -301,14 +303,24 @@ export function FirmwareUpdateScreen({
   const [uploadProgress, setUploadProgress] = useState<TransferProgress | null>(null);
   const [pushBatchInfo, setPushBatchInfo] = useState<{ currentIndex: number; totalCount: number; currentTitle: string } | null>(null);
   const [activeJob, setActiveJob] = useState<RobotLocalOtaJob | null>(null);
+  const [completedBatchLabels, setCompletedBatchLabels] = useState<string[]>([]);
   const [jobActionBusy, setJobActionBusy] = useState(false);
   const [safeStateBusy, setSafeStateBusy] = useState(false);
   const [safePrepStep, setSafePrepStep] = useState<SafePrepStep | null>(null);
   const [checkingAppUpdate, setCheckingAppUpdate] = useState(false);
   const [historyExpanded, setHistoryExpanded] = useState(false);
   const hasUserEditedSelectionRef = useRef(false);
-  const pendingBatchRef = useRef<{ host: string; jobId: string; remaining: CachedFirmwarePackage[] } | null>(null);
-  const runPushBatchRef = useRef<((pkgs: CachedFirmwarePackage[], overrideHost?: string | null) => Promise<void>) | null>(null);
+  const pendingBatchRef = useRef<{
+    host: string;
+    jobId: string;
+    remaining: CachedFirmwarePackage[];
+    completedLabels: string[];
+  } | null>(null);
+  const runPushBatchRef = useRef<((
+    pkgs: CachedFirmwarePackage[],
+    overrideHost?: string | null,
+    priorCompletedLabels?: string[],
+  ) => Promise<void>) | null>(null);
 
   // One-time inline verification drawer, inline connect drawer & compact service panel.
   const [firstInitPromptOpen, setFirstInitPromptOpen] = useState(false);
@@ -323,6 +335,20 @@ export function FirmwareUpdateScreen({
   const [deviceHost, setDeviceHost] = useState(robotHost ?? '');
   const [deviceAccount, setDeviceAccount] = useState('sunrise');
   const [devicePasscode, setDevicePasscode] = useState('');
+
+  const knownReleases = useMemo(() => {
+    const map = new Map<string, CloudOtaRelease>();
+    if (cloudLatest?.release) {
+      map.set(cloudLatest.release.releaseId, cloudLatest.release);
+    }
+    for (const rel of cloudLatest?.availableReleases ?? []) {
+      map.set(rel.releaseId, rel);
+    }
+    for (const pkg of Object.values(cachedPackages)) {
+      map.set(pkg.release.releaseId, pkg.release);
+    }
+    return Array.from(map.values());
+  }, [cachedPackages, cloudLatest]);
 
   useEffect(() => {
     if (robotHost) {
@@ -489,7 +515,12 @@ export function FirmwareUpdateScreen({
               if (pending && pending.jobId === status.job.jobId) {
                 pendingBatchRef.current = null;
                 if (status.job.phase === 'succeeded' && pending.remaining.length > 0) {
-                  void runPushBatchRef.current?.(pending.remaining, pending.host);
+                  const finishedLabel = formatDirectOtaJobStatusMessage(status.job, { knownReleases }).targetLabel;
+                  const nextCompleted = finishedLabel && !pending.completedLabels.includes(finishedLabel)
+                    ? [...pending.completedLabels, finishedLabel]
+                    : pending.completedLabels;
+                  setCompletedBatchLabels(nextCompleted);
+                  void runPushBatchRef.current?.(pending.remaining, pending.host, nextCompleted);
                 }
               }
             }
@@ -502,7 +533,12 @@ export function FirmwareUpdateScreen({
               if (pending && pending.jobId === activeJob.jobId) {
                 pendingBatchRef.current = null;
                 if (pending.remaining.length > 0) {
-                  void runPushBatchRef.current?.(pending.remaining, pending.host);
+                  const finishedLabel = formatDirectOtaJobStatusMessage(activeJob, { knownReleases }).targetLabel;
+                  const nextCompleted = finishedLabel && !pending.completedLabels.includes(finishedLabel)
+                    ? [...pending.completedLabels, finishedLabel]
+                    : pending.completedLabels;
+                  setCompletedBatchLabels(nextCompleted);
+                  void runPushBatchRef.current?.(pending.remaining, pending.host, nextCompleted);
                 }
               }
             }
@@ -511,7 +547,7 @@ export function FirmwareUpdateScreen({
         .catch(() => undefined);
     }, 1500);
     return stopPolling;
-  }, [activeJob, activeRobotHost, stopPolling]);
+  }, [activeJob, activeRobotHost, knownReleases, stopPolling]);
 
   const validCachedPackages = useMemo(() => {
     const out: Record<string, CachedFirmwarePackage> = {};
@@ -761,20 +797,28 @@ export function FirmwareUpdateScreen({
     }
   }, [downloading, pushing, serviceInitializing]);
 
-  const runPushBatch = useCallback(async (pkgs: CachedFirmwarePackage[], overrideHost?: string | null) => {
+  const runPushBatch = useCallback(async (
+    pkgs: CachedFirmwarePackage[],
+    overrideHost?: string | null,
+    priorCompletedLabels: string[] = [],
+  ) => {
     const targetHost = overrideHost ?? activeRobotHost;
     if (!targetHost || pkgs.length === 0) return;
     pendingBatchRef.current = null;
     const ordered = [...pkgs].sort(
       (a, b) => (releasePushOrder(a.release) - releasePushOrder(b.release)) || (a.release.sequence - b.release.sequence),
     );
+    const completedLabels = [...priorCompletedLabels];
+    setCompletedBatchLabels(completedLabels);
     setPushing(true);
     setRobotError(null);
     let installedCount = 0;
     let skippedLatestCount = 0;
+    let currentPkg: CachedFirmwarePackage | null = null;
     try {
       for (let i = 0; i < ordered.length; i += 1) {
         let pkg = ordered[i];
+        currentPkg = pkg;
         if (!mountedRef.current) return;
         setPushBatchInfo(
           ordered.length > 1
@@ -867,6 +911,7 @@ export function FirmwareUpdateScreen({
               host: targetHost,
               jobId: currentJob.jobId,
               remaining: ordered.slice(i + 1),
+              completedLabels: [...completedLabels],
             };
             return;
           }
@@ -887,12 +932,18 @@ export function FirmwareUpdateScreen({
                 host: targetHost,
                 jobId: currentJob.jobId,
                 remaining: ordered.slice(i + 1),
+                completedLabels: [...completedLabels],
               };
               return;
             }
           }
           if (currentJob.phase !== 'succeeded') {
             return;
+          }
+          const doneLabel = formatDirectOtaTargetLabel(describeReleaseTitle(pkg.release), pkg.release.version);
+          if (!completedLabels.includes(doneLabel)) {
+            completedLabels.push(doneLabel);
+            if (mountedRef.current) setCompletedBatchLabels([...completedLabels]);
           }
         }
       }
@@ -908,7 +959,15 @@ export function FirmwareUpdateScreen({
     } catch (err) {
       console.warn('[FirmwareUpdate] runPushBatch failed:', err);
       if (!mountedRef.current) return;
-      setRobotError(formatDirectOtaError(err));
+      const baseMsg = formatDirectOtaError(err);
+      const targetLabel = currentPkg
+        ? formatDirectOtaTargetLabel(describeReleaseTitle(currentPkg.release), currentPkg.release.version)
+        : '';
+      const scopedMsg = targetLabel ? `「${targetLabel}」${baseMsg}` : baseMsg;
+      const withCompleted = completedLabels.length > 0
+        ? `${scopedMsg}（已成功升级：${completedLabels.join('、')}）`
+        : scopedMsg;
+      setRobotError(withCompleted);
     } finally {
       if (mountedRef.current) {
         setPushing(false);
@@ -1301,6 +1360,16 @@ export function FirmwareUpdateScreen({
 
   const jobBusy = Boolean(activeJob && !isTerminalOtaPhase(activeJob.phase));
   const restartingPhase = Boolean(activeJob && isRestartingOtaPhase(activeJob.phase));
+  const activeJobStatus = useMemo(
+    () => (activeJob
+      ? formatDirectOtaJobStatusMessage(activeJob, {
+          restartingPhase,
+          knownReleases,
+          completedBatchLabels,
+        })
+      : null),
+    [activeJob, completedBatchLabels, knownReleases, restartingPhase],
+  );
   const hasConnectedRobot = Boolean(robotHost && activeRobotHost === robotHost);
   const needsFirstInit = Boolean(
     selectedCachedPackages.length > 0
@@ -2292,11 +2361,11 @@ export function FirmwareUpdateScreen({
                   </View>
                 ) : null}
 
-                {activeJob && !pushing ? (
+                {activeJob && activeJobStatus && !pushing ? (
                   <View style={st.jobWrap} testID="firmware-active-job">
                     <View style={st.rowBetween}>
-                      <Text style={st.itemTitle}>
-                        {restartingPhase ? '重启自检中…' : formatDirectOtaPhaseLabel(activeJob.phase, false)}
+                      <Text numberOfLines={1} style={[st.itemTitle, { flex: 1 }]}>
+                        {activeJobStatus.headerTitle}
                       </Text>
                       <Text style={st.versionTag}>v{activeJob.version}</Text>
                     </View>
@@ -2305,24 +2374,28 @@ export function FirmwareUpdateScreen({
                         <View style={[st.progressFill, { width: `${Math.round(jobRatio * 100)}%` }]} />
                       </View>
                     ) : null}
-                    {restartingPhase ? (
-                      <Text style={st.itemSub}>重启自检中，请勿断电</Text>
-                    ) : activeJob.phase === 'waiting_safe_window' ? (
-                      <Text style={st.warnText}>
-                        {activeJob.error ? formatDirectOtaError(activeJob.error) : '请先趴下并失能电机'}
+                    {activeJobStatus.detailText ? (
+                      <Text
+                        style={
+                          restartingPhase || activeJob.phase === 'cancelled'
+                            ? st.itemSub
+                            : activeJob.phase === 'succeeded'
+                              ? st.okText
+                              : activeJob.phase === 'waiting_safe_window'
+                                || activeJob.phase === 'rollback_pending'
+                                || activeJob.phase === 'rolling_back'
+                                || activeJob.phase === 'rolled_back'
+                                ? st.warnText
+                                : st.errorText
+                        }
+                      >
+                        {activeJobStatus.detailText}
                       </Text>
-                    ) : activeJob.phase === 'succeeded' ? (
-                      <Text style={st.okText}>已升级至 v{activeJob.version}</Text>
-                    ) : activeJob.phase === 'rollback_pending' || activeJob.phase === 'rolling_back' ? (
-                      <Text style={st.warnText}>自检异常，正在回滚</Text>
-                    ) : activeJob.phase === 'rolled_back' ? (
-                      <Text style={st.warnText}>启动异常，已自动退回原版本</Text>
-                    ) : activeJob.phase === 'recovery_required' ? (
-                      <Text style={st.errorText}>回滚异常，需人工恢复</Text>
-                    ) : activeJob.phase === 'cancelled' ? (
-                      <Text style={st.itemSub}>已取消</Text>
-                    ) : activeJob.error ? (
-                      <Text style={st.errorText}>{formatDirectOtaError(activeJob.error)}</Text>
+                    ) : null}
+                    {activeJobStatus.batchNote ? (
+                      <Text style={st.okText} testID="firmware-batch-completed-note">
+                        {activeJobStatus.batchNote}
+                      </Text>
                     ) : null}
 
                     {activeJob.phase === 'waiting_safe_window' || canCancelOtaPhase(activeJob.phase) ? (
