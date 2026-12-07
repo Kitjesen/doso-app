@@ -873,6 +873,197 @@ export function formatDirectOtaError(raw: unknown): string {
   return '更新失败';
 }
 
+const POLICY_TITLE_MAP: Record<string, { title: string; shortLabel: string }> = {
+  flat: { title: '平地运动策略', shortLabel: '平地策略' },
+  stairs: { title: '爬楼越障策略', shortLabel: '爬楼策略' },
+  height: { title: '机身高度策略', shortLabel: '高度策略' },
+  recovery: { title: '自主起身策略', shortLabel: '起身策略' },
+};
+
+const COMPONENT_TITLE_RULES: readonly {
+  keys: readonly string[];
+  title: string;
+  shortLabel: string;
+}[] = [
+  { keys: ['voice'], title: '语音交互固件', shortLabel: '语音' },
+  { keys: ['brainstem'], title: '主控固件', shortLabel: '主控' },
+  { keys: ['cloud-link', 'cloud_link'], title: '云端通信固件', shortLabel: '通信' },
+  { keys: ['nav2', 'lingtu', 'nav'], title: '定位导航固件', shortLabel: '导航' },
+  { keys: ['fw-esp32', 'esp32'], title: '外设控制板固件', shortLabel: '外设板' },
+  { keys: ['fw-bms', 'bms'], title: '电池管理固件', shortLabel: '电池管理' },
+  { keys: ['ota'], title: '升级服务固件', shortLabel: '升级服务' },
+];
+
+function findPolicyEntry(rawSlotOrKey: string): { title: string; shortLabel: string } | null {
+  const lower = rawSlotOrKey.trim().toLowerCase();
+  for (const [slot, entry] of Object.entries(POLICY_TITLE_MAP)) {
+    if (lower === slot || lower.includes(`policy-${slot}`) || lower.includes(`pol-${slot}`)) {
+      return entry;
+    }
+  }
+  return null;
+}
+
+function findComponentEntry(rawKey: string, exactOnly: boolean): { title: string; shortLabel: string } | null {
+  const lower = rawKey.trim().toLowerCase();
+  if (!lower) return null;
+  for (const rule of COMPONENT_TITLE_RULES) {
+    for (const key of rule.keys) {
+      if (lower === key) return rule;
+      if (!exactOnly) {
+        if (key === 'ota' && /(^|[-_])ota($|[-_v0-9])/.test(lower)) return rule;
+        if (key === 'nav' && (lower.includes('nav-') || lower.includes('nav_'))) return rule;
+        if (key !== 'ota' && key !== 'nav' && lower.includes(key)) return rule;
+      }
+    }
+  }
+  return null;
+}
+
+function resolveBundleSubItemLabel(rawKey: string): string {
+  const lower = rawKey.trim().toLowerCase();
+  if (!lower) return '';
+  const policyEntry = findPolicyEntry(lower);
+  if (policyEntry) return policyEntry.shortLabel;
+  if (lower.startsWith('policy-') || lower.startsWith('policy_')) return '运动策略';
+  const compEntry = findComponentEntry(lower, true);
+  return compEntry ? compEntry.shortLabel : '组件';
+}
+
+export function resolveDirectOtaJobTitle(
+  job: Pick<RobotLocalOtaJob, 'releaseId' | 'version'>,
+  knownReleases?: readonly CloudOtaRelease[],
+): string {
+  const releaseId = job.releaseId.trim();
+  const matched = releaseId
+    ? knownReleases?.find((item) => item.releaseId === releaseId)
+    : undefined;
+  if (matched) {
+    if (matched.artifactType === 'release_bundle') return '整机固件包';
+    if (matched.artifactType === 'brainstem_release') return '主控固件';
+    if (matched.artifactType === 'policy_package') {
+      return findPolicyEntry(matched.policySlot ?? '')?.title ?? '运动控制策略';
+    }
+    if (matched.artifactType === 'component_release') {
+      return findComponentEntry(matched.component ?? '', true)?.title ?? '系统固件';
+    }
+  }
+  const lower = releaseId.toLowerCase();
+  if (lower.includes('bundle')) return '整机固件包';
+  const policyEntry = findPolicyEntry(lower);
+  if (policyEntry) return policyEntry.title;
+  if (lower.includes('policy')) return '运动控制策略';
+  const compEntry = findComponentEntry(lower, false);
+  return compEntry ? compEntry.title : '系统固件';
+}
+
+export function formatDirectOtaTargetLabel(title: string, version?: string | null): string {
+  const ver = (version ?? '').trim().replace(/^v/i, '');
+  return ver ? `${title} v${ver}` : title;
+}
+
+export function extractDirectOtaErrorReason(raw: unknown): string | null {
+  const text = (raw instanceof Error ? raw.message : String(raw ?? '')).trim();
+  if (!text) return null;
+  const lower = text.toLowerCase();
+  if (lower.includes('motor_output_enabled_during_health_check')) return '自检期间电机未失能';
+  if (lower.includes('health_version_mismatch')) return '版本校验未通过';
+  if (lower.includes('health_boot_id_mismatch')) return '重启状态校验未通过';
+  if (lower.includes('health_release_mismatch')) return '发布标识校验未通过';
+  if (lower.includes('health_timeout')) return '启动自检超时';
+  if (lower.includes('bundle_item_health_failed') || lower.includes('bundle_item_policy_failed')) {
+    const match = /bundle_item_(?:health|policy)_failed\(([^)]+)\)/i.exec(text);
+    const subKey = match?.[1]?.trim() ?? '';
+    const subLabel = subKey ? resolveBundleSubItemLabel(subKey) : '';
+    if (lower.includes('bundle_item_health_failed')) {
+      return subLabel ? `子项「${subLabel}」自检未通过` : '组件自检未通过';
+    }
+    return subLabel ? `子项「${subLabel}」安装异常` : '组件安装异常';
+  }
+  if (lower.includes('rollback_health_mismatch') || lower.includes('rollback_health_failed')) {
+    return '回滚后自检未通过';
+  }
+  if (lower.includes('device_in_recovery_mode') || lower.includes('recovery_required')) {
+    return '设备已进入恢复模式';
+  }
+  const formatted = formatDirectOtaError(raw);
+  return formatted && formatted !== '更新失败' ? formatted : null;
+}
+
+export interface DirectOtaJobStatusMessage {
+  targetTitle: string;
+  targetLabel: string;
+  headerTitle: string;
+  detailText: string | null;
+  batchNote: string | null;
+}
+
+export function formatDirectOtaJobStatusMessage(
+  job: Pick<RobotLocalOtaJob, 'releaseId' | 'version' | 'phase' | 'error'>,
+  options?: {
+    restartingPhase?: boolean;
+    knownReleases?: readonly CloudOtaRelease[];
+    completedBatchLabels?: readonly string[];
+  },
+): DirectOtaJobStatusMessage {
+  const targetTitle = resolveDirectOtaJobTitle(job, options?.knownReleases);
+  const targetLabel = formatDirectOtaTargetLabel(targetTitle, job.version);
+  const headerTitle = options?.restartingPhase
+    ? `${targetTitle} · 重启自检中…`
+    : `${targetTitle} · ${formatDirectOtaPhaseLabel(job.phase, false)}`;
+  const reason = extractDirectOtaErrorReason(job.error);
+
+  let detailText: string | null = null;
+  if (options?.restartingPhase) {
+    detailText = `${targetLabel} 重启自检中，请勿断电`;
+  } else if (job.phase === 'waiting_safe_window') {
+    detailText = `${targetLabel} 等待安全条件：${job.error ? formatDirectOtaError(job.error) : '请先趴下并失能电机'}`;
+  } else if (job.phase === 'succeeded') {
+    detailText = `${targetLabel} 已升级完成`;
+  } else if (job.phase === 'rollback_pending' || job.phase === 'rolling_back') {
+    detailText = reason
+      ? `「${targetLabel}」自检异常（${reason}），正在回滚，仅影响该固件`
+      : `「${targetLabel}」自检异常，正在回滚，仅影响该固件`;
+  } else if (job.phase === 'rolled_back') {
+    detailText = reason
+      ? `「${targetLabel}」启动异常（${reason}），已自动退回原版本，不影响其他固件`
+      : `「${targetLabel}」启动异常，已自动退回原版本，不影响其他固件`;
+  } else if (job.phase === 'recovery_required') {
+    detailText = reason
+      ? `「${targetLabel}」回滚异常（${reason}），需人工恢复`
+      : `「${targetLabel}」回滚异常，需人工恢复`;
+  } else if (job.phase === 'cancelled') {
+    detailText = `已取消「${targetLabel}」更新`;
+  } else if (job.phase === 'failed' || Boolean(job.error)) {
+    detailText = reason
+      ? `「${targetLabel}」更新异常：${reason}`
+      : `「${targetLabel}」更新失败`;
+  }
+
+  const isAnomalyPhase =
+    job.phase === 'rollback_pending'
+    || job.phase === 'rolling_back'
+    || job.phase === 'rolled_back'
+    || job.phase === 'recovery_required'
+    || job.phase === 'failed'
+    || job.phase === 'cancelled'
+    || (Boolean(job.error) && job.phase !== 'waiting_safe_window' && job.phase !== 'succeeded');
+  const others = isAnomalyPhase
+    ? Array.from(new Set((options?.completedBatchLabels ?? []).filter((label) => label && label !== targetLabel)))
+    : [];
+  const batchNote = others.length > 0
+    ? `已成功升级：${others.join('、')}（不受本次异常影响）`
+    : null;
+
+  return {
+    targetTitle,
+    targetLabel,
+    headerTitle,
+    detailText,
+    batchNote,
+  };
+}
+
 export function buildRobotSafetyChecks(
   status: Pick<RobotLocalOtaStatus, 'profile' | 'safety'> | null,
 ): SafetyCheckChip[] {
