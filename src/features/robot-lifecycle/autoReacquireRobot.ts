@@ -1,5 +1,6 @@
 import {
   matchRobotHotspot,
+  normalizeSsid,
   ROBOT_HOTSPOT_HOST,
   ROBOT_HOTSPOT_PORT,
 } from './robotHotspotRules';
@@ -148,130 +149,103 @@ export function evaluateSsidPollTransition(
   });
 }
 
-function isSharedLegacyHotspotSsid(ssid: string): boolean {
-  return ssid.trim().toLowerCase() === 'dosorobotics';
+export type VerifyRememberedHotspotInput = Readonly<{
+  currentSsid?: string | null;
+  expectedDeviceId?: string | null;
+  expectedHotspotSsid?: string | null;
+  discoveredRobots?: readonly DiscoveredLanRobot[] | null;
+}>;
+
+export type VerifyRememberedHotspotResult = 'verified' | 'rejected' | 'needs-probe';
+
+/**
+ * Verifies whether the current Wi-Fi / hotspot gateway matches a remembered robot at 192.168.50.1.
+ * Provisioning allows operators to assign the same SSID (e.g. `DOSO-01` or legacy `DOSOrobotics`)
+ * to multiple robots, so SSID alone is never proof of unique device identity: auto-connect always
+ * requires a remembered `deviceId` confirmed against the probed gateway's `robotId`.
+ */
+export function verifyRememberedHotspotTarget(
+  input: VerifyRememberedHotspotInput,
+): VerifyRememberedHotspotResult {
+  const cleanSsid = normalizeSsid(input.currentSsid);
+  const expectedId = input.expectedDeviceId?.trim() || null;
+  const expectedSsid = normalizeSsid(input.expectedHotspotSsid);
+  if (!expectedId) {
+    return 'rejected';
+  }
+  if (cleanSsid) {
+    const matchedRule = matchRobotHotspot(cleanSsid);
+    if (!matchedRule) return 'rejected';
+    // Wi-Fi SSIDs are case-sensitive: reject immediately when connected to a different hotspot name.
+    if (expectedSsid && matchedRule.ssid !== expectedSsid) {
+      return 'rejected';
+    }
+  }
+  const probed = input.discoveredRobots !== undefined;
+  if (!probed) {
+    return 'needs-probe';
+  }
+  const hotspotRobot = (input.discoveredRobots ?? []).find(
+    robot => robot.host === ROBOT_HOTSPOT_HOST && robot.brainstemReachable !== false,
+  ) ?? null;
+  const discoveredId = hotspotRobot?.robotId?.trim() || null;
+  return discoveredId !== null && discoveredId === expectedId ? 'verified' : 'rejected';
 }
 
 /**
  * Resolves an unambiguous replacement endpoint when the phone switches networks
  * (e.g. office Wi-Fi -> robot hotspot, or hotspot -> office Wi-Fi after DHCP shift).
- * Never guesses when multiple unidentified robots exist on the same network.
+ * Requires a remembered unique `previousRobotId` matched against observed `robotId`;
+ * hotspot SSIDs can be duplicated across robots and never authorize automatic migration alone.
  */
 export function pickAutoReacquireTarget(input: PickAutoReacquireInput): AutoReacquireTarget | null {
   const cleanPrevId = input.previousRobotId?.trim() || null;
-  const cleanPrevHotspot = input.previousHotspotSsid?.trim() || null;
-  const discoveryAttempted = input.discoveredRobots !== undefined;
+  const cleanPrevHotspot = normalizeSsid(input.previousHotspotSsid);
+  if (!cleanPrevId) {
+    return null;
+  }
   const reachable = (input.discoveredRobots ?? []).filter(
     robot => robot.brainstemReachable !== false,
   );
 
   const hotspotRule = matchRobotHotspot(input.currentSsid);
   if (hotspotRule) {
-    // Reject immediately if we know the previous robot's hotspot SSID and joined a different one.
-    if (cleanPrevHotspot && hotspotRule.ssid.toLowerCase() !== cleanPrevHotspot.toLowerCase()) {
+    // Reject immediately if we know the previous robot's hotspot SSID and joined a different one (case-sensitive).
+    if (cleanPrevHotspot && hotspotRule.ssid !== cleanPrevHotspot) {
       return null;
     }
-    const sharedLegacyHotspot = isSharedLegacyHotspotSsid(hotspotRule.ssid);
     const hotspotCandidate = reachable.find(robot => robot.host === ROBOT_HOTSPOT_HOST);
-    if (cleanPrevId) {
-      // Never auto-switch onto a hotspot gateway belonging to a different robot.
-      if (hotspotCandidate) {
-        if (!hotspotCandidate.robotId || hotspotCandidate.robotId.trim() !== cleanPrevId) {
-          return null;
-        }
-        return Object.freeze({
-          host: hotspotCandidate.host,
-          port: hotspotCandidate.port,
-          channel: 'hotspot',
-          id: hotspotCandidate.robotId,
-          name: hotspotCandidate.displayName || hotspotRule.label,
-          ...(hotspotCandidate.model ? { model: hotspotCandidate.model } : {}),
-          hotspotSsid: hotspotCandidate.hotspotSsid || hotspotRule.ssid,
-          ...(hotspotCandidate.firmwareVersion ? { firmwareVersion: hotspotCandidate.firmwareVersion } : {}),
-        });
-      }
-      // Shared legacy `DOSOrobotics` SSID is ambiguous across multiple robots and MUST be
-      // verified via LAN/hotspot discovery before auto-switching. Even for a unique
-      // `DOSO-XXXXXX` SSID, require discovery to be attempted first if caller hasn't probed yet.
-      if (sharedLegacyHotspot || !discoveryAttempted || !cleanPrevHotspot) {
-        return null;
-      }
-    } else if (hotspotCandidate?.robotId && reachable.length === 1) {
-      return Object.freeze({
-        host: hotspotCandidate.host,
-        port: hotspotCandidate.port,
-        channel: 'hotspot',
-        id: hotspotCandidate.robotId,
-        name: hotspotCandidate.displayName || hotspotRule.label,
-        ...(hotspotCandidate.model ? { model: hotspotCandidate.model } : {}),
-        hotspotSsid: hotspotCandidate.hotspotSsid || hotspotRule.ssid,
-        ...(hotspotCandidate.firmwareVersion ? { firmwareVersion: hotspotCandidate.firmwareVersion } : {}),
-      });
-    } else if (sharedLegacyHotspot && !discoveryAttempted) {
-      // Always probe shared legacy hotspot gateways so identity metadata can be verified first.
+    // Never auto-switch onto a hotspot gateway without observing the remembered robotId.
+    if (!hotspotCandidate || !hotspotCandidate.robotId || hotspotCandidate.robotId.trim() !== cleanPrevId) {
       return null;
     }
     return Object.freeze({
-      host: ROBOT_HOTSPOT_HOST,
-      port: ROBOT_HOTSPOT_PORT,
+      host: hotspotCandidate.host,
+      port: hotspotCandidate.port,
       channel: 'hotspot',
-      ...(cleanPrevId && !sharedLegacyHotspot ? { id: cleanPrevId } : {}),
-      name: hotspotRule.label,
-      hotspotSsid: hotspotRule.ssid,
+      id: hotspotCandidate.robotId,
+      name: hotspotCandidate.displayName || hotspotRule.label,
+      ...(hotspotCandidate.model ? { model: hotspotCandidate.model } : {}),
+      hotspotSsid: hotspotCandidate.hotspotSsid || hotspotRule.ssid,
+      ...(hotspotCandidate.firmwareVersion ? { firmwareVersion: hotspotCandidate.firmwareVersion } : {}),
     });
   }
 
   if (reachable.length === 0) return null;
 
-  if (cleanPrevId) {
-    // When previous robot identity is known, require an exact ID match.
-    // Never fall back to a sole reachable robot with a different or missing robotId.
-    const byId = reachable.find(robot => robot.robotId && robot.robotId.trim() === cleanPrevId);
-    if (!byId) return null;
-    const channel: 'wifi' | 'hotspot' = byId.host === ROBOT_HOTSPOT_HOST ? 'hotspot' : 'wifi';
-    return Object.freeze({
-      host: byId.host,
-      port: byId.port,
-      channel,
-      ...(byId.robotId ? { id: byId.robotId } : {}),
-      ...(byId.displayName ? { name: byId.displayName } : {}),
-      ...(byId.model ? { model: byId.model } : {}),
-      ...(byId.hotspotSsid ? { hotspotSsid: byId.hotspotSsid } : {}),
-      ...(byId.firmwareVersion ? { firmwareVersion: byId.firmwareVersion } : {}),
-    });
-  }
-
-  // Previous robot identity unknown: only accept an unambiguous match.
-  if (cleanPrevHotspot) {
-    const byHotspot = reachable.find(
-      robot => robot.hotspotSsid && robot.hotspotSsid.trim().toLowerCase() === cleanPrevHotspot.toLowerCase(),
-    );
-    if (!byHotspot) return null;
-    const channel: 'wifi' | 'hotspot' = byHotspot.host === ROBOT_HOTSPOT_HOST ? 'hotspot' : 'wifi';
-    return Object.freeze({
-      host: byHotspot.host,
-      port: byHotspot.port,
-      channel,
-      ...(byHotspot.robotId ? { id: byHotspot.robotId } : {}),
-      ...(byHotspot.displayName ? { name: byHotspot.displayName } : {}),
-      ...(byHotspot.model ? { model: byHotspot.model } : {}),
-      ...(byHotspot.hotspotSsid ? { hotspotSsid: byHotspot.hotspotSsid } : {}),
-      ...(byHotspot.firmwareVersion ? { firmwareVersion: byHotspot.firmwareVersion } : {}),
-    });
-  }
-
-  const chosen = reachable.length === 1 ? reachable[0] : undefined;
-  if (!chosen) return null;
-
-  const channel: 'wifi' | 'hotspot' = chosen.host === ROBOT_HOTSPOT_HOST ? 'hotspot' : 'wifi';
+  // Require a unique exact ID match on LAN; never fall back to SSID or sole reachable robot.
+  const matchedById = reachable.filter(robot => robot.robotId && robot.robotId.trim() === cleanPrevId);
+  if (matchedById.length !== 1) return null;
+  const byId = matchedById[0];
+  const channel: 'wifi' | 'hotspot' = byId.host === ROBOT_HOTSPOT_HOST ? 'hotspot' : 'wifi';
   return Object.freeze({
-    host: chosen.host,
-    port: chosen.port,
+    host: byId.host,
+    port: byId.port,
     channel,
-    ...(chosen.robotId ? { id: chosen.robotId } : {}),
-    ...(chosen.displayName ? { name: chosen.displayName } : {}),
-    ...(chosen.model ? { model: chosen.model } : {}),
-    ...(chosen.hotspotSsid ? { hotspotSsid: chosen.hotspotSsid } : {}),
-    ...(chosen.firmwareVersion ? { firmwareVersion: chosen.firmwareVersion } : {}),
+    ...(byId.robotId ? { id: byId.robotId } : {}),
+    ...(byId.displayName ? { name: byId.displayName } : {}),
+    ...(byId.model ? { model: byId.model } : {}),
+    ...(byId.hotspotSsid ? { hotspotSsid: byId.hotspotSsid } : {}),
+    ...(byId.firmwareVersion ? { firmwareVersion: byId.firmwareVersion } : {}),
   });
 }

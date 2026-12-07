@@ -1,4 +1,5 @@
 import type { BrainstemGrpcProfile } from '../services/brainstemGrpc';
+import type { ConnectedRobotSummary, RobotDiscoveryConnectMeta } from './WifiDiscoveryPanel';
 import { useControlRobotVideo } from '../features/control/useControlRobotVideo';
 import { type ControlMediaCaptureAdapter } from '../features/video/controlMediaModel';
 import { useControlMediaCapture } from '../features/video/useControlMediaCapture';
@@ -23,8 +24,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
 import { DosoWordmark, PostureGlyph, normalizeSettingsCategory, renderControlSettings, controlHudColors, controlSettingsColors, type ControlSettingsCategory, type ControlSettingsSnapshot, type ControlSettingsSubview } from '../components/ControlReferenceUi';
 import { formatAppUpdateStatus, type AndroidApkReleaseInfo } from '../features/app-update/androidApkUpdater';
-import { formatInstalledAppVersionLabel } from '../features/app-update/appVersion';
-import { checkAndPromptAppUpdate, openApkDownload } from '../features/app-update/promptAppUpdate';
+import { checkAndPromptAppUpdate, formatAppUpdateCheckError, formatAppUpdateDownloadError, getInstalledAppVersionLabel, openApkDownload } from '../features/app-update/promptAppUpdate';
 import {
   applyForwardDirection,
   applyJoystickSensitivity,
@@ -34,8 +34,8 @@ import {
   createDefaultControlPreferences,
   estimateClientStorageGb,
   loadControlPreferences,
+  patchControlPreferences,
   playControlFeedbackCue,
-  saveControlPreferences,
   startLocalMicrophoneCapture,
   type ControlAccentTone,
   type ControlUserPreferences,
@@ -44,7 +44,7 @@ import {
   type VideoQualityPreset,
 } from '../features/control/controlPreferences';
 import { type ReactNode, type RefObject, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AppState, type ImageSourcePropType, type LayoutChangeEvent, LayoutAnimation, Platform, Pressable, ScrollView, StyleSheet, useWindowDimensions, View } from 'react-native';
+import { Alert, AppState, type ImageSourcePropType, type LayoutChangeEvent, LayoutAnimation, Platform, Pressable, ScrollView, StyleSheet, useWindowDimensions, View } from 'react-native';
 
 function animateHudFold() {
   try {
@@ -134,15 +134,17 @@ type Props = {
   onOpenWorkspaceSettings?: () => void;
   onOpenFirmwareUpdate?: () => void;
   firmwareUpdateHost?: string | null;
-  onEnterFirmwareSafeState?: (onStep?: (step: SafePrepStep) => void) => Promise<void>;
+  onEnterFirmwareSafeState?: (onStep?: (step: SafePrepStep) => void, expectedHost?: string | null) => Promise<void>;
   firmwareUpdateBadge?: string | null;
   mapContent?: ReactNode;
   video?: ControlVideoPresentation;
   videoSurface?: ReactNode;
+  videoPipSurface?: ReactNode;
   videoStream?: unknown;
   videoRotation?: number;
   rearVideo?: ControlVideoPresentation;
   rearVideoSurface?: ReactNode;
+  rearVideoMainSurface?: ReactNode;
   rearVideoStream?: unknown;
   rearVideoRotation?: number;
   mediaCaptureAdapter?: ControlMediaCaptureAdapter;
@@ -206,29 +208,18 @@ type Props = {
       host: string;
       port: number;
       connected: boolean;
-      connectedRobot?: Readonly<{
-        id?: string;
-        name: string;
-        model?: string;
-        host?: string;
-        channel?: 'wifi' | 'hotspot';
-      }> | null;
+      connectedRobot?: ConnectedRobotSummary | null;
       readonlyConnected: boolean;
       lastSyncLabel?: string;
       firmwareVersion?: string;
       onConnectControl: (
         host: string,
         port: number,
-        meta?: Readonly<{
-          name?: string;
-          model?: string;
-          channel?: 'wifi' | 'hotspot';
-          hotspotSsid?: string | null;
-          firmwareVersion?: string | null;
-        }>,
+        meta?: RobotDiscoveryConnectMeta,
       ) => Promise<boolean>;
       onProbeReadOnly?: (host: string, port: number) => Promise<boolean>;
       onDisconnect: () => Promise<void>;
+      onHotspotSsidRenamed?: (nextSsid: string, host?: string | null) => void;
       onOpenAdvanced?: () => void;
       onOpenBle?: () => void;
     }>;
@@ -238,19 +229,26 @@ type Props = {
 // Offline preview callers keep a no-op. Only the explicitly selected development
 // simulation entry injects local input; production never invokes those callbacks.
 const ignoreLocalInput = (_value: JoystickVector) => { };
-type OperationConfirmation = Readonly<{ action: ControlOperation; policyId?: string; generation: number }>;
+type OperationConfirmation = Readonly<{ action: ControlOperation; policyId?: string; generation: number; allowInSettings?: boolean }>;
 
 type RecoveryProp = NonNullable<Props['recovery']> | null | undefined;
 
 function useRecoveryOperator(recovery: RecoveryProp, runtimeState: ControlRuntimeState | undefined, blockedReason: string | null) {
   const [confirming, setConfirming] = useState(false);
   const [pending, setPending] = useState(false);
+  const [starting, setStarting] = useState(false);
+  const [cancelPending, setCancelPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const startSeqRef = useRef(0);
   const clearError = useCallback(() => { setError(null); }, []);
   useEffect(() => {
     if (runtimeState?.controlLink !== 'connected') {
+      startSeqRef.current += 1;
       setError(null);
       setConfirming(false);
+      setStarting(false);
+      setPending(false);
+      setCancelPending(false);
     }
   }, [runtimeState?.controlLink]);
   useEffect(() => {
@@ -259,7 +257,7 @@ function useRecoveryOperator(recovery: RecoveryProp, runtimeState: ControlRuntim
     return () => { clearTimeout(timer); };
   }, [error]);
   const view = presentRobotRecovery({ status: recovery?.status ?? null, profile: recovery?.profile, runtimeState });
-  const beginEnabled = Boolean(recovery) && view.actions.begin.enabled && !blockedReason && !pending && !confirming;
+  const beginEnabled = Boolean(recovery) && view.actions.begin.enabled && !blockedReason && !pending && !cancelPending && !confirming;
   const displayReason = !recovery ? null
     : view.sessionActive ? view.reason
       : blockedReason && view.actions.begin.enabled ? blockedReason
@@ -269,22 +267,49 @@ function useRecoveryOperator(recovery: RecoveryProp, runtimeState: ControlRuntim
     setError(null);
     setConfirming(true);
   };
-  const dismiss = () => { if (!pending) setConfirming(false); };
+  const dismiss = () => { if (!pending && !cancelPending) setConfirming(false); };
   const confirm = () => {
-    if (!recovery || pending || !view.actions.begin.enabled || blockedReason) return;
+    if (!recovery || pending || cancelPending || !view.actions.begin.enabled || blockedReason) return;
     triggerControlHaptic('confirm');
+    const seq = ++startSeqRef.current;
+    setConfirming(false);
+    setStarting(true);
     setPending(true);
     setError(null);
-    void beginRobotRecovery(command => recovery.onCommand(command)).then(() => {
-      setConfirming(false);
+    void beginRobotRecovery(command => {
+      if (startSeqRef.current !== seq) {
+        return Promise.reject(new Error('已取消摔倒恢复'));
+      }
+      return recovery.onCommand(command);
     }).catch(caught => {
-      setError(caught instanceof Error && caught.message ? caught.message : '未能进入倒地恢复');
-      setConfirming(false);
-    }).finally(() => { setPending(false); });
+      if (startSeqRef.current === seq) {
+        setError(caught instanceof Error && caught.message ? caught.message : '未能进入倒地恢复');
+      }
+    }).finally(() => {
+      if (startSeqRef.current === seq) {
+        setStarting(false);
+        setPending(false);
+      }
+    });
   };
   const followUp = (action: Extract<RobotRecoveryOperatorAction, 'cancel' | 'exit'>) => {
     // Stable stand uses RobotRecovery.Exit. Terrain changes stay on SwitchProfile.
-    if (!recovery || pending || !view.actions[action].enabled) return;
+    if (!recovery || cancelPending) return;
+    if (action === 'cancel') {
+      if (!starting && !view.actions.cancel.enabled) return;
+      triggerControlHaptic('confirm');
+      startSeqRef.current += 1;
+      setStarting(false);
+      setPending(false);
+      setCancelPending(true);
+      setError(null);
+      setConfirming(false);
+      void Promise.resolve(recovery.onCommand('cancel')).catch(caught => {
+        setError(caught instanceof Error && caught.message ? caught.message : '未能取消摔倒恢复');
+      }).finally(() => { setCancelPending(false); });
+      return;
+    }
+    if (pending || !view.actions[action].enabled) return;
     triggerControlHaptic('confirm');
     setPending(true);
     setError(null);
@@ -293,7 +318,7 @@ function useRecoveryOperator(recovery: RecoveryProp, runtimeState: ControlRuntim
       setError(caught instanceof Error && caught.message ? caught.message : '未能确认摔倒恢复操作');
     }).finally(() => { setPending(false); });
   };
-  return { view, confirming: Boolean(recovery) && confirming, pending, error, clearError, beginEnabled, displayReason, requestBegin, dismiss, confirm, followUp };
+  return { view, confirming: Boolean(recovery) && confirming, pending, starting, cancelPending, error, clearError, beginEnabled, displayReason, requestBegin, dismiss, confirm, followUp };
 }
 
 export function ControlScreen({
@@ -301,7 +326,7 @@ export function ControlScreen({
   developmentInput, productionInput, controlSession, onBack,
   batteryPercent, connected, directConnection, robotName, robotType, canUseManualControl,
   canUseRouteMode, canUseTaskMode, manualControlBlockedReason: rawManualControlBlockedReason,
-  routeModeBlockedReason, taskModeBlockedReason, mapContent, video, videoSurface, videoStream, videoRotation, rearVideo, rearVideoSurface, rearVideoStream, rearVideoRotation, mediaCaptureAdapter, onRearCameraActiveChange, defaultDualCameraEnabled = false, settingsSnapshot, safetyLock, videoProbeHost, landscapeDocksExpanded, previewSafeInsets, previewSafeAreaGuides, recovery,
+  routeModeBlockedReason, taskModeBlockedReason, mapContent, video, videoSurface, videoPipSurface, videoStream, videoRotation, rearVideo, rearVideoSurface, rearVideoMainSurface, rearVideoStream, rearVideoRotation, mediaCaptureAdapter, onRearCameraActiveChange, defaultDualCameraEnabled = false, settingsSnapshot, safetyLock, videoProbeHost, landscapeDocksExpanded, previewSafeInsets, previewSafeAreaGuides, recovery,
   onOpenMap, onOpenTasks, onOpenRoutes, onOpenJointStatus, onStatusCardOpenChange, openSettingsSignal, onOpenWorkspaceSettings, onOpenFirmwareUpdate, firmwareUpdateHost, onEnterFirmwareSafeState, firmwareUpdateBadge, onOpenConnection, onOpenConnectionDiagnostics,
   canRecall, recallBlockedReason, onRecall,
   runtimeState: rawRuntimeState, operationReadiness: rawOperationReadiness, operationCallbacks, onListGestures, operationStates, operationTargetKey, brainstemIntegration,
@@ -321,14 +346,16 @@ export function ControlScreen({
   const showLandscapeJoystickVisuals = !isLandscape || g20Controller?.state.available !== true;
   const glass = useControlGlass(isDark, isLandscape);
   const [viewport, setViewport] = useState({ height: 0, width: 0 });
+  const [viewportMeasured, setViewportMeasured] = useState(false);
   const viewportRef = useRef(viewport);
   const [appActive, setAppActive] = useState(AppState.currentState === 'active');
   const [leaving, setLeaving] = useState(false);
   useKeepScreenAwake(appActive && !leaving);
+  const controlLinkConnected = connected && (!directConnection || rawRuntimeState?.controlLink === 'connected');
   const useProbeFallback = video == null || video.phase === 'unconfigured';
   const robotVideo = useControlRobotVideo({
     host: videoProbeHost ?? null,
-    enabled: appActive && !leaving && useProbeFallback,
+    enabled: appActive && !leaving && useProbeFallback && controlLinkConnected,
   });
   const videoPresentation = useProbeFallback ? robotVideo.presentation ?? video : video;
   const videoFrame = useProbeFallback ? robotVideo.surface ?? videoSurface : videoSurface;
@@ -361,6 +388,7 @@ export function ControlScreen({
   const [availableAppUpdate, setAvailableAppUpdate] = useState<AndroidApkReleaseInfo | null>(null);
   const [firmwareWizardStep, setFirmwareWizardStep] = useState<FirmwareWizardStep>('firmware');
   const [firmwareStepOneReady, setFirmwareStepOneReady] = useState(false);
+  const [firmwareUpdateBusy, setFirmwareUpdateBusy] = useState(false);
   const [autoRecord, setAutoRecord] = useState(false);
   const [soundVolumePercent, setSoundVolumePercent] = useState(80);
   const [voiceBroadcastEnabled, setVoiceBroadcastEnabled] = useState(true);
@@ -374,8 +402,8 @@ export function ControlScreen({
   const [speedLimitExpanded, setSpeedLimitExpanded] = useState(false);
   const [hudStanceExpanded, setHudStanceExpanded] = useState(false);
   const [hudModesExpanded, setHudModesExpanded] = useState(false);
-  const [primaryDockExpanded, setPrimaryDockExpanded] = useState(true);
-  const [cameraDockExpanded, setCameraDockExpanded] = useState(true);
+  const [primaryDockExpanded, setPrimaryDockExpanded] = useState(landscapeDocksExpanded !== false);
+  const [cameraDockExpanded, setCameraDockExpanded] = useState(landscapeDocksExpanded !== false);
   const [confirmingHighSpeed, setConfirmingHighSpeed] = useState(false);
   const [speedModePending, setSpeedModePending] = useState(false);
   const [jointParamsOpen, setJointParamsOpen] = useState(false);
@@ -383,6 +411,15 @@ export function ControlScreen({
   const [jointTempOpen, setJointTempOpen] = useState(false);
   const [tempModuleKind, setTempModuleKind] = useState<HudJointModuleKind>('motor');
   const [faultPanelOpen, setFaultPanelOpen] = useState(false);
+  const [clearFaultConfirming, setClearFaultConfirming] = useState(false);
+  const clearFaultConfirmTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const resetClearFaultConfirm = useCallback(() => {
+    if (clearFaultConfirmTimerRef.current) {
+      clearTimeout(clearFaultConfirmTimerRef.current);
+      clearFaultConfirmTimerRef.current = null;
+    }
+    setClearFaultConfirming(false);
+  }, []);
   const [statusCardOpen, setStatusCardOpen] = useState(false);
   const [mediaGalleryOpen, setMediaGalleryOpen] = useState(false);
   const [mediaGalleryThumbUri, setMediaGalleryThumbUri] = useState<string | null>(null);
@@ -398,7 +435,7 @@ export function ControlScreen({
   statusCardOpenRef.current = statusCardOpen;
   const robotHardware = useRobotHardwareStatus(
     firmwareUpdateHost ?? videoProbeHost,
-    statusCardOpen && appActive && !leaving,
+    statusCardOpen && appActive && !leaving && controlLinkConnected,
     hardwareRefreshSignal,
   );
   const voiceChatOpenRef = useRef(false);
@@ -425,6 +462,7 @@ export function ControlScreen({
   const [headlightMode, setHeadlightMode] = useState<HudHeadlightMode>('off');
   const [dualCameraEnabled, setDualCameraEnabled] = useState(defaultDualCameraEnabled === true);
   const [depthModeActive, setDepthModeActive] = useState(false);
+  const depthAutoEnabledDualRef = useRef(false);
   const [primaryCamera, setPrimaryCamera] = useState<HudCameraPosition>('front');
   const wantsRearCamera = dualCameraEnabled || primaryCamera === 'rear';
   useEffect(() => {
@@ -537,7 +575,7 @@ export function ControlScreen({
   lingtuAvailableRef.current = lingtuControl.available;
   lingtuHasTargetRef.current = Boolean(lingtuControl.origin);
   const lingtuModeExplicitlyAutonomous = lingtuControl.state?.mode === 'nav' || lingtuControl.state?.mode === 'explore';
-  if (!lingtuConnected || !lingtuControl.origin) {
+  if (!lingtuControl.origin) {
     lastAutonomousOriginRef.current = null;
   } else if (lingtuModeExplicitlyAutonomous) {
     lastAutonomousOriginRef.current = lingtuControl.origin;
@@ -660,6 +698,11 @@ export function ControlScreen({
   const [resetKey, setResetKey] = useState(0);
   const touchGeneration = useRef(0);
   const touchAllowed = useRef(false);
+  const restorePhysicalOnResumeRef = useRef(false);
+  const g20ActiveBeforeSuspendRef = useRef(Boolean(g20Controller?.state.reading));
+  const g20ExplicitlyStoppedRef = useRef(false);
+  const prevG20ReadingRef = useRef(Boolean(g20Controller?.state.reading));
+  const prevAppActiveForG20Ref = useRef(appActive);
   const touchSnapshot = useRef<readonly unknown[] | null>(null);
   const [operationInFlight, setOperationInFlight] = useState<ControlOperation | 'recall' | null>(null);
   const [operationMessage, setOperationMessage] = useState<string | null>(null);
@@ -693,6 +736,40 @@ export function ControlScreen({
     for (const pending of [...pendingResultsRef.current.values()]) pending.expire();
   }, []);
   const mountedRef = useRef(true);
+  const wifiHandoverGenRef = useRef(0);
+  const prevHandoverTargetRef = useRef<{
+    host: string | null;
+    robotHost: string | null;
+    robotId: string | null;
+  }>({
+    host: workspaceSettings?.connection?.host ?? null,
+    robotHost: workspaceSettings?.connection?.connectedRobot?.host ?? null,
+    robotId: workspaceSettings?.connection?.connectedRobot?.id ?? null,
+  });
+  useEffect(() => {
+    const nextHost = workspaceSettings?.connection?.host ?? null;
+    const nextRobotHost = workspaceSettings?.connection?.connectedRobot?.host ?? null;
+    const nextRobotId = workspaceSettings?.connection?.connectedRobot?.id ?? null;
+    const prev = prevHandoverTargetRef.current;
+    // Releasing the hotspot during Wi-Fi handover naturally drops connectedRobot to null.
+    // Preserve last non-null identity across transient drops and invalidate only when the
+    // target switches to a different non-null host or robot.
+    const hostSwitched = Boolean(nextHost && prev.host && nextHost !== prev.host);
+    const robotHostSwitched = Boolean(nextRobotHost && prev.robotHost && nextRobotHost !== prev.robotHost);
+    const robotIdSwitched = Boolean(nextRobotId && prev.robotId && nextRobotId !== prev.robotId);
+    prevHandoverTargetRef.current = {
+      host: nextHost ?? prev.host,
+      robotHost: nextRobotHost ?? prev.robotHost,
+      robotId: nextRobotId ?? prev.robotId,
+    };
+    if (hostSwitched || robotHostSwitched || robotIdSwitched) {
+      wifiHandoverGenRef.current += 1;
+    }
+  }, [
+    workspaceSettings?.connection?.host,
+    workspaceSettings?.connection?.connectedRobot?.host,
+    workspaceSettings?.connection?.connectedRobot?.id,
+  ]);
   const orientationRef = useRef(isLandscape);
   const developmentInputRef = useRef(developmentInput);
   developmentInputRef.current = developmentInput;
@@ -725,8 +802,13 @@ export function ControlScreen({
   const physicalAvailable = physicalInputAvailable || !!(g20Controller?.state.reading
     && g20Controller.state.sample?.configurationReady === true
     && g20Controller.state.calibrated && !g20Controller.state.calibrating);
-  const setInputSource = useCallback((next: ControlInputSource) => {
+  const setInputSource = useCallback((next: ControlInputSource, options?: { preservePhysicalRestore?: boolean }) => {
     if (next === 'physical' && !physicalAvailable) return;
+    if (next === 'physical') {
+      restorePhysicalOnResumeRef.current = true;
+    } else if (!options?.preservePhysicalRestore) {
+      restorePhysicalOnResumeRef.current = false;
+    }
     if (next === selectedSourceRef.current) return;
     selectedSourceRef.current = next;
     touchGeneration.current++;
@@ -786,8 +868,8 @@ export function ControlScreen({
     bottom: Math.max(hiddenNavClearance, previewSafeInsets?.bottom ?? 0),
     left: previewSafeInsets?.left ?? 0,
   };
-  const immersiveCanvasHeight = stageDimensions?.height ?? viewport.height;
-  const effectiveViewportWidth = stageDimensions?.width ?? viewport.width;
+  const immersiveCanvasHeight = stageDimensions?.height ?? (viewportMeasured ? viewport.height : height);
+  const effectiveViewportWidth = stageDimensions?.width ?? (viewportMeasured ? viewport.width : width);
   const layout = useMemo(() => getControlLayoutMetrics({
     containerWidth: effectiveViewportWidth,
     containerHeight: immersiveCanvasHeight,
@@ -985,6 +1067,7 @@ export function ControlScreen({
       height: Number.isFinite(height) ? Math.max(0, height) : 0,
       width: Number.isFinite(width) ? Math.max(0, width) : 0,
     };
+    setViewportMeasured(true);
     if (viewportRef.current.height === next.height && viewportRef.current.width === next.width) return;
     // Even without rotation, Android system bars or multi-window can move the
     // touch baseline. Cancel the current local session before changing geometry.
@@ -1131,11 +1214,25 @@ export function ControlScreen({
       || (!touchAllowed.current && !touchTakeoverAllowedRef.current) || selectedSourceRef.current !== 'touch')) return;
     const held = heldTouchSides.current;
     const previouslyHeld = held.drive || held.turn;
-    if (active && (touchAllowed.current || touchTakeoverAllowedRef.current) && !previouslyHeld && (lingtuAutonomousRef.current || lingtuTakeoverPendingRef.current)) {
-      held.drive = false;
-      held.turn = false;
-      resetControls();
-      if (!lingtuTakeoverPendingRef.current) {
+    if (active && !touchAllowed.current && !touchTakeoverAllowedRef.current) return;
+    held[side] = active;
+    (side === 'drive' ? setDriveActive : setTurnActive)(active);
+    if (active && touchAllowed.current && !lingtuAutonomousRef.current && !previouslyHeld) {
+      productionInputRef.current?.onTouchBegin?.();
+    }
+    if (!active && previouslyHeld && !held.drive && !held.turn) {
+      const input = productionInputRef.current;
+      (input?.onTouchEnd ?? input?.onInterrupt)?.();
+    }
+  };
+  const handleDrive = useCallback((value: JoystickVector) => {
+    if (!mountedRef.current || renderedTouchGeneration !== touchGeneration.current
+      || (!touchAllowed.current && !touchTakeoverAllowedRef.current)
+      || selectedSourceRef.current !== 'touch' || layoutEditingRef.current) return;
+    if (lingtuAutonomousRef.current || lingtuTakeoverPendingRef.current) {
+      if (lingtuAutonomousRef.current && !lingtuTakeoverPendingRef.current && Math.hypot(value.x, value.y) > 0.15) {
+        heldTouchSides.current = { drive: false, turn: false };
+        resetControls();
         lingtuTakeoverPendingRef.current = true;
         const takeoverRes = lingtuTakeoverRef.current?.();
         if (takeoverRes && typeof (takeoverRes as Promise<unknown>).then === 'function') {
@@ -1148,37 +1245,40 @@ export function ControlScreen({
       }
       return;
     }
-    if (active && !touchAllowed.current) return;
-    held[side] = active;
-    (side === 'drive' ? setDriveActive : setTurnActive)(active);
-    if (active && touchAllowed.current && !previouslyHeld) {
-      productionInputRef.current?.onTouchBegin?.();
-    }
-    if (!active && previouslyHeld && !held.drive && !held.turn) {
-      const input = productionInputRef.current;
-      (input?.onTouchEnd ?? input?.onInterrupt)?.();
-    }
-  };
-  const handleDrive = useCallback((value: JoystickVector) => {
-    if (!mountedRef.current || renderedTouchGeneration !== touchGeneration.current || !touchAllowed.current
-      || selectedSourceRef.current !== 'touch' || layoutEditingRef.current) return;
-    if (lingtuAutonomousRef.current || lingtuTakeoverPendingRef.current) return;
+    if (!touchAllowed.current) return;
     if (inFlightRef.current || confirmationRef.current || policySelectionRef.current !== null || !operationContextRef.current.appActive || operationContextRef.current.leaving) return;
     value = applyForwardDirection(applyJoystickSensitivity(value, sensitivityRef.current), forwardDirectionRef.current);
     value = scaleControlVector(value, speedLimitRef.current);
     if (productionInput && (productionInput.touchReady ?? (productionInput.ready && canUseManualControl)) && appActive && !leaving) { productionInput.onDrive(value); return; }
     if (__DEV__ && developmentInput?.ready && appActive && !leaving) developmentInput.onDrive(value);
-  }, [productionInput, canUseManualControl, developmentInput, appActive, leaving, renderedTouchGeneration]);
+  }, [productionInput, canUseManualControl, developmentInput, appActive, leaving, renderedTouchGeneration, resetControls]);
   const handleTurn = useCallback((value: JoystickVector) => {
-    if (!mountedRef.current || renderedTouchGeneration !== touchGeneration.current || !touchAllowed.current
+    if (!mountedRef.current || renderedTouchGeneration !== touchGeneration.current
+      || (!touchAllowed.current && !touchTakeoverAllowedRef.current)
       || selectedSourceRef.current !== 'touch' || layoutEditingRef.current) return;
-    if (lingtuAutonomousRef.current || lingtuTakeoverPendingRef.current) return;
+    if (lingtuAutonomousRef.current || lingtuTakeoverPendingRef.current) {
+      if (lingtuAutonomousRef.current && !lingtuTakeoverPendingRef.current && Math.hypot(value.x, value.y) > 0.15) {
+        heldTouchSides.current = { drive: false, turn: false };
+        resetControls();
+        lingtuTakeoverPendingRef.current = true;
+        const takeoverRes = lingtuTakeoverRef.current?.();
+        if (takeoverRes && typeof (takeoverRes as Promise<unknown>).then === 'function') {
+          void (takeoverRes as Promise<boolean>).finally(() => {
+            lingtuTakeoverPendingRef.current = false;
+          });
+        } else {
+          lingtuTakeoverPendingRef.current = false;
+        }
+      }
+      return;
+    }
+    if (!touchAllowed.current) return;
     if (inFlightRef.current || confirmationRef.current || policySelectionRef.current !== null || !operationContextRef.current.appActive || operationContextRef.current.leaving) return;
     value = applyJoystickSensitivity(value, sensitivityRef.current);
     value = scaleControlVector(value, speedLimitRef.current);
     if (productionInput && (productionInput.touchReady ?? (productionInput.ready && canUseManualControl)) && appActive && !leaving) { productionInput.onTurn(value); return; }
     if (__DEV__ && developmentInput?.ready && appActive && !leaving) developmentInput.onTurn(value);
-  }, [productionInput, canUseManualControl, developmentInput, appActive, leaving, renderedTouchGeneration]);
+  }, [productionInput, canUseManualControl, developmentInput, appActive, leaving, renderedTouchGeneration, resetControls]);
   const handleCancel = useCallback(() => {
     g20Gate.current.reset();
     g20MotionGate.current.reset();
@@ -1205,11 +1305,14 @@ export function ControlScreen({
   }, [handleCancel, interruptInput, resetControls]);
 
   const controlPrefsRevisionRef = useRef(0);
+  if (typeof workspaceSettings?.alertsEnabled === 'boolean' && controlPrefsRef.current.alertsEnabled !== workspaceSettings.alertsEnabled) {
+    controlPrefsRef.current = { ...controlPrefsRef.current, alertsEnabled: workspaceSettings.alertsEnabled };
+  }
   const updateControlPrefs = useCallback((patch: Partial<ControlUserPreferences>) => {
     controlPrefsRevisionRef.current++;
     const next: ControlUserPreferences = { ...controlPrefsRef.current, ...patch, version: 1 };
     controlPrefsRef.current = next;
-    void saveControlPreferences(next);
+    void patchControlPreferences(patch).catch(() => undefined);
   }, []);
 
   const prevVirtualDiscControlsRef = useRef(true);
@@ -1283,6 +1386,7 @@ export function ControlScreen({
       setAutoRecord(saved.autoRecord);
       setSoundVolumePercent(saved.soundVolumePercent);
       setVoiceBroadcastEnabled(saved.voiceBroadcastEnabled);
+      setForwardDirection(saved.forwardDirection);
       if (saved.docksExpanded !== null && landscapeDocksExpanded !== false) setDocksExpanded(saved.docksExpanded);
       if (saved.dualCameraEnabled !== null) setDualCameraEnabled(saved.dualCameraEnabled);
     }, () => {
@@ -1305,6 +1409,9 @@ export function ControlScreen({
   }, [lowLatencyMode, workspaceSettings?.onLowLatencyChange]);
 
   const autoRecordTriggeredRef = useRef(false);
+  useEffect(() => {
+    autoRecordTriggeredRef.current = false;
+  }, [operationTargetKey]);
   useEffect(() => {
     if (!autoRecord || !activeCaptureReceiving || !activeCaptureStream || !appActive || leaving) {
       autoRecordTriggeredRef.current = false;
@@ -1483,6 +1590,7 @@ export function ControlScreen({
           return { ...current, [action]: state };
         });
         if (operationGeneration.current === requestGeneration) setOperationMessage(null);
+        if (action === 'setZero') showHudNotice('电机标零已完成');
         return;
       }
       if (action !== 'recall') {
@@ -1501,9 +1609,9 @@ export function ControlScreen({
       settle(false, error);
     }
   }, [resetControls, setLocalOperationState]);
-  const runOperation = useCallback((action: ControlOperation, expectedGeneration: number, policyId?: string, confirmedIntent?: OperationConfirmation, options?: { skipConfirm?: boolean }) => {
+  const runOperation = useCallback((action: ControlOperation, expectedGeneration: number, policyId?: string, confirmedIntent?: OperationConfirmation, options?: { skipConfirm?: boolean; allowInSettings?: boolean }) => {
     if (!mountedRef.current || expectedGeneration !== operationGeneration.current) return;
-    if (settingsMenuRef.current) {
+    if (settingsMenuRef.current && !options?.allowInSettings) {
       if (action !== 'stop') return;
       closeSettingsMenu();
     }
@@ -1549,11 +1657,17 @@ export function ControlScreen({
       policySelectionRef.current = null;
       setPolicySelection(null);
     }
-    const needsConfirmation = action === 'enableMotor' || action === 'disableMotor' || action === 'setZero'
+    const needsConfirmation = action === 'enableMotor' || action === 'setZero'
+      || (action === 'disableMotor' && !options?.skipConfirm)
       || (action === 'switchPolicy' && !options?.skipConfirm);
     if (needsConfirmation) {
       if (!confirmedIntent) {
-        const intent = { action, policyId, generation: expectedGeneration };
+        const intent: OperationConfirmation = {
+          action,
+          policyId,
+          generation: expectedGeneration,
+          ...(options?.allowInSettings ? { allowInSettings: true } : {}),
+        };
         confirmationRef.current = intent;
         setConfirmation(intent);
         return;
@@ -1674,13 +1788,13 @@ export function ControlScreen({
         g20MotionGate.current.reset();
         revokeOperationIntent();
         resetControls();
-        interruptInput();
         const latestOp = operationContextRef.current;
-        if (latestOp.operationCallbacks?.stop && latestOp.runtimeState?.controlLink === 'connected') {
+        if (latestOp.operationCallbacks?.stop) {
           void Promise.resolve(latestOp.operationCallbacks.stop()).catch(() => {
             if (mountedRef.current) showHudNotice('停止未确认');
           });
         }
+        interruptInput();
         return;
       }
       if (layoutEditingRef.current || !context.observing || selectedSourceRef.current !== 'physical') return;
@@ -1770,14 +1884,66 @@ export function ControlScreen({
     });
   }, [g20Controller?.subscribe, interruptInput, revokeOperationIntent, resetControls]);
   useEffect(() => {
-    if (selectedInputSource === 'physical' && !physicalAvailable) setInputSource('touch');
-  }, [selectedInputSource, physicalAvailable, setInputSource]);
+    const prevActive = prevAppActiveForG20Ref.current;
+    prevAppActiveForG20Ref.current = appActive;
+    const isReading = Boolean(g20Controller?.state.reading);
+    const prevReading = prevG20ReadingRef.current;
+    prevG20ReadingRef.current = isReading;
+    const appStateForeground = !AppState?.currentState || AppState.currentState === 'active';
+    if (appActive) {
+      if (!prevReading && isReading) {
+        g20ExplicitlyStoppedRef.current = false;
+        g20ActiveBeforeSuspendRef.current = true;
+      } else if (isReading && !g20ExplicitlyStoppedRef.current) {
+        g20ActiveBeforeSuspendRef.current = true;
+      } else if (prevActive && !isReading && g20Controller?.state.status === 'stopped' && appStateForeground) {
+        g20ActiveBeforeSuspendRef.current = false;
+      }
+    }
+    if (selectedInputSource === 'physical' && appActive && !g20ExplicitlyStoppedRef.current) {
+      restorePhysicalOnResumeRef.current = true;
+    }
+    if (selectedInputSource === 'physical' && !physicalAvailable) {
+      setInputSource('touch', {
+        preservePhysicalRestore: (!appActive || restorePhysicalOnResumeRef.current) && !g20ExplicitlyStoppedRef.current,
+      });
+    }
+    if (!prevActive && appActive && !leaving && g20Controller?.state.available
+      && !g20Controller.state.reading && g20Controller.state.status === 'stopped'
+      && !g20ExplicitlyStoppedRef.current
+      && (g20ActiveBeforeSuspendRef.current || restorePhysicalOnResumeRef.current)) {
+      g20Controller.start();
+    }
+    if (appActive && restorePhysicalOnResumeRef.current && !g20ExplicitlyStoppedRef.current && physicalAvailable && selectedInputSource !== 'physical') {
+      setInputSource('physical');
+    }
+  }, [appActive, leaving, selectedInputSource, physicalAvailable, setInputSource, g20Controller]);
+  const handleStartG20 = useCallback((cancelControl = false) => {
+    g20ExplicitlyStoppedRef.current = false;
+    if (cancelControl) handleCancel();
+    g20Controller?.start();
+  }, [g20Controller, handleCancel]);
+  const handleStopG20 = useCallback((cancelControl = false) => {
+    g20ExplicitlyStoppedRef.current = true;
+    g20ActiveBeforeSuspendRef.current = false;
+    restorePhysicalOnResumeRef.current = false;
+    if (cancelControl) handleCancel();
+    if (selectedSourceRef.current === 'physical') {
+      setInputSource('touch');
+    }
+    g20Controller?.stop();
+  }, [g20Controller, handleCancel, setInputSource]);
   const openInputSettings = () => {
     const fromHudSettings = cameraHudActiveRef.current && settingsMenuRef.current;
     returnToSettingsRef.current = fromHudSettings;
     handleCancel();
     setInputSettingsOpen(true);
-    if (g20Controller?.state.available && !g20Controller.state.reading && g20Controller.state.status === 'stopped') {
+    if (
+      g20Controller?.state.available
+      && !g20Controller.state.reading
+      && g20Controller.state.status === 'stopped'
+      && !g20ExplicitlyStoppedRef.current
+    ) {
       g20Controller.start();
     }
     if (cameraHudActiveRef.current) {
@@ -1811,6 +1977,31 @@ export function ControlScreen({
   const closeAllHudSettings = () => {
     dismissHudSettingsForAction();
     handleCancel();
+  };
+  const leaveFirmwareSubview = (onLeave: () => void) => {
+    if (firmwareUpdateBusy && settingsSubview === 'firmware') {
+      if (Platform.OS === 'web') {
+        const confirmFn = typeof globalThis !== 'undefined'
+          ? (globalThis as { confirm?: (message?: string) => boolean }).confirm
+          : undefined;
+        if (typeof confirmFn !== 'function' || confirmFn('升级进行中，确认离开？')) {
+          onLeave();
+        }
+        return;
+      }
+      if (typeof Alert?.alert === 'function') {
+        Alert.alert(
+          '升级进行中',
+          '确认离开当前页面？',
+          [
+            { text: '继续等待', style: 'cancel' },
+            { text: '确定离开', style: 'destructive', onPress: onLeave },
+          ],
+        );
+        return;
+      }
+    }
+    onLeave();
   };
   const recallEnabled = canRecall === true && typeof onRecall === 'function' && appActive && !leaving && !operationInFlight && !visibleConfirmation && !selectingPolicy;
   const handleRecall = useCallback(() => {
@@ -1985,7 +2176,7 @@ export function ControlScreen({
   const configuredWidth = landscapeImmersiveStage ? stickArea.width || Math.max(0, effectiveViewportWidth * .91) : Math.max(0, layout.manualPanelWidth - 24);
   const configuredHeight = landscapeImmersiveStage
     ? stickArea.height || Math.max(0, hudUseColumns ? immersiveCanvasHeight - hudStickTop - hudStickBottom : immersiveCanvasHeight - immersiveTopInset - stickBottomInset)
-    : Math.min(240, Math.max(layout.joystickSize, viewport.height - 340));
+    : Math.min(240, Math.max(layout.joystickSize, immersiveCanvasHeight - 340));
   const configuredBaseSize = landscapeImmersiveStage ? immersiveJoystickSize : layout.joystickSize;
   // The label follows a 10 dp gap and a 24 dp line that scales with text size.
   const joystickLabelReserve = landscapeImmersiveStage ? 0 : Math.ceil(10 + 24 * (Number.isFinite(fontScale) ? Math.max(1, fontScale) : 1));
@@ -2023,7 +2214,7 @@ export function ControlScreen({
       onPress={revokeOperationIntent} style={styles.modeMenuDismiss} />
     <ControlPanelMotion testID="control-mode-menu" style={[styles.modeMenu, {
       top: 24 + hudHeaderHeight,
-      width: Math.min(348, Math.max(0, viewport.width - 32)), backgroundColor: hudSurface, borderColor: hudBorder
+      width: Math.min(348, Math.max(0, effectiveViewportWidth - 32)), backgroundColor: hudSurface, borderColor: hudBorder
     }]}>
       {glass.backdrop()}
       <ScrollView horizontal={!customPolicyCatalog} style={customPolicyCatalog ? { maxHeight: Math.max(160, (immersiveCanvasHeight || height) - 180), maxWidth: 340 } : undefined}
@@ -2082,7 +2273,7 @@ export function ControlScreen({
           <Text style={styles.immersiveIntentCancelText}>取消</Text>
         </Pressable>
         <Pressable accessibilityRole="button" accessibilityLabel="确认操作" testID="control-immersive-confirm" style={({ pressed }) => [styles.immersiveIntentBtn, styles.immersiveIntentConfirmBtn, pressed && styles.pressed]}
-          onPress={() => runOperation(visibleConfirmation.action, visibleConfirmation.generation, visibleConfirmation.policyId, visibleConfirmation)}>
+          onPress={() => runOperation(visibleConfirmation.action, visibleConfirmation.generation, visibleConfirmation.policyId, visibleConfirmation, visibleConfirmation.allowInSettings ? { allowInSettings: true } : undefined)}>
           <Text style={styles.immersiveIntentConfirmText}>确认操作</Text>
         </Pressable>
       </View>
@@ -2149,8 +2340,8 @@ export function ControlScreen({
       {signalKnown ? <Text style={[styles.referenceSignalText, { color: hudHeaderInk }]}>{immersiveSignalLabel}</Text> : null}
     </View>
     <View style={styles.referenceBattery} testID="control-telemetry-battery" accessible accessibilityLabel={immersiveBatteryMetricLabel + ' ' + immersiveBatteryLabel}>
-      <Ionicons name={immersiveBatteryKnown ? 'battery-full-outline' : 'battery-dead-outline'} size={Math.max(24, Math.min(40, viewport.width * .027))} color={immersiveBatteryKnown ? controlHudColors.green : hudHeaderMuted} />
-      <Text style={[styles.referenceBatteryText, { color: hudHeaderInk, fontSize: Math.max(14, Math.min(28, viewport.width * .018)) }]}>{immersiveBatteryLabel}</Text>
+      <Ionicons name={immersiveBatteryKnown ? 'battery-full-outline' : 'battery-dead-outline'} size={Math.max(24, Math.min(40, effectiveViewportWidth * .027))} color={immersiveBatteryKnown ? controlHudColors.green : hudHeaderMuted} />
+      <Text style={[styles.referenceBatteryText, { color: hudHeaderInk, fontSize: Math.max(14, Math.min(28, effectiveViewportWidth * .018)) }]}>{immersiveBatteryLabel}</Text>
     </View>
   </View>;
 
@@ -2234,6 +2425,7 @@ export function ControlScreen({
     if (!dismissWorkspaceOverlayRef) return;
     dismissWorkspaceOverlayRef.current = () => {
       if (confirmingHighSpeed) setConfirmingHighSpeed(false);
+      else if (visibleConfirmation) cancelPendingOperations();
       else if (mediaGalleryOpen) setMediaGalleryOpen(false);
       else if (lingtuControl.pickingMap) lingtuControl.setPickingMap(false);
       else if (statusCardOpen) setStatusCardOpen(false);
@@ -2248,9 +2440,12 @@ export function ControlScreen({
       else if (gestureLibraryOpen) closeRecovery();
       else if (joystickSettingsOpen) closeJoystickSettings();
       else if (inputSettingsOpen) closeInputSettings();
-      else if (settingsMenuRef.current && settingsSubview !== 'tabs') setSettingsSubview('tabs');
+      else if (settingsMenuRef.current && settingsSubview !== 'tabs') leaveFirmwareSubview(() => {
+        setFirmwareWizardStep('firmware');
+        setSettingsSubview('tabs');
+      });
       else if (recoveryOperator.confirming) recoveryOperator.dismiss();
-      else if (settingsMenuRef.current || postureMenuOpen || visibleConfirmation || selectingPolicy) handleCancel();
+      else if (settingsMenuRef.current || postureMenuOpen || selectingPolicy) handleCancel();
       else return false;
       return true;
     };
@@ -2401,7 +2596,7 @@ export function ControlScreen({
     void onSetBodyHeightMode(enabled)
       .then(() => {
         if (!mountedRef.current) return;
-        showHudNotice(enabled ? '已进入升降模式' : '已切换平地模式');
+        showHudNotice(enabled ? '已进入升降模式' : '已退出升降模式');
       })
       .catch(caught => {
         if (!mountedRef.current) return;
@@ -2466,21 +2661,64 @@ export function ControlScreen({
   };
   const zeroReadiness = maintenanceReadiness('setZero');
   const clearFaultReadiness = maintenanceReadiness('clearMotorFault');
+  useEffect(() => {
+    if (!faultPanelOpen || !clearFaultReadiness.ready || !immersiveConnectionReady) {
+      resetClearFaultConfirm();
+    }
+  }, [faultPanelOpen, clearFaultReadiness.ready, immersiveConnectionReady, resetClearFaultConfirm]);
+  useEffect(() => () => {
+    if (clearFaultConfirmTimerRef.current) {
+      clearTimeout(clearFaultConfirmTimerRef.current);
+      clearFaultConfirmTimerRef.current = null;
+    }
+  }, []);
+  const handleFaultPanelClear = () => {
+    if (!clearFaultReadiness.ready) return;
+    if (!clearFaultConfirming) {
+      if (clearFaultConfirmTimerRef.current) clearTimeout(clearFaultConfirmTimerRef.current);
+      setClearFaultConfirming(true);
+      clearFaultConfirmTimerRef.current = setTimeout(() => {
+        clearFaultConfirmTimerRef.current = null;
+        if (mountedRef.current) setClearFaultConfirming(false);
+      }, 3500);
+      return;
+    }
+    resetClearFaultConfirm();
+    runOperation('clearMotorFault', renderGeneration);
+  };
   const sitReadiness = visibleConfirmation || selectingPolicy
     ? { ready: false, blockedReason: '请先确认或取消当前操作。' }
     : getControlOperationReadiness({ action: 'sit', readiness: operationReadiness, callbacks: operationCallbacks, runtimeState, foreground: appActive, leaving, inFlight: operationInFlight !== null });
-  const runFromSettings = (action: 'setZero' | 'clearMotorFault' | 'playGesture' | 'switchPolicy' | 'sit', argument?: string) => {
-    closeSettingsMenu();
-    runOperation(action, renderGeneration, argument);
+  const disableMotorReadiness = visibleConfirmation || selectingPolicy
+    ? { ready: false, blockedReason: '请先确认或取消当前操作。' }
+    : getControlOperationReadiness({ action: 'disableMotor', readiness: operationReadiness, callbacks: operationCallbacks, runtimeState, foreground: appActive, leaving, inFlight: operationInFlight !== null });
+  const runFromSettings = (
+    action: 'setZero' | 'clearMotorFault' | 'playGesture' | 'switchPolicy' | 'sit' | 'disableMotor',
+    argument?: string,
+    options?: { keepSettingsOpen?: boolean; skipConfirm?: boolean },
+  ) => {
+    if (!options?.keepSettingsOpen) closeSettingsMenu();
+    runOperation(action, renderGeneration, argument, undefined, {
+      allowInSettings: options?.keepSettingsOpen,
+      skipConfirm: options?.skipConfirm,
+    });
   };
   const landscapePostures = (['stand', 'sit', 'prone', ...(recovery ? ['recover' as const] : [])] as const).map(id => {
     const label = id === 'stand' ? '站立' : id === 'sit' ? '坐下' : id === 'prone' ? '趴下' : '摔倒恢复';
     const action = id === 'stand' ? 'stand' as const : id === 'sit' ? 'sit' as const : null;
     if (id === 'recover') {
-      const followUp = recoveryOperator.view.actions.exit.enabled ? 'exit' as const : recoveryOperator.view.actions.cancel.enabled ? 'cancel' as const : null;
+      const followUp = recoveryOperator.view.actions.exit.enabled
+        ? 'exit' as const
+        : (recoveryOperator.view.actions.cancel.enabled || recoveryOperator.starting)
+          ? 'cancel' as const
+          : null;
       if (followUp) return {
-        id, label: recoveryOperator.view.actions[followUp].label, disabled: recoveryOperator.pending, selected: false,
-        hint: recoveryOperator.view.phaseLabel, onPress: () => recoveryOperator.followUp(followUp),
+        id,
+        label: recoveryOperator.view.actions[followUp].label,
+        disabled: followUp === 'cancel' ? recoveryOperator.cancelPending : recoveryOperator.pending,
+        selected: false,
+        hint: recoveryOperator.view.phaseLabel,
+        onPress: () => recoveryOperator.followUp(followUp),
       };
       return {
         id, label: recoveryOperator.view.actions.begin.label, disabled: !recoveryOperator.beginEnabled, selected: false,
@@ -2542,7 +2780,13 @@ export function ControlScreen({
   );
   // Keep E-Stop live whenever robot control is connected or voice/LingTu motion is active,
   // and never lock out repeat E-Stop taps even while a previous stop RPC is still pending or unconfirmed.
-  const lingtuStopActive = Boolean(lingtuControl.available || lingtuControl.origin);
+  const lingtuStopActive = Boolean(
+    lingtuControl.origin
+    || lingtuControl.available
+    || lingtuControl.state !== null
+    || lingtuAutonomousSticky
+    || lingtuControl.estopUnconfirmed,
+  );
   const hudStopDisabled = !stopReadiness.ready && !voiceStopActive && !lingtuStopActive;
   const handleEmergencyStop = () => {
     dismissHudSettingsForAction();
@@ -2586,6 +2830,8 @@ export function ControlScreen({
     displayReason: recoveryOperator.displayReason,
     confirming: recoveryOperator.confirming,
     pending: recoveryOperator.pending,
+    cancelPending: recoveryOperator.cancelPending,
+    canCancelStarting: recoveryOperator.starting,
     error: recoveryOperator.error,
     showActions: !cameraHud,
     variant: cameraHud ? 'landscape' : 'portrait',
@@ -2600,6 +2846,7 @@ export function ControlScreen({
   }) : null;
   const toggleDualCamera = () => {
     const next = !dualCameraEnabled;
+    depthAutoEnabledDualRef.current = false;
     setDualCameraEnabled(next);
     if (!next && depthModeActive) setDepthModeActive(false);
     updateControlPrefs({ dualCameraEnabled: next });
@@ -2614,6 +2861,7 @@ export function ControlScreen({
     handleCancel();
     const next: HudForwardDirection = forwardDirection === 'front' ? 'rear' : 'front';
     setForwardDirection(next);
+    updateControlPrefs({ forwardDirection: next });
     const label = next === 'rear' ? '已切换为后向操控' : '已恢复前向操控';
     showHudNotice(label);
     playControlFeedbackCue(label, soundVolumePercent, voiceBroadcastEnabled, {
@@ -2730,7 +2978,7 @@ export function ControlScreen({
   const turnStickSpec = { axis: 'x' as const, label: '转向', onActiveChange: offlinePreview ? (active: boolean) => previewTouchActive('turn', active) : (active: boolean) => touchActive('turn', active), onChange: offlinePreview ? handleOfflinePreviewTurn : productionInput || developmentInput ? handleTurn : ignoreLocalInput, onSample: !offlinePreview && productionInput ? handleTurn : undefined, testID: 'control-turn-stick' };
   const hudSettingsVisible = settingsMenuOpen || joystickSettingsOpen || Boolean(inputSettingsOpen && g20Controller);
   const activeHudSubview: ControlSettingsSubview = joystickSettingsOpen ? 'layout' : inputSettingsOpen && g20Controller ? 'input' : settingsSubview;
-  const showLandscapeRecovery = Boolean(cameraHud && recovery && (recoveryOperator.confirming || recoveryOperator.error || recoveryOperator.view.sessionActive));
+  const showLandscapeRecovery = Boolean(cameraHud && recovery && (recoveryOperator.confirming || recoveryOperator.starting || recoveryOperator.error || recoveryOperator.view.sessionActive));
   const lastOpenSettingsSignalRef = useRef(0);
   useEffect(() => {
     const next = openSettingsSignal ?? 0;
@@ -2830,7 +3078,7 @@ export function ControlScreen({
     return () => clearTimeout(timer);
   }, [rawSessionError, isCriticalSessionError]);
   const passiveFeedbackSuppressed = Boolean(
-    settingsMenuOpen || statusCardOpen || lingtuControl.panelOpen || lingtuControl.pickingMap || leftCategory === 'action' || voiceChat.open
+    settingsMenuOpen || statusCardOpen || lingtuControl.panelOpen || lingtuControl.pickingMap || voiceChat.open
     || bodyHeightPanelOpen || speedLimitExpanded || faultPanelOpen || joystickSettingsOpen || inputSettingsOpen,
   );
   const visibleSessionError = rawSessionError
@@ -2871,6 +3119,8 @@ export function ControlScreen({
       onToggleStatusCard: toggleStatusCard,
       inputSource: selectedInputSource,
       clearFaultReady: clearFaultReadiness.ready,
+      clearFaultConfirming,
+      onFaultPanelClear: clearFaultReadiness.ready ? handleFaultPanelClear : undefined,
       onClearFault: clearFaultReadiness.ready ? () => runOperation('clearMotorFault', renderGeneration) : undefined,
       statusCardOverlay: statusCardOpen ? (
         <StatusBentoCard
@@ -3042,29 +3292,32 @@ export function ControlScreen({
         setSettingsMenuOpen(true);
       },
       settingsOpen: hudSettingsVisible,
-      onCloseSettings: closeAllHudSettings,
+      onCloseSettings: () => leaveFirmwareSubview(closeAllHudSettings),
       settingsLabel: '设置',
       settingsMenu: hudSettingsVisible ? renderControlSettings({
         width: effectiveSafeWidth,
         height: effectiveSafeHeight,
         category: settingsCategory,
         onCategory: next => {
-          setSettingsSubview('tabs');
-          setSettingsCategory(next);
-          if (normalizeSettingsCategory(next) === '机器狗维护' && gestureLinkReady && robotGestures.length === 0 && !gestureListUnimplemented) {
-            refreshGestureCatalog();
-          }
+          leaveFirmwareSubview(() => {
+            setSettingsSubview('tabs');
+            setSettingsCategory(next);
+            if (normalizeSettingsCategory(next) === '机器狗维护' && gestureLinkReady && robotGestures.length === 0 && !gestureListUnimplemented) {
+              refreshGestureCatalog();
+            }
+          });
         },
         subview: activeHudSubview,
         subviewTitle: activeHudSubview === 'layout' ? '摇杆布局' : activeHudSubview === 'input' ? '手柄校准' : activeHudSubview === 'privacy' ? '数据与隐私' : activeHudSubview === 'zeroing' ? '电机标零教程' : activeHudSubview === 'firmware' ? '固件更新' : '设置',
         subviewHeaderAccessory: activeHudSubview === 'firmware'
           ? <FirmwareHeaderSteps
+            disabled={firmwareUpdateBusy}
             onSelectStep={setFirmwareWizardStep}
             step={firmwareWizardStep}
             stepOneDone={firmwareStepOneReady}
           />
           : null,
-        onBackSubview: activeHudSubview === 'layout' ? closeJoystickSettings : activeHudSubview === 'input' ? closeInputSettings : () => { setFirmwareWizardStep('firmware'); setSettingsSubview('tabs'); },
+        onBackSubview: activeHudSubview === 'layout' ? closeJoystickSettings : activeHudSubview === 'input' ? closeInputSettings : () => leaveFirmwareSubview(() => { setFirmwareWizardStep('firmware'); setSettingsSubview('tabs'); }),
         onOpenPrivacySubview: () => setSettingsSubview('privacy'),
         subviewContent: activeHudSubview === 'layout'
           ? renderLayoutEditor(true)
@@ -3073,8 +3326,8 @@ export function ControlScreen({
               embedded
               state={g20Controller.state}
               source={selectedInputSource}
-              onStart={() => { g20Controller.start(); }}
-              onStop={() => { g20Controller.stop(); }}
+              onStart={() => { handleStartG20(false); }}
+              onStop={() => { handleStopG20(false); }}
               onBeginCalibration={() => { g20Controller.beginCalibration(); }}
               onLearnAxis={axis => { g20Controller.learnAxis(axis); }}
               onLearnButton={action => { g20Controller.learnButton(action); }}
@@ -3091,6 +3344,7 @@ export function ControlScreen({
                 wizardStep={firmwareWizardStep}
                 onWizardStepChange={setFirmwareWizardStep}
                 onStepOneReadyChange={setFirmwareStepOneReady}
+                onBusyChange={setFirmwareUpdateBusy}
                 onEnterSafeState={onEnterFirmwareSafeState}
                 onQuickConnectRobot={async (nextHost, nextPort = 13145, meta) => {
                   const cleanHost = nextHost.trim();
@@ -3114,7 +3368,7 @@ export function ControlScreen({
           updateControlPrefs({ showOverlay: next });
           return next;
         }),
-        onClose: closeAllHudSettings,
+        onClose: () => leaveFirmwareSubview(closeAllHudSettings),
         onLayout: openJoystickSettings,
         onInput: g20Controller ? openInputSettings : undefined,
         onConnection: onOpenConnection || onOpenConnectionDiagnostics ? () => openView(onOpenConnection || onOpenConnectionDiagnostics) : undefined,
@@ -3172,7 +3426,11 @@ export function ControlScreen({
         onToggleForwardDirection: () => {
           resetControls();
           interruptInput();
-          setForwardDirection(prev => prev === 'front' ? 'rear' : 'front');
+          setForwardDirection(prev => {
+            const next = prev === 'front' ? 'rear' : 'front';
+            updateControlPrefs({ forwardDirection: next });
+            return next;
+          });
         },
         speedLimitPercent,
         onChangeSpeedLimit: next => {
@@ -3225,7 +3483,7 @@ export function ControlScreen({
           updateControlPrefs({ accentTone: next });
         },
         hotspotScanPulse,
-        appVersionLabel: formatInstalledAppVersionLabel(),
+        appVersionLabel: getInstalledAppVersionLabel(),
         appUpdateBusy,
         appDownloadBusy,
         appUpdateStatusLabel,
@@ -3237,8 +3495,8 @@ export function ControlScreen({
             onStatus: label => {
               if (mountedRef.current) setAppUpdateStatusLabel(label);
             },
-          }).catch(() => {
-            if (mountedRef.current) setAppUpdateStatusLabel('下载失败');
+          }).catch((err) => {
+            if (mountedRef.current) setAppUpdateStatusLabel(formatAppUpdateDownloadError(err));
           }).finally(() => {
             if (mountedRef.current) setAppDownloadBusy(false);
           });
@@ -3254,15 +3512,15 @@ export function ControlScreen({
             onAvailable: info => {
               if (mountedRef.current) setAvailableAppUpdate(info);
             },
-            onDownloadError: () => {
-              if (mountedRef.current) setAppUpdateStatusLabel('下载失败');
+            onDownloadError: (reason) => {
+              if (mountedRef.current) setAppUpdateStatusLabel(reason || '下载失败');
             },
             onDownloadStateChange: downloading => {
               if (mountedRef.current) setAppDownloadBusy(downloading);
             },
           })
-            .catch(() => {
-              if (mountedRef.current) setAppUpdateStatusLabel('检查失败');
+            .catch((err) => {
+              if (mountedRef.current) setAppUpdateStatusLabel(formatAppUpdateCheckError(err));
             })
             .finally(() => {
               if (mountedRef.current) setAppUpdateBusy(false);
@@ -3369,6 +3627,7 @@ export function ControlScreen({
         onHotspotRenamed: (info) => {
           showHudNotice(`热点已改为 ${info.ssid}`);
           const activeHost = firmwareUpdateHost ?? videoProbeHost ?? null;
+          workspaceSettings?.connection?.onHotspotSsidRenamed?.(info.ssid, activeHost);
           if (activeHost === '192.168.50.1' && info.reloadScheduled) {
             if (settingsHotspotRescanTimerRef.current) clearTimeout(settingsHotspotRescanTimerRef.current);
             settingsHotspotRescanTimerRef.current = setTimeout(() => {
@@ -3389,13 +3648,27 @@ export function ControlScreen({
           ? async (nextIp: string) => {
             const cleanIp = nextIp.trim();
             if (!cleanIp) return false;
-            settingsHotspotReleaseRef.current();
+            const handoverGen = ++wifiHandoverGenRef.current;
+            const prev = workspaceSettings.connection!.connectedRobot;
+            await Promise.resolve(settingsHotspotReleaseRef.current());
+            await new Promise(resolve => setTimeout(resolve, 600));
+            if (!mountedRef.current || wifiHandoverGenRef.current !== handoverGen) return false;
             setHostDraft(cleanIp);
             setPortDraft('13145');
-            const ok = await workspaceSettings.connection!.onConnectControl(cleanIp, 13145);
-            if (ok && mountedRef.current) {
+            const ok = await workspaceSettings.connection!.onConnectControl(cleanIp, 13145, {
+              ...(prev?.id ? { id: prev.id } : {}),
+              ...(prev?.name ? { name: prev.name } : {}),
+              ...(prev?.model ? { model: prev.model } : {}),
+              channel: 'wifi',
+              ...(prev?.hotspotSsid ? { hotspotSsid: prev.hotspotSsid } : {}),
+              ...(prev?.firmwareVersion ? { firmwareVersion: prev.firmwareVersion } : {}),
+            });
+            if (!mountedRef.current || wifiHandoverGenRef.current !== handoverGen) return ok;
+            if (ok) {
               closeAllHudSettings();
               showHudNotice(`已连 ${cleanIp}`);
+            } else {
+              showHudNotice('切网连接失败');
             }
             return ok;
           }
@@ -3419,6 +3692,7 @@ export function ControlScreen({
               setInlineConnMsg('地址无效');
               return;
             }
+            wifiHandoverGenRef.current += 1;
             setInlineConnBusy(true);
             setInlineConnMsg(null);
             void workspaceSettings.connection!.onConnectControl(cleanHost, parsedPort)
@@ -3442,6 +3716,7 @@ export function ControlScreen({
               setInlineConnMsg('地址无效');
               return false;
             }
+            wifiHandoverGenRef.current += 1;
             setHostDraft(cleanHost);
             setPortDraft(String(nextPort));
             setInlineConnBusy(true);
@@ -3464,6 +3739,7 @@ export function ControlScreen({
             }
           },
           onDisconnect: async () => {
+            wifiHandoverGenRef.current += 1;
             setInlineConnBusy(true);
             setInlineConnMsg(null);
             try {
@@ -3502,7 +3778,15 @@ export function ControlScreen({
           setSettingsSubview('zeroing');
         },
         sitReadyForZeroing: sitReadiness.ready,
-        onSitForZeroing: sitReadiness.ready ? () => runFromSettings('sit') : undefined,
+        onSitForZeroing: sitReadiness.ready ? () => runFromSettings('sit', undefined, { keepSettingsOpen: true }) : undefined,
+        disableMotorReadyForZeroing: disableMotorReadiness.ready
+          && runtimeState?.controlLink === 'connected'
+          && (runtimeState.fsmState === 'grounded' || runtimeState.posture === 'sitting'),
+        onDisableMotorForZeroing: (disableMotorReadiness.ready
+          && runtimeState?.controlLink === 'connected'
+          && (runtimeState.fsmState === 'grounded' || runtimeState.posture === 'sitting'))
+          ? () => runFromSettings('disableMotor', undefined, { keepSettingsOpen: true })
+          : undefined,
         controlLeaseActiveForZeroing: Boolean(controlSession?.leaseActive || runtimeState?.controlAuthority === 'held'),
         onReleaseControlForZeroing: controlSession?.leaseActive ? () => controlSession.onRelease() : undefined,
         clearFaultReady: clearFaultReadiness.ready,
@@ -3569,7 +3853,15 @@ export function ControlScreen({
       onToggleDepth: () => {
         const next = !depthModeActive;
         setDepthModeActive(next);
-        if (next && !dualCameraEnabled) setDualCameraEnabled(true);
+        if (next) {
+          if (!dualCameraEnabled) {
+            depthAutoEnabledDualRef.current = true;
+            setDualCameraEnabled(true);
+          }
+        } else if (depthAutoEnabledDualRef.current) {
+          depthAutoEnabledDualRef.current = false;
+          setDualCameraEnabled(false);
+        }
       },
       depthPreview: depthModeActive ? (
         <DepthSnapshotView
@@ -3654,13 +3946,15 @@ export function ControlScreen({
         surfaceTone: 'dark',
         variant: 'wing',
       }) : null,
-      lingtuModeLabel: lingtuControl.available ? lingtuControl.modeLabel : undefined,
-      lingtuModeTone: lingtuControl.available ? lingtuControl.modeTone : undefined,
+      lingtuModeLabel: (lingtuControl.available || lingtuControl.estopActive || lingtuControl.estopUnconfirmed) ? lingtuControl.modeLabel : undefined,
+      lingtuModeTone: (lingtuControl.available || lingtuControl.estopActive || lingtuControl.estopUnconfirmed) ? lingtuControl.modeTone : undefined,
       lingtuPanelOpen: lingtuControl.available && lingtuControl.panelOpen,
       lingtuAvoidAvailable: Boolean(
         lingtuControl.available
         && lingtuControl.state
-        && !lingtuControl.state.estopActive
+        && !lingtuControl.estopActive
+        && lingtuControl.state.estopStateKnown !== false
+        && !lingtuControl.estopUnconfirmed
         && (lingtuControl.state.mode === 'teleop' || lingtuControl.state.mode === 'teleop_avoid'),
       ),
       lingtuAvoidActive: lingtuControl.state?.mode === 'teleop_avoid',
@@ -3688,7 +3982,7 @@ export function ControlScreen({
         }
         lingtuControl.setPanelOpen(next);
       } : undefined,
-      lingtuPanel: lingtuControl.available ? (
+      lingtuPanel: (lingtuControl.available || lingtuControl.estopActive || lingtuControl.estopUnconfirmed) ? (
         <LingtuModePanel
           accentTone={accentTone}
           controller={lingtuControl}
@@ -3759,11 +4053,27 @@ export function ControlScreen({
       accentTone,
       alertsEnabled: hudAlertsEnabled,
       onStickFrameLayout: handleStickArea,
-      video: videoPresentation || videoFrame ? <ControlVideoSurface presentation={videoPresentation} surface={videoFrame} active={appActive && !leaving} onInterrupted={handleCancel}
-        backgroundColor="transparent" statusColor="#CFCFCF" /> : null,
+      video: !mediaGalleryOpen && (videoPresentation || videoFrame) ? (
+        <ControlVideoSurface
+          presentation={videoPresentation}
+          surface={primaryCamera === 'front' ? videoFrame : (useProbeFallback ? videoFrame : (videoPipSurface ?? videoFrame))}
+          active={appActive && !leaving}
+          onInterrupted={handleCancel}
+          backgroundColor="transparent"
+          statusColor="#CFCFCF"
+        />
+      ) : null,
       videoReceiving: videoPresentation?.phase === 'receiving',
-      rearVideo: effectiveRearVideo || effectiveRearSurface ? <ControlVideoSurface presentation={effectiveRearVideo} surface={effectiveRearSurface} active={appActive && !leaving} onInterrupted={() => { }}
-        backgroundColor="transparent" statusColor="#CFCFCF" /> : null,
+      rearVideo: !mediaGalleryOpen && (effectiveRearVideo || effectiveRearSurface || rearVideoMainSurface) ? (
+        <ControlVideoSurface
+          presentation={effectiveRearVideo}
+          surface={primaryCamera === 'rear' ? (rearVideoMainSurface ?? effectiveRearSurface) : effectiveRearSurface}
+          active={appActive && !leaving}
+          onInterrupted={() => { }}
+          backgroundColor="transparent"
+          statusColor="#CFCFCF"
+        />
+      ) : null,
       rearVideoReceiving: effectiveRearVideo?.phase === 'receiving',
       feedback: activeOperationFeedback,
       confirmation: renderImmersiveIntent(),
@@ -3805,22 +4115,25 @@ export function ControlScreen({
     {settingsMenuOpen ? renderControlSettings({
       width: effectiveSafeWidth, height: effectiveSafeHeight, category: settingsCategory,
       onCategory: next => {
-        setSettingsSubview('tabs');
-        setSettingsCategory(next);
-        if (normalizeSettingsCategory(next) === '机器狗维护' && gestureLinkReady && robotGestures.length === 0 && !gestureListUnimplemented) {
-          refreshGestureCatalog();
-        }
+        leaveFirmwareSubview(() => {
+          setSettingsSubview('tabs');
+          setSettingsCategory(next);
+          if (normalizeSettingsCategory(next) === '机器狗维护' && gestureLinkReady && robotGestures.length === 0 && !gestureListUnimplemented) {
+            refreshGestureCatalog();
+          }
+        });
       },
       subview: settingsSubview,
       subviewTitle: settingsSubview === 'firmware' ? '固件更新' : settingsSubview === 'privacy' ? '数据与隐私' : settingsSubview === 'zeroing' ? '电机标零教程' : '设置',
       subviewHeaderAccessory: settingsSubview === 'firmware'
         ? <FirmwareHeaderSteps
+          disabled={firmwareUpdateBusy}
           onSelectStep={setFirmwareWizardStep}
           step={firmwareWizardStep}
           stepOneDone={firmwareStepOneReady}
         />
         : null,
-      onBackSubview: () => { setFirmwareWizardStep('firmware'); setSettingsSubview('tabs'); },
+      onBackSubview: () => leaveFirmwareSubview(() => { setFirmwareWizardStep('firmware'); setSettingsSubview('tabs'); }),
       subviewContent: settingsSubview === 'firmware'
         ? <FirmwareUpdateScreen
           embedded
@@ -3829,6 +4142,7 @@ export function ControlScreen({
           wizardStep={firmwareWizardStep}
           onWizardStepChange={setFirmwareWizardStep}
           onStepOneReadyChange={setFirmwareStepOneReady}
+          onBusyChange={setFirmwareUpdateBusy}
           onEnterSafeState={onEnterFirmwareSafeState}
           onQuickConnectRobot={async (nextHost, nextPort = 13145, meta) => {
             const cleanHost = nextHost.trim();
@@ -3854,7 +4168,7 @@ export function ControlScreen({
       },
       showVirtualDiscControls,
       onToggleVirtualDiscControls: toggleVirtualDiscControls,
-      onOverlay: () => setShowTelemetry(value => !value), onClose: handleCancel,
+      onOverlay: () => setShowTelemetry(value => !value), onClose: () => leaveFirmwareSubview(handleCancel),
       onLayout: openJoystickSettings, onInput: g20Controller ? openInputSettings : undefined,
       onConnection: onOpenConnection || onOpenConnectionDiagnostics ? () => openView(onOpenConnection || onOpenConnectionDiagnostics) : undefined,
       onDiagnostics: onOpenJointStatus || onOpenConnectionDiagnostics ? () => openView(onOpenJointStatus || onOpenConnectionDiagnostics) : undefined,
@@ -3977,8 +4291,8 @@ export function ControlScreen({
   if (inputSettingsOpen && g20Controller && !cameraHud) return <G20InputPanel
     header={isLandscape ? renderControlHeader(closeInputSettings) : undefined} media={{ presentation: video, surface: videoSurface, active: appActive && !leaving, onInterrupted: handleCancel }}
     state={g20Controller.state} source={selectedInputSource}
-    onStart={() => { handleCancel(); g20Controller.start(); }}
-    onStop={() => { handleCancel(); g20Controller.stop(); }}
+    onStart={() => { handleStartG20(true); }}
+    onStop={() => { handleStopG20(true); }}
     onBeginCalibration={() => { handleCancel(); g20Controller.beginCalibration(); }}
     onLearnAxis={axis => { handleCancel(); g20Controller.learnAxis(axis); }}
     onLearnButton={action => { handleCancel(); g20Controller.learnButton(action); }}

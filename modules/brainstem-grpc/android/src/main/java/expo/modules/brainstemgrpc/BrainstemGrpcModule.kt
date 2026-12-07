@@ -429,10 +429,20 @@ class BrainstemGrpcModule : Module() {
       runControl(sessionId, promise, allowBusy = true) { session, _ -> session.emergencyStop() }
     }.runOnQueue(Queues.MAIN)
     AsyncFunction("readRecoveryStatus") { sessionId: String, promise: Promise ->
-      runControl(sessionId, promise) { session, _ -> session.recovery("status") }
+      val recoveryEpoch = synchronized(lock) { control?.takeIf { it.id == sessionId }?.captureRecoveryEpoch() }
+      runControl(sessionId, promise) { session, epoch -> session.recovery("status", epoch, recoveryEpoch) }
     }.runOnQueue(Queues.MAIN)
     AsyncFunction("recoveryCommand") { sessionId: String, command: String, promise: Promise ->
-      runControl(sessionId, promise) { session, _ -> session.recovery(command) }
+      if (command == "cancel") {
+        val selected = synchronized(lock) { control?.takeIf { it.id == sessionId } }
+        selected?.haltRecoveryOnly()
+        runControl(sessionId, promise, allowBusy = true, enforceEpoch = true) { session, epoch ->
+          session.cancelRecovery(epoch)
+        }
+      } else {
+        val recoveryEpoch = synchronized(lock) { control?.takeIf { it.id == sessionId }?.captureRecoveryEpoch() }
+        runControl(sessionId, promise) { session, epoch -> session.recovery(command, epoch, recoveryEpoch) }
+      }
     }.runOnQueue(Queues.MAIN)
     AsyncFunction("setRecoveryHeartbeat") { sessionId: String, enabled: Boolean ->
       synchronized(lock) { control?.takeIf { it.id == sessionId }?.setRecoveryHeartbeat(enabled) }
@@ -887,7 +897,6 @@ class BrainstemGrpcModule : Module() {
       active?.let { read -> finish(read, "cancelled") }
       controlPeer = null
       controlOpening = promise
-      acquireControlWifiLock()
       val generation = ++controlGeneration
       val timeout = timer.schedule({
         val staleCandidate = synchronized(lock) {
@@ -938,6 +947,7 @@ class BrainstemGrpcModule : Module() {
               return@synchronized
             }
             controlOpening = null; control = candidate; controlPeer = IdentityChoice(host, port, alias, lanDev)
+            acquireControlWifiLock()
             promise.resolve(value + mapOf("requestId" to requestId, "transport" to if (lanDev) "grpc-lan" else "grpc-mtls",
               "clientIdentitySelected" to !lanDev, "mutualTlsVerified" to !lanDev) +
               if (lanDev) mapOf("sessionPrincipal" to principal) else emptyMap())
@@ -955,7 +965,13 @@ class BrainstemGrpcModule : Module() {
     }
   }
 
-  private fun runControl(sessionId: String, promise: Promise, allowBusy: Boolean = false, operation: (ControlSession, Long) -> Map<String, Any>) {
+  private fun runControl(
+    sessionId: String,
+    promise: Promise,
+    allowBusy: Boolean = false,
+    enforceEpoch: Boolean = !allowBusy,
+    operation: (ControlSession, Long) -> Map<String, Any>,
+  ) {
     synchronized(lock) {
       val selected = control
       if (destroyed || paused || !isForeground()) { reject(promise, "background"); return }
@@ -971,7 +987,7 @@ class BrainstemGrpcModule : Module() {
         var failure: String? = null
         try {
           synchronized(lock) { if (control !== selected || paused || destroyed) throw ControlSession.Failure("cancelled") }
-          if (!allowBusy) selected.requireEpoch(expectedEpoch)
+          if (enforceEpoch) selected.requireEpoch(expectedEpoch)
           value = operation(selected, expectedEpoch)
         } catch (error: Exception) {
           failure = (error as? ControlSession.Failure)?.code ?: "invalid_response"
@@ -982,7 +998,7 @@ class BrainstemGrpcModule : Module() {
         synchronized(lock) {
           if (failure != null) reject(promise, failure)
           else if (control === selected && !paused && !destroyed && isForeground()
-              && (allowBusy || selected.captureEpoch() == expectedEpoch)) promise.resolve(value)
+              && (!enforceEpoch || selected.captureEpoch() == expectedEpoch)) promise.resolve(value)
           else reject(promise, "cancelled")
         }
       }

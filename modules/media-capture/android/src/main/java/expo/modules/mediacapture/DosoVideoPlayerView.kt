@@ -25,6 +25,7 @@ class DosoVideoPlayerView(
   private var wantPaused: Boolean = false
   private var wantMuted: Boolean = false
   private var isPrepared: Boolean = false
+  private var isEnded: Boolean = false
   private var durationMs: Int = 0
   private var mediaPlayer: MediaPlayer? = null
 
@@ -48,10 +49,12 @@ class DosoVideoPlayerView(
       Gravity.CENTER,
     )
     addView(videoView, params)
+    videoView.setZOrderMediaOverlay(true)
 
     videoView.setOnPreparedListener { mp ->
       mediaPlayer = mp
       isPrepared = true
+      isEnded = false
       durationMs = mp.duration.coerceAtLeast(0)
       applyVolume(mp)
       if (wantPaused) {
@@ -67,6 +70,8 @@ class DosoVideoPlayerView(
 
     videoView.setOnCompletionListener {
       stopTick()
+      isEnded = true
+      wantPaused = true
       emitState(playing = false, positionMs = durationMs, ready = true, ended = true, error = null)
     }
 
@@ -84,6 +89,7 @@ class DosoVideoPlayerView(
     currentUri = clean
     stopTick()
     isPrepared = false
+    isEnded = false
     durationMs = 0
     mediaPlayer = null
     if (clean == null) {
@@ -109,11 +115,19 @@ class DosoVideoPlayerView(
       emitState(playing = false, positionMs = pos, ready = true, ended = false, error = null)
     } else {
       val pos = try { videoView.currentPosition } catch (_: Throwable) { 0 }
-      if (durationMs > 0 && pos >= durationMs - 150) {
+      val restarted = isEnded || (durationMs > 0 && pos >= durationMs - 150)
+      if (restarted) {
         videoView.seekTo(0)
+        isEnded = false
       }
       videoView.start()
-      emitState(playing = true, positionMs = videoView.currentPosition, ready = true, ended = false, error = null)
+      emitState(
+        playing = true,
+        positionMs = if (restarted) 0 else videoView.currentPosition,
+        ready = true,
+        ended = false,
+        error = null,
+      )
       scheduleTick()
     }
   }
@@ -125,6 +139,7 @@ class DosoVideoPlayerView(
 
   fun seekToPositionMs(positionMs: Int) {
     if (!isPrepared) return
+    isEnded = false
     val clamped = positionMs.coerceIn(0, durationMs.coerceAtLeast(0))
     videoView.seekTo(clamped)
     val playing = try { videoView.isPlaying } catch (_: Throwable) { false }

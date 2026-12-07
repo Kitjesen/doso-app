@@ -399,6 +399,7 @@ export function useRobotVoiceChat(options: {
   const capabilitiesUnsupportedRef = useRef(false);
   const capabilitiesSyncSeqRef = useRef(0);
   const estopEpochRef = useRef(0);
+  const brakeRequestSeqRef = useRef(0);
   const dogVolumeEpochRef = useRef(0);
   const quietModeEpochRef = useRef(0);
   const soundConfigEpochRef = useRef(0);
@@ -510,6 +511,8 @@ export function useRobotVoiceChat(options: {
     dogVolumeEpochRef.current += 1;
     quietModeEpochRef.current += 1;
     soundConfigEpochRef.current += 1;
+    brakeRequestSeqRef.current += 1;
+    setHardwareBusy(false);
     autoProbedOriginRef.current = null;
     autoProbedResultRef.current = null;
     serviceStateRef.current = 'idle';
@@ -1520,11 +1523,11 @@ export function useRobotVoiceChat(options: {
 
   const onFinishHoldVoice = useCallback(
     (cancelled = false) => {
-      if (listening) {
-        stopListening(Boolean(cancelled));
-      }
+      if (!listening) return;
+      if (speechMode === 'native' && !cancelled) return;
+      stopListening(Boolean(cancelled));
     },
-    [listening, stopListening],
+    [listening, speechMode, stopListening],
   );
 
   const onToggleListening = useCallback(() => {
@@ -1588,16 +1591,33 @@ export function useRobotVoiceChat(options: {
   const onBrakeMove = useCallback(() => {
     stopRobotVoiceReply();
     const targetOrigin = activeServiceOrigin ?? resolvedOrigin;
-    setXiaosuanStatus(prev => ({ ...prev, liveState: 'idle', activeMove: null }));
-    if (!targetOrigin) return;
+    if (!targetOrigin) {
+      setErrorText('未连接');
+      showNotice('未连接');
+      return;
+    }
+    const brakeSeq = ++brakeRequestSeqRef.current;
+    const isBrakeCurrent = () => (
+      mountedRef.current
+      && brakeRequestSeqRef.current === brakeSeq
+      && activeOriginRef.current === targetOrigin
+    );
     setHardwareBusy(true);
+    setErrorText(null);
     void stopXiaosuanVoice({ origin: targetOrigin, viewerToken, allowLocalHttp })
-      .then(() => {
-        if (mountedRef.current) showNotice('已刹停');
+      .then(res => {
+        if (!isBrakeCurrent()) return;
+        setXiaosuanStatus(prev => ({ ...prev, liveState: 'idle', activeMove: null }));
+        showNotice(res.message || '已刹停');
       })
-      .catch(() => undefined)
+      .catch(err => {
+        if (!isBrakeCurrent()) return;
+        const msg = err instanceof LingtuVoiceChatError ? err.message : '刹停失败';
+        setErrorText(msg);
+        showNotice(msg);
+      })
       .finally(() => {
-        if (mountedRef.current) setHardwareBusy(false);
+        if (isBrakeCurrent()) setHardwareBusy(false);
       });
   }, [activeServiceOrigin, allowLocalHttp, resolvedOrigin, showNotice, viewerToken]);
 

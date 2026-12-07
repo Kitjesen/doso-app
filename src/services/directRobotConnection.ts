@@ -9,12 +9,14 @@ const TERRAIN_MODE_OPTIONS: readonly ControlTerrainModeOption[] = [
   { id: 'platform', label: '高台模式' },
   { id: 'spin', label: '陀螺模式' },
   { id: 'jump', label: '跳跃模式' },
+  { id: 'runjump', label: '助跑跳模式' },
 ];
 
 const TERRAIN_SLOT_ALIASES: Readonly<Record<string, ControlTerrainModeId>> = {
   flat: 'flat',
   stairs: 'stairs',
   platform: 'platform',
+  climb: 'platform',
   high_platform: 'platform',
   'high-platform': 'platform',
   spin: 'spin',
@@ -24,6 +26,13 @@ const TERRAIN_SLOT_ALIASES: Readonly<Record<string, ControlTerrainModeId>> = {
   gyro: 'spin',
   jump: 'jump',
   jumping: 'jump',
+  broadjump: 'jump',
+  broad_jump: 'jump',
+  'broad-jump': 'jump',
+  runjump: 'runjump',
+  run_jump: 'runjump',
+  'run-jump': 'runjump',
+  spinjump: 'jump',
 };
 
 function parseStanceTerrainSlot(raw: string): { stance: ControlStanceId; terrain: ControlTerrainModeId } | null {
@@ -192,7 +201,7 @@ export function profileOptions(profile: BrainstemGrpcProfile): readonly ControlP
   const seen = new Set<string>();
   return profile.available.map((id, index) => {
     // Slot-enabled Brainstem prefixes descriptions with the configured slot key.
-    const prefix = /^((?:elbow[_-]|x[_-])?(?:flat|stairs|platform|high_platform|high-platform|spin|handstand|handstand_spin|handstand-spin|gyro|jump|jumping)|elbow):/i.exec(descriptions[index] ?? '')?.[1];
+    const prefix = /^((?:elbow[_-]|x[_-])?(?:flat|stairs|platform|climb|high_platform|high-platform|spin|handstand|handstand_spin|handstand-spin|gyro|jump|jumping|broadjump|broad_jump|broad-jump|runjump|run_jump|run-jump|spinjump)|elbow):/i.exec(descriptions[index] ?? '')?.[1];
     const parsed = parseStanceTerrainSlot(prefix ?? id);
     const terrainModeId = parsed ? TERRAIN_MODE_OPTIONS.find(option => option.id === parsed.terrain)?.id : undefined;
     const recovery = /^(?:elbow[_-]|x[_-])?recovery$/i.test(id.trim())

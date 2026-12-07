@@ -60,6 +60,11 @@ private class FakeChannel(val expectedPrincipal: String = PRINCIPAL) : ManagedCh
   var beforeWalkAck: (() -> Unit)? = null
   val statusEntered = CountDownLatch(1)
   val releaseStatus = CountDownLatch(1)
+  var delayRecoveryStart = false
+  val recoveryStartEntered = CountDownLatch(1)
+  val recoveryStartResume = CountDownLatch(1)
+  val recoveryStartCancelled = CountDownLatch(1)
+  var recoveryHeartbeatCount = 0
   fun state() = ControlWireTest.join(ControlWireTest.b(1, ControlWireTest.f(1, kind.toLong())),
     ControlWireTest.f(2, if (enabled) 1 else 0), ControlWireTest.f(3, owner.toLong()),
     ControlWireTest.f(4, if (criticalFault) 1 else 0),
@@ -83,6 +88,7 @@ private class FakeChannel(val expectedPrincipal: String = PRINCIPAL) : ManagedCh
       override fun request(count: Int) {}
       override fun sendMessage(value: ReqT) { request = (value as ByteArray).copyOf() }
       override fun cancel(message: String?, cause: Throwable?) {
+        if (name == "Start") recoveryStartCancelled.countDown()
         if (done.compareAndSet(false, true) && ::listener.isInitialized) listener.onClose(Status.CANCELLED, Metadata())
       }
       override fun halfClose() {
@@ -120,7 +126,17 @@ private class FakeChannel(val expectedPrincipal: String = PRINCIPAL) : ManagedCh
           if (done.compareAndSet(false, true)) listener.onClose(Status.FAILED_PRECONDITION, Metadata())
           return
         }
+        if (name == "Start" && delayRecoveryStart) {
+          recoveryStartEntered.countDown()
+          Thread {
+            recoveryStartResume.await(3, TimeUnit.SECONDS)
+            complete(ControlWireTest.f(1, 1))
+          }.apply { isDaemon = true }.start()
+          return
+        }
         val response = when (name) {
+          "GetStatus", "Enter", "Start", "Cancel", "Exit" -> ControlWireTest.f(1, 1)
+          "Heartbeat" -> { recoveryHeartbeatCount++; ControlWireTest.f(1, 1) }
           "GetControlStatus" -> state()
           "GetProfile", "SwitchProfile" -> {
             if (name == "SwitchProfile") onProfileSwitch?.invoke(request)
@@ -338,15 +354,21 @@ private fun verifyOriginalInputDeadline() {
 }
 
 private fun verifyCalibrationFaultGestureAndSpeedMode() {
-  // SetZero: requires Grounded and no active lease/yunzhuo/fault.
+  // SetZero: requires Grounded, motors disabled, and no active lease/yunzhuo/fault.
   val groundedChannel = FakeChannel().apply { kind = 1; enabled = false }
   val zeroSession = ControlSession(groundedChannel, PRINCIPAL) { it() }
   try {
     zeroSession.action("set-zero", null)
     check(groundedChannel.requests.count { it.first == "SetZero" } == 1)
+    groundedChannel.enabled = true // Enabled motors reject set-zero
+    expectFailure("precondition") { zeroSession.setZero() }
+    check(groundedChannel.requests.count { it.first == "SetZero" } == 1)
+    groundedChannel.enabled = false
     groundedChannel.kind = 2 // Standing rejects set-zero
     expectFailure("precondition") { zeroSession.setZero() }
     check(groundedChannel.requests.count { it.first == "SetZero" } == 1)
+    groundedChannel.lease = true // Remote lease rejects sit-down
+    expectFailure("precondition") { zeroSession.action("sit-down", null) }
   } finally { zeroSession.close() }
 
   // ClearMotorFault: exempts criticalMotorFault and supports clear-all or specific joint IDs.
@@ -1006,6 +1028,50 @@ fun main() {
     check(released["leaseActive"] == false) { "ReleaseControl should retry twice across brief RF fade and confirm" }
     check(doubleFadeChannel.requests.count { it.first == "ReleaseControl" } == 3)
   } finally { doubleFadeSession.close() }
+
+  // Regression: haltImmediately() + cancelRecovery() clears stopping and releases held lease so subsequent actions/acquire succeed.
+  val cancelRecChannel = FakeChannel()
+  val cancelRecSession = ControlSession(cancelRecChannel, PRINCIPAL) { it() }
+  try {
+    cancelRecSession.acquire()
+    cancelRecSession.haltImmediately()
+    cancelRecSession.cancelRecovery()
+    check(cancelRecChannel.requests.any { it.first == "Cancel" }) { "cancelRecovery must send Cancel RPC" }
+    check(cancelRecChannel.requests.any { it.first == "ReleaseControl" }) { "cancelRecovery must release held lease" }
+    // Subsequent acquire and action MUST NOT reject with busy!
+    cancelRecSession.acquire()
+    cancelRecSession.interrupt()
+    cancelRecSession.action("disable", null)
+  } finally { cancelRecSession.close() }
+
+  // Regression: concurrent 100ms recovery heartbeats must NEVER overwrite/hide a cancellable foreground Start RPC from haltImmediately().
+  val recRaceChannel = FakeChannel().apply { delayRecoveryStart = true }
+  val recRaceSession = ControlSession(recRaceChannel, PRINCIPAL) { it() }
+  try {
+    recRaceSession.setRecoveryHeartbeat(true)
+    var startErr: Throwable? = null
+    val startDone = CountDownLatch(1)
+    val startThread = Thread {
+      try { recRaceSession.recovery("start") } catch (t: Throwable) { startErr = t } finally { startDone.countDown() }
+    }
+    startThread.start()
+    check(recRaceChannel.recoveryStartEntered.await(2, TimeUnit.SECONDS))
+    // Wait long enough for at least 2 heartbeats to run and complete while Start is still in flight.
+    Thread.sleep(260)
+    check(recRaceChannel.recoveryHeartbeatCount >= 2) {
+      "Expected recovery heartbeats while Start is waiting, got ${recRaceChannel.recoveryHeartbeatCount}"
+    }
+    recRaceSession.haltImmediately()
+    check(recRaceChannel.recoveryStartCancelled.await(1, TimeUnit.SECONDS)) {
+      "haltImmediately must cancel in-flight Start even after intervening Heartbeat completions"
+    }
+    check(startDone.await(1, TimeUnit.SECONDS))
+    check((startErr as? ControlSession.Failure)?.code == "cancelled") {
+      "Expected Start to abort with cancelled, got $startErr"
+    }
+    recRaceSession.setRecoveryHeartbeat(false)
+    recRaceChannel.recoveryStartResume.countDown()
+  } finally { recRaceSession.close() }
 
   println("PASS: native lease/ACK/cancellation/stop and grounded disabled profile gate")
 }

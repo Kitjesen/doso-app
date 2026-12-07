@@ -43,6 +43,10 @@ type NativeFirmwareCacheModule = {
     jsonBody: string | null,
     timeoutMs: number | null,
   ) => Promise<{ status: number; body: string }>;
+  internetGet?: (
+    url: string,
+    timeoutMs: number | null,
+  ) => Promise<{ status: number; body: string }>;
   lanRequestCancellable?: (
     requestId: string,
     method: 'GET' | 'POST',
@@ -189,6 +193,47 @@ async function computeSha256HexWeb(bytes: Uint8Array): Promise<string> {
     .join('');
 }
 
+function createInternetFetchImpl(timeoutMs = 8_000): typeof fetch | undefined {
+  const internetGet = nativeCache?.internetGet?.bind(nativeCache);
+  if (!internetGet) return undefined;
+  return (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string'
+      ? input
+      : 'url' in input
+        ? input.url
+        : String(input);
+    const signal = init?.signal;
+    if (signal?.aborted) {
+      throw new Error('internet_timeout');
+    }
+    const pending = internetGet(url, timeoutMs);
+    const res = signal
+      ? await new Promise<{ status: number; body: string }>((resolve, reject) => {
+          const onAbort = () => reject(new Error('internet_timeout'));
+          signal.addEventListener('abort', onAbort, { once: true });
+          pending.then(
+            (value) => {
+              signal.removeEventListener('abort', onAbort);
+              resolve(value);
+            },
+            (err) => {
+              signal.removeEventListener('abort', onAbort);
+              reject(err);
+            },
+          );
+        })
+      : await pending;
+    const bodyText = typeof res?.body === 'string' ? res.body : '';
+    const status = typeof res?.status === 'number' ? res.status : 0;
+    return {
+      ok: status >= 200 && status < 300,
+      status,
+      text: async () => bodyText,
+      json: async () => JSON.parse(bodyText),
+    } as unknown as Response;
+  }) as typeof fetch;
+}
+
 export async function fetchPublicStableFirmware(options?: {
   model?: string | null;
   hardwareRevision?: string | null;
@@ -199,6 +244,7 @@ export async function fetchPublicStableFirmware(options?: {
     model: options?.model,
     hardwareRevision: options?.hardwareRevision,
     releaseId: options?.releaseId,
+    fetchImpl: createInternetFetchImpl(8_000),
   });
 }
 
@@ -568,77 +614,89 @@ export async function pushCachedFirmwareToRobot(
   const isBundle = pkg.release.artifactType === 'release_bundle';
   const totalBytes = pkg.artifacts.reduce((sum, item) => sum + item.artifactSizeBytes, 0);
   let sentBefore = 0;
+  let uploadCompleted = false;
 
-  if (nativeCache) {
-    let currentKey = '';
-    const startedAt = Date.now();
-    const subscription = nativeCache.addListener?.('onTransferProgress', (ev) => {
-      if (ev.kind === 'upload' && ev.key === currentKey) {
-        const transferredBytes = Math.min(totalBytes, sentBefore + ev.bytesTransferred);
-        const elapsedSec = Math.max(0.2, (Date.now() - startedAt) / 1000);
-        options?.onUploadProgress?.({
-          transferredBytes,
-          totalBytes,
-          bytesPerSec: transferredBytes / elapsedSec,
-        });
+  try {
+    if (nativeCache) {
+      let currentKey = '';
+      const startedAt = Date.now();
+      const subscription = nativeCache.addListener?.('onTransferProgress', (ev) => {
+        if (ev.kind === 'upload' && ev.key === currentKey) {
+          const transferredBytes = Math.min(totalBytes, sentBefore + ev.bytesTransferred);
+          const elapsedSec = Math.max(0.2, (Date.now() - startedAt) / 1000);
+          options?.onUploadProgress?.({
+            transferredBytes,
+            totalBytes,
+            bytesPerSec: transferredBytes / elapsedSec,
+          });
+        }
+      });
+      try {
+        for (const item of pkg.artifacts) {
+          currentKey = item.cacheKey;
+          const uploadPath = isBundle && item.component
+            ? `/v1/ota/jobs/${encodeURIComponent(scheduled.jobId)}/upload/${encodeURIComponent(item.component)}`
+            : `/v1/ota/jobs/${encodeURIComponent(scheduled.jobId)}/upload`;
+          const res = await nativeCache.uploadFile(item.cacheKey, `${origin}${uploadPath}`);
+          if (res.status < 200 || res.status >= 300) {
+            let errCode = `robot_upload_http_${res.status}`;
+            try {
+              const parsed = JSON.parse(res.body) as { error?: string };
+              if (parsed.error) errCode = parsed.error;
+            } catch {
+              // Keep HTTP status error.
+            }
+            throw new Error(errCode);
+          }
+          sentBefore += item.artifactSizeBytes;
+          options?.onUploadProgress?.({ transferredBytes: sentBefore, totalBytes });
+        }
+      } finally {
+        subscription?.remove();
       }
-    });
-    try {
+    } else {
       for (const item of pkg.artifacts) {
-        currentKey = item.cacheKey;
+        const bytes = memoryBlobs.get(item.cacheKey);
+        if (!bytes) {
+          throw new Error('本地固件包已失效，请重新下载');
+        }
         const uploadPath = isBundle && item.component
           ? `/v1/ota/jobs/${encodeURIComponent(scheduled.jobId)}/upload/${encodeURIComponent(item.component)}`
           : `/v1/ota/jobs/${encodeURIComponent(scheduled.jobId)}/upload`;
-        const res = await nativeCache.uploadFile(item.cacheKey, `${origin}${uploadPath}`);
-        if (res.status < 200 || res.status >= 300) {
-          let errCode = `robot_upload_http_${res.status}`;
-          try {
-            const parsed = JSON.parse(res.body) as { error?: string };
-            if (parsed.error) errCode = parsed.error;
-          } catch {
-            // Keep HTTP status error.
-          }
-          throw new Error(errCode);
+        const bodyBuffer = bytes.buffer instanceof ArrayBuffer
+          ? bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)
+          : new Uint8Array(bytes).buffer;
+        const resp = await fetch(`${origin}${uploadPath}`, {
+          method: 'PUT',
+          headers: {
+            'content-type': 'application/octet-stream',
+            Accept: 'application/json',
+          },
+          body: bodyBuffer,
+        });
+        if (!resp.ok) {
+          const errBody = (await resp.json().catch(() => null)) as { error?: string } | null;
+          throw new Error(errBody?.error || `robot_upload_http_${resp.status}`);
         }
-        sentBefore += item.artifactSizeBytes;
+        sentBefore += bytes.byteLength;
         options?.onUploadProgress?.({ transferredBytes: sentBefore, totalBytes });
       }
-    } finally {
-      subscription?.remove();
     }
-  } else {
-    for (const item of pkg.artifacts) {
-      const bytes = memoryBlobs.get(item.cacheKey);
-      if (!bytes) {
-        throw new Error('本地固件包已失效，请重新下载');
-      }
-      const uploadPath = isBundle && item.component
-        ? `/v1/ota/jobs/${encodeURIComponent(scheduled.jobId)}/upload/${encodeURIComponent(item.component)}`
-        : `/v1/ota/jobs/${encodeURIComponent(scheduled.jobId)}/upload`;
-      const bodyBuffer = bytes.buffer instanceof ArrayBuffer
-        ? bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)
-        : new Uint8Array(bytes).buffer;
-      const resp = await fetch(`${origin}${uploadPath}`, {
-        method: 'PUT',
-        headers: {
-          'content-type': 'application/octet-stream',
-          Accept: 'application/json',
-        },
-        body: bodyBuffer,
-      });
-      if (!resp.ok) {
-        const errBody = (await resp.json().catch(() => null)) as { error?: string } | null;
-        throw new Error(errBody?.error || `robot_upload_http_${resp.status}`);
-      }
-      sentBefore += bytes.byteLength;
-      options?.onUploadProgress?.({ transferredBytes: sentBefore, totalBytes });
-    }
-  }
+    uploadCompleted = true;
 
-  return await triggerRobotLocalOtaInstallWithFetch(host, scheduled.jobId, {
-    port,
-    fetchImpl: createLanFetchImpl(30_000),
-  });
+    return await triggerRobotLocalOtaInstallWithFetch(host, scheduled.jobId, {
+      port,
+      fetchImpl: createLanFetchImpl(30_000),
+    });
+  } catch (err) {
+    if (!uploadCompleted) {
+      await cancelRobotLocalOtaJobWithFetch(host, scheduled.jobId, {
+        port,
+        fetchImpl: createLanFetchImpl(6_000),
+      }).catch(() => undefined);
+    }
+    throw err;
+  }
 }
 
 export async function retryRobotLocalOtaInstall(

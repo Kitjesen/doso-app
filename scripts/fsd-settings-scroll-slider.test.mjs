@@ -248,8 +248,8 @@ test('FsdSegmentedControl and FsdSwitch guard disabled and redundant presses', (
   const sw = renderFsdMotion('FsdSwitch', {
     checked: true,
     onPress: () => { toggled += 1; },
-    accessibilityLabel: '低延迟模式',
-    testID: 'low-latency-switch',
+    accessibilityLabel: '镜像控制',
+    testID: 'mirror-switch',
   });
   assert.equal(sw.tree.props.accessibilityRole, 'switch');
   assert.equal(sw.tree.props.accessibilityState.checked, true);

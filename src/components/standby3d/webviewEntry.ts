@@ -41,7 +41,7 @@ function parseQueryParams(): {
     const scene: Standby3dSceneId =
       rawScene === 'charcoal' || rawScene === 'gallery' || rawScene === 'hangar' || rawScene === 'forest'
         ? rawScene
-        : 'forest';
+        : 'gallery';
     const accentTone: Standby3dAccentTone = params.get('accent') === 'fsdBlue' ? 'fsdBlue' : 'graphite';
     const interactive = params.get('interactive') !== '0';
     const paused = params.get('paused') === '1';
@@ -60,7 +60,7 @@ function parseQueryParams(): {
     };
   } catch {
     return {
-      scene: 'forest',
+      scene: 'gallery',
       accentTone: 'graphite',
       interactive: true,
       paused: false,

@@ -38,7 +38,8 @@ HOTSPOT_IFACE="wlan1"
 PROBE_IFACE="wlan0"
 HOTSPOT_SSID=""
 HOTSPOT_PSK=""
-HOTSPOT_CHANNEL="149"
+HOTSPOT_CHANNEL="auto"
+HOTSPOT_CHANNEL_EXPLICIT=0
 HOTSPOT_CIDR=""
 TXPOWER_DBM="18"
 KERNEL_BASE_VER=""
@@ -89,7 +90,7 @@ Options:
   --identity-file PATH     Persisted hotspot identity file (default: /etc/doso/hotspot-identity.env)
   --qr-out PATH            Write standard Wi-Fi QR payload (WIFI:T:WPA;S:...;P:...;;) with 0600 mode for factory label printing
   --sync-avahi             Sync /etc/avahi/services/doso-robot.service with the hotspot SSID (auto-enabled with --provision-consumer-identity)
-  --channel CH             Non-DFS 5 GHz channel: 36,40,44,48,149,153,157,161,165 (default: 149)
+  --channel CH             Non-DFS 5 GHz channel: auto,36,40,44,48,149,153,157,161,165 (default: auto; prefers 44 when wlan0 uses 149-165, 149 when wlan0 uses 36-48)
   --cidr IP/PREFIX         Hotspot gateway CIDR (optional for existing profile; default on create: 192.168.50.1/24)
   --txpower-dbm DBM        TX power cap in dBm (default: 18)
   --kernel-version X.Y.Z   Upstream Linux version for brcm80211 sources (default: parsed from uname -r)
@@ -341,9 +342,32 @@ EOF
 
 validate_channel() {
   case "$1" in
-    36|40|44|48|149|153|157|161|165) return 0 ;;
-    *) fail "Unsupported --channel '$1'. Use a non-DFS 5 GHz channel (36,40,44,48,149,153,157,161,165)." ;;
+    auto|36|40|44|48|149|153|157|161|165) return 0 ;;
+    *) fail "Unsupported --channel '$1'. Use auto or a non-DFS 5 GHz channel (36,40,44,48,149,153,157,161,165)." ;;
   esac
+}
+
+resolve_hotspot_channel() {
+  if [[ "$HOTSPOT_CHANNEL" != "auto" ]]; then
+    return 0
+  fi
+  local probe_freq=""
+  if command -v iw >/dev/null 2>&1 && [[ -n "$PROBE_IFACE" ]]; then
+    probe_freq="$(iw dev "$PROBE_IFACE" link 2>/dev/null | awk '/freq:/ {split($2, a, "."); print a[1]; exit}' || true)"
+  fi
+  # Avoid co-channel self-jamming with PROBE_IFACE (wlan0):
+  #   - When PROBE_IFACE uses the upper 5 GHz band (5735-5835 MHz), place AP on ch 44 (5220 MHz, >500 MHz isolation).
+  #   - When PROBE_IFACE uses the lower 5 GHz band (5170-5250 MHz), place AP on ch 149 (5745 MHz).
+  if [[ "$probe_freq" =~ ^[0-9]+$ ]] && (( probe_freq >= 5735 && probe_freq <= 5835 )); then
+    HOTSPOT_CHANNEL="44"
+    log "Auto-selected 5 GHz channel 44 (5220 MHz) to avoid co-channel interference with ${PROBE_IFACE} (${probe_freq} MHz)."
+  elif [[ "$probe_freq" =~ ^[0-9]+$ ]] && (( probe_freq >= 5170 && probe_freq <= 5250 )); then
+    HOTSPOT_CHANNEL="149"
+    log "Auto-selected 5 GHz channel 149 (5745 MHz) to avoid co-channel interference with ${PROBE_IFACE} (${probe_freq} MHz)."
+  else
+    HOTSPOT_CHANNEL="44"
+    log "Auto-selected default 5 GHz non-DFS channel 44 (5220 MHz)."
+  fi
 }
 
 validate_positive_int() {
@@ -425,6 +449,16 @@ check_only_audit() {
     else
       warn "FAIL: $HOTSPOT_IFACE power_save is not off ($ps_state)"
       failures=$((failures + 1))
+    fi
+    local ap_freq_audit probe_freq_audit
+    ap_freq_audit="$(awk '/^[[:space:]]*channel / {gsub(/[()]/, "", $3); print $3; exit}' <<< "$iw_info" || true)"
+    probe_freq_audit="$(iw dev "$PROBE_IFACE" link 2>/dev/null | awk '/freq:/ {split($2, a, "."); print a[1]; exit}' || true)"
+    if [[ "$ap_freq_audit" =~ ^[0-9]+$ && "$probe_freq_audit" =~ ^[0-9]+$ ]]; then
+      if (( ap_freq_audit == probe_freq_audit )) \
+        || (( ap_freq_audit >= 5735 && ap_freq_audit <= 5815 && probe_freq_audit >= 5735 && probe_freq_audit <= 5815 )) \
+        || (( ap_freq_audit >= 5170 && ap_freq_audit <= 5250 && probe_freq_audit >= 5170 && probe_freq_audit <= 5250 )); then
+        warn "WARN: Co-channel overlap detected between ${HOTSPOT_IFACE} (${ap_freq_audit} MHz) and ${PROBE_IFACE} (${probe_freq_audit} MHz); re-run with --channel auto to isolate bands."
+      fi
     fi
   else
     warn "FAIL: Wi-Fi interface $HOTSPOT_IFACE not present"
@@ -769,6 +803,40 @@ EOF
     systemctl enable NetworkManager-dispatcher.service >/dev/null 2>&1 || true
   fi
 
+  local nm_ps_dropin="/etc/NetworkManager/conf.d/99-doso-wifi-powersave-off.conf"
+  local nm_ps_default="/etc/NetworkManager/conf.d/default-wifi-powersave-on.conf"
+  log "Disabling Wi-Fi power_save globally and on ${PROBE_IFACE} + rtw88_pci ASPM ..."
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    log "[dry-run] Write ${nm_ps_dropin} (wifi.powersave = 2), disable power_save on ${PROBE_IFACE}, and add options rtw88_pci disable_aspm=y"
+  else
+    if [[ -d /etc/NetworkManager/conf.d ]]; then
+      printf '[connection]\nwifi.powersave = 2\n' > "$nm_ps_dropin"
+      chmod 0644 "$nm_ps_dropin"
+      chown root:root "$nm_ps_dropin"
+      if [[ -f "$nm_ps_default" ]] && grep -Eq '^\s*wifi\.powersave\s*=\s*3\b' "$nm_ps_default" 2>/dev/null; then
+        printf '[connection]\nwifi.powersave = 2\n' > "$nm_ps_default"
+        chmod 0644 "$nm_ps_default"
+      fi
+      nmcli general reload conf >/dev/null 2>&1 || true
+    fi
+    if [[ -n "$PROBE_IFACE" ]] && command -v iw >/dev/null 2>&1 && iw dev "$PROBE_IFACE" info >/dev/null 2>&1; then
+      iw dev "$PROBE_IFACE" set power_save off 2>/dev/null || true
+      local probe_conn
+      probe_conn="$(nmcli -t -f DEVICE,CONNECTION dev status 2>/dev/null | awk -F: -v dev="$PROBE_IFACE" '$1==dev {print $2; exit}' || true)"
+      if [[ -n "$probe_conn" && "$probe_conn" != "--" ]]; then
+        nmcli connection modify id "$probe_conn" 802-11-wireless.powersave 2 2>/dev/null || true
+      fi
+    fi
+    if [[ -d /sys/module/rtw88_pci || -f /etc/modprobe.d/rtw88.conf ]] && [[ -d /etc/modprobe.d ]]; then
+      touch /etc/modprobe.d/rtw88.conf
+      grep -Eq '^\s*options\s+rtw88_core\s+disable_lps_deep=y\b' /etc/modprobe.d/rtw88.conf 2>/dev/null \
+        || printf 'options rtw88_core disable_lps_deep=y\n' >> /etc/modprobe.d/rtw88.conf
+      grep -Eq '^\s*options\s+rtw88_pci\s+disable_aspm=y\b' /etc/modprobe.d/rtw88.conf 2>/dev/null \
+        || printf 'options rtw88_pci disable_aspm=y\n' >> /etc/modprobe.d/rtw88.conf
+      chmod 0644 /etc/modprobe.d/rtw88.conf
+    fi
+  fi
+
   local loop_disp="/etc/NetworkManager/dispatcher.d/99-doso-prevent-self-loop"
   local loop_src="${SCRIPT_DIR}/configs/99-doso-prevent-self-loop"
   log "Installing NetworkManager anti-self-loop guard ($loop_disp, AP_IFACE=${HOTSPOT_IFACE}) ..."
@@ -935,6 +1003,7 @@ configure_hotspot_profile() {
       802-11-wireless-security.pairwise ccmp \
       802-11-wireless-security.group ccmp \
       802-11-wireless-security.pmf disable \
+      802-11-wireless-security.wps-method 1 \
       802-11-wireless-security.psk "$HOTSPOT_PSK" \
       ipv4.method shared \
       ipv4.addresses "$create_cidr" \
@@ -955,6 +1024,7 @@ configure_hotspot_profile() {
       802-11-wireless-security.pairwise ccmp
       802-11-wireless-security.group ccmp
       802-11-wireless-security.pmf disable
+      802-11-wireless-security.wps-method 1
       ipv4.method shared
       ipv4.never-default yes
       ipv4.route-metric 3000
@@ -1071,7 +1141,7 @@ while [[ $# -gt 0 ]]; do
     --identity-file) IDENTITY_FILE="${2:?--identity-file requires a value}"; shift 2 ;;
     --qr-out) QR_OUT_FILE="${2:?--qr-out requires a value}"; shift 2 ;;
     --sync-avahi) SYNC_AVAHI=1; shift ;;
-    --channel) HOTSPOT_CHANNEL="${2:?--channel requires a value}"; shift 2 ;;
+    --channel) HOTSPOT_CHANNEL="${2:?--channel requires a value}"; HOTSPOT_CHANNEL_EXPLICIT=1; shift 2 ;;
     --cidr) HOTSPOT_CIDR="${2:?--cidr requires a value}"; shift 2 ;;
     --txpower-dbm) TXPOWER_DBM="${2:?--txpower-dbm requires a value}"; shift 2 ;;
     --kernel-version) KERNEL_BASE_VER="${2:?--kernel-version requires a value}"; shift 2 ;;
@@ -1102,6 +1172,8 @@ RESOLVED_CONN="$(detect_hotspot_conn)"
 if [[ "$CHECK_ONLY" -eq 1 ]]; then
   check_only_audit "$KREL" "$RESOLVED_CONN"
 fi
+
+resolve_hotspot_channel
 
 if [[ "$DRY_RUN" -eq 0 && "$EUID" -ne 0 ]]; then
   fail "Please run with sudo: sudo bash $0 $*"

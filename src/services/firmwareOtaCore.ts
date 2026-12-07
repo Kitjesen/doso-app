@@ -201,7 +201,9 @@ export function describeBundleItemLabel(
     if (base === 'stairs') return `${prefix}爬楼策略`;
     if (base === 'platform' || base === 'high_platform' || base === 'high-platform') return `${prefix}高台策略`;
     if (base === 'spin' || base === 'handstand' || base === 'handstand_spin' || base === 'handstand-spin' || base === 'gyro') return `${prefix}陀螺策略`;
-    if (base === 'jump' || base === 'jumping') return `${prefix}跳跃策略`;
+    if (base === 'jump' || base === 'jumping' || base === 'broadjump' || base === 'broad_jump' || base === 'broad-jump') return `${prefix}跳跃策略`;
+    if (base === 'runjump' || base === 'run_jump' || base === 'run-jump') return `${prefix}助跑跳策略`;
+    if (base === 'backflip' || base === 'motion_jump' || base === 'motion-jump') return `${prefix}后空翻策略`;
     if (base === 'height') return `${prefix}高度策略`;
     if (base === 'recovery') return `${prefix}起身策略`;
     return isElbow ? '全肘策略' : '运动策略';
@@ -223,7 +225,9 @@ export function describeReleaseTitle(release: CloudOtaRelease): string {
     if (base === 'stairs') return `${prefix}爬楼越障策略`;
     if (base === 'platform' || base === 'high_platform' || base === 'high-platform') return `${prefix}高台越障策略`;
     if (base === 'spin' || base === 'handstand' || base === 'handstand_spin' || base === 'handstand-spin' || base === 'gyro') return `${prefix}陀螺运动策略`;
-    if (base === 'jump' || base === 'jumping') return `${prefix}跳跃运动策略`;
+    if (base === 'jump' || base === 'jumping' || base === 'broadjump' || base === 'broad_jump' || base === 'broad-jump') return `${prefix}跳跃运动策略`;
+    if (base === 'runjump' || base === 'run_jump' || base === 'run-jump') return `${prefix}助跑跳策略`;
+    if (base === 'backflip' || base === 'motion_jump' || base === 'motion-jump') return `${prefix}后空翻策略`;
     if (base === 'height') return `${prefix}机身高度策略`;
     if (base === 'recovery') return `${prefix}自主起身策略`;
     return isElbow ? '全肘运动策略' : '运动控制策略';

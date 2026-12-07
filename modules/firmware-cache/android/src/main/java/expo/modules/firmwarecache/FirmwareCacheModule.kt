@@ -7,6 +7,7 @@ import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.Uri
+import android.net.wifi.WifiInfo
 import android.os.Build
 import android.os.SystemClock
 import android.provider.Settings
@@ -19,6 +20,8 @@ import expo.modules.kotlin.Promise
 import expo.modules.kotlin.functions.Queues
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
+import org.json.JSONObject
+import org.json.JSONTokener
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
@@ -29,14 +32,20 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.net.ConnectException
 import java.net.HttpURLConnection
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.NoRouteToHostException
 import java.net.Proxy
 import java.net.Socket
+import java.net.SocketException
+import java.net.SocketTimeoutException
 import java.net.URL
+import java.net.UnknownHostException
 import java.security.MessageDigest
+import javax.net.ssl.SSLException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -51,6 +60,38 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 class FirmwareCacheModule : Module() {
   companion object {
+    /**
+     * Strictly parses a complete JSON object from Brainstem's `:5054/health` endpoint and reads
+     * only the top-level boolean `motor_output_enabled` field. Incomplete payloads, non-boolean
+     * values, or nested objects carrying a decoy key fail closed (return null).
+     */
+    internal fun parseBrainstemHealthMotorOutputEnabled(rawJson: String): Boolean? {
+      val trimmed = rawJson.trim()
+      if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return null
+      return try {
+        val tokener = JSONTokener(trimmed)
+        val obj = tokener.nextValue() as? JSONObject ?: return null
+        if (tokener.more()) return null
+        if (!obj.has("motor_output_enabled")) return null
+        val raw = obj.get("motor_output_enabled")
+        if (raw is Boolean) raw else null
+      } catch (_: Throwable) {
+        null
+      }
+    }
+
+    internal fun parseOtaHealthLanDirectEnabled(rawJson: String): Boolean {
+      val trimmed = rawJson.trim()
+      if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return false
+      return try {
+        val tokener = JSONTokener(trimmed)
+        val obj = tokener.nextValue() as? JSONObject ?: return false
+        if (tokener.more()) return false
+        obj.has("lanDirectOta") && obj.get("lanDirectOta") == true
+      } catch (_: Throwable) {
+        false
+      }
+    }
     private const val CACHE_DIR_NAME = "doso-firmware-cache"
     private const val MAX_REDIRECTS = 5
     private const val CHUNK_BYTES = FirmwareCacheCore.CHUNK_BYTES
@@ -63,6 +104,16 @@ class FirmwareCacheModule : Module() {
       "doso-cloud-link.service",
       "doso-ops-tunnel.service",
       "doso-voice.service",
+      "lt-stack.target",
+      "lt-host.service",
+      "lt-driver.service",
+      "lt-lidar.service",
+      "lt-slam.service",
+      "lt-maps.service",
+      "lt-nav.service",
+      "lt-terrain.service",
+      "lt-explore.service",
+      "lt-camera.service",
     )
     private val ALLOWED_SERVICE_ACTIONS = setOf("start", "restart", "stop")
   }
@@ -163,10 +214,12 @@ class FirmwareCacheModule : Module() {
     Function("getAppUpdateContext") {
       val context = appContext.reactContext
       val pkg = context?.packageName ?: ""
+      var versionName = ""
       val versionCode = try {
         if (context != null) {
           @Suppress("DEPRECATION")
           val info = context.packageManager.getPackageInfo(pkg, 0)
+          versionName = info.versionName ?: ""
           if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) info.longVersionCode.toInt() else info.versionCode
         } else {
           0
@@ -180,6 +233,7 @@ class FirmwareCacheModule : Module() {
       }
       mapOf(
         "packageName" to pkg,
+        "versionName" to versionName,
         "versionCode" to versionCode,
         "defaultOtaChannel" to defaultChannel,
       )
@@ -353,6 +407,12 @@ class FirmwareCacheModule : Module() {
       true
     }.runOnQueue(Queues.MAIN)
 
+    AsyncFunction("internetGet") { urlString: String, timeoutMs: Double?, promise: Promise ->
+      runOnOtaExecutor(promise, "INTERNET_HTTP_ERROR") {
+        executeInternetGet(urlString, timeoutMs?.toInt() ?: 12_000)
+      }
+    }.runOnQueue(Queues.MAIN)
+
     AsyncFunction("downloadFile") { urlString: String, cacheKey: String, expectedSize: Double, expectedSha256: String, promise: Promise ->
       runOnOtaExecutor(promise, "DOWNLOAD_ERROR") {
         val result = cacheCore.downloadToCache(
@@ -500,8 +560,7 @@ class FirmwareCacheModule : Module() {
           val pre = execSshCommand(
             session,
             "printf 'ARCH=%s\\n' \"$(uname -m)\"; " +
-              "printf 'BS_LOAD=%s\\n' \"$(systemctl show -p LoadState --value doso-brainstem.service 2>/dev/null || echo not-found)\"; " +
-              "printf 'HEALTH=%s\\n' \"$(curl -sS --max-time 2 http://127.0.0.1:5054/health 2>/dev/null || echo '{}')\"",
+              "printf 'BS_LOAD=%s\\n' \"$(systemctl show -p LoadState --value doso-brainstem.service 2>/dev/null || echo not-found)\"",
             null,
             10_000,
           )
@@ -513,9 +572,18 @@ class FirmwareCacheModule : Module() {
           if (bsLoad != "loaded") {
             throw IOException("legacy_robot_migration_required")
           }
-          val healthJson = pre.stdout.lineSequence().firstOrNull { it.startsWith("HEALTH=") }?.removePrefix("HEALTH=")?.trim() ?: ""
-          if (healthJson.replace(" ", "").contains("\"motor_output_enabled\":true")) {
-            throw IOException("motor_output_enabled")
+          // Read the complete Brainstem health payload independently (supports multiline JSON)
+          // and proceed ONLY when top-level motor_output_enabled is strictly boolean false.
+          val healthRes = execSshCommand(
+            session,
+            "curl -sS --max-time 2 http://127.0.0.1:5054/health 2>/dev/null || echo '{}'",
+            null,
+            6_000,
+          )
+          when (parseBrainstemHealthMotorOutputEnabled(healthRes.stdout)) {
+            false -> Unit // Confirmed motors disabled; safe to run privileged bootstrap installer.
+            true -> throw IOException("motor_output_enabled")
+            null -> throw IOException("safety_check_unreachable")
           }
 
           // Step 2: Stream verified ARM64 doso-ota binary, verify pubkey & installer over SFTP
@@ -654,8 +722,10 @@ class FirmwareCacheModule : Module() {
               null,
               6_000,
             )
-            if (h.stdout.replace(" ", "").contains("\"motor_output_enabled\":true")) {
-              throw IOException("motor_output_enabled")
+            when (parseBrainstemHealthMotorOutputEnabled(h.stdout)) {
+              false -> Unit // Confirmed motors disabled; safe to stop/restart brainstem.
+              true -> throw IOException("motor_output_enabled")
+              null -> throw IOException("safety_check_unreachable")
             }
           }
 
@@ -973,12 +1043,56 @@ class FirmwareCacheModule : Module() {
     return fallbackWifi
   }
 
+  private fun isLoopbackHost(rawHost: String): Boolean {
+    val normalized = rawHost.trim().lowercase().removePrefix("[").removeSuffix("]")
+    return normalized == "localhost"
+      || normalized == "127.0.0.1"
+      || normalized == "::1"
+      || normalized == "0:0:0:0:0:0:0:1"
+  }
+
+  private fun isRobotHotspotSsid(caps: NetworkCapabilities): Boolean {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
+    val rawSsid = (caps.transportInfo as? WifiInfo)?.ssid?.trim()?.trim('"') ?: return false
+    if (rawSsid.isEmpty() || rawSsid.equals("<unknown ssid>", ignoreCase = true)) return false
+    val upper = rawSsid.uppercase()
+    return upper.startsWith("DOSO-")
+      || upper.startsWith("THUNDER-")
+      || upper.startsWith("DOSO_")
+      || upper.startsWith("THUNDER_")
+      || upper == "DOSOROBOTICS"
+  }
+
+  /**
+   * Returns an explicit alternate validated Network only when the default route is unsuitable
+   * (e.g. active network is an unvalidated or positively-identified robot hotspot Wi-Fi).
+   * Returns `null` to preserve default system routing when the active route is a validated VPN
+   * or normal validated non-robot network.
+   */
   private fun findValidatedInternetNetwork(): Network? {
     val context = appContext.reactContext ?: return null
     val connectivity = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
       ?: return null
-    val candidates = ArrayList<Network>()
     val active = connectivity.activeNetwork
+    val activeCaps = if (active != null) connectivity.getNetworkCapabilities(active) else null
+    val bound = connectivity.boundNetworkForProcess
+    if (
+      active != null
+      && activeCaps != null
+      && activeCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+      && activeCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+    ) {
+      val activeIsUsableDefault = activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+        || !activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+        || !isRobotHotspotSsid(activeCaps)
+      if (activeIsUsableDefault) {
+        // When the process is bound to a local-only robot hotspot, plain URL.openConnection()
+        // follows the process binding instead of the active validated cellular/VPN route.
+        return if (bound != null && bound != active) active else null
+      }
+    }
+
+    val candidates = ArrayList<Network>()
     if (active != null) candidates.add(active)
     @Suppress("DEPRECATION")
     for (network in connectivity.allNetworks) {
@@ -986,25 +1100,28 @@ class FirmwareCacheModule : Module() {
     }
     var cellularFallback: Network? = null
     var otherFallback: Network? = null
+    var robotHotspotFallback: Network? = null
     for (network in candidates) {
       val caps = connectivity.getNetworkCapabilities(network) ?: continue
       if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue
       if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) continue
       if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) && !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
-        return network
-      }
-      if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) && cellularFallback == null) {
+        if (!isRobotHotspotSsid(caps)) {
+          return network
+        }
+        if (robotHotspotFallback == null) robotHotspotFallback = network
+      } else if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) && cellularFallback == null) {
         cellularFallback = network
       } else if (otherFallback == null) {
         otherFallback = network
       }
     }
-    return cellularFallback ?: otherFallback
+    return cellularFallback ?: otherFallback ?: robotHotspotFallback
   }
 
   private fun openLanConnection(url: URL): HttpURLConnection {
     val host = url.host.lowercase()
-    if (host != "localhost" && host != "127.0.0.1" && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+    if (!isLoopbackHost(host) && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
       val wifi = findActiveWifiNetwork(host)
       if (wifi != null) {
         try {
@@ -1397,8 +1514,7 @@ class FirmwareCacheModule : Module() {
 
   private fun validateDownloadUrl(raw: String): URL {
     val url = URL(raw.trim())
-    val host = url.host.lowercase()
-    val isLoopback = host == "127.0.0.1" || host == "localhost"
+    val isLoopback = isLoopbackHost(url.host)
     if (url.protocol != "https" && !(url.protocol == "http" && isLoopback)) {
       throw IllegalArgumentException("download_url_scheme_invalid")
     }
@@ -1412,8 +1528,7 @@ class FirmwareCacheModule : Module() {
     var currentUrl = validateDownloadUrl(initialUrl)
     val internetNet = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) findValidatedInternetNetwork() else null
     for (hop in 0..MAX_REDIRECTS) {
-      val host = currentUrl.host.lowercase()
-      val isLoopback = host == "127.0.0.1" || host == "localhost"
+      val isLoopback = isLoopbackHost(currentUrl.host)
       val rawConn = if (!isLoopback && internetNet != null) {
         try {
           internetNet.openConnection(currentUrl)
@@ -1452,6 +1567,81 @@ class FirmwareCacheModule : Module() {
       return conn
     }
     throw IOException("download_redirect_limit")
+  }
+
+  private fun executeInternetGet(initialUrl: String, rawTimeoutMs: Int): Map<String, Any> {
+    val timeoutMs = rawTimeoutMs.coerceIn(1_000, 30_000)
+    var currentUrl = validateDownloadUrl(initialUrl)
+    val internetNet = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) findValidatedInternetNetwork() else null
+    val deadlineElapsedMs = SystemClock.elapsedRealtime() + timeoutMs.toLong()
+    for (hop in 0..MAX_REDIRECTS) {
+      val isLoopback = isLoopbackHost(currentUrl.host)
+      val remainingMs = (deadlineElapsedMs - SystemClock.elapsedRealtime()).toInt()
+      if (remainingMs <= 0) {
+        throw IOException("internet_timeout: deadline_exceeded")
+      }
+      val rawConn = if (!isLoopback && internetNet != null) {
+        try {
+          internetNet.openConnection(currentUrl)
+        } catch (_: Throwable) {
+          currentUrl.openConnection()
+        }
+      } else {
+        currentUrl.openConnection()
+      }
+      val conn = (rawConn as HttpURLConnection).apply {
+        requestMethod = "GET"
+        connectTimeout = minOf(remainingMs, 10_000)
+        readTimeout = remainingMs
+        instanceFollowRedirects = false
+        useCaches = false
+        setRequestProperty("Accept", "application/json")
+        setRequestProperty("Cache-Control", "no-cache")
+        setRequestProperty("Accept-Encoding", "identity")
+      }
+      try {
+        val status = conn.responseCode
+        if (status in listOf(301, 302, 303, 307, 308)) {
+          val location = conn.getHeaderField("Location")
+          if (location.isNullOrBlank() || hop == MAX_REDIRECTS) {
+            throw IOException("internet_redirect_failed")
+          }
+          val next = URL(currentUrl, location)
+          currentUrl = validateDownloadUrl(next.toString())
+          continue
+        }
+        val stream = if (status >= 400) conn.errorStream else conn.inputStream
+        val body = readStreamBoundedUtf8(
+          stream = stream,
+          maxBytes = 1_048_576,
+          deadlineElapsedMs = deadlineElapsedMs,
+        )
+        return mapOf(
+          "status" to status,
+          "body" to body,
+        )
+      } catch (e: SocketTimeoutException) {
+        throw IOException("internet_timeout: ${e.message ?: "timeout"}", e)
+      } catch (e: UnknownHostException) {
+        throw IOException("internet_offline: ${e.message ?: "unknown_host"}", e)
+      } catch (e: NoRouteToHostException) {
+        throw IOException("internet_offline: ${e.message ?: "no_route"}", e)
+      } catch (e: ConnectException) {
+        throw IOException("internet_offline: ${e.message ?: "connect_failed"}", e)
+      } catch (e: SocketException) {
+        throw IOException("internet_offline: ${e.message ?: "socket_error"}", e)
+      } catch (e: SSLException) {
+        throw IOException("internet_tls_error: ${e.message ?: "tls"}", e)
+      } catch (e: IOException) {
+        if (e.message == "lan_http_timeout") {
+          throw IOException("internet_timeout: deadline_exceeded", e)
+        }
+        throw e
+      } finally {
+        conn.disconnect()
+      }
+    }
+    throw IOException("internet_redirect_limit")
   }
 
   private fun hasControlOrSpace(text: String?): Boolean {
@@ -1849,8 +2039,8 @@ echo "BOOTSTRAP_OK"
       "ACT=\$(systemctl show -p ActiveState --value \"\$U\" 2>/dev/null || echo inactive); " +
       "printf 'SVC=%s|%s|%s\\n' \"\$U\" \"\$LOAD\" \"\$ACT\"; " +
       "done; " +
-      "printf 'OTA_H=%s\\n' \"\$(curl -sS --max-time 2 http://127.0.0.1:13147/health 2>/dev/null || echo '{}')\"; " +
-      "printf 'BS_H=%s\\n' \"\$(curl -sS --max-time 2 http://127.0.0.1:5054/health 2>/dev/null || echo '{}')\""
+      "printf 'OTA_H=%s\\n' \"\$(curl -sS --max-time 2 http://127.0.0.1:13147/health 2>/dev/null | tr -d '\\r\\n' || echo '{}')\"; " +
+      "printf 'BS_H=%s\\n' \"\$(curl -sS --max-time 2 http://127.0.0.1:5054/health 2>/dev/null | tr -d '\\r\\n' || echo '{}')\""
   }
 
   private fun buildControlServiceScript(remoteScript: String, unit: String, action: String): String {
@@ -1892,8 +2082,8 @@ for U in $unitsList; do
   ACT=$(systemctl show -p ActiveState --value "${'$'}U" 2>/dev/null || echo inactive)
   printf 'SVC=%s|%s|%s\n' "${'$'}U" "${'$'}LOAD" "${'$'}ACT"
 done
-printf 'OTA_H=%s\n' "$(curl -sS --max-time 2 http://127.0.0.1:13147/health 2>/dev/null || echo '{}')"
-printf 'BS_H=%s\n' "$(curl -sS --max-time 2 http://127.0.0.1:5054/health 2>/dev/null || echo '{}')"
+printf 'OTA_H=%s\n' "$(curl -sS --max-time 2 http://127.0.0.1:13147/health 2>/dev/null | tr -d '\r\n' || echo '{}')"
+printf 'BS_H=%s\n' "$(curl -sS --max-time 2 http://127.0.0.1:5054/health 2>/dev/null | tr -d '\r\n' || echo '{}')"
 echo "SVC_OK"
 """.trimIndent()
   }
@@ -1924,15 +2114,10 @@ echo "SVC_OK"
   private fun buildServicesResponseMap(stdout: String): Map<String, Any?> {
     val otaHealth = stdout.lineSequence().firstOrNull { it.startsWith("OTA_H=") }?.removePrefix("OTA_H=")?.trim() ?: ""
     val bsHealth = stdout.lineSequence().firstOrNull { it.startsWith("BS_H=") }?.removePrefix("BS_H=")?.trim() ?: ""
-    val compactBs = bsHealth.replace(" ", "")
-    val motorEnabled: Boolean? = when {
-      compactBs.contains("\"motor_output_enabled\":true") -> true
-      compactBs.contains("\"motor_output_enabled\":false") -> false
-      else -> null
-    }
+    val motorEnabled: Boolean? = parseBrainstemHealthMotorOutputEnabled(bsHealth)
     return mapOf(
       "services" to parseServiceStatusLines(stdout),
-      "lanDirectOta" to otaHealth.replace(" ", "").contains("\"lanDirectOta\":true"),
+      "lanDirectOta" to parseOtaHealthLanDirectEnabled(otaHealth),
       "motorOutputEnabled" to motorEnabled,
     )
   }

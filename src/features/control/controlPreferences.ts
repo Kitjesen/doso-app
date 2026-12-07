@@ -18,6 +18,8 @@ export type ControlUserPreferences = Readonly<{
   voiceBroadcastEnabled: boolean;
   standbyScene: StandbySceneId;
   accentTone: ControlAccentTone;
+  alertsEnabled: boolean;
+  forwardDirection: 'front' | 'rear';
 }>;
 
 export const CONTROL_USER_PREFERENCES_KEY = 'doso.control.preferences.v1';
@@ -56,8 +58,10 @@ export function createDefaultControlPreferences(): ControlUserPreferences {
     autoRecord: false,
     soundVolumePercent: 80,
     voiceBroadcastEnabled: true,
-    standbyScene: 'forest',
+    standbyScene: 'gallery',
     accentTone: 'graphite',
+    alertsEnabled: true,
+    forwardDirection: 'front',
   };
 }
 
@@ -90,6 +94,8 @@ export function normalizeControlPreferences(raw: unknown): ControlUserPreference
     voiceBroadcastEnabled: typeof src.voiceBroadcastEnabled === 'boolean' ? src.voiceBroadcastEnabled : defaults.voiceBroadcastEnabled,
     standbyScene,
     accentTone,
+    alertsEnabled: typeof src.alertsEnabled === 'boolean' ? src.alertsEnabled : defaults.alertsEnabled,
+    forwardDirection: src.forwardDirection === 'rear' ? 'rear' : 'front',
   };
 }
 
@@ -174,6 +180,8 @@ export async function loadControlPreferences(): Promise<ControlUserPreferences> 
   }
 }
 
+let controlPreferencesWriteQueue: Promise<unknown> = Promise.resolve();
+
 export async function saveControlPreferences(preferences: ControlUserPreferences): Promise<void> {
   try {
     const serialized = JSON.stringify(normalizeControlPreferences(preferences));
@@ -186,6 +194,21 @@ export async function saveControlPreferences(preferences: ControlUserPreferences
   } catch {
     /* Non-fatal preference persistence failure. */
   }
+}
+
+/** Single serialized field-level preference writer so App-level and HUD-level toggles never clobber each other. */
+export function patchControlPreferences(
+  patch: Partial<ControlUserPreferences>,
+): Promise<ControlUserPreferences> {
+  const run = async (): Promise<ControlUserPreferences> => {
+    const current = await loadControlPreferences();
+    const next = normalizeControlPreferences({ ...current, ...patch, version: 1 });
+    await saveControlPreferences(next);
+    return next;
+  };
+  const queued = controlPreferencesWriteQueue.then(run, run);
+  controlPreferencesWriteQueue = queued.then(() => undefined, () => undefined);
+  return queued;
 }
 
 export async function estimateClientStorageGb(): Promise<Readonly<{ usedGb: number; totalGb: number }> | null> {

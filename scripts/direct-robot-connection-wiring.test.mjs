@@ -260,36 +260,107 @@ test('failed or rejected live opens never persist or change the current route', 
   }
 });
 
-test('auto-connect options carry remembered target and pause while editing connection', () => {
+test('auto-connect options carry remembered target, enforce hotspot verification gates, and pause while editing connection', () => {
   let declaration;
   function find(node) {
     if (ts.isVariableDeclaration(node) && node.name.getText(ast) === 'brainstemControl') declaration = node;
     ts.forEachChild(node, find);
   }
   find(ast); assert.ok(declaration);
-  const endpoint = { host: 'robot.example.test', port: 13145, transport: 'tls', clientIdentityAlias: 'chosen' };
-  const evaluate = patch => vm.runInNewContext(ts.transpileModule('(' + declaration.initializer.arguments[0].getText(ast) + ')', {
-    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
-  }).outputText, {
-    WORKSPACE_OWNER_KEY: 'local-workspace',
-    isRobotWorkspace: true,
-    robotConnectionVisible: false,
-    stage: 'control',
-    rememberedControl: { connection: { endpoint, principal: 'doso-g20@robot' } },
-    ...patch,
-  });
+  const lanEndpoint = { host: 'robot.example.test', port: 13145, transport: 'tls', clientIdentityAlias: 'chosen' };
+  const hotspotEndpoint = { host: '192.168.50.1', port: 13145, transport: 'plain' };
+  const evaluate = (patch = {}) => {
+    const robotConnectionVisible = patch.robotConnectionVisible ?? false;
+    const hotspotVerified = patch.hotspotVerified ?? false;
+    const Platform = patch.Platform ?? { OS: 'android' };
+    const rememberedControl = patch.rememberedControl ?? { connection: { endpoint: lanEndpoint, principal: 'doso-g20@robot' } };
+    const controlEndpoint = patch.controlEndpoint ?? null;
+    const ROBOT_HOTSPOT_HOST = '192.168.50.1';
+    const canAutoConnectRemembered = !rememberedControl.connection
+      || Platform.OS !== 'android'
+      || rememberedControl.connection.endpoint.host !== ROBOT_HOTSPOT_HOST
+      || hotspotVerified;
+    const activeAutoHost = controlEndpoint?.host ?? rememberedControl.connection?.endpoint.host ?? null;
+    const canAutoReconnectActive = Platform.OS !== 'android'
+      || activeAutoHost !== ROBOT_HOTSPOT_HOST
+      || hotspotVerified;
+    return vm.runInNewContext(ts.transpileModule('(' + declaration.initializer.arguments[0].getText(ast) + ')', {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+    }).outputText, {
+      WORKSPACE_OWNER_KEY: 'local-workspace',
+      isRobotWorkspace: true,
+      robotConnectionVisible,
+      robotConnectionVisibleRef: { current: robotConnectionVisible },
+      hotspotAutoConnectVerifiedRef: { current: hotspotVerified },
+      Platform,
+      ROBOT_HOTSPOT_HOST,
+      canAutoConnectRemembered,
+      canAutoReconnectActive,
+      stage: 'control',
+      rememberedControl,
+      ...patch,
+    });
+  };
   const options = evaluate();
-  assert.equal(options.autoConnectEndpoint, endpoint);
+  assert.equal(options.autoConnectEndpoint, lanEndpoint);
   assert.equal(options.autoConnectPrincipal, 'doso-g20@robot');
   assert.equal(options.ready, true);
   assert.equal(options.ownerKey, 'local-workspace');
   assert.equal(options.autoReconnectEnabled, true);
-  assert.deepEqual(Object.keys(options).sort(), ['autoConnectEndpoint', 'autoConnectPrincipal', 'autoReconnectEnabled', 'ownerKey', 'ready']);
+  assert.equal(typeof options.canAutoReconnect, 'function');
+  assert.equal(options.canAutoReconnect(lanEndpoint), true);
+  assert.equal(options.canAutoReconnect(hotspotEndpoint), false, 'unverified Android hotspot must be gated by canAutoReconnect');
+  assert.deepEqual(
+    Object.keys(options).sort(),
+    ['autoConnectEndpoint', 'autoConnectPrincipal', 'autoReconnectEnabled', 'canAutoReconnect', 'ownerKey', 'ready'],
+  );
+  // Unverified hotspot target is suppressed until verification passes; verified hotspot target is enabled.
+  const unverifiedHotspot = evaluate({
+    rememberedControl: { connection: { endpoint: hotspotEndpoint, principal: 'doso-g20@robot' } },
+    hotspotVerified: false,
+  });
+  assert.equal(unverifiedHotspot.autoConnectEndpoint, null);
+  assert.equal(unverifiedHotspot.autoReconnectEnabled, false);
+  assert.equal(unverifiedHotspot.canAutoReconnect(hotspotEndpoint), false);
+
+  const verifiedHotspot = evaluate({
+    rememberedControl: { connection: { endpoint: hotspotEndpoint, principal: 'doso-g20@robot' } },
+    hotspotVerified: true,
+  });
+  assert.equal(verifiedHotspot.autoConnectEndpoint, hotspotEndpoint);
+  assert.equal(verifiedHotspot.autoReconnectEnabled, true);
+  assert.equal(verifiedHotspot.canAutoReconnect(hotspotEndpoint), true);
+
   assert.equal(evaluate({ isRobotWorkspace: false }).ready, false);
   assert.equal(evaluate({ isRobotWorkspace: false, stage: 'firmware-update' }).ready, true);
   assert.equal(evaluate({ robotConnectionVisible: true }).autoConnectEndpoint, null);
   assert.equal(evaluate({ robotConnectionVisible: true }).autoReconnectEnabled, false, 'editing IP cannot revive the old desired target');
+  assert.equal(evaluate({ robotConnectionVisible: true }).canAutoReconnect(lanEndpoint), false, 'canAutoReconnect blocks while connection picker is open');
   assert.equal(evaluate({ rememberedControl: { connection: null } }).autoConnectEndpoint, undefined);
+});
+
+test('App initializes robotConnectionVisibleRef before useBrainstemControl and preserves video across control disconnects', () => {
+  const refDeclIdx = source.indexOf('const robotConnectionVisibleRef = useRef(robotConnectionVisible);');
+  const controlHookIdx = source.indexOf('const brainstemControl = useBrainstemControl(');
+  assert.ok(refDeclIdx > 0 && controlHookIdx > 0);
+  assert.ok(
+    refDeclIdx < controlHookIdx,
+    'robotConnectionVisibleRef must be declared and updated before useBrainstemControl reads recovery.reconnecting during render',
+  );
+  const controlVideoCall = source.match(/const controlVideo = useControlVideoReceiver\([\s\S]*?\);/);
+  assert.ok(controlVideoCall, 'expected controlVideo receiver hook call');
+  assert.equal(
+    controlVideoCall[0].includes('brainstemControl.state.connected'),
+    false,
+    'live WHEP video and read-only targets must not tear down when Brainstem gRPC control drops',
+  );
+  const rearVideoCall = source.match(/const controlRearVideo = useControlVideoReceiver\([\s\S]*?\);/);
+  assert.ok(rearVideoCall, 'expected controlRearVideo receiver hook call');
+  assert.equal(
+    rearVideoCall[0].includes('brainstemControl.state.connected'),
+    false,
+    'rear WHEP video must not tear down when Brainstem gRPC control drops',
+  );
 });
 
 test('mismatched owner key hides any previous owned control endpoint', () => {

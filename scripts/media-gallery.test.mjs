@@ -264,6 +264,8 @@ test('AndroidMediaGallery and MediaCaptureModule isolate queues, separate photo/
   assert.match(galleryKt, /isOwnedMediaStoreFields/);
   assert.match(galleryKt, /isOwnedMediaStoreRow/);
   assert.match(galleryKt, /isWithinAllowedMediaDir/);
+  assert.match(galleryKt, /videoThumbCacheFileName\(entry\.uri, entry\.sizeBytes, entry\.createdAtMs, entry\.durationMs\)/);
+  assert.match(galleryKt, /deleteCachedThumbnailsForUri/);
   assert.match(galleryKt, /\.mediaprovider/);
   assert.doesNotMatch(galleryKt, /\.apkprovider/);
   assert.match(moduleKt, /galleryExecutor\.execute/);

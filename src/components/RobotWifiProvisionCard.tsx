@@ -1,6 +1,6 @@
 import { Ionicons } from '@expo/vector-icons';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { ActivityIndicator, Pressable, StyleSheet, View } from 'react-native';
+import { ActivityIndicator, Platform, Pressable, StyleSheet, View } from 'react-native';
 
 import { Text, TextInput } from './AppText';
 import { isPrivateLanOrLoopbackHost } from '../services/directFirmwareOtaCore';
@@ -120,6 +120,7 @@ export function RobotWifiProvisionCard({
   const [loading, setLoading] = useState(false);
   const [scanning, setScanning] = useState(false);
   const [busySsid, setBusySsid] = useState<string | null>(null);
+  const [confirmForgetSsid, setConfirmForgetSsid] = useState<string | null>(null);
   const [errorCode, setErrorCode] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ text: string; ok: boolean } | null>(null);
   const [selectedSsid, setSelectedSsid] = useState<string | null>(null);
@@ -352,6 +353,13 @@ export function RobotWifiProvisionCard({
   };
 
   const handleForget = async (targetSsid: string) => {
+    const isActiveLanWifi = cleanHost !== '192.168.50.1' && status?.connected && status.ssid === targetSsid;
+    if (isActiveLanWifi && confirmForgetSsid !== targetSsid) {
+      setConfirmForgetSsid(targetSsid);
+      setFeedback({ text: '再次点击移除，将断开当前连接', ok: false });
+      return;
+    }
+    setConfirmForgetSsid(null);
     clearIpPoll();
     setBusySsid(targetSsid);
     setFeedback(null);
@@ -445,6 +453,18 @@ export function RobotWifiProvisionCard({
         : (res.usingDefaultPassword ? '已恢复默认密码' : '密码已更新');
       setFeedback({ text: feedbackText, ok: true });
       onNotice?.(res.usingDefaultPassword ? '已恢复默认密码' : '热点密码已更新');
+      const targetHotspotSsid = res.ssid ?? status?.hotspotSsid ?? hotspotStatus?.ssid ?? null;
+      if (targetHotspotSsid) {
+        void import('../features/robot-lifecycle/recentRobotsStore')
+          .then(({ hotspotPasswordStore }) => (
+            res.usingDefaultPassword || Platform.OS === 'web'
+              ? hotspotPasswordStore.remove(targetHotspotSsid)
+              : validHotspotPassword
+                ? hotspotPasswordStore.save(targetHotspotSsid, validHotspotPassword)
+                : Promise.resolve()
+          ))
+          .catch(() => undefined);
+      }
       onHotspotPasswordChanged?.({
         ssid: res.ssid ?? status?.hotspotSsid ?? null,
         usingDefaultPassword: res.usingDefaultPassword,
@@ -798,7 +818,15 @@ export function RobotWifiProvisionCard({
                       style={({ pressed }) => [st.forgetBtn, { backgroundColor: p.btnBg }, pressed && st.pressed]}
                       testID="robot-wifi-forget-btn"
                     >
-                      <Text numberOfLines={1} style={[st.forgetBtnText, { color: p.muted }]}>移除</Text>
+                      <Text
+                        numberOfLines={1}
+                        style={[
+                          st.forgetBtnText,
+                          { color: confirmForgetSsid === status.ssid ? p.red : p.muted },
+                        ]}
+                      >
+                        {confirmForgetSsid === status.ssid ? '确认移除' : '移除'}
+                      </Text>
                     </Pressable>
                   ) : null}
                 </View>

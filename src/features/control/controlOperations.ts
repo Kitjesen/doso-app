@@ -12,7 +12,7 @@ export type ControlPolicyOption = Readonly<{
   terrainModeId?: ControlTerrainModeId;
   stance?: ControlStanceId;
 }>;
-export type ControlTerrainModeId = 'flat' | 'stairs' | 'platform' | 'spin' | 'jump';
+export type ControlTerrainModeId = 'flat' | 'stairs' | 'platform' | 'spin' | 'jump' | 'runjump';
 export type ControlTerrainModeOption = Readonly<{ id: ControlTerrainModeId; label: string }>;
 export type ControlTerrainModeState = Readonly<{
   current: ControlTerrainModeId | null;
@@ -153,6 +153,7 @@ export const CONTROL_TERRAIN_MODE_OPTIONS: readonly ControlTerrainModeOption[] =
   Object.freeze({ id: 'platform', label: '高台模式' }),
   Object.freeze({ id: 'spin', label: '陀螺模式' }),
   Object.freeze({ id: 'jump', label: '跳跃模式' }),
+  Object.freeze({ id: 'runjump', label: '助跑跳模式' }),
 ]);
 
 export function getPolicyStance(option?: Pick<ControlPolicyOption, 'id' | 'stance'> | null): ControlStanceId {

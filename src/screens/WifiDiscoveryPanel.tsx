@@ -4,8 +4,10 @@ import { Animated, Easing, Linking, Pressable, StyleSheet, View } from 'react-na
 
 import { getProductAppearance } from '../appearance';
 import { Text, TextInput } from '../components/AppText';
-import type { RecentRobotsStore } from '../features/robot-lifecycle/recentRobotsStore';
+import { type RecentRobotsStore } from '../features/robot-lifecycle/recentRobotsStore';
+import { LEGACY_ROBOT_HOTSPOT_SSID, matchRobotHotspot } from '../features/robot-lifecycle/robotHotspotRules';
 import {
+  parseManualRobotInput,
   useRobotDiscovery,
   type ConnectRobotMeta,
   type RobotDiscoveryCandidate,
@@ -55,10 +57,13 @@ export type ConnectedRobotSummary = Readonly<{
   host?: string;
   port?: number;
   channel?: 'wifi' | 'hotspot';
+  hotspotSsid?: string;
+  firmwareVersion?: string;
 }>;
 
 export type RobotDiscoveryConnectMeta = Readonly<{
   id?: string;
+  idVerified?: boolean;
   name?: string;
   model?: string;
   channel?: 'wifi' | 'hotspot';
@@ -90,14 +95,69 @@ export type WifiDiscoveryPanelProps = {
     & Partial<Pick<RecentRobotsStore, 'getCached' | 'subscribe'>>;
 };
 
-function isSameConnectedCandidate(
+function isUuidLike(text: string | null | undefined): boolean {
+  if (typeof text !== 'string') return false;
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(text.trim());
+}
+
+function friendlyRobotTitle(
+  name: string,
+  model?: string,
+  hotspotSsid?: string,
+): string {
+  const clean = name.trim();
+  if (clean && !isUuidLike(clean)) return clean;
+  if (model?.trim()) return model.trim();
+  if (hotspotSsid?.trim()) {
+    return matchRobotHotspot(hotspotSsid)?.label ?? hotspotSsid.trim();
+  }
+  return clean || '机器狗';
+}
+
+function verifiedRobotId(value: string | null | undefined): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.includes(':')) return null;
+  return trimmed;
+}
+
+function isSharedLegacyHotspotSsid(ssid: string | null | undefined): boolean {
+  return typeof ssid === 'string' && ssid.trim().toLowerCase() === LEGACY_ROBOT_HOTSPOT_SSID.toLowerCase();
+}
+
+export function isSameConnectedCandidate(
   candidate: RobotDiscoveryCandidate,
   connectedRobot: ConnectedRobotSummary | null | undefined,
 ): boolean {
   if (!connectedRobot) return false;
+  const connectedId = verifiedRobotId(connectedRobot.id);
+  const candidateId = verifiedRobotId(candidate.id);
+  if (connectedId && candidateId) {
+    return connectedId === candidateId;
+  }
   if (connectedRobot.id && candidate.id === connectedRobot.id) return true;
+  const connectedSsid = connectedRobot.hotspotSsid?.trim() || null;
+  const candidateSsid = candidate.hotspotSsid?.trim() || null;
+  if (
+    connectedSsid
+    && candidateSsid
+    && !isSharedLegacyHotspotSsid(connectedSsid)
+    && !isSharedLegacyHotspotSsid(candidateSsid)
+    && candidateSsid === connectedSsid
+  ) {
+    return true;
+  }
   if (connectedRobot.host && candidate.host.toLowerCase() === connectedRobot.host.trim().toLowerCase()) {
     if (connectedRobot.port && candidate.port !== connectedRobot.port) return false;
+    if (
+      candidate.channel === 'hotspot'
+      && connectedRobot.channel === 'hotspot'
+      && connectedSsid
+      && candidateSsid
+      && candidateSsid !== connectedSsid
+    ) {
+      return false;
+    }
     return true;
   }
   return false;
@@ -206,9 +266,7 @@ export function RobotDiscoveryPanel({
 
   useEffect(() => {
     if (!releaseRef) return undefined;
-    releaseRef.current = () => {
-      void discovery.releaseHotspot();
-    };
+    releaseRef.current = () => discovery.releaseHotspot();
     return () => {
       releaseRef.current = () => {};
     };
@@ -290,9 +348,13 @@ export function RobotDiscoveryPanel({
     setConnectFeedback(null);
     setQrNeedsSettings(false);
     const raw = manualDraft.trim() || currentHost.trim();
+    if (!parseManualRobotInput(raw)) {
+      if (mountedRef.current) setConnectFeedback(ROBOT_DISCOVERY_COPY.invalidAddress);
+      return;
+    }
     const ok = await discovery.connectManualAddress(raw);
     if (!ok && mountedRef.current) {
-      setConnectFeedback(ROBOT_DISCOVERY_COPY.invalidAddress);
+      setConnectFeedback(ROBOT_DISCOVERY_COPY.connectFailed);
     }
   };
 
@@ -387,7 +449,7 @@ export function RobotDiscoveryPanel({
               style={[typography.label, styles.rowTitle, { color: isOffline ? mutedColor : inkColor }]}
               testID={`wifi-discovery-title-${candidate.id}`}
             >
-              {candidate.name}
+              {friendlyRobotTitle(candidate.name, candidate.model, candidate.hotspotSsid)}
             </Text>
             <Text
               numberOfLines={1}
@@ -589,7 +651,13 @@ export function RobotDiscoveryPanel({
             <Pressable
               accessibilityLabel={ROBOT_DISCOVERY_COPY.openSettings}
               accessibilityRole="button"
-              onPress={() => { void Linking.openSettings(); }}
+              onPress={() => {
+                if (discovery.error === 'location_off' && typeof Linking?.sendIntent === 'function') {
+                  void Linking.sendIntent('android.settings.LOCATION_SOURCE_SETTINGS').catch(() => Linking.openSettings());
+                  return;
+                }
+                void Linking.openSettings();
+              }}
               style={({ pressed }) => [styles.headerGhostBtn, { backgroundColor: ghostBg }, pressed && styles.pressed]}
               testID="wifi-discovery-settings"
             >
@@ -665,7 +733,7 @@ export function RobotDiscoveryPanel({
           <View style={[styles.statusDot, { backgroundColor: FSD_DISCOVERY.emerald }]} />
           <View style={styles.rowCopy}>
             <Text numberOfLines={1} style={[typography.label, styles.rowTitle, { color: inkColor }]}>
-              {connectedRobot.name}
+              {friendlyRobotTitle(connectedRobot.name, connectedRobot.model, connectedRobot.hotspotSsid)}
             </Text>
             <Text numberOfLines={1} style={[typography.supporting, styles.rowSub, { color: FSD_DISCOVERY.emerald }]}>
               {[

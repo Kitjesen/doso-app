@@ -414,3 +414,80 @@ test('simultaneous x and elbow stance slots parse without colliding across moder
   assert.equal(legacyDualState.currentPolicy?.id, 'elbow_flat_m1');
   assert.equal(legacyDualState.currentPolicy?.stance, 'elbow');
 });
+
+test('live v0.0.14-elbow-safe modeCapabilities map broadjump, handstand, elbow, and height cleanly', () => {
+  const baseCaps = [
+    { id: 'flat', kind: 'locomotion', available: true, availability: 'available', label: '', unavailableReason: '', profileId: 'w5_flat' },
+    { id: 'stairs', kind: 'locomotion', available: true, availability: 'available', label: '', unavailableReason: '', profileId: 'cts_stairs' },
+    { id: 'broadjump', kind: 'locomotion', available: true, availability: 'available', label: '', unavailableReason: '', profileId: 'broadjump_v1' },
+    { id: 'handstand', kind: 'locomotion', available: true, availability: 'available', label: '', unavailableReason: '', profileId: 'handstand_v1' },
+    { id: 'elbow', kind: 'locomotion', available: true, availability: 'available', label: '', unavailableReason: '', profileId: 'thunder_elbow_v0_2_5_m3501' },
+    { id: 'height', kind: 'body-height', available: true, availability: 'available', label: '', unavailableReason: '', profileId: 'single_frame_height_v2' },
+  ];
+  const xProfile = {
+    current: 'w5_flat',
+    available: ['w5_flat', 'cts_stairs', 'broadjump_v1', 'handstand_v1', 'thunder_elbow_v0_2_5_m3501'],
+    descriptions: [],
+    currentDescription: '',
+    activeModeId: 'flat',
+    modeCapabilities: baseCaps,
+  };
+  const opts = api.profileOptions(xProfile);
+  assert.deepEqual(
+    opts.map(o => ({ id: o.id, terrainModeId: o.terrainModeId, label: o.label, stance: o.stance ?? 'x' })),
+    [
+      { id: 'flat', terrainModeId: 'flat', label: '平地模式', stance: 'x' },
+      { id: 'stairs', terrainModeId: 'stairs', label: '楼梯模式', stance: 'x' },
+      { id: 'broadjump', terrainModeId: 'jump', label: '跳跃模式', stance: 'x' },
+      { id: 'handstand', terrainModeId: 'spin', label: '陀螺模式', stance: 'x' },
+      { id: 'elbow', terrainModeId: 'flat', label: '平地模式', stance: 'elbow' },
+    ],
+  );
+  const xTerrain = api.terrainModeFromProfile(xProfile);
+  assert.equal(xTerrain.current, 'flat');
+  assert.deepEqual(xTerrain.options.map(o => o.id), ['flat', 'stairs', 'spin', 'jump']);
+
+  const elbowProfile = {
+    ...xProfile,
+    current: 'thunder_elbow_v0_2_5_m3501',
+    activeModeId: 'elbow',
+  };
+  assert.deepEqual(api.currentPolicyFromProfile(elbowProfile), {
+    id: 'elbow',
+    label: '平地模式',
+    terrainModeId: 'flat',
+    stance: 'elbow',
+  });
+  const elbowTerrain = api.terrainModeFromProfile(elbowProfile);
+  assert.equal(elbowTerrain.current, 'flat');
+  assert.deepEqual(elbowTerrain.options.map(o => o.id), ['flat']);
+});
+
+test('simultaneous broadjump and runjump slots stay distinct without hiding jump modes', () => {
+  const fullCaps = [
+    { id: 'flat', kind: 'locomotion', available: true, availability: 'available', label: '', unavailableReason: '', profileId: 'flat_v1' },
+    { id: 'stairs', kind: 'locomotion', available: true, availability: 'available', label: '', unavailableReason: '', profileId: 'stairs_v210' },
+    { id: 'platform', kind: 'locomotion', available: true, availability: 'available', label: '', unavailableReason: '', profileId: 'climb_v271' },
+    { id: 'handstand', kind: 'locomotion', available: true, availability: 'available', label: '', unavailableReason: '', profileId: 'handstand_v300' },
+    { id: 'broadjump', kind: 'locomotion', available: true, availability: 'available', label: '', unavailableReason: '', profileId: 'jump_v017' },
+    { id: 'runjump', kind: 'locomotion', available: true, availability: 'available', label: '', unavailableReason: '', profileId: 'runjump_v018' },
+    { id: 'elbow', kind: 'locomotion', available: true, availability: 'available', label: '', unavailableReason: '', profileId: 'elbow_v025' },
+    { id: 'height', kind: 'body-height', available: true, availability: 'available', label: '', unavailableReason: '', profileId: 'height_v100' },
+  ];
+  const profile = {
+    current: 'runjump_v018',
+    available: fullCaps.map(c => c.profileId),
+    descriptions: [],
+    currentDescription: '',
+    activeModeId: 'runjump',
+    modeCapabilities: fullCaps,
+  };
+  const terrain = api.terrainModeFromProfile(profile);
+  assert.equal(terrain.current, 'runjump');
+  assert.deepEqual(terrain.options.map(o => o.id), ['flat', 'stairs', 'platform', 'spin', 'jump', 'runjump']);
+  assert.deepEqual(api.currentPolicyFromProfile(profile), {
+    id: 'runjump',
+    label: '助跑跳模式',
+    terrainModeId: 'runjump',
+  });
+});

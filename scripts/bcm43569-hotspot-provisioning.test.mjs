@@ -137,7 +137,7 @@ test("provisioning docs reference fix-bcm43569-hotspot.sh and hotspot beacon wat
 test("hotspot beacon watchdog units, guards, and provisioning integration are wired cleanly", () => {
   assert.match(watchdogService, /Type=oneshot/);
   assert.match(watchdogService, /ExecStart=\/usr\/local\/sbin\/doso-hotspot-watchdog\.sh/);
-  assert.match(watchdogTimer, /OnUnitActiveSec=30s/);
+  assert.match(watchdogTimer, /OnUnitActiveSec=180s/);
   assert.match(watchdogTimer, /Unit=doso-hotspot-watchdog\.service/);
   assert.match(watchdogTimer, /WantedBy=timers\.target/);
 
@@ -410,4 +410,19 @@ test("fix-bcm43569-hotspot.sh safely POSIX-quotes hotspot passwords with quotes 
   } finally {
     fs.rmSync(tmpEnv, { force: true });
   }
+});
+
+test("fix-bcm43569-hotspot.sh and provision-robot-dog.sh support auto channel conflict avoidance (channel 165) and disable WPS", () => {
+  assert.match(fixScript, /HOTSPOT_CHANNEL="auto"/);
+  assert.match(fixScript, /resolve_hotspot_channel/);
+  assert.match(fixScript, /HOTSPOT_CHANNEL="44"/);
+  assert.match(fixScript, /802-11-wireless-security\.wps-method 1/);
+  assert.match(fixScript, /Co-channel overlap detected/);
+
+  assert.match(provisionScript, /HOTSPOT_CHANNEL="auto"/);
+  assert.match(provisionScript, /--channel\)/);
+  assert.match(provisionScript, /resolve_hotspot_channel/);
+  assert.match(provisionScript, /HOTSPOT_CHANNEL="165"/);
+  assert.match(provisionScript, /802-11-wireless-security\.wps-method 1/);
+  assert.equal(provisionScript.includes("\r\n"), false, "provision-robot-dog.sh must remain LF-only");
 });

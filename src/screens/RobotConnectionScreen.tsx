@@ -42,6 +42,8 @@ type Props = {
   initialPrincipal?: string | null;
   connectedRobot?: ConnectedRobotSummary | null;
   onDisconnect?: () => Promise<void> | void;
+  onPrepareTargetSwitch?: () => Promise<void> | void;
+  onHotspotSsidRenamed?: (nextSsid: string, host?: string | null) => void;
   onOpenControl?: (
     endpoint: BrainstemGrpcEndpoint,
     principal: string,
@@ -68,6 +70,8 @@ export function RobotConnectionScreen({
   initialPrincipal = null,
   connectedRobot = null,
   onDisconnect,
+  onPrepareTargetSwitch,
+  onHotspotSsidRenamed,
   onOpenControl,
   adapter,
   recentStore,
@@ -169,6 +173,13 @@ export function RobotConnectionScreen({
         const candidateRobotId = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(rawCandidateId) ? rawCandidateId : '';
         const needsLocalApproval = !alias || !principal || alias.startsWith('local:');
         if (needsLocalApproval && candidateRobotId && isBrainstemLocalIdentityAvailable()) {
+          // Native BrainstemGrpcModule.runIdentity() rejects as `busy` while a live control
+          // session is open. Keep the old session while browsing, but release it before
+          // resolving local TLS identity for an explicit target switch.
+          if (onPrepareTargetSwitch) {
+            await Promise.resolve(onPrepareTargetSwitch());
+            if (!isCurrent(id)) return false;
+          }
           const localId = await getBrainstemLocalClientIdentity({
             host: nextHost,
             port: nextPort,
@@ -285,6 +296,7 @@ export function RobotConnectionScreen({
                 }}
                 onHotspotRenamed={(info) => {
                   setFeedback(`热点已改为 ${info.ssid}`);
+                  onHotspotSsidRenamed?.(info.ssid, connectedRobot.host);
                   if (connectedRobot.host === '192.168.50.1' && info.reloadScheduled) {
                     if (hotspotRescanTimerRef.current) clearTimeout(hotspotRescanTimerRef.current);
                     hotspotRescanTimerRef.current = setTimeout(() => {
@@ -304,14 +316,38 @@ export function RobotConnectionScreen({
                     setScanPulse(n => n + 1);
                   }
                 }}
-                onSwitchToRobotIp={(nextIp) => {
-                  releaseHotspotRef.current();
-                  void handleQuickConnect(nextIp, 13145, {
-                    id: connectedRobot.id,
-                    name: connectedRobot.name,
-                    model: connectedRobot.model,
-                    channel: 'wifi',
-                  });
+                onSwitchToRobotIp={async (nextIp) => {
+                  const cleanIp = nextIp.trim();
+                  if (!cleanIp || busyRef.current || !mountedRef.current || !activeRef.current) return;
+                  const handoverOp = ++operationRef.current;
+                  const capturedRobot = connectedRobot;
+                  busyRef.current = true;
+                  setConnecting(true);
+                  let handedOffToQuickConnect = false;
+                  try {
+                    await Promise.resolve(releaseHotspotRef.current());
+                    await new Promise(resolve => setTimeout(resolve, 600));
+                    if (!mountedRef.current || !activeRef.current || operationRef.current !== handoverOp) return;
+                    // Hand off busy ownership cleanly to handleQuickConnect without stranding busyRef.
+                    busyRef.current = false;
+                    handedOffToQuickConnect = true;
+                    const ok = await handleQuickConnect(cleanIp, 13145, {
+                      id: capturedRobot.id,
+                      name: capturedRobot.name,
+                      model: capturedRobot.model,
+                      channel: 'wifi',
+                      ...(capturedRobot.hotspotSsid ? { hotspotSsid: capturedRobot.hotspotSsid } : {}),
+                      ...(capturedRobot.firmwareVersion ? { firmwareVersion: capturedRobot.firmwareVersion } : {}),
+                    });
+                    if (!ok && mountedRef.current && activeRef.current) {
+                      setFeedback('切网连接失败，请确认手机与机器狗在同一 Wi-Fi');
+                    }
+                  } finally {
+                    if (!handedOffToQuickConnect && mountedRef.current && operationRef.current === handoverOp) {
+                      busyRef.current = false;
+                      setConnecting(false);
+                    }
+                  }
                 }}
                 surfaceTone="dark"
                 testID="connection-robot-wifi-provision"

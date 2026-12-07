@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
   callFirmwareOtaEndpoint,
   canCancelOtaPhase,
+  describeBundleItemLabel,
   describeReleaseTitle,
   formatFirmwareBytes,
   formatFirmwarePhase,
@@ -62,6 +63,11 @@ test('partitionFirmwareReleases prioritizes release_bundle and isolates adminOnl
   assert.equal(describeReleaseTitle({ ...releases[0], policySlot: 'spin' }), '陀螺运动策略');
   assert.equal(describeReleaseTitle({ ...releases[0], policySlot: 'handstand-spin' }), '陀螺运动策略');
   assert.equal(describeReleaseTitle({ ...releases[0], policySlot: 'jumping' }), '跳跃运动策略');
+  assert.equal(describeReleaseTitle({ ...releases[0], policySlot: 'runjump' }), '助跑跳策略');
+  assert.equal(describeReleaseTitle({ ...releases[0], policySlot: 'backflip' }), '后空翻策略');
+  assert.equal(describeBundleItemLabel({ component: 'policy-broadjump', artifactType: 'policy_package', policySlot: 'broadjump' }), '跳跃策略');
+  assert.equal(describeBundleItemLabel({ component: 'policy-runjump', artifactType: 'policy_package', policySlot: 'runjump' }), '助跑跳策略');
+  assert.equal(describeBundleItemLabel({ component: 'policy-backflip', artifactType: 'policy_package', policySlot: 'backflip' }), '后空翻策略');
   assert.equal(describeReleaseTitle({ ...releases[0], policySlot: 'elbow_flat' }), '全肘平地运动策略');
   assert.equal(describeReleaseTitle({ ...releases[0], policySlot: 'elbow_stairs' }), '全肘爬楼越障策略');
   assert.equal(describeReleaseTitle({ ...releases[0], policySlot: 'elbow_platform' }), '全肘高台越障策略');

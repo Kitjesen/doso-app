@@ -36,7 +36,7 @@ export interface AppUpdateStatusPresentation {
   isMandatory: boolean;
 }
 
-const LOOPBACK_HOSTS = new Set(['127.0.0.1', '[::1]', 'localhost']);
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', '[::1]', '::1', 'localhost']);
 
 function validateOtaHttpUrl(raw: string, allowQueryAndHash: boolean): string {
   let parsed: URL;
@@ -101,12 +101,83 @@ export function formatAppUpdateStatus(info: AndroidApkReleaseInfo | null): AppUp
       isMandatory: false,
     };
   }
+  const isMandatory = Boolean(info.forceUpdate || info.mandatory);
   return {
-    statusLabel: info.forceUpdate ? `需更新 v${info.versionName}` : `新版本 v${info.versionName}`,
+    statusLabel: isMandatory ? `需更新 v${info.versionName}` : `新版本 v${info.versionName}`,
     actionLabel: '下载更新',
     canDownload: true,
-    isMandatory: Boolean(info.forceUpdate),
+    isMandatory,
   };
+}
+
+export function formatAppUpdateDownloadError(raw: unknown): string {
+  const errName = raw && typeof raw === 'object' && 'name' in raw
+    ? String((raw as { name?: unknown }).name ?? '').toLowerCase()
+    : '';
+  const text = raw instanceof Error ? raw.message : String(raw ?? '');
+  const lower = text.toLowerCase();
+  if (
+    errName === 'aborterror'
+    || lower.includes('abort')
+    || lower.includes('timeout')
+    || lower.includes('timed out')
+    || lower.includes('internet_timeout')
+  ) {
+    return '下载超时';
+  }
+  if (
+    lower.includes('internet_offline')
+    || lower.includes('network request failed')
+    || lower.includes('failed to fetch')
+    || lower.includes('unknownhost')
+    || lower.includes('no address')
+    || lower.includes('enetunreach')
+    || lower.includes('ehostunreach')
+    || lower.includes('eai_again')
+    || lower.includes('offline')
+    || lower.includes('dns')
+  ) {
+    return '未连外网';
+  }
+  if (lower.includes('enospc') || lower.includes('no space') || lower.includes('storage')) {
+    return '存储空间不足';
+  }
+  if (lower.includes('sha') || lower.includes('hash') || lower.includes('checksum') || lower.includes('size')) {
+    return '校验失败，请重试';
+  }
+  return '下载失败';
+}
+
+export function formatAppUpdateCheckError(raw: unknown): string {
+  const errName = raw && typeof raw === 'object' && 'name' in raw
+    ? String((raw as { name?: unknown }).name ?? '').toLowerCase()
+    : '';
+  const text = raw instanceof Error ? raw.message : String(raw ?? '');
+  const lower = text.toLowerCase();
+  if (
+    errName === 'aborterror'
+    || lower.includes('abort')
+    || lower.includes('timeout')
+    || lower.includes('timed out')
+    || lower.includes('internet_timeout')
+  ) {
+    return '连接超时';
+  }
+  if (
+    lower.includes('internet_offline')
+    || lower.includes('network request failed')
+    || lower.includes('failed to fetch')
+    || lower.includes('unknownhost')
+    || lower.includes('no address')
+    || lower.includes('enetunreach')
+    || lower.includes('ehostunreach')
+    || lower.includes('eai_again')
+    || lower.includes('offline')
+    || lower.includes('dns')
+  ) {
+    return '未连外网';
+  }
+  return '检查失败';
 }
 
 export async function checkAndroidApkUpdate(

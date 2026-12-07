@@ -115,6 +115,8 @@ export class BrainstemControlSession {
   private lastNotifiedHistorySpeed: { linearMps: number; lateralMps: number; yawRps: number } | null = null;
   private recovery: RobotRecoveryStatus | null = null;
   private recoveryHeartbeat = false;
+  private recoveryGeneration = 0;
+  private readGeneration = 0;
   private measuredLatencyMs: number | null = null;
   private lastNotifiedAt = -Infinity;
   private lastNotifiedLatencyMs: number | null = null;
@@ -568,6 +570,26 @@ export class BrainstemControlSession {
     if (!this.sessionId || !this.transport.recoveryCommand) throw new Error('当前安装包尚未包含摔倒恢复。');
     const id = this.sessionId;
     const epoch = this.epoch;
+    if (command === 'cancel') {
+      // Invalidate any queued recovery enter/enable/start/exit immediately, fence any already-running
+      // status poll so preemption cannot fail/close the session, and track cancel in auxPending so no
+      // new 500ms refresh starts until cancel settles.
+      this.recoveryGeneration += 1;
+      this.readGeneration += 1;
+      this.reading = false;
+      try {
+        const status = await this.trackAux(this.transport.recoveryCommand(id, 'cancel'));
+        if (this.sessionId === id) this.applyRecovery(status);
+        return status;
+      } catch (error) {
+        const code = error && typeof error === 'object' && 'code' in error ? String((error as { code: unknown }).code) : '';
+        if (code === 'stop_unconfirmed') {
+          await this.fail(epoch, error);
+        }
+        throw error;
+      }
+    }
+    const recoveryGen = this.recoveryGeneration;
     let attempt = 0;
     while (true) {
       while (this.readDone || this.inputDone || this.auxPending.size > 0) {
@@ -575,16 +597,19 @@ export class BrainstemControlSession {
         if (this.inputDone) await this.inputDone;
         if (this.auxPending.size > 0) await this.waitForAuxReads();
       }
+      if (this.recoveryGeneration !== recoveryGen) throw new Error('已取消摔倒恢复');
       if (!this.valid(epoch) || this.sessionId !== id) throw new Error('控制连接已变化，请重新操作。');
       try {
         const status = await this.trackAux(this.transport.recoveryCommand(id, command));
+        if (this.recoveryGeneration !== recoveryGen) throw new Error('已取消摔倒恢复');
         if (this.sessionId === id) this.applyRecovery(status);
         return status;
       } catch (error) {
         const code = error && typeof error === 'object' && 'code' in error ? String((error as { code: unknown }).code) : '';
-        if (code === 'busy' && attempt < 2 && this.valid(epoch) && this.sessionId === id) {
+        if (code === 'busy' && attempt < 2 && this.recoveryGeneration === recoveryGen && this.valid(epoch) && this.sessionId === id) {
           attempt++;
           await this.sleep(120 * attempt);
+          if (this.recoveryGeneration !== recoveryGen) throw new Error('已取消摔倒恢复');
           continue;
         }
         throw error;
@@ -907,21 +932,26 @@ export class BrainstemControlSession {
     if (!this.sessionId || !this.allowed() || this.retired || this.busy || this.reading || this.inputBusy || this.moving
       || this.auxPending.size > 0 || this.acquirePending !== null) return;
     const epoch = this.epoch; const id = this.sessionId; this.reading = true;
+    const readGen = ++this.readGeneration;
     let finishRead: () => void = () => {};
     const done = new Promise<void>(resolve => { finishRead = resolve; });
     this.readDone = done;
     try {
       const readStartedAt = this.now();
       const reply = await this.transport.read(id);
-      if (this.valid(epoch)) {
+      if (this.valid(epoch) && this.readGeneration === readGen) {
         this.recordLatency(readStartedAt);
         this.reading = false;
         this.apply(reply);
       }
     }
-    catch (error) { await this.fail(epoch, error); }
+    catch (error) {
+      if (this.readGeneration === readGen) {
+        await this.fail(epoch, error);
+      }
+    }
     finally {
-      if (this.valid(epoch)) this.reading = false;
+      if (this.valid(epoch) && this.readGeneration === readGen) this.reading = false;
       if (this.readDone === done) this.readDone = null;
       finishRead();
     }
@@ -1013,7 +1043,7 @@ export class BrainstemControlSession {
         || status.fsmKind === 'walking' && !remoteLease)
         || gestureInterruptible), standBlockedReason),
       sit: result(!!status?.motorOutputEnabled && (!!safe && (status.fsmKind === 'standing' || status.fsmKind === 'walking')
-        || gestureInterruptible), '请先站立'),
+        || gestureInterruptible) && !remoteLease, remoteLease ? this.remoteLeaseLabel : '请先站立'),
       switchPolicy: result(
         !!safe
         && (status?.fsmKind === 'grounded' || status?.fsmKind === 'standing' || (status?.fsmKind === 'walking' && !this.moving))
@@ -1023,7 +1053,14 @@ export class BrainstemControlSession {
           || this.bodyHeightCapabilitiesByStance(this.currentProfile()).valid.some(cap => cap.available && cap.availability === 'available')),
         switchBlockedReason,
       ),
-      setZero: result(!!base && status?.owner !== 'yunzhuo' && status?.fsmKind === 'grounded' && !status.grpcLeaseActive, '请先趴地'),
+      setZero: result(
+        !!base
+        && status?.owner !== 'yunzhuo'
+        && status?.fsmKind === 'grounded'
+        && status.motorOutputEnabled === false
+        && !status.grpcLeaseActive,
+        status?.motorOutputEnabled ? '需先失能电机' : '请先坐下',
+      ),
       clearMotorFault: result(!!base && status?.owner !== 'yunzhuo' && status?.fsmKind !== 'transitioning' && status?.fsmKind !== 'damping', '请先连接机器狗'),
       playGesture: result(!!safe && status?.motorOutputEnabled === true && status.fsmKind === 'standing' && !remoteLease, '请先站立'),
     };
@@ -1295,7 +1332,7 @@ export class BrainstemControlSession {
         const linearScale = this.currentSpeedMode === 'high' ? 2.5 : 1;
         const activeProfile = this.currentProfile();
         const activeTerrain = activeProfile ? terrainModeFromProfile(activeProfile).current : null;
-        const yawScale = activeTerrain === 'spin' ? 7.5 : 1;
+        const yawScale = activeTerrain === 'spin' ? 9.5 : 1;
         const forward = -input.drive.y * linearScale;
         const lateral = -input.drive.x * linearScale;
         const yawRate = -input.turn.x * yawScale;
@@ -1359,8 +1396,8 @@ export class BrainstemControlSession {
     const nativeMayHoldLease = force || this.state.leaseActive || this.acquiring || this.inputBusy || this.moving || this.pendingAction !== null;
     if (!nativeMayHoldLease && !this.state.manualPrepared) return;
     const connection = this.verifiedConnection;
-    // Rotate before cancellation so a late Acquire/ACK can never re-arm UI.
-    const epoch = ++this.epoch; this.busy = true; this.pendingAction = null; this.reading = false; this.inputBusy = false;
+    // Rotate before cancellation so a late Acquire/ACK or queued recovery command can never re-arm UI.
+    const epoch = ++this.epoch; this.recoveryGeneration += 1; this.busy = true; this.pendingAction = null; this.reading = false; this.inputBusy = false;
     this.resetInput(); this.acquiring = false; this.publish({ leaseActive: false, manualPrepared: false, phase: 'operating' });
     if (!nativeMayHoldLease) { this.busy = false; this.publish({ phase: 'ready' }); return; }
     if (force) this.pendingForceStopConnection = connection;

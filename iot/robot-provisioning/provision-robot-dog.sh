@@ -9,7 +9,8 @@ set -euo pipefail
 PROFILE="30fps"
 HOTSPOT_CONN=""
 HOTSPOT_IFACE="wlan1"
-HOTSPOT_CHANNEL="149"
+PROBE_IFACE="wlan0"
+HOTSPOT_CHANNEL="auto"
 HOTSPOT_CIDR="192.168.50.1/28"
 LINGTU_SRC="/home/sunrise/lingtu-src"
 EXTRA_LAN_IP=""
@@ -24,6 +25,7 @@ Options:
                             30fps: 848x480@30 (16:9) MJPG + 1200 kbps zero-buffer H.264
                             15fps: 640x480@15 (4:3)  MJPG + 800 kbps low-power H.264
   --hotspot-conn NAME     NetworkManager hotspot profile (default: auto-detect DOSO-Hotspot or dog-hotspot)
+  --channel CH            5 GHz non-DFS channel or auto (default: auto; avoids wlan0 149-161 interference via ch 165)
   --extra-lan-ip IP       Optional extra LAN IP (e.g. wlan0 192.168.66.64) for go2rtc & whitelist
   --lingtu-src DIR        Path to lingtu-src checkout (default: /home/sunrise/lingtu-src)
   --verify-seconds N      Post-deploy stability check duration (default: 30)
@@ -35,6 +37,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --profile) PROFILE="$2"; shift 2 ;;
     --hotspot-conn) HOTSPOT_CONN="$2"; shift 2 ;;
+    --channel) HOTSPOT_CHANNEL="$2"; shift 2 ;;
     --extra-lan-ip) EXTRA_LAN_IP="$2"; shift 2 ;;
     --lingtu-src) LINGTU_SRC="$2"; shift 2 ;;
     --verify-seconds) VERIFY_SECONDS="$2"; shift 2 ;;
@@ -42,6 +45,28 @@ while [[ $# -gt 0 ]]; do
     *) echo "Unknown option: $1" >&2; usage; exit 2 ;;
   esac
 done
+
+case "$HOTSPOT_CHANNEL" in
+  auto|36|40|44|48|149|153|157|161|165) ;;
+  *) echo "ERROR: Unsupported --channel '$HOTSPOT_CHANNEL'. Use auto or a non-DFS 5 GHz channel (36,40,44,48,149,153,157,161,165)." >&2; exit 2 ;;
+esac
+
+resolve_hotspot_channel() {
+  if [[ "$HOTSPOT_CHANNEL" != "auto" ]]; then
+    return 0
+  fi
+  local probe_freq=""
+  if command -v iw >/dev/null 2>&1 && [[ -n "$PROBE_IFACE" ]]; then
+    probe_freq="$(iw dev "$PROBE_IFACE" link 2>/dev/null | awk '/freq:/ {split($2, a, "."); print a[1]; exit}' || true)"
+  fi
+  if [[ "$probe_freq" =~ ^[0-9]+$ ]] && (( probe_freq >= 5735 && probe_freq <= 5815 )); then
+    HOTSPOT_CHANNEL="165"
+    echo "  -> Auto-selected 5 GHz channel 165 (5825 MHz) to avoid co-channel interference with ${PROBE_IFACE} (${probe_freq} MHz)."
+  else
+    HOTSPOT_CHANNEL="149"
+    echo "  -> Auto-selected default 5 GHz non-DFS channel 149 (5745 MHz)."
+  fi
+}
 
 if [[ "$EUID" -ne 0 ]]; then
   echo "ERROR: Please run with sudo: sudo bash $0 $*" >&2
@@ -87,6 +112,7 @@ install_lf() {
   chmod "$mode" "$dst"
 }
 
+resolve_hotspot_channel
 echo "[2/7] Configuring 5 GHz hotspot ($HOTSPOT_CONN on $HOTSPOT_IFACE ch $HOTSPOT_CHANNEL $HOTSPOT_CIDR), DHCP, & usb0 route guard ..."
 if lsusb -d 0a5c:0bdc >/dev/null 2>&1 && [[ -f "$SCRIPT_DIR/fix-bcm43569-hotspot.sh" ]]; then
   KREL="$(uname -r)"
@@ -114,6 +140,7 @@ if nmcli -t -f NAME connection show | grep -Fxq "$HOTSPOT_CONN"; then
     802-11-wireless-security.pairwise ccmp \
     802-11-wireless-security.group ccmp \
     802-11-wireless-security.pmf disable \
+    802-11-wireless-security.wps-method 1 \
     ipv4.method shared \
     ipv4.addresses "$HOTSPOT_CIDR" \
     ipv4.never-default yes \

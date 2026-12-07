@@ -334,4 +334,295 @@ test('auto-reacquire refuses wrong robot identity on LAN or mismatched hotspot a
   assert.match(dispatcher, /keeping external STA connected/);
   const fixScript = readFileSync(new URL('../iot/robot-provisioning/fix-bcm43569-hotspot.sh', import.meta.url), 'utf8');
   assert.match(fixScript, /keeping external STA connected/);
+
+  // 7. Remembered hotspot auto-connect verification requires matching robot identity for shared DOSOrobotics / unavailable SSID.
+  assert.equal(
+    auto.verifyRememberedHotspotTarget({
+      currentSsid: 'DOSOrobotics',
+      expectedDeviceId: 'robot-A',
+      expectedHotspotSsid: 'DOSOrobotics',
+    }),
+    'needs-probe',
+    'shared legacy DOSOrobotics SSID must never auto-verify without probing gateway identity',
+  );
+  assert.equal(
+    auto.verifyRememberedHotspotTarget({
+      currentSsid: 'DOSOrobotics',
+      expectedDeviceId: 'robot-A',
+      expectedHotspotSsid: 'DOSOrobotics',
+      discoveredRobots: [{ host: '192.168.50.1', port: 13145, robotId: 'robot-B', brainstemReachable: true }],
+    }),
+    'rejected',
+  );
+  assert.equal(
+    auto.verifyRememberedHotspotTarget({
+      currentSsid: 'DOSOrobotics',
+      expectedDeviceId: 'robot-A',
+      expectedHotspotSsid: 'DOSOrobotics',
+      discoveredRobots: [{ host: '192.168.50.1', port: 13145, robotId: null, brainstemReachable: true }],
+    }),
+    'rejected',
+  );
+  assert.equal(
+    auto.verifyRememberedHotspotTarget({
+      currentSsid: 'DOSOrobotics',
+      expectedDeviceId: 'robot-A',
+      expectedHotspotSsid: 'DOSOrobotics',
+      discoveredRobots: [{ host: '192.168.50.1', port: 13145, robotId: 'robot-A', brainstemReachable: true }],
+    }),
+    'verified',
+  );
+  // Unavailable SSID must not blindly accept any robot at 192.168.50.1.
+  assert.equal(
+    auto.verifyRememberedHotspotTarget({
+      currentSsid: null,
+      expectedDeviceId: 'robot-A',
+      discoveredRobots: [{ host: '192.168.50.1', port: 13145, robotId: 'robot-B', brainstemReachable: true }],
+    }),
+    'rejected',
+  );
+  assert.equal(
+    auto.verifyRememberedHotspotTarget({
+      currentSsid: null,
+      expectedDeviceId: 'robot-A',
+      discoveredRobots: [{ host: '192.168.50.1', port: 13145, robotId: 'robot-A', brainstemReachable: true }],
+    }),
+    'verified',
+  );
+  // Unique per-robot DOSO-XXXXXX SSID rejects non-matching robotId when probed and rejects wrong SSID immediately.
+  assert.equal(
+    auto.verifyRememberedHotspotTarget({
+      currentSsid: 'DOSO-BBBBBB',
+      expectedDeviceId: 'robot-A',
+      expectedHotspotSsid: 'DOSO-AAAAAA',
+    }),
+    'rejected',
+  );
+  assert.equal(
+    auto.verifyRememberedHotspotTarget({
+      currentSsid: 'DOSO-AAAAAA',
+      expectedDeviceId: 'robot-A',
+      expectedHotspotSsid: 'DOSO-AAAAAA',
+      discoveredRobots: [{ host: '192.168.50.1', port: 13145, robotId: 'robot-B', brainstemReachable: true }],
+    }),
+    'rejected',
+  );
+  assert.equal(
+    auto.verifyRememberedHotspotTarget({
+      currentSsid: 'DOSO-AAAAAA',
+      expectedDeviceId: 'robot-A',
+      expectedHotspotSsid: 'DOSO-AAAAAA',
+      discoveredRobots: [{ host: '192.168.50.1', port: 13145, robotId: 'robot-A', brainstemReachable: true }],
+    }),
+    'verified',
+  );
+
+  // 8. Identity-bearing hotspot SSIDs MUST match case-sensitively (DOSO-Lab !== DOSO-lab)
+  // and NEVER verify or migrate solely by SSID without a remembered deviceId (since provisioning
+  // allows multiple robots to share the same custom SSID such as DOSO-01 or DOSO-Lab).
+  assert.equal(
+    auto.verifyRememberedHotspotTarget({
+      currentSsid: 'DOSO-lab',
+      expectedDeviceId: 'robot-A',
+      expectedHotspotSsid: 'DOSO-Lab',
+    }),
+    'rejected',
+    'case-different DOSO-lab must not verify DOSO-Lab',
+  );
+  assert.equal(
+    auto.verifyRememberedHotspotTarget({
+      currentSsid: 'DOSO-Lab',
+      expectedHotspotSsid: 'DOSO-Lab',
+    }),
+    'rejected',
+    'renamable custom SSID without remembered deviceId must require user confirmation instead of auto-verifying',
+  );
+  assert.equal(
+    auto.verifyRememberedHotspotTarget({
+      currentSsid: 'DOSO-01',
+      expectedHotspotSsid: 'DOSO-01',
+      discoveredRobots: [{ host: '192.168.50.1', port: 13145, robotId: 'robot-B', hotspotSsid: 'DOSO-01', brainstemReachable: true }],
+    }),
+    'rejected',
+    'even after probing, missing remembered deviceId must not auto-verify a shared custom SSID',
+  );
+  assert.equal(
+    auto.verifyRememberedHotspotTarget({
+      currentSsid: null,
+      expectedHotspotSsid: 'DOSO-Lab',
+      discoveredRobots: [{ host: '192.168.50.1', port: 13145, hotspotSsid: 'DOSO-Lab', brainstemReachable: true }],
+    }),
+    'rejected',
+    'unavailable SSID without remembered deviceId must not verify by hotspotSsid alone',
+  );
+  assert.equal(
+    auto.verifyRememberedHotspotTarget({
+      currentSsid: 'DOSO-Lab',
+      expectedDeviceId: 'robot-A',
+      expectedHotspotSsid: 'DOSO-Lab',
+    }),
+    'needs-probe',
+    'matching custom SSID with remembered deviceId must still probe gateway robotId before verifying',
+  );
+  assert.equal(
+    auto.pickAutoReacquireTarget({
+      currentSsid: 'DOSO-lab',
+      previousHost: '192.168.1.21',
+      previousRobotId: 'robot-A',
+      previousHotspotSsid: 'DOSO-Lab',
+      discoveredRobots: [{ host: '192.168.50.1', port: 13145, robotId: 'robot-A', brainstemReachable: true }],
+    }),
+    null,
+    'hotspot migration must reject case-different SSID',
+  );
+  assert.equal(
+    auto.pickAutoReacquireTarget({
+      currentSsid: 'Office-5G',
+      previousHost: '192.168.50.1',
+      previousHotspotSsid: 'DOSO-Lab',
+      discoveredRobots: [
+        { host: '192.168.1.30', port: 13145, hotspotSsid: 'DOSO-Lab', brainstemReachable: true },
+      ],
+    }),
+    null,
+    'LAN migration without previousRobotId must never match solely by renamable hotspotSsid',
+  );
+
+  // 9. LAN fallback must reject shared legacy DOSOrobotics SSID and SSID-only matches without deviceId.
+  assert.equal(
+    auto.pickAutoReacquireTarget({
+      currentSsid: 'Office-5G',
+      previousHost: '192.168.50.1',
+      previousHotspotSsid: 'DOSOrobotics',
+      discoveredRobots: [
+        { host: '192.168.1.31', port: 13145, hotspotSsid: 'DOSOrobotics', brainstemReachable: true },
+      ],
+    }),
+    null,
+    'shared legacy DOSOrobotics SSID must never act as identity evidence for LAN migration',
+  );
+  assert.equal(
+    auto.pickAutoReacquireTarget({
+      currentSsid: 'Office-5G',
+      previousHost: '192.168.50.1',
+      previousHotspotSsid: 'DOSO-AAAAAA',
+      discoveredRobots: [
+        { host: '192.168.1.31', port: 13145, hotspotSsid: 'DOSO-AAAAAA', brainstemReachable: true },
+        { host: '192.168.1.32', port: 13145, hotspotSsid: 'DOSO-BBBBBB', brainstemReachable: true },
+      ],
+    }),
+    null,
+    'custom hotspotSsid without previousRobotId must not auto-migrate on LAN',
+  );
+  assert.equal(
+    auto.pickAutoReacquireTarget({
+      currentSsid: 'Office-5G',
+      previousHost: '192.168.50.1',
+      previousRobotId: 'robot-A',
+      previousHotspotSsid: 'DOSO-AAAAAA',
+      discoveredRobots: [
+        { host: '192.168.1.31', port: 13145, robotId: 'robot-A', hotspotSsid: 'DOSO-AAAAAA', brainstemReachable: true },
+        { host: '192.168.1.32', port: 13145, robotId: 'robot-B', hotspotSsid: 'DOSO-AAAAAA', brainstemReachable: true },
+      ],
+    })?.host,
+    '192.168.1.31',
+    'unique previousRobotId migrates cleanly even when two robots share the same custom SSID',
+  );
+
+  // 10. App.tsx hotspot verification skips probes without remembered identity, uses gateway-only probeRobotHost,
+  // re-probes on picker close, allows verified manual reconnect migration, and persists hotspot renames from BOTH screens.
+  assert.equal(
+    auto.pickAutoReacquireTarget({
+      currentSsid: '',
+      previousHost: '192.168.1.20',
+      discoveredRobots: [{ host: '192.168.1.99', port: 13145, robotId: 'robot-B', brainstemReachable: true }],
+    }),
+    null,
+    'manual reconnect with neither deviceId nor hotspotSsid must never auto-migrate onto sole discovered robot',
+  );
+  assert.equal(
+    auto.pickAutoReacquireTarget({
+      currentSsid: 'DOSO-BBBBBB',
+      previousHost: '192.168.1.20',
+      discoveredRobots: [{ host: '192.168.50.1', port: 13145, robotId: 'robot-B', brainstemReachable: true }],
+    }),
+    null,
+    'unidentified remembered endpoint must never auto-migrate onto an arbitrary hotspot robot',
+  );
+  // When a device ID is remembered, matching hotspot SSID alone MUST NOT verify or migrate if gateway probe returned no robotId.
+  assert.equal(
+    auto.verifyRememberedHotspotTarget({
+      currentSsid: 'DOSO-01',
+      expectedDeviceId: 'robot-A',
+      expectedHotspotSsid: 'DOSO-01',
+      discoveredRobots: [],
+    }),
+    'rejected',
+    'timed-out probe must not verify a remembered deviceId by SSID alone',
+  );
+  assert.equal(
+    auto.verifyRememberedHotspotTarget({
+      currentSsid: 'DOSO-01',
+      expectedDeviceId: 'robot-A',
+      expectedHotspotSsid: 'DOSO-01',
+      discoveredRobots: [{ host: '192.168.50.1', port: 13145, robotId: null, brainstemReachable: true }],
+    }),
+    'rejected',
+    'missing robotId in gateway probe must not verify a remembered deviceId by SSID alone',
+  );
+  assert.equal(
+    auto.pickAutoReacquireTarget({
+      currentSsid: 'DOSO-01',
+      previousHost: '192.168.1.20',
+      previousRobotId: 'robot-A',
+      previousHotspotSsid: 'DOSO-01',
+      discoveredRobots: [],
+    }),
+    null,
+    'pickAutoReacquireTarget must require observed robotId when previousRobotId is remembered',
+  );
+  const appSrc = readFileSync(new URL('../App.tsx', import.meta.url), 'utf8');
+  const controlSrc = readFileSync(new URL('../src/screens/ControlScreen.tsx', import.meta.url), 'utf8');
+  const connSrc = readFileSync(new URL('../src/screens/RobotConnectionScreen.tsx', import.meta.url), 'utf8');
+  assert.doesNotMatch(
+    appSrc,
+    /metaId \?\? connectedRobotMeta\?\.id \?\? robotOtaProfile\?\.deviceId/,
+    'firmware quick-connect must never attach previous robot A deviceId to a newly connected robot B',
+  );
+  assert.doesNotMatch(
+    appSrc,
+    /otaMeta\?\.id \?\? connectedRobotMeta\?\.id/,
+    'firmware quick-connect remember() must only persist deviceId verified for the new target host',
+  );
+  assert.match(appSrc, /const hasHotspotIdentity = Boolean\(conn\?\.deviceId\?\.trim\(\)\);/);
+  assert.match(appSrc, /const hasCapturedIdentity = Boolean\(capturedRobotId\?\.trim\(\)\);/);
+  assert.match(appSrc, /wifiDiscoveryAdapter\.probeRobotHost\(ROBOT_HOTSPOT_HOST, 1200\)/);
+  assert.match(appSrc, /missingIdentityEvidence[\s\S]*?discoverLanRobots!\(1500, \[ROBOT_HOTSPOT_HOST\]\)/, 'gateway probe lacking mDNS/OTA identity must fall back to bounded discovery before rejecting');
+  assert.match(appSrc, /const ssidChanged = ssid !== lastCheckedSsid;\s*if \(ssidChanged\) \{\s*lastDiscoveryFallbackAt = 0;/, 'hotspot verification must clear discovery rate limit immediately when Wi-Fi SSID changes');
+  assert.match(appSrc, /finalVerdict !== 'verified'\s*&& !positiveIdMismatch\s*&& missingIdentityEvidence\s*&& !ssidChanged\s*&& verifiedState/, 'rate-limited poll on already-verified same SSID must preserve verification state instead of cancelling auto-connect');
+  assert.match(appSrc, /const resolvedRobotFirmwareVersion = robotOtaProfile\?\.currentVersion\?\.trim\(\)\s*\|\| sameHostRobotMeta\?\.firmwareVersion\?\.trim\(\)\s*\|\| undefined;/, 'resolvedRobotFirmwareVersion must prefer live OTA profile, fall back to same-host discovery firmwareVersion, and never use policy ID');
+  assert.doesNotMatch(appSrc, /const resolvedRobotFirmwareVersion =[\s\S]*?profile\?\.current/, 'resolvedRobotFirmwareVersion must never fall back to locomotion policy ID (profile.current)');
+  assert.match(appSrc, /if \(learnedDeviceId && rememberedDeviceId && rememberedDeviceId !== learnedDeviceId\) \{[\s\S]*?hotspotAutoConnectVerifiedRef\.current = false;[\s\S]*?void brainstemControlRef\.current\.disconnect\(\);\s*return;\s*\}/, 'conflicting OTA deviceId on shared gateway must NEVER overwrite remembered deviceId and must stop automatic control');
+  assert.match(appSrc, /if \(host === ROBOT_HOTSPOT_HOST && !isConnectedControlTarget\) \{[\s\S]*?return;\s*\}/, 'read-only telemetry on shared 192.168.50.1 gateway must not populate metadata or backfill remembered control records');
+  assert.match(appSrc, /if \(\s*learnedDeviceId\s*&& sameRememberedTarget\s*&& !rememberedDeviceId\s*&& isConnectedControlTarget\s*\) \{[\s\S]*?rememberedControlRef\.current\.remember\(remembered!\.endpoint, remembered!\.principal, \{\s*deviceId: learnedDeviceId,/, 'OTA deviceId backfill must only fill missing ID for an active connected control session');
+  assert.match(appSrc, /const isExplicitReconnectStillCurrent = \(\) => \([\s\S]*?!brainstemControlRef\.current\.state\.connected\s*\);[\s\S]*?const isAutoMigrationAllowed = \(\) => \(\s*isExplicitReconnectStillCurrent\(\)\s*&& brainstemControlRef\.current\.canReconnectAfterFailure\s*\);/, 'explicit hotspot reconnect must remain reachable after stop_unconfirmed while keeping automatic migration locked');
+  assert.match(appSrc, /if \(Platform\.OS === 'android' && capturedEndpoint\.host === ROBOT_HOTSPOT_HOST\)[\s\S]*?if \(!hotspotVerified\) \{\s*notify\('设备未确认', '请从连接页选择设备', 'info'\);\s*setRobotConnectionVisible\(true\);\s*return;\s*\}[\s\S]*?brainstemControl\.manualReconnect\(/, 'Android HUD manualReconnect must verify shared 192.168.50.1 hotspot robot identity before opening control or video');
+  assert.match(appSrc, /let verifyGen = 0;/);
+  assert.match(appSrc, /let activeVerifyGen: number \| null = null;/);
+  assert.match(appSrc, /const isProbeCurrent = \(gen: number\) => !cancelled && verifyGen === gen && AppState\.currentState === 'active';/);
+  assert.match(appSrc, /\[rememberedControl\.connection, hotspotVerifyPulse, robotConnectionVisible\]/);
+  assert.match(appSrc, /brainstemControl\.autoConnect\(resolved\.endpoint, resolved\.principal, \{\s*allowWhileAutoPaused: true,\s*verifiedTarget: true,/);
+  assert.match(appSrc, /const handleHotspotSsidRenamed = useCallback\(/);
+  assert.match(appSrc, /<RobotConnectionScreen[\s\S]*?onHotspotSsidRenamed=\{handleHotspotSsidRenamed\}/);
+  assert.match(appSrc, /onHotspotSsidRenamed: handleHotspotSsidRenamed,/);
+  assert.match(controlSrc, /workspaceSettings\?\.connection\?\.onHotspotSsidRenamed\?\.\(info\.ssid, activeHost\);/);
+  assert.match(controlSrc, /const handoverGen = \+\+wifiHandoverGenRef\.current;[\s\S]*?if \(!mountedRef\.current \|\| wifiHandoverGenRef\.current !== handoverGen\) return false;/, 'delayed HUD Wi-Fi handover must abort if target changes or user disconnects during delay');
+  assert.match(controlSrc, /const prevHandoverTargetRef = useRef<\{\s*host: string \| null;\s*robotHost: string \| null;\s*robotId: string \| null;\s*\}>/, 'HUD handover guard must only cancel when switching to a different non-null target, not when releasing hotspot drops connectedRobot to null');
+  assert.match(connSrc, /onHotspotSsidRenamed\?\.\(info\.ssid, connectedRobot\.host\);/);
+  assert.match(connSrc, /const handoverOp = \+\+operationRef\.current;[\s\S]*?if \(!mountedRef\.current \|\| !activeRef\.current \|\| operationRef\.current !== handoverOp\) return;/, 'delayed connection-screen Wi-Fi handover must abort if interrupted during delay');
+  const provisionCardSrc = readFileSync(new URL('../src/components/RobotWifiProvisionCard.tsx', import.meta.url), 'utf8');
+  assert.match(provisionCardSrc, /res\.usingDefaultPassword \|\| Platform\.OS === 'web'\s*\? hotspotPasswordStore\.remove\(targetHotspotSsid\)/, 'rotated hotspot passwords must never be written to browser localStorage on web');
+  // Round 12/13 P1: App.tsx never persists unverified cached hotspot IDs and never overwrites remembered deviceId on shared-gateway OTA mismatch.
+  assert.match(appSrc, /endpoint\.host !== ROBOT_HOTSPOT_HOST \|\| connectMeta\.idVerified !== false/, 'onOpenControl must not persist unverified cached recent IDs on shared hotspot gateway');
+  assert.match(appSrc, /cleanNextHost !== ROBOT_HOTSPOT_HOST \|\| meta\.idVerified !== false/, 'onQuickConnectRobot and onConnectControl must not persist unverified cached IDs on shared hotspot gateway');
 });

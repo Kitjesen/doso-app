@@ -117,80 +117,80 @@ const THEME_PALETTES: Record<Standby3dSceneId, ThemePalette> = {
     showHangarRibs: false,
   },
   charcoal: {
-    bgHex: 0x2c3440,
-    fogDensity: 0.095,
-    floorHex: 0x1c232d,
-    floorRoughness: 0.76,
-    floorMetalness: 0.10,
-    floorGridColor: 'rgba(148, 190, 228, 0.095)',
-    floorFineColor: 'rgba(120, 155, 192, 0.038)',
-    ringPrimary: 'rgba(222, 242, 255, 0.96)',
-    ringSecondary: 'rgba(146, 200, 244, 0.56)',
-    ringGlowHex: 0x98ccff,
-    accentEmissiveHex: 0x8cc8ff,
-    spotColor: 0xeef5ff,
-    spotIntensity: 27.0,
-    rimColor: 0x82bfff,
-    rimIntensity: 1.65,
-    fillColor: 0x8498b2,
-    fillIntensity: 0.52,
-    hemiSky: 0x7c92ac,
-    hemiGround: 0x1e2530,
-    hemiIntensity: 0.44,
-    envIntensity: 0.54,
-    exposure: 1.05,
+    bgHex: 0x0b0e12,
+    fogDensity: 0.068,
+    floorHex: 0x101318,
+    floorRoughness: 0.96,
+    floorMetalness: 0.0,
+    floorGridColor: 'rgba(180, 192, 208, 0.06)',
+    floorFineColor: 'rgba(160, 174, 192, 0.025)',
+    ringPrimary: 'rgba(232, 238, 245, 0.94)',
+    ringSecondary: 'rgba(182, 192, 204, 0.58)',
+    ringGlowHex: 0xb8cde2,
+    accentEmissiveHex: 0x9ec0e2,
+    spotColor: 0xf5f7fa,
+    spotIntensity: 10.5,
+    rimColor: 0xcfd9e6,
+    rimIntensity: 0.85,
+    fillColor: 0x5c6470,
+    fillIntensity: 0.24,
+    hemiSky: 0x4b535e,
+    hemiGround: 0x0b0e12,
+    hemiIntensity: 0.22,
+    envIntensity: 0.48,
+    exposure: 0.95,
     showGalleryWalls: false,
     showHangarRibs: false,
   },
   gallery: {
-    bgHex: 0x45505e,
-    fogDensity: 0.088,
-    floorHex: 0x343e4a,
-    floorRoughness: 0.62,
-    floorMetalness: 0.08,
-    floorGridColor: 'rgba(205, 222, 242, 0.14)',
-    floorFineColor: 'rgba(180, 200, 224, 0.05)',
-    ringPrimary: 'rgba(235, 246, 255, 0.96)',
-    ringSecondary: 'rgba(176, 212, 242, 0.62)',
-    ringGlowHex: 0xc2e0ff,
-    accentEmissiveHex: 0xd0e4fa,
-    spotColor: 0xffffff,
-    spotIntensity: 42.0,
-    rimColor: 0xc2dcfa,
-    rimIntensity: 1.45,
-    fillColor: 0xb6c4d4,
-    fillIntensity: 0.74,
-    hemiSky: 0xaabac9,
-    hemiGround: 0x2c3540,
-    hemiIntensity: 0.62,
-    envIntensity: 0.66,
-    exposure: 1.10,
+    bgHex: 0x111419,
+    fogDensity: 0.042,
+    floorHex: 0x14181e,
+    floorRoughness: 0.96,
+    floorMetalness: 0.0,
+    floorGridColor: 'rgba(198, 206, 218, 0.075)',
+    floorFineColor: 'rgba(175, 184, 196, 0.028)',
+    ringPrimary: 'rgba(235, 241, 248, 0.95)',
+    ringSecondary: 'rgba(188, 198, 210, 0.60)',
+    ringGlowHex: 0xc8d8ea,
+    accentEmissiveHex: 0xd0dce8,
+    spotColor: 0xf7f9fc,
+    spotIntensity: 11.5,
+    rimColor: 0xd8e0ea,
+    rimIntensity: 0.88,
+    fillColor: 0x626b76,
+    fillIntensity: 0.26,
+    hemiSky: 0x545d68,
+    hemiGround: 0x111419,
+    hemiIntensity: 0.22,
+    envIntensity: 0.50,
+    exposure: 0.96,
     showGalleryWalls: true,
     showHangarRibs: false,
   },
   hangar: {
-    bgHex: 0x566c7a,
-    fogDensity: 0.092,
-    floorHex: 0x263644,
-    floorRoughness: 0.50,
-    floorMetalness: 0.22,
-    floorGridColor: 'rgba(130, 224, 255, 0.15)',
-    floorFineColor: 'rgba(92, 192, 232, 0.06)',
-    ringPrimary: 'rgba(178, 244, 255, 0.98)',
-    ringSecondary: 'rgba(96, 206, 242, 0.68)',
-    ringGlowHex: 0x5ee4ff,
-    accentEmissiveHex: 0x52e0ff,
-    spotColor: 0xe6f7ff,
-    spotIntensity: 36.0,
-    rimColor: 0x44d2ff,
-    rimIntensity: 2.15,
-    fillColor: 0x82b0ce,
-    fillIntensity: 0.68,
-    hemiSky: 0x88bddc,
-    hemiGround: 0x2a3b49,
-    hemiIntensity: 0.62,
-    envIntensity: 0.62,
-    exposure: 1.06,
+    bgHex: 0x0d1218,
+    fogDensity: 0.048,
+    floorHex: 0x10151c,
+    floorRoughness: 0.94,
+    floorMetalness: 0.0,
+    floorGridColor: 'rgba(130, 208, 238, 0.09)',
+    floorFineColor: 'rgba(100, 174, 206, 0.035)',
+    ringPrimary: 'rgba(206, 242, 255, 0.96)',
+    ringSecondary: 'rgba(122, 202, 234, 0.62)',
+    ringGlowHex: 0x74d4f4,
+    accentEmissiveHex: 0x6cd2f4,
+    spotColor: 0xedf6ff,
+    spotIntensity: 11.5,
+    rimColor: 0x74c6e8,
+    rimIntensity: 0.95,
+    fillColor: 0x4b5c6e,
+    fillIntensity: 0.26,
+    hemiSky: 0x45586a,
+    hemiGround: 0x0d1218,
+    hemiIntensity: 0.24,
+    envIntensity: 0.46,
+    exposure: 0.95,
     showGalleryWalls: false,
     showHangarRibs: true,
   },
@@ -198,15 +198,15 @@ const THEME_PALETTES: Record<Standby3dSceneId, ThemePalette> = {
 
 // Default camera around robot target frames hero 3/4 front-left view + towering forest vista
 const DEFAULT_THETA = -0.68;
-const DEFAULT_PHI_STUDIO = 1.24;
+const DEFAULT_PHI_STUDIO = 1.34;
 const DEFAULT_PHI_FOREST = 1.44; // Lower cinematic horizon angle reveals towering pines, sky & golden god-rays!
-const DEFAULT_RADIUS_STUDIO = 2.02;
+const DEFAULT_RADIUS_STUDIO = 2.12;
 const DEFAULT_RADIUS_FOREST = 2.28;
 const MIN_PHI = 0.34;
 const MAX_PHI = 1.50;
 const MIN_RADIUS = 1.18;
 const MAX_RADIUS = 4.6;
-const TARGET_Y_OFFSET_STUDIO = 0.255;
+const TARGET_Y_OFFSET_STUDIO = 0.275;
 const TARGET_Y_OFFSET_FOREST = 0.38;
 const NOMINAL_BODY_HEIGHT_M = 0.50;
 const WHEEL_RADIUS_M = 0.095;
@@ -275,7 +275,7 @@ const BOLLARDS: readonly SlalomBollard[] = [
 
 function normalizeSceneId(value: unknown): Standby3dSceneId {
   if (value === 'forest' || value === 'charcoal' || value === 'gallery' || value === 'hangar') return value;
-  return 'forest';
+  return 'gallery';
 }
 
 function clamp(v: number, min: number, max: number): number {
@@ -454,60 +454,70 @@ function createPedestalTexture(ringPrimary: string, ringSecondary: string, isHan
     const cy = size / 2;
     ctx.clearRect(0, 0, size, size);
 
-    // Subtle soft stage glow pool right inside the DOSO ring
-    const baseGrad = ctx.createRadialGradient(cx, cy, size * 0.04, cx, cy, size * 0.47);
-    baseGrad.addColorStop(0, isHangar ? 'rgba(84, 178, 222, 0.16)' : 'rgba(148, 178, 210, 0.15)');
-    baseGrad.addColorStop(0.70, isHangar ? 'rgba(54, 128, 168, 0.09)' : 'rgba(116, 146, 178, 0.08)');
-    baseGrad.addColorStop(0.94, 'rgba(60, 90, 120, 0.02)');
-    baseGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+    // Soft radial overhead studio spotlight pool centered on the DOSO turntable
+    const baseGrad = ctx.createRadialGradient(cx, cy, size * 0.02, cx, cy, size * 0.49);
+    baseGrad.addColorStop(0.0, isHangar ? 'rgba(92, 134, 160, 0.44)' : 'rgba(156, 165, 176, 0.52)');
+    baseGrad.addColorStop(0.42, isHangar ? 'rgba(78, 114, 140, 0.36)' : 'rgba(136, 145, 156, 0.44)');
+    baseGrad.addColorStop(0.55, isHangar ? 'rgba(46, 68, 86, 0.16)' : 'rgba(72, 80, 90, 0.18)');
+    baseGrad.addColorStop(0.78, isHangar ? 'rgba(26, 38, 48, 0.05)' : 'rgba(36, 42, 49, 0.05)');
+    baseGrad.addColorStop(1.0, 'rgba(0, 0, 0, 0)');
     ctx.fillStyle = baseGrad;
     ctx.beginPath();
-    ctx.arc(cx, cy, size * 0.47, 0, Math.PI * 2);
+    ctx.arc(cx, cy, size * 0.49, 0, Math.PI * 2);
     ctx.fill();
+
+    // Dark machined bezel groove between rings
+    ctx.save();
+    ctx.strokeStyle = 'rgba(12, 15, 20, 0.62)';
+    ctx.lineWidth = 18;
+    ctx.beginPath();
+    ctx.arc(cx, cy, size * 0.214, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
 
     // Inner luminous main ring (signature DOSO cockpit pedestal)
     ctx.save();
     ctx.shadowColor = ringPrimary;
-    ctx.shadowBlur = 20;
+    ctx.shadowBlur = 4;
     ctx.strokeStyle = ringPrimary;
-    ctx.lineWidth = 4.4;
+    ctx.lineWidth = 3.2;
     ctx.beginPath();
-    ctx.arc(cx, cy, size * 0.365, 0, Math.PI * 2);
+    ctx.arc(cx, cy, size * 0.193, 0, Math.PI * 2);
     ctx.stroke();
     ctx.restore();
 
     // Outer thin precision halo ring
     ctx.save();
     ctx.shadowColor = ringSecondary;
-    ctx.shadowBlur = 12;
+    ctx.shadowBlur = 3;
     ctx.strokeStyle = ringSecondary;
-    ctx.lineWidth = 2.4;
+    ctx.lineWidth = 2.0;
     ctx.beginPath();
-    ctx.arc(cx, cy, size * 0.445, 0, Math.PI * 2);
+    ctx.arc(cx, cy, size * 0.236, 0, Math.PI * 2);
     ctx.stroke();
     ctx.restore();
 
-    // Four cardinal hairline floor ticks
-    ctx.strokeStyle = ringSecondary;
-    ctx.lineWidth = 1.6;
+    // Four long dark architectural floor tile seam lines radiating out from the outer ring
+    ctx.strokeStyle = 'rgba(12, 15, 20, 0.72)';
+    ctx.lineWidth = 1.8;
     for (let i = 0; i < 4; i += 1) {
       const a = (i * Math.PI) / 2;
       ctx.beginPath();
-      ctx.moveTo(cx + Math.cos(a) * size * 0.448, cy + Math.sin(a) * size * 0.448);
-      ctx.lineTo(cx + Math.cos(a) * size * 0.480, cy + Math.sin(a) * size * 0.480);
+      ctx.moveTo(cx + Math.cos(a) * size * 0.239, cy + Math.sin(a) * size * 0.239);
+      ctx.lineTo(cx + Math.cos(a) * size * 0.435, cy + Math.sin(a) * size * 0.435);
       ctx.stroke();
     }
 
     // Right-side-up tracked DOSO wordmark facing the default front-left hero camera (-0.68 rad)
     ctx.save();
-    ctx.translate(cx - size * 0.14, cy - size * 0.25);
+    ctx.translate(cx - size * 0.074, cy - size * 0.132);
     ctx.rotate(-2.25);
-    ctx.fillStyle = isHangar ? 'rgba(186, 240, 255, 0.78)' : 'rgba(226, 236, 248, 0.72)';
-    ctx.font = '700 42px "Segoe UI", "Helvetica Neue", Arial, sans-serif';
+    ctx.fillStyle = isHangar ? 'rgba(202, 240, 255, 0.84)' : 'rgba(232, 238, 246, 0.86)';
+    ctx.font = '700 23px "Segoe UI", "Helvetica Neue", Arial, sans-serif';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     const letters = ['D', 'O', 'S', 'O'];
-    const spacing = 44;
+    const spacing = 24;
     const startX = -((letters.length - 1) * spacing) / 2;
     letters.forEach((ch, idx) => {
       ctx.fillText(ch, startX + idx * spacing, 0);
@@ -716,19 +726,29 @@ function buildProvingGroundProps(): {
 
   // 5. Distant Gallery architectural walls & light slits (for gallery theme)
   const galleryGroup = new THREE.Group();
-  const wallMat = new THREE.MeshStandardMaterial({ color: 0x35404d, roughness: 0.86, metalness: 0.04 });
-  const slitMat = new THREE.MeshBasicMaterial({ color: 0xdbeafe, transparent: true, opacity: 0.68 });
-  const wallRadius = 8.4;
-  for (let i = 0; i < 10; i += 1) {
-    const angle = ((i + 0.5) / 10) * Math.PI * 2;
-    const panel = new THREE.Mesh(new THREE.BoxGeometry(4.2, 4.2, 0.18), wallMat);
-    panel.position.set(Math.cos(angle) * wallRadius, 2.05, Math.sin(angle) * wallRadius);
-    panel.lookAt(0, 2.05, 0);
+  const wallMat = new THREE.MeshStandardMaterial({
+    color: 0x2c3138,
+    emissive: 0x1a1e24,
+    emissiveIntensity: 0.85,
+    roughness: 0.92,
+    metalness: 0.02,
+    envMapIntensity: 0.0,
+  });
+  const slitMat = new THREE.MeshBasicMaterial({ color: 0xe8edf2, transparent: true, opacity: 0.92, fog: false });
+  const wallRadius = 6.6;
+  const panelCount = 15;
+  const wallStep = (Math.PI * 2) / panelCount;
+  const baseSlit = 2.76;
+  for (let i = 0; i < panelCount; i += 1) {
+    const slitAngle = baseSlit - i * wallStep;
+    const panelAngle = slitAngle - wallStep * 0.5;
+    const panel = new THREE.Mesh(new THREE.BoxGeometry(2.42, 4.2, 0.24), wallMat);
+    panel.position.set(Math.cos(panelAngle) * wallRadius, 2.08, Math.sin(panelAngle) * wallRadius);
+    panel.lookAt(0, 2.08, 0);
     galleryGroup.add(panel);
 
-    const slitAngle = angle + Math.PI / 10;
-    const slit = new THREE.Mesh(new THREE.PlaneGeometry(0.10, 3.2), slitMat);
-    slit.position.set(Math.cos(slitAngle) * (wallRadius - 0.14), 1.65, Math.sin(slitAngle) * (wallRadius - 0.14));
+    const slit = new THREE.Mesh(new THREE.PlaneGeometry(0.075, 3.2), slitMat);
+    slit.position.set(Math.cos(slitAngle) * (wallRadius + 0.04), 1.65, Math.sin(slitAngle) * (wallRadius + 0.04));
     slit.lookAt(0, 1.65, 0);
     galleryGroup.add(slit);
   }
@@ -737,24 +757,25 @@ function buildProvingGroundProps(): {
   // 6. Distant Hangar bay ribs & cyan strips (soft atmospheric silhouette far beyond hero framing)
   const hangarGroup = new THREE.Group();
   const ribMat = new THREE.MeshStandardMaterial({
-    color: 0x4e6474,
-    roughness: 0.80,
+    color: 0x1e2732,
+    emissive: 0x10161e,
+    emissiveIntensity: 0.75,
+    roughness: 0.82,
     metalness: 0.14,
-    transparent: true,
-    opacity: 0.34,
+    envMapIntensity: 0.0,
   });
-  const cyanStripMat = new THREE.MeshBasicMaterial({ color: 0x7ce8ff, transparent: true, opacity: 0.46 });
-  const hangarRadius = 12.6;
+  const cyanStripMat = new THREE.MeshBasicMaterial({ color: 0xc2f0ff, transparent: true, opacity: 0.88, fog: false });
+  const hangarRadius = 6.8;
   for (let i = 0; i < 10; i += 1) {
     const angle = ((i + 0.35) / 10) * Math.PI * 2;
-    const pillar = new THREE.Mesh(new THREE.BoxGeometry(0.36, 4.4, 0.42), ribMat);
+    const pillar = new THREE.Mesh(new THREE.BoxGeometry(0.45, 4.4, 0.35), ribMat);
     pillar.position.set(Math.cos(angle) * hangarRadius, 2.15, Math.sin(angle) * hangarRadius);
     pillar.lookAt(0, 2.15, 0);
     hangarGroup.add(pillar);
 
     const barAngle = angle + Math.PI / 10;
-    for (const barY of [0.72, 1.56]) {
-      const strip = new THREE.Mesh(new THREE.PlaneGeometry(3.6, barY < 1 ? 0.065 : 0.036), cyanStripMat);
+    for (const barY of [0.78, 1.58]) {
+      const strip = new THREE.Mesh(new THREE.PlaneGeometry(3.4, barY < 1 ? 0.065 : 0.036), cyanStripMat);
       strip.position.set(Math.cos(barAngle) * (hangarRadius - 0.1), barY, Math.sin(barAngle) * (hangarRadius - 0.1));
       strip.lookAt(0, barY, 0);
       hangarGroup.add(strip);
@@ -895,7 +916,7 @@ export function mountStandby3dScene(
     color: initialPalette.floorHex,
     roughness: initialPalette.floorRoughness,
     metalness: initialPalette.floorMetalness,
-    envMapIntensity: 0.08,
+    envMapIntensity: 0.0,
   });
   const floor = new THREE.Mesh(floorGeo, floorMat);
   floor.rotation.x = -Math.PI / 2;
@@ -903,7 +924,7 @@ export function mountStandby3dScene(
   scene.add(floor);
 
   // Iconic DOSO glowing double-ring home pad at origin (0, 0)
-  const pedestalGeo = new THREE.PlaneGeometry(1.80, 1.80);
+  const pedestalGeo = new THREE.PlaneGeometry(3.40, 3.40);
   const pedestalMat = new THREE.MeshBasicMaterial({
     transparent: true,
     depthWrite: false,
@@ -955,7 +976,7 @@ export function mountStandby3dScene(
     initialPalette.spotColor,
     initialPalette.spotIntensity,
     11.5,
-    Math.PI / 4.2,
+    Math.PI / 4.8,
     0.90,
     1.65,
   );
@@ -1093,8 +1114,8 @@ export function mountStandby3dScene(
     fillLight.intensity = palette.fillIntensity;
     fillLight.visible = !isForest;
 
-    // Disable artificial white headlight floor cone in sunlit outdoor forest (keep in dark studio/hangar!)
-    headlightMesh.visible = !isForest;
+    // Keep parked studio floor glare-free; headlight beam dynamically enables while driving
+    headlightMesh.visible = false;
     (contactShadowMesh.material as THREE.MeshBasicMaterial).opacity = isForest ? 0.54 : 0.85;
     hemiLight.color.setHex(palette.hemiSky);
     hemiLight.groundColor.setHex(palette.hemiGround);
@@ -1115,10 +1136,10 @@ export function mountStandby3dScene(
       const nextSky = isForest
         ? (realForestSkyTex ?? createForestSkyTexture())
         : sceneId === 'gallery'
-          ? createStudioSkyTexture('#3b4552', '#414c5a', '#45505e')
+          ? createStudioSkyTexture('#0c0f13', '#11151a', '#171c22')
           : sceneId === 'hangar'
-            ? createStudioSkyTexture('#465b69', '#4f6473', '#566c7a')
-            : createStudioSkyTexture('#232a34', '#28303b', '#2c3440');
+            ? createStudioSkyTexture('#090d12', '#0d131a', '#131b24')
+            : createStudioSkyTexture('#080a0e', '#0c0f14', '#12161c');
       if (currentSkyTex && currentSkyTex !== realForestSkyTex) currentSkyTex.dispose();
       currentSkyTex = nextSky;
       skyMat.map = nextSky;
@@ -1802,9 +1823,11 @@ export function mountStandby3dScene(
     contactShadowMesh.rotation.set(-Math.PI / 2 + terrainRoll, terrainPitch, 0);
     headlightMesh.position.y = 0.018;
     headlightMesh.rotation.set(-Math.PI / 2 + terrainRoll, terrainPitch, 0);
-    (headlightMesh.material as THREE.MeshBasicMaterial).opacity = sceneId === 'forest'
-      ? (activeDrive ? 0.44 : 0.26)
-      : (activeDrive ? 0.54 : 0.36);
+    const showHeadlight = sceneId !== 'forest' && (activeDrive || speedMag > 0.04);
+    headlightMesh.visible = showHeadlight;
+    if (showHeadlight) {
+      (headlightMesh.material as THREE.MeshBasicMaterial).opacity = activeDrive ? 0.36 : 0.18;
+    }
 
     // 4. Articulate the torso + all 16 real joints via analytical 2-link IK + wheel spin!
     if (bodyNode && legRigs.length === 4) {

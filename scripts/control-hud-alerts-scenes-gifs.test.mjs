@@ -192,11 +192,11 @@ test('standbyScenes locks 4 forest/charcoal/gallery/hangar scenes with real on-d
   assert.equal(scenes.normalizeStandbyScene('charcoal'), 'charcoal');
   assert.equal(scenes.normalizeStandbyScene('gallery'), 'gallery');
   assert.equal(scenes.normalizeStandbyScene('hangar'), 'hangar');
-  assert.equal(scenes.normalizeStandbyScene('aurora'), 'forest');
-  assert.equal(scenes.normalizeStandbyScene('dusk'), 'forest');
-  assert.equal(scenes.normalizeStandbyScene('rain'), 'forest');
-  assert.equal(scenes.normalizeStandbyScene(undefined), 'forest');
-  assert.equal(scenes.getStandbySceneSpec('unknown').id, 'forest');
+  assert.equal(scenes.normalizeStandbyScene('aurora'), 'gallery');
+  assert.equal(scenes.normalizeStandbyScene('dusk'), 'gallery');
+  assert.equal(scenes.normalizeStandbyScene('rain'), 'gallery');
+  assert.equal(scenes.normalizeStandbyScene(undefined), 'gallery');
+  assert.equal(scenes.getStandbySceneSpec('unknown').id, 'gallery');
 
   assert.equal(scenes.requiredPaths.length, 4);
   for (const rel of scenes.requiredPaths) {
@@ -234,4 +234,31 @@ test('gesturePreviewAssets maps all 35 gestures to existing GIF files and Action
   ], 'all');
   assert.equal(projected.allItems.some(item => /recover|摔倒恢复/i.test(`${item.name} ${item.label}`)), false, 'recovery must stay on center posture dock, excluded from gesture deck');
   assert.ok(projected.filteredItems.some(item => item.name === 'offer_paw'));
+
+  const { collectHudFaults } = loadHudModel();
+  const offlineFaults = collectHudFaults({
+    runtimeState: {
+      joints: [{ id: '3', label: '左前髋', source: 'device', online: false, errors: [12, 34] }],
+    },
+  });
+  const offlineItem = offlineFaults.find(item => item.id === 'joint-offline-3');
+  assert.equal(offlineItem?.title, '左前髋 离线');
+  assert.equal(offlineItem?.detail, '检查关节连接');
+  assert.doesNotMatch(offlineItem?.detail ?? '', /[()（）]|错误码|ID/);
+
+  // Critical fault summary names affected joints cleanly without numeric diagnostic codes;
+  // per-joint fault items keep the numeric codes for detail inspection.
+  const criticalFaults = collectHudFaults({
+    runtimeState: {
+      faultStatus: 'active',
+      joints: [
+        { id: '3', label: '左前髋', source: 'device', online: true, fault: 'active', errors: [12, 34] },
+      ],
+    },
+  });
+  const summaryItem = criticalFaults.find(item => item.id === 'robot-critical-fault');
+  assert.equal(summaryItem?.detail, '异常关节：左前髋');
+  assert.doesNotMatch(summaryItem?.detail ?? '', /12|34|[()（）]/);
+  const jointDetailItem = criticalFaults.find(item => item.id === 'joint-fault-3');
+  assert.equal(jointDetailItem?.detail, '错误码：12、34');
 });

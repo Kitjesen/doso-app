@@ -9,7 +9,7 @@ type NativeVideoView = (props: {
   zOrder?: number;
 }) => ReactNode;
 
-export function RobotVideoFrame({ streamUrl, rotationDegrees }: { streamUrl: string; rotationDegrees: number }): ReactNode {
+export function RobotVideoFrame({ streamUrl, rotationDegrees, zOrder = 0 }: { streamUrl: string; rotationDegrees: number; zOrder?: number }): ReactNode {
   const RTCView = useMemo(() => {
     try {
       const view = (require('react-native-webrtc') as { RTCView?: NativeVideoView }).RTCView;
@@ -27,7 +27,7 @@ export function RobotVideoFrame({ streamUrl, rotationDegrees }: { streamUrl: str
         objectFit="cover"
         streamURL={streamUrl}
         style={[styles.fill, turn ? { transform: [{ rotate: `${turn}deg` }] } : null]}
-        zOrder={1}
+        zOrder={zOrder}
       />
     </View>
   );

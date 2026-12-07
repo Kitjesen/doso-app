@@ -246,6 +246,7 @@ private fun testBackwardsCompatibilityScanAndJoin() {
   )
   val alreadyPromise = invokeJoin(module, "DOSOrobotics", "dosorobotics")
   assertEq(alreadyPromise.value, "already", "join already over 5G+wifi")
+  assertEq(ctx.connectivity.boundNetwork, null, "already-joined OS Wi-Fi does not hijack process binding")
 
   // Invalid short WPA2 passphrase rejected cleanly
   val shortPassPromise = invokeJoin(module, "DOSO-NEW01", "12345")

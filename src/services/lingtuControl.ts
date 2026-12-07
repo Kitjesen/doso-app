@@ -470,10 +470,11 @@ function parseStrictEstopBoolean(estopJson: Record<string, unknown> | null): boo
 export async function readLingtuEstopStatus(
   origin: string,
   transport: LingtuControlTransport = createFetchTransport(),
-  options?: LingtuTransportOptions,
+  options?: LingtuTransportOptions & { onStatus?: (status: number) => void },
 ): Promise<boolean | null> {
   try {
     const res = await transport('GET', `${origin}/api/v1/safety/modes/estop`, null, 2_500, options);
+    options?.onStatus?.(res.status);
     if (res.status < 200 || res.status >= 300) return null;
     return parseStrictEstopBoolean(parseJson(res.body));
   } catch {
@@ -484,20 +485,21 @@ export async function readLingtuEstopStatus(
 export async function readLingtuControlState(
   origin: string,
   transport: LingtuControlTransport = createFetchTransport(),
-  options?: LingtuTransportOptions,
+  options?: LingtuTransportOptions & { onEstopStatus?: (active: boolean | null) => void },
 ): Promise<LingtuModeSnapshot | null> {
   try {
     const [modeRes, estopRes] = await Promise.all([
-      transport('GET', `${origin}/api/v1/mode`, null, 2_500, options),
+      transport('GET', `${origin}/api/v1/mode`, null, 2_500, options).catch(() => null),
       transport('GET', `${origin}/api/v1/safety/modes/estop`, null, 2_500, options).catch(() => null),
     ]);
-    if (modeRes.status < 200 || modeRes.status >= 300) return null;
-    const modeJson = parseJson(modeRes.body);
     const estopJson = estopRes && estopRes.status >= 200 && estopRes.status < 300
       ? parseJson(estopRes.body)
       : null;
     // Never coerce a failed, missing, or stringified E-STOP field into a confident boolean.
     const estopActive = parseStrictEstopBoolean(estopJson);
+    options?.onEstopStatus?.(estopActive);
+    if (!modeRes || modeRes.status < 200 || modeRes.status >= 300) return null;
+    const modeJson = parseJson(modeRes.body);
     return parseLingtuModePayload(modeJson, estopActive);
   } catch {
     return null;
@@ -542,17 +544,32 @@ export function parseLingtuMapCatalogPayload(payload: unknown): readonly LingtuS
   return items.sort((a, b) => Number(b.isActive) - Number(a.isActive));
 }
 
+export type LingtuMapCatalogResult = Readonly<{
+  ok: boolean;
+  items: readonly LingtuSavedMapSummary[];
+}>;
+
+export async function readLingtuMapCatalogResult(
+  origin: string,
+  transport: LingtuControlTransport = createFetchTransport(),
+): Promise<LingtuMapCatalogResult> {
+  try {
+    const res = await transport('GET', `${origin}/api/v1/slam/maps`, null, 3_000);
+    if (res.status < 200 || res.status >= 300) return { ok: false, items: [] };
+    const parsed = parseJson(res.body);
+    if (!parsed || !Array.isArray(parsed.maps)) return { ok: false, items: [] };
+    return { ok: true, items: parseLingtuMapCatalogPayload(parsed) };
+  } catch {
+    return { ok: false, items: [] };
+  }
+}
+
 export async function readLingtuMapCatalog(
   origin: string,
   transport: LingtuControlTransport = createFetchTransport(),
 ): Promise<readonly LingtuSavedMapSummary[]> {
-  try {
-    const res = await transport('GET', `${origin}/api/v1/slam/maps`, null, 3_000);
-    if (res.status < 200 || res.status >= 300) return [];
-    return parseLingtuMapCatalogPayload(parseJson(res.body));
-  } catch {
-    return [];
-  }
+  const result = await readLingtuMapCatalogResult(origin, transport);
+  return result.items;
 }
 
 export async function readLingtuMapNames(
@@ -1528,6 +1545,7 @@ export async function stopLingtuMode(
 export async function triggerLingtuEstop(
   origin: string,
   transport: LingtuControlTransport = createFetchTransport(),
+  options?: { onStatus?: (status: number) => void },
 ): Promise<boolean> {
   try {
     const res = await transport(
@@ -1540,6 +1558,7 @@ export async function triggerLingtuEstop(
       }),
       2_500,
     );
+    options?.onStatus?.(res.status);
     return res.status >= 200 && res.status < 300;
   } catch {
     return false;

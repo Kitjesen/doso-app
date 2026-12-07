@@ -89,11 +89,11 @@ export function useControlVideoReceiver(config: (VideoConfiguration & { expected
     [snapshot.id, snapshot.phase, snapshot.error],
   );
   const surface = useMemo(
-    () => (snapshot.stream ? createElement(VideoPlayer, { stream: snapshot.stream, rotation: snapshot.rotation }) : null),
+    () => (snapshot.stream ? createElement(VideoPlayer, { stream: snapshot.stream, rotation: snapshot.rotation, zOrder: 0 }) : null),
     [snapshot.stream, snapshot.rotation],
   );
   const pipSurface = useMemo(
-    () => (snapshot.stream ? createElement(VideoPlayer, { stream: snapshot.stream, rotation: snapshot.rotation }) : null),
+    () => (snapshot.stream ? createElement(VideoPlayer, { stream: snapshot.stream, rotation: snapshot.rotation, zOrder: 1 }) : null),
     [snapshot.stream, snapshot.rotation],
   );
   return {

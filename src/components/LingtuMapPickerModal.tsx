@@ -187,6 +187,7 @@ export function LingtuMapPickerModal({
   );
   const activeMapName = controller.state?.activeMap ?? entries.find(e => e.isActive)?.name ?? null;
   const currentMode = controller.state?.mode ?? 'teleop';
+  const navAvailable = Boolean(controller.state?.availableModes.includes('nav'));
 
   const [selectedName, setSelectedName] = useState<string | null>(() => (
     activeMapName ?? entries.find(e => e.canActivate)?.name ?? entries[0]?.name ?? null
@@ -503,7 +504,7 @@ export function LingtuMapPickerModal({
   }, [loadFallbackMinimap, selectedEntryEpoch, selectedEntryName, selectedKey]);
 
   const handleConfirm = useCallback(async () => {
-    if (!selectedEntry || !selectedEntry.canActivate || busy || activating) return;
+    if (!navAvailable || !selectedEntry || !selectedEntry.canActivate || busy || activating) return;
     setActivating(true);
     setActivateError(null);
     try {
@@ -521,7 +522,7 @@ export function LingtuMapPickerModal({
     } finally {
       if (mountedRef.current) setActivating(false);
     }
-  }, [activating, busy, onClose, selectedEntry, switchMode]);
+  }, [activating, busy, navAvailable, onClose, selectedEntry, switchMode]);
 
   const handleZoomOut = useCallback(() => {
     setZoomLevel(prev => Number(Math.min(3.2, prev * 1.24).toFixed(3)));
@@ -546,16 +547,18 @@ export function LingtuMapPickerModal({
   }, [activeMapName, controller.localization, selectedEntry]);
 
   const alreadyActiveInNav = Boolean(selectedEntry && selectedEntry.isActive && currentMode === 'nav');
-  const confirmDisabled = !selectedEntry || !selectedEntry.canActivate || busy || activating || alreadyActiveInNav;
-  const confirmLabel = !selectedEntry
-    ? '选择地图'
-    : !selectedEntry.canActivate
-      ? '地图未就绪'
-      : alreadyActiveInNav
-        ? '当前地图'
-        : activating || busy
-          ? '启用中…'
-          : '启用此图';
+  const confirmDisabled = !navAvailable || !selectedEntry || !selectedEntry.canActivate || busy || activating || alreadyActiveInNav;
+  const confirmLabel = !navAvailable
+    ? '启用此图'
+    : !selectedEntry
+      ? '选择地图'
+      : !selectedEntry.canActivate
+        ? '地图未就绪'
+        : alreadyActiveInNav
+          ? '当前地图'
+          : activating || busy
+            ? '启用中…'
+            : '启用此图';
 
   const padTop = fullScreen ? Math.max(10, (safeInsets?.top ?? 0) + 5) : 10;
   const padBottom = fullScreen ? Math.max(10, (safeInsets?.bottom ?? 0) + 4) : 10;
@@ -827,6 +830,18 @@ export function LingtuMapPickerModal({
             {controller.mapsLoading && entries.length === 0 ? (
               <View style={styles.emptyBox}>
                 <Text style={styles.emptyText}>正在加载…</Text>
+              </View>
+            ) : controller.mapsError && entries.length === 0 ? (
+              <View style={styles.emptyBox} testID="lingtu-map-catalog-error">
+                <Text style={styles.emptyText}>{controller.mapsError}</Text>
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={handleRefresh}
+                  style={({ pressed }) => [styles.retryBtn, pressed && styles.pressed]}
+                  testID="lingtu-map-catalog-retry"
+                >
+                  <Text style={styles.retryBtnText}>重试</Text>
+                </Pressable>
               </View>
             ) : entries.length === 0 ? (
               <View style={styles.emptyBox}>

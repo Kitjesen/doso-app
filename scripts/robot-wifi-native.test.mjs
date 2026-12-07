@@ -90,6 +90,7 @@ test('native Wi-Fi discovery returns SSIDs only and joins only from the explicit
   assert.match(kotlin, /AsyncFunction\("cachedSsids"\)/);
   assert.match(kotlin, /AsyncFunction\("joinedHotspotSsid"\)/);
   assert.match(kotlin, /AsyncFunction\("discoverLanRobots"\)/);
+  assert.match(kotlin, /AsyncFunction\("probeRobotHost"\)/);
   assert.match(kotlin, /AsyncFunction\("stopLanDiscovery"\)/);
   assert.match(kotlin, /"_doso-robot\._tcp\."/);
   assert.match(kotlin, /setReferenceCounted\(false\)/);

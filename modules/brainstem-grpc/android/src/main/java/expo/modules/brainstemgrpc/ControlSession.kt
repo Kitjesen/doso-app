@@ -29,13 +29,18 @@ internal class ControlSession(
   private val armed = AtomicBoolean(false)
   private val stopping = AtomicBoolean(false)
   private val releasing = AtomicBoolean(false)
+  private val emergencyStopping = AtomicBoolean(false)
   private val motionIntent = AtomicBoolean(false)
   private val cancellationEpoch = AtomicLong(0)
+  private val recoveryCancellationEpoch = AtomicLong(0)
   private val dispatchLock = Any()
   private val watchdog = Executors.newSingleThreadScheduledExecutor()
   // Keep blocking recovery heartbeats & stream retries off the 25ms deadman safety watchdog thread.
   private val backgroundScheduler = Executors.newSingleThreadScheduledExecutor()
   @Volatile private var call: ClientCall<ByteArray, ByteArray>? = null
+  // Track all in-flight recovery calls (foreground commands + background 100ms heartbeats)
+  // under dispatchLock so a heartbeat never overwrites/hides a cancellable foreground Start call.
+  private val recoveryCalls = LinkedHashSet<ClientCall<ByteArray, ByteArray>>()
   @Volatile private var imuCall: ClientCall<ByteArray, ByteArray>? = null
   @Volatile private var imuGeneration = 0L
   @Volatile private var historyCall: ClientCall<ByteArray, ByteArray>? = null
@@ -106,6 +111,7 @@ internal class ControlSession(
   }
 
   fun captureEpoch(): Long = cancellationEpoch.get()
+  fun captureRecoveryEpoch(): Long = recoveryCancellationEpoch.get()
 
   fun requireEpoch(expected: Long) {
     synchronized(dispatchLock) {
@@ -144,7 +150,9 @@ internal class ControlSession(
       }
       if (action == "stand-up" && before["fsmKind"] == "walking"
           && before.boolean("grpcLeaseActive")) throw Failure("precondition")
+      if (action == "sit-down" && before.boolean("grpcLeaseActive")) throw Failure("precondition")
       if (action == "set-zero" && (before["fsmKind"] != "grounded"
+          || before.boolean("motorOutputEnabled")
           || before.boolean("grpcLeaseActive"))) throw Failure("precondition")
       if (action == "play-gesture" && (!before.boolean("motorOutputEnabled")
           || before["fsmKind"] != "standing" || before.boolean("grpcLeaseActive"))) throw Failure("precondition")
@@ -360,12 +368,26 @@ internal class ControlSession(
   fun haltImmediately() {
     synchronized(dispatchLock) {
       cancellationEpoch.incrementAndGet()
+      recoveryCancellationEpoch.incrementAndGet()
       armed.set(false)
       leaseOwnerMatched = false
       stopping.set(true)
-      // Never sabotage an already in-flight ReleaseControl safety RPC with Status.CANCELLED.
-      if (!releasing.get()) {
+      // Never sabotage an already in-flight ReleaseControl or EmergencyStop safety RPC with Status.CANCELLED.
+      if (!releasing.get() && !emergencyStopping.get()) {
         call?.cancel("Control interrupted", null)
+      }
+      for (activeRecovery in recoveryCalls.toList()) {
+        activeRecovery.cancel("Control interrupted", null)
+      }
+    }
+  }
+
+  /** Preempts in-flight recovery RPCs without cancelling an active emergency stop or non-recovery control RPC. */
+  fun haltRecoveryOnly() {
+    synchronized(dispatchLock) {
+      recoveryCancellationEpoch.incrementAndGet()
+      for (activeRecovery in recoveryCalls.toList()) {
+        activeRecovery.cancel("Recovery cancelled", null)
       }
     }
   }
@@ -436,69 +458,40 @@ internal class ControlSession(
    * Never reports confirmed stop without observed post-stop confirmation from the robot.
    */
   fun emergencyStop(): Map<String, Any> {
-    val hadLocalHold = token.isNotEmpty() || stopUnconfirmed
-    var interruptFailure: Failure? = null
-    var result = try {
-      interrupt()
-    } catch (error: Failure) {
-      interruptFailure = error
-      null
-    }
-    if (channel.isShutdown || closed.get()) {
-      stopUnconfirmed = true
-      stopping.set(true)
-      throw interruptFailure ?: Failure("stop_unconfirmed")
-    }
-    if (interruptFailure != null) {
-      // Best-effort damped soft stop before surfacing unconfirmed stop failure.
-      runCatching { rpc("Damp", EMPTY, MOTION_DEADLINE_MS) }
-      throw interruptFailure
-    }
-    if (!hadLocalHold) {
-      val current = runCatching {
-        ControlStatusParser.parse(rpc("GetControlStatus", EMPTY, RELEASE_DEADLINE_MS))
-      }.getOrNull()
-      if (current == null) {
-        // Pre-stop status could not be read: issue safe soft-stop (Damp, never blind Disable)
-        // and require live post-stop readback before claiming confirmed stop.
-        val damped = runCatching { rpc("Damp", EMPTY, MOTION_DEADLINE_MS); true }.getOrDefault(false)
-        val verified = if (damped) {
-          runCatching { ControlStatusParser.parse(rpc("GetControlStatus", EMPTY, RELEASE_DEADLINE_MS)) }.getOrNull()
-        } else {
-          null
-        }
-        if (verified == null || !isStopConfirmedStatus(verified)) {
-          stopUnconfirmed = true
-          stopping.set(true)
-          throw Failure("stop_unconfirmed")
-        }
-        stopUnconfirmed = false
-        stopping.set(false)
-        result = mapOf(
-          "sessionId" to id, "leaseActive" to false, "principalVerified" to principalVerified,
-          "leaseOwnerMatched" to false, "status" to verified
-        )
-      } else {
-        val fsm = current["fsmKind"] as? String
-        val active = current.boolean("motorOutputEnabled") || current["owner"] != "none"
-          || fsm == "standing" || fsm == "walking" || fsm == "transitioning" || fsm == "damping"
-        if (active) {
-          var halted = false
-          if (current["owner"] != "yunzhuo" && fsm != "damping") {
-            halted = runCatching { rpc("Damp", EMPTY, MOTION_DEADLINE_MS); true }.getOrDefault(false)
+    emergencyStopping.set(true)
+    try {
+      val hadLocalHold = token.isNotEmpty() || stopUnconfirmed
+      var interruptFailure: Failure? = null
+      var result = try {
+        interrupt()
+      } catch (error: Failure) {
+        interruptFailure = error
+        null
+      }
+      if (channel.isShutdown || closed.get()) {
+        stopUnconfirmed = true
+        stopping.set(true)
+        throw interruptFailure ?: Failure("stop_unconfirmed")
+      }
+      if (interruptFailure != null) {
+        // Best-effort damped soft stop before surfacing unconfirmed stop failure.
+        runCatching { rpc("Damp", EMPTY, MOTION_DEADLINE_MS) }
+        throw interruptFailure
+      }
+      if (!hadLocalHold) {
+        val current = runCatching {
+          ControlStatusParser.parse(rpc("GetControlStatus", EMPTY, RELEASE_DEADLINE_MS))
+        }.getOrNull()
+        if (current == null) {
+          // Pre-stop status could not be read: issue safe soft-stop (Damp, never blind Disable)
+          // and require live post-stop readback before claiming confirmed stop.
+          val damped = runCatching { rpc("Damp", EMPTY, MOTION_DEADLINE_MS); true }.getOrDefault(false)
+          val verified = if (damped) {
+            runCatching { ControlStatusParser.parse(rpc("GetControlStatus", EMPTY, RELEASE_DEADLINE_MS)) }.getOrNull()
+          } else {
+            null
           }
-          if (!halted) {
-            halted = runCatching { rpc("Disable", EMPTY, MOTION_DEADLINE_MS); true }.getOrDefault(false)
-          }
-          if (!halted) {
-            stopUnconfirmed = true
-            stopping.set(true)
-            throw Failure("stop_unconfirmed")
-          }
-          val refreshed = runCatching {
-            ControlStatusParser.parse(rpc("GetControlStatus", EMPTY, RELEASE_DEADLINE_MS))
-          }.getOrNull()
-          if (refreshed == null || !isStopConfirmedStatus(refreshed)) {
+          if (verified == null || !isStopConfirmedStatus(verified)) {
             stopUnconfirmed = true
             stopping.set(true)
             throw Failure("stop_unconfirmed")
@@ -507,22 +500,56 @@ internal class ControlSession(
           stopping.set(false)
           result = mapOf(
             "sessionId" to id, "leaseActive" to false, "principalVerified" to principalVerified,
-            "leaseOwnerMatched" to false, "status" to refreshed
+            "leaseOwnerMatched" to false, "status" to verified
           )
         } else {
-          stopUnconfirmed = false
-          stopping.set(false)
-          result = mapOf(
-            "sessionId" to id, "leaseActive" to false, "principalVerified" to principalVerified,
-            "leaseOwnerMatched" to false, "status" to current
-          )
+          val fsm = current["fsmKind"] as? String
+          val active = current.boolean("motorOutputEnabled") || current["owner"] != "none"
+            || fsm == "standing" || fsm == "walking" || fsm == "transitioning" || fsm == "damping"
+          if (active) {
+            var halted = false
+            if (current["owner"] != "yunzhuo" && fsm != "damping") {
+              halted = runCatching { rpc("Damp", EMPTY, MOTION_DEADLINE_MS); true }.getOrDefault(false)
+            }
+            if (!halted) {
+              halted = runCatching { rpc("Disable", EMPTY, MOTION_DEADLINE_MS); true }.getOrDefault(false)
+            }
+            if (!halted) {
+              stopUnconfirmed = true
+              stopping.set(true)
+              throw Failure("stop_unconfirmed")
+            }
+            val refreshed = runCatching {
+              ControlStatusParser.parse(rpc("GetControlStatus", EMPTY, RELEASE_DEADLINE_MS))
+            }.getOrNull()
+            if (refreshed == null || !isStopConfirmedStatus(refreshed)) {
+              stopUnconfirmed = true
+              stopping.set(true)
+              throw Failure("stop_unconfirmed")
+            }
+            stopUnconfirmed = false
+            stopping.set(false)
+            result = mapOf(
+              "sessionId" to id, "leaseActive" to false, "principalVerified" to principalVerified,
+              "leaseOwnerMatched" to false, "status" to refreshed
+            )
+          } else {
+            stopUnconfirmed = false
+            stopping.set(false)
+            result = mapOf(
+              "sessionId" to id, "leaseActive" to false, "principalVerified" to principalVerified,
+              "leaseOwnerMatched" to false, "status" to current
+            )
+          }
         }
       }
-    }
-    return result ?: run {
-      stopUnconfirmed = true
-      stopping.set(true)
-      throw Failure("stop_unconfirmed")
+      return result ?: run {
+        stopUnconfirmed = true
+        stopping.set(true)
+        throw Failure("stop_unconfirmed")
+      }
+    } finally {
+      emergencyStopping.set(false)
     }
   }
 
@@ -707,7 +734,7 @@ internal class ControlSession(
     return status(epoch = epoch) + mapOf("bodyHeight" to bodyHeight)
   }
 
-  fun recovery(action: String): Map<String, Any> {
+  fun recovery(action: String, epoch: Long? = null, recoveryEpoch: Long? = null): Map<String, Any> {
     val name = when (action) {
       "status" -> "GetStatus"
       "enter" -> "Enter"
@@ -720,11 +747,48 @@ internal class ControlSession(
     @Suppress("UNCHECKED_CAST")
     val deadlineMs = if (action == "status") 1200L else 3000L
     val parsed = try {
-      RecoveryStatusParser.parse(recoveryRpc(name, deadlineMs)) as Map<String, Any>
+      RecoveryStatusParser.parse(
+        recoveryRpc(
+          name,
+          deadlineMs,
+          epoch = epoch,
+          recoveryEpoch = if (action == "cancel") null else recoveryEpoch,
+        )
+      ) as Map<String, Any>
     } catch (_: RecoveryStatusParser.UnsupportedSchemaException) {
       throw Failure("unimplemented")
     }
     return recoveryEnvelope(parsed)
+  }
+
+  /**
+   * Cancels an active recovery sequence after haltRecoveryOnly() without interrupting
+   * an unrelated emergency stop or non-recovery control RPC. Releases any held control
+   * lease/stopping flag only when actually present and not masked by an unconfirmed stop.
+   */
+  fun cancelRecovery(epoch: Long? = null): Map<String, Any> {
+    if (epoch != null) requireEpoch(epoch)
+    var recoveryResult: Map<String, Any>? = null
+    var recoveryError: Exception? = null
+    try {
+      recoveryResult = recovery("cancel", epoch = epoch)
+    } catch (error: Exception) {
+      recoveryError = error
+    }
+    val needsControlRelease = armed.get() || token.isNotEmpty() || (stopping.get() && !stopUnconfirmed)
+    if (recoveryError != null) {
+      if (needsControlRelease && !emergencyStopping.get()) {
+        val interruptError = runCatching { interrupt() }.exceptionOrNull()
+        if (interruptError is Failure && interruptError.code == "stop_unconfirmed") {
+          throw interruptError
+        }
+      }
+      throw recoveryError
+    }
+    if (needsControlRelease && !emergencyStopping.get()) {
+      interrupt()
+    }
+    return recoveryResult!!
   }
 
   fun setRecoveryHeartbeat(enabled: Boolean) {
@@ -783,7 +847,7 @@ internal class ControlSession(
     return value
   }
 
-  private fun recoveryRpc(name: String, deadline: Long): ByteArray {
+  private fun recoveryRpc(name: String, deadline: Long, epoch: Long? = null, recoveryEpoch: Long? = null): ByteArray {
     checkOpen()
     val latch = CountDownLatch(1)
     val callClosed = AtomicBoolean(false)
@@ -792,14 +856,19 @@ internal class ControlSession(
     var duplicate = false
     val next = channel.newCall(recoveryMethod(name), CallOptions.DEFAULT.withDeadlineAfter(deadline, TimeUnit.MILLISECONDS))
     try {
-      if (closed.get()) throw Failure("cancelled")
-      next.start(object : ClientCall.Listener<ByteArray>() {
-        override fun onMessage(message: ByteArray) { if (body != null) duplicate = true else body = message }
-        override fun onClose(status: Status, trailers: Metadata) { result = status; callClosed.set(true); latch.countDown() }
-      }, Metadata().apply { if (lanDev) put(DEV_CLIENT, principal) })
-      next.request(2)
-      next.sendMessage(EMPTY)
-      next.halfClose()
+      synchronized(dispatchLock) {
+        checkOpen()
+        if (epoch != null && epoch != cancellationEpoch.get()) throw Failure("cancelled")
+        if (recoveryEpoch != null && recoveryEpoch != recoveryCancellationEpoch.get()) throw Failure("cancelled")
+        recoveryCalls.add(next)
+        next.start(object : ClientCall.Listener<ByteArray>() {
+          override fun onMessage(message: ByteArray) { if (body != null) duplicate = true else body = message }
+          override fun onClose(status: Status, trailers: Metadata) { result = status; callClosed.set(true); latch.countDown() }
+        }, Metadata().apply { if (lanDev) put(DEV_CLIENT, principal) })
+        next.request(2)
+        next.sendMessage(EMPTY)
+        next.halfClose()
+      }
       if (!latch.await(deadline + 40, TimeUnit.MILLISECONDS)) throw Failure("timeout")
       if (!result.isOk) throw Failure(when (result.code) {
         Status.Code.UNAUTHENTICATED, Status.Code.PERMISSION_DENIED -> "unauthorized"
@@ -810,8 +879,13 @@ internal class ControlSession(
         else -> "unavailable"
       })
       if (duplicate) throw Failure("invalid_response")
+      if (epoch != null && epoch != cancellationEpoch.get()) throw Failure("cancelled")
+      if (recoveryEpoch != null && recoveryEpoch != recoveryCancellationEpoch.get()) throw Failure("cancelled")
       return body ?: throw Failure("invalid_response")
-    } finally { if (!callClosed.get()) next.cancel("Recovery RPC finished", null) }
+    } finally {
+      synchronized(dispatchLock) { recoveryCalls.remove(next) }
+      if (!callClosed.get()) next.cancel("Recovery RPC finished", null)
+    }
   }
 
   private fun readControlStatus(allowTransientRetry: Boolean, epoch: Long = cancellationEpoch.get()): ByteArray {

@@ -535,6 +535,9 @@ export function releaseCategoryKey(
   if (release.artifactType === 'policy_package') {
     return `policy:${(release.policySlot ?? 'default').trim().toLowerCase()}`;
   }
+  if (release.artifactType === 'brainstem_release') {
+    return 'comp:brainstem';
+  }
   if (release.artifactType === 'component_release') {
     return `comp:${(release.component ?? 'default').trim().toLowerCase()}`;
   }
@@ -587,12 +590,37 @@ export function partitionCatalogForFirmwareScreen(rawList: readonly CloudOtaRele
   const latestBundle = byCategory.get('release_bundle') ?? null;
   const coveredByBundle = latestBundle ? getBundleCoveredCategoryKeys(latestBundle) : new Set<string>();
 
+  const coveredBundleVersions = new Map<string, string>();
+  if (latestBundle && Array.isArray(latestBundle.bundleItems)) {
+    for (const bi of latestBundle.bundleItems) {
+      const comp = (bi.component ?? '').trim().toLowerCase();
+      if (bi.artifactType === 'policy_package' || Boolean(bi.policySlot) || comp.startsWith('policy-')) {
+        const slot = (bi.policySlot ?? (comp.startsWith('policy-') ? comp.slice('policy-'.length) : 'default')).trim().toLowerCase();
+        if (slot && bi.version) coveredBundleVersions.set(`policy:${slot}`, bi.version);
+      } else if (comp === 'brainstem' || bi.artifactType === 'brainstem_release') {
+        if (bi.version) {
+          coveredBundleVersions.set('brainstem_release', bi.version);
+          coveredBundleVersions.set('comp:brainstem', bi.version);
+        }
+      } else if (comp && bi.version) {
+        coveredBundleVersions.set(`comp:${comp}`, bi.version);
+      }
+    }
+  }
+
   const primaryList: CloudOtaRelease[] = [];
   if (latestBundle) {
     primaryList.push(latestBundle);
   }
   const remainingLatest = Array.from(byCategory.entries())
-    .filter(([cat]) => cat !== 'release_bundle' && !coveredByBundle.has(cat))
+    .filter(([cat, item]) => {
+      if (cat === 'release_bundle') return false;
+      if (!coveredByBundle.has(cat)) return true;
+      const bundledVer = coveredBundleVersions.get(cat);
+      if (!bundledVer) return false;
+      const cmp = compareFirmwareVersions(item.version, bundledVer);
+      return cmp !== null && cmp > 0;
+    })
     .map(([, item]) => item)
     .sort((a, b) => b.sequence - a.sequence);
   primaryList.push(...remainingLatest);
@@ -609,6 +637,59 @@ export function partitionCatalogForFirmwareScreen(rawList: readonly CloudOtaRele
   }
   const archived = Array.from(archivedByVersion.values()).sort((a, b) => b.sequence - a.sequence);
   return { selectableReleases: primaryList, archivedReleases: archived };
+}
+
+/**
+ * Resolves bulk "Select All" without queuing overlapping releases (e.g. a covering
+ * release_bundle alongside a newer promoted standalone component_release for the same component).
+ * Prefers the highest-priority non-conflicting set in catalog order.
+ */
+export function selectNonConflictingGroupIds(
+  groups: readonly Readonly<{ id: string; releases: readonly Pick<CloudOtaRelease, 'artifactType' | 'component' | 'policySlot' | 'bundleItems'>[] }>[],
+): string[] {
+  const selectedIds: string[] = [];
+  const selectedCategories = new Set<string>();
+  const selectedBundleCovered = new Set<string>();
+
+  for (const group of groups) {
+    const primary = group.releases[0];
+    if (!primary) continue;
+    const primaryCat = releaseCategoryKey(primary);
+    const groupCats = group.releases.map((r) => releaseCategoryKey(r));
+    const bundleCovered = primary.artifactType === 'release_bundle'
+      ? getBundleCoveredCategoryKeys(primary)
+      : null;
+
+    let conflicts = selectedCategories.has(primaryCat);
+    if (!conflicts) {
+      for (const cat of groupCats) {
+        if (selectedCategories.has(cat) || selectedBundleCovered.has(cat)) {
+          conflicts = true;
+          break;
+        }
+      }
+    }
+    if (!conflicts && bundleCovered) {
+      for (const cat of bundleCovered) {
+        if (selectedCategories.has(cat)) {
+          conflicts = true;
+          break;
+        }
+      }
+    }
+    if (conflicts) continue;
+
+    selectedIds.push(group.id);
+    for (const cat of groupCats) {
+      selectedCategories.add(cat);
+    }
+    if (bundleCovered) {
+      for (const cat of bundleCovered) {
+        selectedBundleCovered.add(cat);
+      }
+    }
+  }
+  return selectedIds;
 }
 
 export function isReleaseSupportedByApp(
@@ -721,6 +802,7 @@ export function formatDirectOtaError(raw: unknown): string {
   if (lower.includes('critical_motor_fault')) return '存在电机故障';
   if (lower.includes('recovery_mode_active')) return '请先退出恢复模式';
   if (lower.includes('robot_control_disconnected')) return '控制连接已断开';
+  if (lower.includes('target_control_mismatch')) return '请先连接目标机器狗';
   if (lower.includes('bootstrap_arch_unsupported')) return '不支持当前设备';
   if (lower.includes('bootstrap_agent_missing')) return '请先在有网时下载固件';
   if (lower.includes('bootstrap_install_failed')) return '初始化升级服务失败';
@@ -777,7 +859,16 @@ export function formatDirectOtaError(raw: unknown): string {
   if (lower.includes('ota_authorization_required') || lower.includes('ota_admin_required')) return '设备未开启直连升级';
   if (lower.includes('public_firmware_not_found')) return '暂无可用固件';
   if (lower.includes('abort') || lower.includes('timeout')) return '连接超时';
-  if (lower.includes('network') || lower.includes('failed to fetch')) return '当前无外网连接';
+  if (
+    lower.includes('internet_offline')
+    || lower.includes('network')
+    || lower.includes('failed to fetch')
+    || lower.includes('unknownhost')
+    || lower.includes('no address')
+    || lower.includes('enetunreach')
+  ) {
+    return '当前无外网连接';
+  }
   if (text && /[\u4e00-\u9fff]/.test(text) && text.length <= 28) return text;
   return '更新失败';
 }
@@ -787,23 +878,47 @@ export function buildRobotSafetyChecks(
 ): SafetyCheckChip[] {
   if (!status) return [];
   const safety = status.safety ?? null;
-  const motorDisabled = safety?.motorOutputEnabled == null ? true : !safety.motorOutputEnabled;
+  const motorKnown = safety?.motorOutputEnabled !== undefined && safety?.motorOutputEnabled !== null;
+  const motorDisabled = safety?.motorOutputEnabled === false;
   const cms = (safety?.cmsState ?? '').trim().toLowerCase();
-  const isGrounded = !cms || cms === 'grounded';
-  const battery = safety?.batteryPercent ?? status.profile.batteryPercent;
-  const vbus = safety?.vbusMinV ?? null;
+  const isGrounded = cms === 'grounded' || cms === 'zero';
+  const safetyBattery = typeof safety?.batteryPercent === 'number' && Number.isFinite(safety.batteryPercent)
+    ? safety.batteryPercent
+    : null;
+  const profileBattery = typeof status.profile.batteryPercent === 'number'
+    && Number.isFinite(status.profile.batteryPercent)
+    && status.profile.batteryPercent > 0
+    ? status.profile.batteryPercent
+    : null;
+  const battery = safetyBattery ?? profileBattery;
+  const vbus = typeof safety?.vbusMinV === 'number' && Number.isFinite(safety.vbusMinV) && safety.vbusMinV > 0
+    ? safety.vbusMinV
+    : null;
+  const hasPowerData = safety != null && (battery !== null || vbus !== null);
   const alert = (safety?.batteryAlert ?? '').trim().toLowerCase();
   const lowVoltageLockout = safety?.lowVoltageLockout === true || alert === 'critical';
-  const batteryLow = alert === 'low' || battery < 20 || (vbus !== null && vbus > 0 && vbus < 44);
-  const powerOk = !lowVoltageLockout && !batteryLow;
-  const powerLabel = lowVoltageLockout
-    ? '低电锁止'
-    : powerOk
-      ? (vbus !== null && vbus > 0 ? `${vbus.toFixed(1)}V` : `电量 ${battery}%`)
-      : '电量偏低';
+  const batteryLow = alert === 'low'
+    || (battery !== null && battery < 20)
+    || (vbus !== null && vbus < 44);
+  const powerOk = hasPowerData && !lowVoltageLockout && !batteryLow;
+  const powerLabel = !hasPowerData
+    ? '电量未知'
+    : lowVoltageLockout
+      ? '低电锁止'
+      : powerOk
+        ? (vbus !== null ? `${vbus.toFixed(1)}V` : battery !== null ? `电量 ${battery}%` : '电量未知')
+        : '电量偏低';
   return [
-    { key: 'motor', ok: motorDisabled, label: motorDisabled ? '电机已失能' : '需失能电机' },
-    { key: 'posture', ok: isGrounded, label: isGrounded ? '已趴地' : '需先趴下' },
+    {
+      key: 'motor',
+      ok: motorDisabled,
+      label: !safety || !motorKnown ? '状态未知' : motorDisabled ? '电机已失能' : '需失能电机',
+    },
+    {
+      key: 'posture',
+      ok: isGrounded,
+      label: !safety || !cms ? '姿态未知' : isGrounded ? '已趴地' : '需先趴下',
+    },
     { key: 'power', ok: powerOk, label: powerLabel },
   ];
 }
@@ -945,12 +1060,14 @@ export async function runRobotSafePrepSequence(options: {
   options.onStep?.('verifying');
 }
 
+const SAFETY_GATED_COMPONENTS = new Set(['brainstem', 'fw-bms', 'fw-esp32']);
+
 export function releaseRequiresSafetyGate(
   release: Pick<CloudOtaRelease, 'artifactType' | 'component' | 'policySlot' | 'bundleItems'>,
 ): boolean {
   if (release.artifactType === 'brainstem_release') return true;
   if (release.artifactType === 'component_release') {
-    return (release.component ?? '').trim().toLowerCase() === 'brainstem';
+    return SAFETY_GATED_COMPONENTS.has((release.component ?? '').trim().toLowerCase());
   }
   if (release.artifactType === 'policy_package') {
     const slot = (release.policySlot ?? '').trim().toLowerCase();
@@ -960,7 +1077,7 @@ export function releaseRequiresSafetyGate(
     if (!Array.isArray(release.bundleItems) || release.bundleItems.length === 0) return true;
     return release.bundleItems.some((item) => {
       const comp = (item.component ?? '').trim().toLowerCase();
-      if (comp === 'brainstem' || item.artifactType === 'brainstem_release') return true;
+      if (SAFETY_GATED_COMPONENTS.has(comp) || item.artifactType === 'brainstem_release') return true;
       if (item.artifactType === 'policy_package' || Boolean(item.policySlot) || comp.startsWith('policy-')) {
         const slot = (item.policySlot ?? comp.replace(/^policy-/, '')).trim().toLowerCase();
         return slot !== 'recovery' && slot !== 'elbow_recovery' && slot !== 'elbow-recovery';
@@ -1018,14 +1135,25 @@ export async function fetchPublicStableFirmwareWithFetch(options?: {
   model?: string | null;
   hardwareRevision?: string | null;
   releaseId?: string | null;
+  timeoutMs?: number;
   fetchImpl?: typeof fetch;
 }): Promise<PublicFirmwareLatestPayload | null> {
   const fetchFn = options?.fetchImpl ?? globalThis.fetch;
   const url = buildPublicFirmwareLatestUrl(options);
-  const response = await fetchFn(url, {
-    method: 'GET',
-    headers: { Accept: 'application/json' },
-  });
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = controller
+    ? setTimeout(() => controller.abort(), options?.timeoutMs ?? 8_000)
+    : null;
+  let response: Response;
+  try {
+    response = await fetchFn(url, {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      ...(controller ? { signal: controller.signal } : {}),
+    });
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
   if (response.status === 404) {
     return null;
   }

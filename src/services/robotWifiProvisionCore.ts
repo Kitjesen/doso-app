@@ -429,11 +429,20 @@ export async function connectRobotWifi(
       rolledBackToHotspot: Boolean(obj?.rolledBackToHotspot),
       status,
     };
-  } catch {
+  } catch (err) {
+    const errName = err && typeof err === 'object' && 'name' in err
+      ? String((err as { name?: unknown }).name ?? '').toLowerCase()
+      : '';
+    const errMsg = err instanceof Error ? err.message.toLowerCase() : String(err ?? '').toLowerCase();
+    const isTimeout = errName === 'aborterror'
+      || errMsg.includes('abort')
+      || errMsg.includes('timeout')
+      || errMsg.includes('timed out');
+    const errorCode = isTimeout ? 'timeout' : 'unreachable';
     return {
       ok: false,
-      errorCode: 'timeout',
-      message: mapRobotWifiErrorMessage('timeout'),
+      errorCode,
+      message: mapRobotWifiErrorMessage(errorCode),
       rolledBackToHotspot: false,
       status: null,
     };

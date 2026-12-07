@@ -34,6 +34,7 @@ type NativeRobotWifi = {
   scanRobotQrCode?: () => Promise<unknown>;
   releaseJoinedNetwork(): Promise<void>;
   discoverLanRobots?: (timeoutMs?: number, seedHosts?: string[]) => Promise<unknown>;
+  probeRobotHost?: (host: string, timeoutMs?: number) => Promise<unknown>;
   stopLanDiscovery?: () => Promise<void>;
   addListener?: (
     eventName: 'onLanRobotFound',
@@ -183,6 +184,22 @@ export function createAndroidWifiDiscoveryAdapter(options?: {
         return sanitizeLanDiscoveryPayload(payload);
       } catch (error) {
         throw wifiErrorFromUnknown(error, 'discovery_failed');
+      }
+    },
+    async probeRobotHost(host: string, timeoutMs?: number): Promise<DiscoveredLanRobot | null> {
+      if (!module || typeof module.probeRobotHost !== 'function') {
+        return null;
+      }
+      const cleaned = sanitizeSeedHosts([host])[0];
+      if (!cleaned) return null;
+      const clampedTimeout = typeof timeoutMs === 'number' && Number.isFinite(timeoutMs)
+        ? Math.max(300, Math.min(4000, Math.round(timeoutMs)))
+        : 1200;
+      try {
+        const raw = await module.probeRobotHost(cleaned, clampedTimeout);
+        return sanitizeLanRobot(raw);
+      } catch {
+        return null;
       }
     },
     async stopLanDiscovery() {

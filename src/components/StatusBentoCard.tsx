@@ -92,10 +92,10 @@ export type StatusBentoCardProps = Readonly<{
 
 // Brainstem numbers the twelve leg joints before the four wheel motors.
 export const STATUS_LEGS = [
-  { id: 'front-left', label: '左前腿', shortLabel: '左前', joints: [['3', '髋关节', '髋'], ['4', '大腿', '大'], ['5', '小腿', '小'], ['13', '足轮', '轮']] },
-  { id: 'front-right', label: '右前腿', shortLabel: '右前', joints: [['0', '髋关节', '髋'], ['1', '大腿', '大'], ['2', '小腿', '小'], ['12', '足轮', '轮']] },
-  { id: 'rear-left', label: '左后腿', shortLabel: '左后', joints: [['9', '髋关节', '髋'], ['10', '大腿', '大'], ['11', '小腿', '小'], ['15', '足轮', '轮']] },
-  { id: 'rear-right', label: '右后腿', shortLabel: '右后', joints: [['6', '髋关节', '髋'], ['7', '大腿', '大'], ['8', '小腿', '小'], ['14', '足轮', '轮']] },
+  { id: 'front-left', label: '左前腿', shortLabel: '左前', joints: [['3', '髋关节', '髋'], ['4', '大腿', '大腿'], ['5', '小腿', '小腿'], ['13', '足轮', '足轮']] },
+  { id: 'front-right', label: '右前腿', shortLabel: '右前', joints: [['0', '髋关节', '髋'], ['1', '大腿', '大腿'], ['2', '小腿', '小腿'], ['12', '足轮', '足轮']] },
+  { id: 'rear-left', label: '左后腿', shortLabel: '左后', joints: [['9', '髋关节', '髋'], ['10', '大腿', '大腿'], ['11', '小腿', '小腿'], ['15', '足轮', '足轮']] },
+  { id: 'rear-right', label: '右后腿', shortLabel: '右后', joints: [['6', '髋关节', '髋'], ['7', '大腿', '大腿'], ['8', '小腿', '小腿'], ['14', '足轮', '足轮']] },
 ] as const;
 
 const KNOWN_IDS: readonly string[] = STATUS_LEGS.flatMap(leg => leg.joints.map(([id]) => id));
@@ -110,7 +110,7 @@ export function motorHealthLabel(joint: ControlJointState) {
   if ((joint.errors?.length ?? 0) > 0 || joint.fault === 'active') return '故障';
   if (joint.online !== true) return '未知';
   if (joint.statusCode === 0) return '复位';
-  if (joint.statusCode === 1) return '标定';
+  if (joint.statusCode === 1) return '待机';
   if (joint.statusCode === 2) return '运行';
   return '未知';
 }
@@ -141,14 +141,25 @@ function deriveEulerDeg(q: ControlImuReading['quaternion'] | null | undefined) {
   };
 }
 
+export const JOINT_TEMP_WARN_C = 65;
+export const JOINT_TEMP_CRITICAL_C = 75;
+
+export type JointTempSeverity = 'critical' | 'warn' | 'normal' | 'unknown';
+
+export function classifyJointTempSeverity(tempC: number | null | undefined): JointTempSeverity {
+  if (typeof tempC !== 'number' || !Number.isFinite(tempC)) return 'unknown';
+  if (tempC >= JOINT_TEMP_CRITICAL_C) return 'critical';
+  if (tempC >= JOINT_TEMP_WARN_C) return 'warn';
+  return 'normal';
+}
+
 function thermalDotColor(tempC: number | null | undefined, hasFault: boolean, isOffline: boolean, isRunning: boolean, isDark: boolean) {
   if (hasFault) return STATUS_NEUTRAL.red;
   if (isOffline) return isDark ? STATUS_NEUTRAL.offlineInk : '#666666';
-  if (typeof tempC === 'number' && Number.isFinite(tempC)) {
-    if (tempC >= 80) return STATUS_NEUTRAL.red;
-    if (tempC >= 65) return STATUS_NEUTRAL.amber;
-    return STATUS_NEUTRAL.emerald;
-  }
+  const severity = classifyJointTempSeverity(tempC);
+  if (severity === 'critical') return STATUS_NEUTRAL.red;
+  if (severity === 'warn') return STATUS_NEUTRAL.amber;
+  if (severity === 'normal') return STATUS_NEUTRAL.emerald;
   if (isRunning) return STATUS_NEUTRAL.emerald;
   return 'rgba(255, 255, 255, 0.22)';
 }
@@ -954,24 +965,27 @@ function StatusBentoCardImpl({
                   <Text numberOfLines={1} style={[styles.inlineSummaryText, { color: offlineCount > 0 ? offlineColor : subtleCol }]} testID="joint-status-offline-count">
                     离线 {offlineCount}
                   </Text>
-                  {maxJointTemp !== null ? (
-                    <Text
-                      numberOfLines={1}
-                      style={[
-                        styles.inlineSummaryText,
-                        {
-                          color: maxJointTemp >= 80
-                            ? faultColor
-                            : maxJointTemp >= 65
-                              ? STATUS_NEUTRAL.amber
-                              : mutedCol,
-                        },
-                      ]}
-                      testID="joint-status-max-temp"
-                    >
-                      {`最高温 ${Math.round(maxJointTemp)}°C`}
-                    </Text>
-                  ) : null}
+                  {maxJointTemp !== null ? (() => {
+                    const maxTempSeverity = classifyJointTempSeverity(maxJointTemp);
+                    return (
+                      <Text
+                        numberOfLines={1}
+                        style={[
+                          styles.inlineSummaryText,
+                          {
+                            color: maxTempSeverity === 'critical'
+                              ? faultColor
+                              : maxTempSeverity === 'warn'
+                                ? STATUS_NEUTRAL.amber
+                                : mutedCol,
+                          },
+                        ]}
+                        testID="joint-status-max-temp"
+                      >
+                        {`最高温 ${Math.round(maxJointTemp)}°C`}
+                      </Text>
+                    );
+                  })() : null}
                   {updatedTime ? (
                     <Text numberOfLines={1} style={[styles.updatedText, { color: subtleCol }]} testID="joint-status-updated">
                       {updatedTime}

@@ -16,7 +16,11 @@ import { Text } from './AppText';
 import type { ControlInputSource, ControlRuntimeState } from '../features/control/controlOperations';
 import type { ControlAccentTone, StandbySceneId, VideoQualityPreset } from '../features/control/controlPreferences';
 import type { XiaosuanSoundConfigPatch, XiaosuanSoundConfigSnapshot } from '../services/lingtuVoiceChat';
-import { WifiDiscoveryPanel } from '../screens/WifiDiscoveryPanel';
+import {
+  WifiDiscoveryPanel,
+  type ConnectedRobotSummary,
+  type RobotDiscoveryConnectMeta,
+} from '../screens/WifiDiscoveryPanel';
 import { RobotWifiProvisionCard } from './RobotWifiProvisionCard';
 
 const DOG_SOUND_PRESETS = [
@@ -154,13 +158,7 @@ export type InlineConnectionSettingsProps = Readonly<{
   onChangeHost: (value: string) => void;
   onChangePort: (value: string) => void;
   connected: boolean;
-  connectedRobot?: Readonly<{
-    id?: string;
-    name: string;
-    model?: string;
-    host?: string;
-    channel?: 'wifi' | 'hotspot';
-  }> | null;
+  connectedRobot?: ConnectedRobotSummary | null;
   readonlyConnected?: boolean;
   busy?: boolean;
   statusMessage?: string | null;
@@ -170,13 +168,7 @@ export type InlineConnectionSettingsProps = Readonly<{
   onQuickConnect?: (
     host: string,
     port: number,
-    meta?: Readonly<{
-      name?: string;
-      model?: string;
-      channel?: 'wifi' | 'hotspot';
-      hotspotSsid?: string | null;
-      firmwareVersion?: string | null;
-    }>,
+    meta?: RobotDiscoveryConnectMeta,
   ) => Promise<boolean | void> | boolean | void;
   onProbeReadOnly?: () => void;
   onDisconnect: () => Promise<void> | void;
@@ -358,7 +350,7 @@ type SettingsProps = {
   onRobotWifiNotice?: (message: string) => void;
   onSwitchRobotWifiIp?: (ip: string) => Promise<boolean>;
   hotspotScanPulse?: number;
-  hotspotReleaseRef?: { current: () => void };
+  hotspotReleaseRef?: { current: () => void | Promise<void> };
   onHotspotRenamed?: (info: { ssid: string; previousSsid: string | null; reloadScheduled: boolean }) => void;
   onHotspotPasswordChanged?: (info: { ssid: string | null; usingDefaultPassword: boolean; reloadScheduled: boolean }) => void;
   onRobotSingleNicSwitched?: (info: { ssid: string; ipAddress: string | null }) => void;
@@ -389,6 +381,8 @@ type SettingsProps = {
   onOpenZeroingGuide?: () => void;
   sitReadyForZeroing?: boolean;
   onSitForZeroing?: () => void;
+  disableMotorReadyForZeroing?: boolean;
+  onDisableMotorForZeroing?: () => void;
   controlLeaseActiveForZeroing?: boolean;
   onReleaseControlForZeroing?: () => void;
   clearFaultReady?: boolean;
@@ -530,7 +524,6 @@ export function renderControlSettings(p: SettingsProps) {
           'control-setting-dual-camera': '双摄画中画',
           'control-setting-virtual-discs': '圆盘控制',
           'control-setting-mirror': '镜像控制',
-          'control-setting-latency': '低延迟模式',
           'control-setting-recording': '自动录像',
           'control-setting-quiet-mode': '轻声模式',
           'control-setting-dog-voice-cues': '交互提示音',
@@ -837,15 +830,18 @@ export function renderControlSettings(p: SettingsProps) {
       && observed.controlOwner !== 'robot-remote'
       && observed.controlOwner !== 'robot-remote-avoid',
     );
+    const motorDisabledOk = observed?.motorState === 'disabled';
+    const zeroActionDisabled = !observed || !p.zeroReady || !p.onSetZero;
     const zeroingSteps = [
       { step: '1', title: '平稳放地并坐下', body: '平放水平地面，切至坐下贴地并保持静止' },
       { step: '2', title: '摆正四腿零点姿态', body: '四腿轻靠机械零点限位，周围无人员障碍' },
-      { step: '3', title: '确认就绪后执行', body: '下方三项全部就绪后点击开始标零' },
+      { step: '3', title: '确认就绪后执行', body: '下方四项全部就绪后点击开始标零' },
     ] as const;
     const checks = [
       { id: 'conn', label: '机器狗连接', ok: connectedOk, statusText: connectedOk ? '已连接' : '未连接' },
       { id: 'posture', label: '坐下贴地', ok: groundedOk, statusText: groundedOk ? '已就绪' : '需先坐下' },
       { id: 'lease', label: '保持静止', ok: controlFreeOk, statusText: controlFreeOk ? '已静止' : '请先停止' },
+      { id: 'motor', label: '电机失能', ok: motorDisabledOk, statusText: motorDisabledOk ? '已失能' : '需先失能' },
     ] as const;
     content = (
       <View style={st.paneStack} testID="control-settings-subview-zeroing">
@@ -916,6 +912,17 @@ export function renderControlSettings(p: SettingsProps) {
                         <Text numberOfLines={1} style={st.zeroMiniBtnText}>停止</Text>
                       </Pressable>
                     ) : null}
+                    {item.id === 'motor' && !item.ok && p.disableMotorReadyForZeroing && p.onDisableMotorForZeroing ? (
+                      <Pressable
+                        accessibilityLabel="失能电机准备标零"
+                        accessibilityRole="button"
+                        onPress={p.onDisableMotorForZeroing}
+                        style={({ pressed }) => [st.zeroMiniBtn, pressed && st.pressed]}
+                        testID="control-zeroing-quick-disable-motor"
+                      >
+                        <Text numberOfLines={1} style={st.zeroMiniBtnText}>失能</Text>
+                      </Pressable>
+                    ) : null}
                   </View>
                 </View>
               ))}
@@ -924,18 +931,25 @@ export function renderControlSettings(p: SettingsProps) {
               <Pressable
                 accessibilityLabel="开始电机标零"
                 accessibilityRole="button"
-                accessibilityState={{ disabled: !observed || !p.zeroReady || !p.onSetZero }}
-                disabled={!observed || !p.zeroReady || !p.onSetZero}
+                accessibilityState={{ disabled: zeroActionDisabled }}
+                disabled={zeroActionDisabled}
                 onPress={p.onSetZero}
                 style={({ pressed }) => [
                   st.zeroSubmitBtn,
-                  (!observed || !p.zeroReady || !p.onSetZero) && st.disabled,
-                  pressed && st.pressed,
+                  zeroActionDisabled ? st.zeroSubmitBtnDisabled : st.zeroSubmitBtnReady,
+                  pressed && !zeroActionDisabled && st.pressed,
                 ]}
                 testID="control-zeroing-guide-submit"
               >
-                <Ionicons color="#FFFFFF" name="locate-outline" size={15} />
-                <Text numberOfLines={1} style={st.zeroSubmitText}>
+                <Ionicons
+                  color={zeroActionDisabled ? 'rgba(255, 255, 255, 0.45)' : '#FFFFFF'}
+                  name="locate-outline"
+                  size={15}
+                />
+                <Text
+                  numberOfLines={1}
+                  style={[st.zeroSubmitText, zeroActionDisabled ? st.zeroSubmitTextDisabled : st.zeroSubmitTextReady]}
+                >
                   {observed && p.zeroReady ? '开始电机标零' : (p.zeroHint ?? '请先满足上方条件')}
                 </Text>
               </Pressable>
@@ -1027,7 +1041,6 @@ export function renderControlSettings(p: SettingsProps) {
                   )
                 : null}
               {speedLimitControl}
-              {row('低延迟模式', toggle('control-setting-latency', p.lowLatencyMode ?? snapshot.lowLatency, p.onToggleLowLatency))}
             </>)}
 
             {group('布局与外观', <>
@@ -1039,24 +1052,10 @@ export function renderControlSettings(p: SettingsProps) {
                     inlineSeg(
                       [
                         { value: 'graphite', label: '石墨白', testID: 'control-setting-accent-graphite' },
-                        { value: 'fsdBlue', label: 'FSD 蓝', testID: 'control-setting-accent-blue' },
+                        { value: 'fsdBlue', label: '电光蓝', testID: 'control-setting-accent-blue' },
                       ],
                       p.accentTone ?? 'graphite',
                       next => p.onChangeAccentTone?.(next),
-                    ),
-                  )
-                : null}
-              {p.onChangeTheme
-                ? row(
-                    '外观风格',
-                    inlineSeg(
-                      [
-                        { value: 'system', label: '跟随系统', testID: 'control-setting-theme-system' },
-                        { value: 'dark', label: '深色', testID: 'control-setting-theme-dark' },
-                        { value: 'light', label: '浅色', testID: 'control-setting-theme-light' },
-                      ],
-                      p.themePreference === 'dark' ? 'dark' : p.themePreference === 'light' ? 'light' : 'system',
-                      next => p.onChangeTheme?.(next === 'system' ? null : next),
                     ),
                   )
                 : null}
@@ -1121,37 +1120,6 @@ export function renderControlSettings(p: SettingsProps) {
             ))}
 
             {group('图传与录制', <>
-              <View style={st.qualityBlock}>
-                <Text numberOfLines={1} style={text}>视频清晰度</Text>
-                <View style={st.segTrack}>
-                  {(['流畅', '标清', '高清', '超清'] as const).map(quality => {
-                    const selected = (p.onChangeVideoQuality ? activeQuality : snapshot.quality) === quality;
-                    const interactive = Boolean(p.onChangeVideoQuality);
-                    return (
-                      <Pressable
-                        key={quality}
-                        accessible
-                        accessibilityRole="button"
-                        accessibilityLabel={`视频清晰度 ${quality}`}
-                        accessibilityState={{ disabled: !interactive, selected }}
-                        disabled={!interactive}
-                        onPress={() => p.onChangeVideoQuality?.(quality)}
-                        style={[
-                          st.segBtn,
-                          { flex: 1 },
-                          selected && { backgroundColor: accent.pillBg, borderColor: accent.pillBorder },
-                          !interactive && st.disabled,
-                        ]}
-                        testID={`control-setting-quality-${quality}`}
-                      >
-                        <Text numberOfLines={1} style={[st.segText, selected && { color: accent.pillInk, fontWeight: '600' }]}>
-                          {quality}
-                        </Text>
-                      </Pressable>
-                    );
-                  })}
-                </View>
-              </View>
               {p.primaryCamera && p.onSwapCamera
                 ? row(
                     '主视角相机',
@@ -1572,6 +1540,15 @@ export function renderControlSettings(p: SettingsProps) {
                     <View style={{ paddingTop: 2 }}>{connectionLink()}</View>
                   </>
                 )}
+                {ic?.statusMessage ? (
+                  <Text
+                    numberOfLines={2}
+                    style={[small, { color: '#F59E0B', paddingHorizontal: 2 }]}
+                    testID="control-settings-inline-conn-status"
+                  >
+                    {ic.statusMessage}
+                  </Text>
+                ) : null}
               </View>
             ))}
             {provisionHost ? (
@@ -1667,7 +1644,7 @@ export function renderControlSettings(p: SettingsProps) {
                 <View style={{ flex: 1, gap: 2, minWidth: 0 }}>
                   <Text numberOfLines={1} style={[text, { fontWeight: '600' }]}>关节零点标定</Text>
                   <Text numberOfLines={1} style={small}>
-                    {observed && p.zeroReady ? '条件已就绪，可执行标零' : (p.zeroHint ?? '请先趴地并保持静止')}
+                    {observed && p.zeroReady ? '条件已就绪，可执行标零' : (p.zeroHint ?? '请先坐下并失能电机')}
                   </Text>
                 </View>
                 <View style={st.zeroHeroInlineActions}>
@@ -1774,7 +1751,7 @@ export function renderControlSettings(p: SettingsProps) {
                             ? '#666666'
                             : tempNum !== null && tempNum >= 75
                               ? '#EF4444'
-                              : tempNum !== null && tempNum >= 60
+                              : tempNum !== null && tempNum >= 65
                                 ? '#F59E0B'
                                 : isOnline
                                   ? '#34D399'
@@ -1934,7 +1911,6 @@ export function renderControlSettings(p: SettingsProps) {
                   )
                 : row('机器人版本', value(p.inlineConnection?.firmwareVersion ?? snapshot.firmware ?? '未读取'))}
               {p.inlineConnection?.lastSyncLabel ? row('最近同步', value(p.inlineConnection.lastSyncLabel)) : null}
-              {row('显示字库', value('MiSans'))}
             </>)}
 
             {p.onOpenPrivacySubview ? group('隐私', <>
@@ -2837,7 +2813,7 @@ const st = StyleSheet.create({
     borderColor: controlSettingsColors.lineSoft,
     borderRadius: 9,
     borderWidth: 1,
-    flexBasis: '31%',
+    flexBasis: '48%',
     flexGrow: 1,
     gap: 5,
     minWidth: 116,
@@ -2887,10 +2863,24 @@ const st = StyleSheet.create({
     paddingHorizontal: 16,
     paddingVertical: 10,
   },
+  zeroSubmitBtnReady: {
+    backgroundColor: '#2563EB',
+    borderColor: '#3B82F6',
+  },
+  zeroSubmitBtnDisabled: {
+    backgroundColor: 'rgba(255, 255, 255, 0.06)',
+    borderColor: 'rgba(255, 255, 255, 0.14)',
+  },
   zeroSubmitText: {
     fontSize: 14,
     fontWeight: '700',
     lineHeight: 19,
+  },
+  zeroSubmitTextReady: {
+    color: '#FFFFFF',
+  },
+  zeroSubmitTextDisabled: {
+    color: 'rgba(255, 255, 255, 0.45)',
   },
 
   /* About & Privacy */

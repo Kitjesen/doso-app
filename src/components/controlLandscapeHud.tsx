@@ -136,6 +136,8 @@ export type ControlLandscapeHudProps = Readonly<{
   inputSource?: 'touch' | 'physical';
   onClearFault?: () => void;
   clearFaultReady?: boolean;
+  clearFaultConfirming?: boolean;
+  onFaultPanelClear?: () => void;
   showLocalControl: boolean;
   showUnlocked: boolean;
   runtimeState?: ControlRuntimeState;
@@ -614,6 +616,8 @@ export function controlLandscapeHud({
   inputSource = 'touch',
   onClearFault,
   clearFaultReady = false,
+  clearFaultConfirming = false,
+  onFaultPanelClear,
   showLocalControl,
   showUnlocked,
   runtimeState,
@@ -766,7 +770,7 @@ export function controlLandscapeHud({
   recovery,
   safeInsets,
   previewSafeAreaGuides,
-  standbyScene = 'forest',
+  standbyScene = 'gallery',
   standbyPrefsReady = true,
   standbyDriveInput = null,
   standbyPaused = false,
@@ -804,6 +808,8 @@ export function controlLandscapeHud({
   const fBodyLine = Math.max(14, sp(17));
   const fMeta = Math.max(9.5, sp(11));
   const fMetaLine = Math.max(13, sp(15));
+  const fMode = Math.max(13, sp(15));
+  const fModeLine = Math.max(18, sp(20));
   const compactStage = effectiveStageW < 900 || effectiveStageH < 460;
   const narrowStage = effectiveStageW < 760;
   const ultraNarrowStage = effectiveStageW < 640;
@@ -852,8 +858,8 @@ export function controlLandscapeHud({
   );
   const voiceWingCompactTelemetry = Boolean(voiceChatOpen && voiceChatPanel) && (shortStage || compactStage);
   const voiceWingTop = voiceWingCompactTelemetry
-    ? Math.max(92, edgeTop + sp(104))
-    : Math.max(138, edgeTop + sp(142));
+    ? Math.max(92, edgeTop + sp(112))
+    : Math.max(138, edgeTop + sp(150));
   const voiceWingBottom = bottomBarClearance;
   const voiceWingWidth = Math.min(
     340,
@@ -884,8 +890,12 @@ export function controlLandscapeHud({
       { id: 'platform', label: '高台', disabled: true, selected: false, hint: '暂无可用模式' },
       { id: 'spin', label: '陀螺', disabled: true, selected: false, hint: '暂无可用模式' },
       { id: 'jump', label: '跳跃', disabled: true, selected: false, hint: '暂无可用模式' },
+      { id: 'runjump', label: '助跑跳', disabled: true, selected: false, hint: '暂无可用模式' },
     ];
-  const canSwitchStance = Boolean(availableStances.length > 1 && onSelectStance);
+  const visibleStances: readonly ControlStanceId[] = availableStances.length > 0 || syncedPolicyCatalog
+    ? availableStances
+    : ['x', 'elbow'];
+  const canSwitchStance = Boolean(visibleStances.length > 1 && onSelectStance);
   const showStancePicker = canSwitchStance && !recoveryModeSelected;
   const showHeightChip = Boolean(onToggleBodyHeightPanel && showBodyHeightCapsule);
   type HudRow3ModeItem =
@@ -924,8 +934,9 @@ export function controlLandscapeHud({
     || !joystick,
   );
   const heightRailW = shortStage ? 156 : 168;
+  const lingtuHeightClearance = hasLingtuOverlay ? sp(52) : 0;
   const heightRailTop = Math.min(
-    Math.max(edgeTop + (shortStage ? 114 : compactStage ? 126 : sp(134)), edgeTop + 108),
+    Math.max(edgeTop + lingtuHeightClearance + (shortStage ? 122 : compactStage ? 134 : sp(142)), edgeTop + 108),
     Math.max(edgeTop + 108, effectiveStageH - bottomBarClearance - (shortStage ? 196 : 234)),
   );
   const suppressEmptyVideo = anyFloatingPanel || hasVoiceOverlay || hasMediaGalleryOverlay || hasLingtuMapPickerOverlay || leftCategory !== 'policy' || Boolean(settingsMenu) || statusCardOpen;
@@ -957,10 +968,11 @@ export function controlLandscapeHud({
   const feedbackMaxW = Math.min(320, Math.max(160, Math.min(noticeLaneAvailW, Math.round(effectiveStageW * 0.42))));
   const alertBannerMaxW = Math.min(268, Math.max(160, noticeLaneAvailW));
   const leftRow1Reserve = leftTelemetryVisible ? (ultraNarrowStage ? 142 : narrowStage ? 156 : 172) : 0;
-  const extraModeDrawerH = hudModesExpanded && isTwoRowModes ? sp(22) : 0;
+  const extraModeDrawerH = hudModesExpanded && isTwoRowModes ? sp(28) : 0;
+  const extraLingtuRailH = hasLingtuLeftRail ? sp(44) : 0;
   const speedBarTop = Math.min(
     effectiveStageH - bottomBarClearance - sp(40),
-    edgeTop + extraModeDrawerH + (shortStage ? 88 : compactStage ? 94 : sp(104)),
+    edgeTop + extraModeDrawerH + extraLingtuRailH + (shortStage ? 150 : compactStage ? 158 : sp(170)),
   );
 
   const activeHeightBadgeText = bodyHeight?.active && bodyHeight.supported
@@ -1250,34 +1262,33 @@ export function controlLandscapeHud({
                         }, 260);
                       }
                     }}
-                    onPressOut={event => {
-                      if (voiceOrbHoldGesture.timer) {
-                        clearTimeout(voiceOrbHoldGesture.timer);
-                        voiceOrbHoldGesture.timer = null;
-                      }
-                      if (voiceOrbHoldGesture.holding) {
-                        const endY = event?.nativeEvent?.pageY;
-                        const slidUp =
-                          voiceOrbHoldGesture.startY !== null
-                          && typeof endY === 'number'
-                          && Number.isFinite(endY)
-                          && (voiceOrbHoldGesture.startY - endY) > 44;
-                        const wasCancelled = voiceOrbHoldGesture.cancelled || slidUp;
-                        voiceOrbHoldGesture.holding = false;
-                        voiceOrbHoldGesture.cancelled = false;
-                        voiceOrbHoldGesture.startY = null;
-                        // Clear suppressNextTap shortly after release so a cancelled hold never swallows the next tap.
-                        if (voiceOrbHoldGesture.suppressResetTimer) clearTimeout(voiceOrbHoldGesture.suppressResetTimer);
-                        voiceOrbHoldGesture.suppressResetTimer = setTimeout(() => {
-                          voiceOrbHoldGesture.suppressResetTimer = null;
-                          voiceOrbHoldGesture.suppressNextTap = false;
-                        }, 120);
-                        onFinishHoldVoice?.(wasCancelled);
-                      } else {
-                        voiceOrbHoldGesture.startY = null;
-                        voiceOrbHoldGesture.suppressNextTap = false;
-                      }
-                    }}
+      onPressOut={event => {
+        if (voiceOrbHoldGesture.timer) {
+          clearTimeout(voiceOrbHoldGesture.timer);
+          voiceOrbHoldGesture.timer = null;
+        }
+        if (voiceOrbHoldGesture.holding) {
+          const endY = event?.nativeEvent?.pageY;
+          const slidUp =
+            voiceOrbHoldGesture.startY !== null
+            && typeof endY === 'number'
+            && Number.isFinite(endY)
+            && (voiceOrbHoldGesture.startY - endY) > 44;
+          const wasCancelled = voiceOrbHoldGesture.cancelled || slidUp;
+          voiceOrbHoldGesture.holding = false;
+          voiceOrbHoldGesture.cancelled = false;
+          voiceOrbHoldGesture.startY = null;
+          if (voiceOrbHoldGesture.suppressResetTimer) clearTimeout(voiceOrbHoldGesture.suppressResetTimer);
+          voiceOrbHoldGesture.suppressResetTimer = setTimeout(() => {
+            voiceOrbHoldGesture.suppressResetTimer = null;
+            voiceOrbHoldGesture.suppressNextTap = false;
+          }, 120);
+          onFinishHoldVoice?.(wasCancelled);
+        } else {
+          voiceOrbHoldGesture.startY = null;
+          voiceOrbHoldGesture.suppressNextTap = false;
+        }
+      }}
                     pressRetentionOffset={{ top: 120, left: 60, right: 60, bottom: 40 }}
                     style={({ pressed }) => [
                       styles.botOrbBtn,
@@ -1621,7 +1632,7 @@ export function controlLandscapeHud({
                       ) : (
                         <Ionicons color={mediaGalleryOpen ? activeIconTint : INK} name="images-outline" size={narrowStage ? 13 : sp(14)} />
                       )}
-                      {showCameraLabels && !narrowStage ? (
+                      {showCameraLabels ? (
                         <Text numberOfLines={1} style={[styles.cardItemText, { fontSize: dockFont, lineHeight: dockLine }, mediaGalleryOpen && styles.cardItemTextActive]}>相册</Text>
                       ) : null}
                     </Pressable>
@@ -1773,7 +1784,7 @@ export function controlLandscapeHud({
               </View>
             </View>
 
-            {/* Row 2: Hero Speed + Compact Speed Limit Sign + Motor Status */}
+            {/* Row 2: Hero Speed */}
             <View style={[styles.heroSpeedRow, { gap: sp(8) }]}>
               <View pointerEvents="none" style={styles.heroSpeedBlock} testID="control-hud-hero-speed">
                 <Text
@@ -1789,59 +1800,16 @@ export function controlLandscapeHud({
                 </Text>
                 <Text style={[styles.heroSpeedUnit, { fontSize: Math.max(10, sp(11.5)), lineHeight: sp(15) }]}>m/s</Text>
               </View>
-
-              {!voiceWingCompactTelemetry ? (
-                <View style={[styles.speedSignRow, { gap: sp(7) }]}>
-                  <Pressable
-                    accessibilityLabel={`调节速度限制，当前 ${speedMode === 'high' ? '高速 ' : ''}${speedLimitClamped}%`}
-                    accessibilityRole="button"
-                    accessibilityState={{ expanded: speedLimitExpanded }}
-                    onPress={onToggleSpeedLimitExpanded}
-                    style={({ pressed }) => [
-                      styles.speedSignOuter,
-                      { minWidth: sp(36), paddingHorizontal: sp(4.5), paddingVertical: sp(2) },
-                      speedMode === 'high' && styles.speedSignHigh,
-                      speedLimitExpanded && { borderColor: isBlueAccent ? FSD_BLUE : '#F2F2F2' },
-                      pressed && styles.pressed,
-                    ]}
-                    testID="control-hud-speed-limit-toggle"
-                  >
-                    <Text numberOfLines={1} style={[styles.speedSignTop, { fontSize: Math.max(8, sp(8.5)), lineHeight: sp(10) }]}>
-                      {speedMode === 'high' ? '高速' : '限速'}
-                    </Text>
-                    <Text numberOfLines={1} style={[styles.speedSignNum, { fontSize: sp(13), lineHeight: sp(15) }]}>
-                      {speedSignValue}
-                    </Text>
-                  </Pressable>
-
-                  <View style={[styles.microStatusCol, { gap: sp(2) }]}>
-                    <View style={[styles.microStatusRow, { gap: sp(5) }]}>
-                      <View style={[styles.microDot, motorEnabled ? styles.microDotArmed : styles.microDotOff]} />
-                      <Text numberOfLines={1} style={[styles.microStatusText, { fontSize: fMeta, lineHeight: fMetaLine }]}>
-                        {motorEnabled === true ? '电机已使能' : motorEnabled === false ? '电机未使能' : '待连接'}
-                      </Text>
-                    </View>
-                    {inputSource === 'physical' ? (
-                      <View style={[styles.microStatusRow, { gap: sp(6) }]}>
-                        <View style={styles.microTag} testID="control-hud-physical-mode">
-                          <Ionicons color={INK} name="game-controller-outline" size={sp(10)} />
-                          <Text numberOfLines={1} style={[styles.microTagText, { fontSize: Math.max(9.5, sp(10.5)), lineHeight: sp(13) }]}>实体摇杆</Text>
-                        </View>
-                      </View>
-                    ) : null}
-                  </View>
-                </View>
-              ) : null}
             </View>
 
             {/* Row 3: Unified Inline Horizontal Accordion Pill ([ X式 ▸ | 平地 ▸ ]) */}
             <View style={[styles.modeTerrainRow, { alignItems: 'flex-start', flexDirection: 'row' }]}>
-              <View style={[styles.hudAccordionPill, { gap: sp(2), padding: sp(2) }]}>
+              <View style={[styles.hudAccordionPill, { gap: sp(4) }]}>
                 {showStancePicker ? (
                   hudStanceExpanded ? (
-                    <View style={[styles.stanceInlineRow, { gap: sp(2) }]} testID="control-hud-mode-header">
-                      <View style={[styles.stanceInlineRow, { gap: sp(2) }]} testID="control-hud-stance-menu">
-                        {availableStances.map(stanceId => {
+                    <View style={[styles.stanceInlineRow, { gap: sp(3) }]} testID="control-hud-mode-header">
+                      <View style={[styles.stanceInlineRow, { gap: sp(3) }]} testID="control-hud-stance-menu">
+                        {visibleStances.map(stanceId => {
                           const selected = activeStance === stanceId;
                           const stanceLabel = stanceId === 'elbow' ? '全肘' : 'X式';
                           const disabled = stanceDisabled && !selected;
@@ -1852,6 +1820,7 @@ export function controlLandscapeHud({
                               accessibilityRole="button"
                               accessibilityState={{ disabled, selected }}
                               disabled={disabled}
+                              hitSlop={4}
                               onPress={() => {
                                 if (selected) {
                                   onToggleHudStanceExpanded?.();
@@ -1862,7 +1831,7 @@ export function controlLandscapeHud({
                               }}
                               style={({ pressed }) => [
                                 styles.terrainGhostBtn,
-                                { paddingHorizontal: narrowStage ? 4 : sp(5.5), paddingVertical: sp(1.5) },
+                                { paddingHorizontal: narrowStage ? 6 : sp(8), paddingVertical: sp(3) },
                                 selected && styles.terrainGhostBtnSelected,
                                 stanceDisabled && !selected && styles.disabled,
                                 pressed && styles.pressed,
@@ -1873,7 +1842,7 @@ export function controlLandscapeHud({
                                 numberOfLines={1}
                                 style={[
                                   styles.terrainGhostText,
-                                  { fontSize: fMeta, lineHeight: fMetaLine },
+                                  { fontSize: fMode, lineHeight: fModeLine },
                                   selected && styles.terrainGhostTextSelected,
                                 ]}
                               >
@@ -1885,15 +1854,16 @@ export function controlLandscapeHud({
                         <Pressable
                           accessibilityLabel="收起形态选择"
                           accessibilityRole="button"
+                          hitSlop={4}
                           onPress={onToggleHudStanceExpanded}
                           style={({ pressed }) => [
                             styles.terrainGhostBtn,
-                            { paddingHorizontal: sp(3.5), paddingVertical: sp(1.5) },
+                            { paddingHorizontal: sp(5), paddingVertical: sp(3) },
                             pressed && styles.pressed,
                           ]}
                           testID="control-hud-stance-collapse"
                         >
-                          <Text style={[styles.modeToggleText, { fontSize: fMeta, lineHeight: fMetaLine }]}>‹</Text>
+                          <Text style={[styles.modeToggleText, { fontSize: fMode, lineHeight: fModeLine }]}>‹</Text>
                         </Pressable>
                       </View>
                     </View>
@@ -1901,17 +1871,17 @@ export function controlLandscapeHud({
                     <Pressable
                       accessibilityLabel={`切换形态，当前 ${stanceTriggerLabel}`}
                       accessibilityRole="button"
-                      accessibilityState={{ expanded: false, disabled: stanceDisabled }}
+                      accessibilityState={{ expanded: false }}
+                      hitSlop={4}
                       onPress={onToggleHudStanceExpanded}
                       style={({ pressed }) => [
                         styles.terrainGhostBtn,
-                        { paddingHorizontal: sp(5.5), paddingVertical: sp(1.5) },
-                        stanceDisabled && styles.disabled,
+                        { paddingHorizontal: narrowStage ? 6 : sp(8), paddingVertical: sp(3) },
                         pressed && styles.pressed,
                       ]}
                       testID="control-hud-mode-header"
                     >
-                      <Text numberOfLines={1} style={[styles.fsdModeText, { fontSize: fMeta, lineHeight: fMetaLine }]}>
+                      <Text numberOfLines={1} style={[styles.fsdModeText, { fontSize: fMode, lineHeight: fModeLine }]}>
                         {`${stanceTriggerLabel} ▸`}
                       </Text>
                     </Pressable>
@@ -1920,6 +1890,7 @@ export function controlLandscapeHud({
                   <Pressable
                     accessibilityLabel={recoveryModeSelected ? '恢复模式' : `当前模式 ${activeModeLabel}`}
                     accessibilityRole="button"
+                    hitSlop={4}
                     onPress={() => {
                       if (bodyHeight?.active && onToggleBodyHeightPanel) {
                         onToggleBodyHeightPanel();
@@ -1931,12 +1902,12 @@ export function controlLandscapeHud({
                     }}
                     style={({ pressed }) => [
                       styles.terrainGhostBtn,
-                      { paddingHorizontal: sp(5.5), paddingVertical: sp(1.5) },
+                      { paddingHorizontal: narrowStage ? 6 : sp(8), paddingVertical: sp(3) },
                       pressed && styles.pressed,
                     ]}
                     testID="control-hud-mode-header"
                   >
-                    <Text numberOfLines={1} style={[styles.fsdModeText, { fontSize: fMeta, lineHeight: fMetaLine }]}>
+                    <Text numberOfLines={1} style={[styles.fsdModeText, { fontSize: fMode, lineHeight: fModeLine }]}>
                       {activeModeLabel}
                     </Text>
                   </Pressable>
@@ -1944,14 +1915,14 @@ export function controlLandscapeHud({
 
                 {modeItems.length > 0 ? (
                   <>
-                    <View style={[styles.modeGroupDivider, { height: sp(11), marginHorizontal: sp(1) }]} />
+                    <View style={[styles.modeGroupDivider, { height: sp(14), marginHorizontal: sp(2) }]} />
                     {hudModesExpanded && modeRows.length > 0 ? (
-                      <View style={[styles.stanceInlineRow, { gap: sp(2) }]}>
-                        <View style={[styles.terrainRowsCol, { gap: sp(2) }]}>
+                      <View style={[styles.stanceInlineRow, { gap: sp(3) }]}>
+                        <View style={[styles.terrainRowsCol, { gap: sp(3) }]}>
                           {modeRows.map((row, rowIdx) => (
                             <View
                               key={rowIdx}
-                              style={[styles.terrainInlineRow, { gap: sp(2) }]}
+                              style={[styles.terrainInlineRow, { gap: sp(3) }]}
                               testID={`control-hud-terrain-row-${rowIdx}`}
                             >
                               {row.map(item => item.kind === 'policy' ? (
@@ -1962,12 +1933,13 @@ export function controlLandscapeHud({
                                   accessibilityRole="button"
                                   accessibilityState={{ disabled: item.option.disabled || item.option.selected, selected: item.option.selected }}
                                   disabled={item.option.disabled || item.option.selected}
+                                  hitSlop={4}
                                   onPress={() => {
                                     if (!item.option.disabled && !item.option.selected) onSelectPolicy(item.option.id);
                                   }}
                                   style={({ pressed }) => [
                                     styles.terrainGhostBtn,
-                                    { paddingHorizontal: narrowStage ? 4 : sp(5.5), paddingVertical: sp(1.5) },
+                                    { paddingHorizontal: narrowStage ? 6 : sp(8), paddingVertical: sp(3) },
                                     item.option.selected && styles.terrainGhostBtnSelected,
                                     item.option.disabled && !item.option.selected && styles.disabled,
                                     pressed && styles.pressed,
@@ -1978,7 +1950,7 @@ export function controlLandscapeHud({
                                     numberOfLines={1}
                                     style={[
                                       styles.terrainGhostText,
-                                      { fontSize: fMeta, lineHeight: fMetaLine },
+                                      { fontSize: fMode, lineHeight: fModeLine },
                                       item.option.selected && styles.terrainGhostTextSelected,
                                     ]}
                                   >
@@ -1991,10 +1963,11 @@ export function controlLandscapeHud({
                                   accessibilityLabel={bodyHeight?.active ? '运动模式升降，已开启' : '运动模式升降'}
                                   accessibilityRole="button"
                                   accessibilityState={{ expanded: bodyHeightPanelOpen, selected: Boolean(bodyHeight?.active) || bodyHeightPanelOpen }}
+                                  hitSlop={4}
                                   onPress={onToggleBodyHeightPanel}
                                   style={({ pressed }) => [
                                     styles.terrainGhostBtn,
-                                    { paddingHorizontal: sp(5.5), paddingVertical: sp(1.5) },
+                                    { paddingHorizontal: narrowStage ? 6 : sp(8), paddingVertical: sp(3) },
                                     (Boolean(bodyHeight?.active) || bodyHeightPanelOpen) && styles.terrainGhostBtnSelected,
                                     pressed && styles.pressed,
                                   ]}
@@ -2004,7 +1977,7 @@ export function controlLandscapeHud({
                                     numberOfLines={1}
                                     style={[
                                       styles.terrainGhostText,
-                                      { fontSize: fMeta, lineHeight: fMetaLine },
+                                      { fontSize: fMode, lineHeight: fModeLine },
                                       (Boolean(bodyHeight?.active) || bodyHeightPanelOpen) && styles.terrainGhostTextSelected,
                                     ]}
                                   >
@@ -2019,15 +1992,16 @@ export function controlLandscapeHud({
                           accessibilityLabel="收起运动模式"
                           accessibilityRole="button"
                           accessibilityState={{ expanded: true }}
+                          hitSlop={4}
                           onPress={onToggleHudModesExpanded}
                           style={({ pressed }) => [
                             styles.terrainGhostBtn,
-                            { paddingHorizontal: sp(4), paddingVertical: sp(1.5) },
+                            { paddingHorizontal: sp(5), paddingVertical: sp(3) },
                             pressed && styles.pressed,
                           ]}
                           testID="control-hud-mode-drawer-toggle"
                         >
-                          <Text style={[styles.modeToggleText, { fontSize: fMeta, lineHeight: fMetaLine }]}>‹</Text>
+                          <Text style={[styles.modeToggleText, { fontSize: fMode, lineHeight: fModeLine }]}>‹</Text>
                         </Pressable>
                       </View>
                     ) : (
@@ -2035,15 +2009,16 @@ export function controlLandscapeHud({
                         accessibilityLabel="展开运动模式"
                         accessibilityRole="button"
                         accessibilityState={{ expanded: false }}
+                        hitSlop={4}
                         onPress={onToggleHudModesExpanded}
                         style={({ pressed }) => [
                           styles.terrainGhostBtn,
-                          { paddingHorizontal: sp(5.5), paddingVertical: sp(1.5) },
+                          { paddingHorizontal: narrowStage ? 6 : sp(8), paddingVertical: sp(3) },
                           pressed && styles.pressed,
                         ]}
                         testID="control-hud-mode-drawer-toggle"
                       >
-                        <Text numberOfLines={1} style={[styles.fsdModeText, { fontSize: fMeta, lineHeight: fMetaLine }]}>
+                        <Text numberOfLines={1} style={[styles.fsdModeText, { fontSize: fMode, lineHeight: fModeLine }]}>
                           {`${modeTriggerLabel} ▸`}
                         </Text>
                       </Pressable>
@@ -2053,7 +2028,7 @@ export function controlLandscapeHud({
               </View>
             </View>
 
-            {!voiceWingCompactTelemetry && !speedLimitExpanded && (lingtuControlBadge || lingtuControlCue) ? (
+            {!voiceWingCompactTelemetry && (lingtuControlBadge || lingtuControlCue) ? (
               <View style={[styles.microStatusRow, { gap: sp(6), marginTop: sp(4) }]} testID="control-hud-lingtu-state">
                 {lingtuControlBadge ? (
                   <View
@@ -2099,16 +2074,50 @@ export function controlLandscapeHud({
               </View>
             ) : null}
 
-            {!voiceWingCompactTelemetry && !speedLimitExpanded && hasLingtuLeftRail && !hasVoiceOverlay && !anyFloatingPanel && !confirmation ? (
+            {!voiceWingCompactTelemetry && hasLingtuLeftRail && !hasVoiceOverlay && !anyFloatingPanel && !confirmation ? (
               <View pointerEvents="box-none" style={{ marginTop: sp(6) }} testID="control-lingtu-overlay">
                 {lingtuPanel}
+              </View>
+            ) : null}
+
+            {/* Row 5: Speed Limit Sign Below Lingtu Strip */}
+            {!voiceWingCompactTelemetry ? (
+              <View style={[styles.speedSignRow, { gap: sp(7), marginTop: sp(4) }]}>
+                <Pressable
+                  accessibilityLabel={`调节速度限制，当前 ${speedMode === 'high' ? '高速 ' : ''}${speedLimitClamped}%`}
+                  accessibilityRole="button"
+                  accessibilityState={{ expanded: speedLimitExpanded }}
+                  onPress={onToggleSpeedLimitExpanded}
+                  style={({ pressed }) => [
+                    styles.speedSignOuter,
+                    { minWidth: sp(36), paddingHorizontal: sp(4.5), paddingVertical: sp(2) },
+                    speedMode === 'high' && styles.speedSignHigh,
+                    speedLimitExpanded && { borderColor: isBlueAccent ? FSD_BLUE : '#F2F2F2' },
+                    pressed && styles.pressed,
+                  ]}
+                  testID="control-hud-speed-limit-toggle"
+                >
+                  <Text numberOfLines={1} style={[styles.speedSignTop, { fontSize: Math.max(8, sp(8.5)), lineHeight: sp(10) }]}>
+                    {speedMode === 'high' ? '高速' : '限速'}
+                  </Text>
+                  <Text numberOfLines={1} style={[styles.speedSignNum, { fontSize: sp(13), lineHeight: sp(15) }]}>
+                    {speedSignValue}
+                  </Text>
+                </Pressable>
+
+                {inputSource === 'physical' ? (
+                  <View style={styles.microTag} testID="control-hud-physical-mode">
+                    <Ionicons color={INK} name="game-controller-outline" size={sp(10)} />
+                    <Text numberOfLines={1} style={[styles.microTagText, { fontSize: Math.max(9.5, sp(10.5)), lineHeight: sp(13) }]}>实体摇杆</Text>
+                  </View>
+                ) : null}
               </View>
             ) : null}
           </View>
         ) : null}
 
         {/* Floating Speed Limit Adjuster Popover (zIndex 9 / elevation 9, bounded strictly below Row 4 speed sign) */}
-        {speedLimitExpanded && !settingsMenu && !statusCardOpen && !hasVoiceOverlay && !anyFloatingPanel && leftCategory === 'policy' ? (
+        {speedLimitExpanded && !settingsMenu && !statusCardOpen && !hasVoiceOverlay && !hasLingtuOverlay && !anyFloatingPanel && leftCategory === 'policy' ? (
           <View
             style={[
               styles.speedBarFloating,
@@ -2243,6 +2252,9 @@ export function controlLandscapeHud({
                 onOpenJointStatus,
                 onStop,
                 stopDisabled,
+                onClearFault: onFaultPanelClear ?? onClearFault,
+                clearFaultDisabled: !clearFaultReady,
+                clearFaultConfirming,
               }) : null}
             </ScrollView>
           </View>
@@ -2596,7 +2608,7 @@ export function controlLandscapeHud({
                 styles.bareTopItem,
                 connection !== 'connected' && [
                   styles.connectCtaPill,
-                  { borderRadius: sp(14), minHeight: sp(28), paddingHorizontal: ultraNarrowStage ? sp(8) : sp(10), paddingVertical: sp(3) },
+                  { borderRadius: sp(10), paddingHorizontal: sp(2), paddingVertical: sp(2) },
                 ],
                 { gap: sp(4) },
                 pressed && styles.pressed,
@@ -2622,7 +2634,7 @@ export function controlLandscapeHud({
               ) : null}
             </Pressable>
 
-            {connection === 'disconnected' && onReconnect ? (
+            {connection === 'disconnected' && !isConnecting && onReconnect ? (
               <Pressable
                 accessibilityLabel="立即重连"
                 accessibilityRole="button"
@@ -2681,7 +2693,7 @@ export function controlLandscapeHud({
               </View>
             ) : null}
 
-            {/* Prominent Frosted Status Card Trigger (状态 · 55.4V · 36°C ▾) — toggles floating Status Bento Card */}
+            {/* Bare Floating Status Trigger (状态 · 55.4V · 36°C ▾) — toggles floating Status Bento Card */}
             <Pressable
               accessibilityLabel={`设备状态 ${statusMetricText}`}
               accessibilityRole="button"
@@ -2690,13 +2702,13 @@ export function controlLandscapeHud({
               style={({ pressed }) => [
                 styles.statusEntryPill,
                 {
-                  borderRadius: sp(14),
+                  borderRadius: sp(10),
                   gap: sp(4),
                   minHeight: sp(28),
-                  paddingHorizontal: ultraNarrowStage ? sp(7) : sp(9),
+                  paddingHorizontal: ultraNarrowStage ? sp(3) : sp(4),
                   paddingVertical: sp(3),
                 },
-                statusCardOpen && { backgroundColor: activeItemBg, borderColor: activeBadgeBorder },
+                statusCardOpen && { backgroundColor: activeItemBg },
                 pressed && styles.pressed,
               ]}
               testID="control-hud-open-status"
@@ -2823,10 +2835,6 @@ const styles = StyleSheet.create({
   modeTerrainRow: { alignItems: 'flex-start', flexDirection: 'row', marginTop: 2 },
   hudAccordionPill: {
     alignItems: 'center',
-    backgroundColor: 'rgba(20, 21, 24, 0.50)',
-    borderColor: 'rgba(255, 255, 255, 0.16)',
-    borderRadius: 8,
-    borderWidth: StyleSheet.hairlineWidth,
     flexDirection: 'row',
     flexWrap: 'nowrap',
   },
@@ -2836,16 +2844,13 @@ const styles = StyleSheet.create({
   modeGroupDivider: { backgroundColor: 'rgba(255, 255, 255, 0.22)', width: 1 },
   fsdModeBadge: {
     alignItems: 'center',
-    backgroundColor: 'rgba(255, 255, 255, 0.14)',
-    borderColor: 'rgba(255, 255, 255, 0.18)',
     borderRadius: 6,
-    borderWidth: StyleSheet.hairlineWidth,
     justifyContent: 'center',
   },
   fsdModeText: { color: '#F2F2F2', fontWeight: '600', ...TEXT_SHADOW },
   terrainRowsCol: { alignItems: 'flex-start', flexShrink: 1 },
   terrainInlineRow: { alignItems: 'center', flexDirection: 'row', flexWrap: 'nowrap', gap: 2 },
-  terrainGhostBtn: { alignItems: 'center', borderRadius: 6, justifyContent: 'center' },
+  terrainGhostBtn: { alignItems: 'center', borderRadius: 7, justifyContent: 'center' },
   terrainGhostBtnSelected: { backgroundColor: 'rgba(255, 255, 255, 0.18)' },
   terrainGhostText: { color: 'rgba(255, 255, 255, 0.64)', fontWeight: '500', ...TEXT_SHADOW },
   terrainGhostTextSelected: { color: '#FFFFFF', fontWeight: '700' },
@@ -2900,10 +2905,8 @@ const styles = StyleSheet.create({
   bareTopItem: { alignItems: 'center', flexDirection: 'row', gap: 5 },
   statusEntryPill: {
     alignItems: 'center',
-    backgroundColor: 'rgba(28, 28, 28, 0.78)',
-    borderColor: 'rgba(255, 255, 255, 0.22)',
-    borderRadius: 14,
-    borderWidth: 1,
+    backgroundColor: 'transparent',
+    borderRadius: 10,
     flexDirection: 'row',
     flexShrink: 0,
     gap: 4,
@@ -2930,9 +2933,7 @@ const styles = StyleSheet.create({
   bareFaultText: { color: '#FCA5A5', fontVariant: ['tabular-nums'], fontWeight: '700', ...TEXT_SHADOW },
   connectionDot: { backgroundColor: '#6B6B6B', borderRadius: 4, height: 7, width: 7 },
   connectCtaPill: {
-    backgroundColor: 'rgba(24, 24, 24, 0.84)',
-    borderColor: 'rgba(255, 255, 255, 0.22)',
-    borderWidth: 1,
+    backgroundColor: 'transparent',
   },
   connectedDot: { backgroundColor: EMERALD_DOT },
   readonlyDot: { backgroundColor: '#F59E0B' },
@@ -2940,10 +2941,7 @@ const styles = StyleSheet.create({
   recordingDot: { backgroundColor: RED_ESTOP, borderRadius: 3, height: 6, width: 6 },
   bareEstopBtn: {
     alignItems: 'center',
-    backgroundColor: 'rgba(185, 28, 28, 0.24)',
-    borderColor: 'rgba(239, 68, 68, 0.60)',
-    borderRadius: 15,
-    borderWidth: 1,
+    backgroundColor: 'transparent',
     flexDirection: 'row',
     flexShrink: 0,
     gap: 5,
@@ -2951,9 +2949,8 @@ const styles = StyleSheet.create({
     minHeight: 30,
   },
   bareEstopDisabled: {
-    backgroundColor: 'rgba(127, 29, 29, 0.14)',
-    borderColor: 'rgba(239, 68, 68, 0.22)',
-    opacity: 1,
+    backgroundColor: 'transparent',
+    opacity: 0.48,
   },
   stopRing: {
     alignItems: 'center',

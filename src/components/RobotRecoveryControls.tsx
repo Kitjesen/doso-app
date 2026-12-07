@@ -8,6 +8,8 @@ type Props = {
   displayReason: string | null;
   confirming: boolean;
   pending: boolean;
+  cancelPending?: boolean;
+  canCancelStarting?: boolean;
   error: string | null;
   showActions: boolean;
   variant: 'landscape' | 'portrait';
@@ -23,10 +25,15 @@ type Props = {
 
 /** Operator surface for one-tap recovery. Wire commands stay with the caller. */
 export function RobotRecoveryControls({
-  view, displayReason, confirming, pending, error, showActions, variant, ink, muted, surface, line,
+  view, displayReason, confirming, pending, cancelPending = false, canCancelStarting = false, error, showActions, variant, ink, muted, surface, line,
   onRequestBegin, onConfirm, onDismiss, onFollowUp,
 }: Props) {
-  const followUp = view.actions.exit.enabled ? 'exit' : view.actions.cancel.enabled ? 'cancel' : null;
+  const followUp = view.actions.exit.enabled
+    ? 'exit'
+    : (view.actions.cancel.enabled || canCancelStarting)
+      ? 'cancel'
+      : null;
+  const followUpDisabled = followUp === 'cancel' ? cancelPending : pending;
   const beginDisabled = pending || !view.actions.begin.enabled;
 
   return (
@@ -51,10 +58,10 @@ export function RobotRecoveryControls({
           {followUp ? <Pressable
             accessibilityLabel={view.actions[followUp].label}
             accessibilityRole="button"
-            accessibilityState={{ disabled: pending }}
-            disabled={pending}
+            accessibilityState={{ disabled: followUpDisabled }}
+            disabled={followUpDisabled}
             onPress={() => onFollowUp(followUp)}
-            style={[styles.action, pending && styles.disabled]}
+            style={[styles.action, followUpDisabled && styles.disabled]}
             testID={`control-recovery-${followUp}`}
           >
             <Text style={styles.actionText}>{view.actions[followUp].label}</Text>

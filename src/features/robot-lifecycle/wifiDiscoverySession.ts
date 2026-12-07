@@ -497,6 +497,7 @@ export type WifiDiscoveryAdapter = Readonly<{
   joinedHotspotSsid?(): Promise<string | null>;
   hasHotspotScanPermission?(): Promise<boolean>;
   discoverLanRobots?(timeoutMs?: number, seedHosts?: readonly string[]): Promise<LanDiscoveryPayload>;
+  probeRobotHost?(host: string, timeoutMs?: number): Promise<DiscoveredLanRobot | null>;
   stopLanDiscovery?(): Promise<void>;
   onLanRobotFound?(listener: (robot: DiscoveredLanRobot) => void): LanRobotFoundSubscription;
   joinKnownHotspot(ssid: string, passphrase?: string): Promise<WifiJoinResult>;

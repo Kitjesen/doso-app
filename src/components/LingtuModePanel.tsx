@@ -100,11 +100,89 @@ export function LingtuModePanel({
     }
   }, [mapSave.phase, state?.mapSaveAllowed]);
 
-  useEffect(() => {
-    if (!state?.estopActive) setConfirmingEstopReset(false);
-  }, [state?.estopActive]);
+  const estopActive = typeof controller.estopActive === 'boolean'
+    ? controller.estopActive
+    : Boolean(state?.estopActive);
+  const showEstopBanner = estopActive || Boolean(controller.estopUnconfirmed);
+  const resetDisabled = busy || controller.canResetEstop === false;
 
-  if (!state) return null;
+  useEffect(() => {
+    if (!showEstopBanner || resetDisabled) setConfirmingEstopReset(false);
+  }, [resetDisabled, showEstopBanner]);
+
+  const estopBanner = showEstopBanner ? (
+    <View style={styles.estopChip} testID="lingtu-estop-banner">
+      <View style={[styles.dot, { backgroundColor: RED }]} />
+      <Text style={styles.estopText}>
+        {confirmingEstopReset ? '确认解除急停' : estopActive ? '已急停' : '停止未确认'}
+      </Text>
+      {confirmingEstopReset ? (
+        <>
+          <Pressable
+            accessibilityLabel="取消解除急停"
+            accessibilityRole="button"
+            disabled={busy}
+            onPress={() => setConfirmingEstopReset(false)}
+            style={({ pressed }) => [styles.miniGhostBtn, busy && styles.disabled, pressed && styles.pressed]}
+            testID="lingtu-estop-reset-cancel"
+          >
+            <Text style={styles.miniGhostText}>取消</Text>
+          </Pressable>
+          <Pressable
+            accessibilityLabel="确认解除急停"
+            accessibilityRole="button"
+            disabled={resetDisabled}
+            onPress={() => {
+              setConfirmingEstopReset(false);
+              void controller.resetEstop();
+            }}
+            style={({ pressed }) => [styles.estopConfirmBtn, resetDisabled && styles.disabled, pressed && styles.pressed]}
+            testID="lingtu-estop-reset-confirm"
+          >
+            <Text style={styles.miniGhostText}>确认解除</Text>
+          </Pressable>
+        </>
+      ) : (
+        <>
+          {!estopActive && controller.estopUnconfirmed ? (
+            <Pressable
+              accessibilityLabel="重试急停"
+              accessibilityRole="button"
+              onPress={() => { void controller.onEstop(); }}
+              style={({ pressed }) => [styles.estopConfirmBtn, pressed && styles.pressed]}
+              testID="lingtu-estop-retry"
+            >
+              <Text style={styles.miniGhostText}>重试</Text>
+            </Pressable>
+          ) : null}
+          <Pressable
+            accessibilityLabel="解除急停"
+            accessibilityRole="button"
+            disabled={resetDisabled}
+            onPress={() => setConfirmingEstopReset(true)}
+            style={({ pressed }) => [styles.miniGhostBtn, resetDisabled && styles.disabled, pressed && styles.pressed]}
+            testID="lingtu-estop-reset"
+          >
+            <Text style={styles.miniGhostText}>解除</Text>
+          </Pressable>
+        </>
+      )}
+    </View>
+  ) : null;
+
+  if (!state) {
+    if (!estopBanner) return null;
+    return (
+      <KeyboardAvoidingView
+        behavior={Platform?.OS === 'ios' ? 'padding' : undefined}
+        pointerEvents="box-none"
+        style={styles.root}
+        testID="lingtu-mode-panel"
+      >
+        {estopBanner}
+      </KeyboardAvoidingView>
+    );
+  }
 
   const isBlue = accentTone === 'fsdBlue';
   const accentColor = isBlue ? BLUE : GREEN;
@@ -117,7 +195,7 @@ export function LingtuModePanel({
   const inTeleop = state.mode === 'teleop' || state.mode === 'teleop_avoid';
   const avoidActive = state.mode === 'teleop_avoid';
   const estopUncertain = state.estopStateKnown === false || controller.estopUnconfirmed;
-  const showAvoidToggle = !state.estopActive && !estopUncertain && inTeleop;
+  const showAvoidToggle = !estopActive && !estopUncertain && inTeleop;
   const showSaveChip = state.mapSaveAllowed || mapSave.phase !== 'idle';
   const savingMap = mapSave.phase === 'saving';
 
@@ -134,7 +212,7 @@ export function LingtuModePanel({
   };
 
   const handleModePress = (mode: LingtuRuntimeMode) => {
-    if (busy || state.switching || state.estopActive || estopUncertain) return;
+    if (busy || state.switching || estopActive || estopUncertain) return;
     if (isModeSelected(mode)) {
       if (renderedModes.length > 1) {
         animateFoldTransition();
@@ -151,11 +229,13 @@ export function LingtuModePanel({
   const renderInlineChip = (mode: LingtuRuntimeMode) => {
     const selected = isModeSelected(mode);
     const showInlineAvoid = mode === 'teleop' && selected && showAvoidToggle;
+    const showInlineMapLibrary = selected && !state.estopActive && !estopUncertain
+      && (mode === 'teleop' || (mode === 'map' && !saveInputOpen && !savingMap));
     const showInlineSave = mode === 'map' && (selected || mapSave.phase !== 'idle') && showSaveChip;
     const showInlineNav = mode === 'nav' && (selected || pickingMap);
     const showInlineExploreLoc = mode === 'explore' && selected && Boolean(localization?.label);
     const showInlineStop = selected && isAutonomousLingtuMode(mode) && !state.estopActive;
-    if (!showInlineAvoid && !showInlineSave && !showInlineNav && !showInlineExploreLoc && !showInlineStop) return null;
+    if (!showInlineAvoid && !showInlineMapLibrary && !showInlineSave && !showInlineNav && !showInlineExploreLoc && !showInlineStop) return null;
 
     return (
       <>
@@ -189,6 +269,41 @@ export function LingtuModePanel({
               ]}
             >
               避障
+            </Text>
+          </Pressable>
+        ) : null}
+
+        {/* Direct frameless 地图库 entry during 手动 / 建图 so saved maps don't require switching to 导航 first */}
+        {showInlineMapLibrary ? (
+          <Pressable
+            accessibilityLabel="打开地图库"
+            accessibilityRole="button"
+            accessibilityState={{ expanded: pickingMap, disabled: busy || mapsLoading }}
+            disabled={busy || mapsLoading}
+            hitSlop={8}
+            onPress={openMapPicker}
+            style={({ pressed }) => [
+              styles.avoidInlineBtn,
+              (busy || mapsLoading) && styles.disabled,
+              pressed && styles.pressed,
+            ]}
+            testID="lingtu-map-library-trigger"
+          >
+            {Icon ? (
+              <Icon
+                color={pickingMap ? INK : 'rgba(255, 255, 255, 0.72)'}
+                name="map-outline"
+                size={11}
+              />
+            ) : null}
+            <Text
+              numberOfLines={1}
+              style={[
+                styles.avoidInlineText,
+                pickingMap && styles.avoidInlineTextActive,
+              ]}
+            >
+              地图库
             </Text>
           </Pressable>
         ) : null}
@@ -230,6 +345,15 @@ export function LingtuModePanel({
               >
                 <Text style={styles.chipSubActionText}>去导航</Text>
               </Pressable>
+              <Pressable
+                accessibilityLabel="关闭已保存提示"
+                accessibilityRole="button"
+                onPress={() => controller.clearMapSave()}
+                style={({ pressed }) => [styles.iconCloseBtn, pressed && styles.pressed]}
+                testID="lingtu-map-save-dismiss"
+              >
+                <Text style={styles.iconCloseText}>✕</Text>
+              </Pressable>
             </View>
           ) : mapSave.phase === 'unknown' || mapSave.phase === 'failed' ? (
             <View style={styles.actionChip} testID="lingtu-map-save-status">
@@ -255,6 +379,11 @@ export function LingtuModePanel({
                 autoCorrect={false}
                 editable={!busy}
                 onChangeText={setMapNameDraft}
+                onSubmitEditing={() => {
+                  if (busy || !state.mapSaveAllowed) return;
+                  setSaveInputOpen(false);
+                  void controller.saveMap(mapNameDraft);
+                }}
                 placeholder="地图名称"
                 placeholderTextColor="rgba(255, 255, 255, 0.45)"
                 returnKeyType="done"
@@ -368,53 +497,10 @@ export function LingtuModePanel({
       style={styles.root}
       testID="lingtu-mode-panel"
     >
-      {/* E-STOP 2-step confirmation chip */}
-      {state.estopActive ? (
-        <View style={styles.estopChip} testID="lingtu-estop-banner">
-          <View style={[styles.dot, { backgroundColor: RED }]} />
-          <Text style={styles.estopText}>{confirmingEstopReset ? '确认解除急停' : '已急停'}</Text>
-          {confirmingEstopReset ? (
-            <>
-              <Pressable
-                accessibilityLabel="取消解除急停"
-                accessibilityRole="button"
-                disabled={busy}
-                onPress={() => setConfirmingEstopReset(false)}
-                style={({ pressed }) => [styles.miniGhostBtn, busy && styles.disabled, pressed && styles.pressed]}
-                testID="lingtu-estop-reset-cancel"
-              >
-                <Text style={styles.miniGhostText}>取消</Text>
-              </Pressable>
-              <Pressable
-                accessibilityLabel="确认解除急停"
-                accessibilityRole="button"
-                disabled={busy}
-                onPress={() => {
-                  setConfirmingEstopReset(false);
-                  void controller.resetEstop();
-                }}
-                style={({ pressed }) => [styles.estopConfirmBtn, busy && styles.disabled, pressed && styles.pressed]}
-                testID="lingtu-estop-reset-confirm"
-              >
-                <Text style={styles.miniGhostText}>确认解除</Text>
-              </Pressable>
-            </>
-          ) : (
-            <Pressable
-              accessibilityLabel="解除急停"
-              accessibilityRole="button"
-              disabled={busy}
-              onPress={() => setConfirmingEstopReset(true)}
-              style={({ pressed }) => [styles.miniGhostBtn, busy && styles.disabled, pressed && styles.pressed]}
-              testID="lingtu-estop-reset"
-            >
-              <Text style={styles.miniGhostText}>解除</Text>
-            </Pressable>
-          )}
-        </View>
-      ) : null}
+      {/* E-STOP 2-step confirmation / unconfirmed recovery chip */}
+      {estopBanner}
 
-      {/* Horizontal Slide-Out Mode Strip (collapsed = flush-left tick + inline chip; expanded = horizontal glass capsule) */}
+      {/* Horizontal Slide-Out Mode Strip (collapsed = flush-left tick + inline chip; expanded = frameless horizontal strip) */}
       <View pointerEvents="box-none" style={styles.railCol}>
         {expanded ? (
           <View pointerEvents="box-none" style={styles.railRowWrap}>
@@ -544,15 +630,9 @@ const styles = StyleSheet.create({
   },
   railExpandedPill: {
     alignItems: 'center',
-    backgroundColor: 'rgba(20, 21, 24, 0.56)',
-    borderColor: 'rgba(255, 255, 255, 0.16)',
-    borderRadius: 8,
-    borderWidth: StyleSheet.hairlineWidth,
     flexDirection: 'row',
     flexWrap: 'wrap',
-    gap: 2,
-    paddingHorizontal: 3,
-    paddingVertical: 2,
+    gap: 4,
   },
   modePillItem: {
     alignItems: 'center',
@@ -592,7 +672,7 @@ const styles = StyleSheet.create({
   },
   modeText: {
     color: MUTED,
-    fontSize: 11.5,
+    fontSize: 12.5,
     fontWeight: '500',
     letterSpacing: 0.3,
     ...TEXT_SHADOW,
@@ -616,7 +696,7 @@ const styles = StyleSheet.create({
   },
   avoidInlineText: {
     color: 'rgba(255, 255, 255, 0.72)',
-    fontSize: 10.5,
+    fontSize: 11.5,
     fontWeight: '500',
     ...TEXT_SHADOW,
   },

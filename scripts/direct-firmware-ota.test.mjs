@@ -37,6 +37,7 @@ import {
   releaseRequiresSafetyGate,
   resolveDownloadHardwareRevision,
   runRobotSafePrepSequence,
+  selectNonConflictingGroupIds,
   shouldDisplayRobotService,
   startRobotLocalOtaJobWithFetch,
   totalPublicDownloadBytes,
@@ -1064,4 +1065,433 @@ test('directFirmwareOta runtime falsification: metadata concurrency lock, single
   assert.equal(files.has('doso-app-18-keepapk1.apk'), true, 'App APK must still remain untouched');
   const afterEvict = await directMod.exports.loadCachedFirmwarePackages();
   assert.equal(Object.keys(afterEvict).length, 0, 'corrupted package metadata must be evicted to prevent zombie loop');
+
+  assert.equal(formatDirectOtaError('internet_offline: socket_error'), '当前无外网连接');
+  assert.equal(formatDirectOtaError('internet_timeout: deadline_exceeded'), '连接超时');
+});
+
+test('fail-closed safety checks, fw-bms/fw-esp32 gates, newer standalone catalog preservation, and upload-failure cancel', async () => {
+  const missingSafety = buildRobotSafetyChecks({
+    profile: { batteryPercent: 0 },
+    safety: null,
+  });
+  assert.equal(missingSafety.every((item) => item.ok === false), true, 'null safety must fail closed on all checks');
+
+  const partialSafety = buildRobotSafetyChecks({
+    profile: { batteryPercent: 80 },
+    safety: { ready: false, motorOutputEnabled: null, cmsState: '', vbusMinV: 50.0, batteryPercent: 80 },
+  });
+  assert.equal(partialSafety.find((c) => c.key === 'motor')?.ok, false);
+  assert.equal(partialSafety.find((c) => c.key === 'posture')?.ok, false);
+
+  assert.equal(releaseRequiresSafetyGate({ artifactType: 'component_release', component: 'fw-bms' }), true);
+  assert.equal(releaseRequiresSafetyGate({ artifactType: 'component_release', component: 'fw-esp32' }), true);
+  assert.equal(
+    releaseRequiresSafetyGate({
+      artifactType: 'release_bundle',
+      bundleItems: [{ component: 'fw-bms', version: '0.1.1' }],
+    }),
+    true,
+  );
+  assert.equal(
+    releaseRequiresSafetyGate({
+      artifactType: 'release_bundle',
+      bundleItems: [{ component: 'fw-esp32', version: '0.1.1' }],
+    }),
+    true,
+  );
+
+  const { createRequire } = await import('node:module');
+  const vm = await import('node:vm');
+  const ts = createRequire(import.meta.url)('typescript');
+  const [directSrc, coreSrc] = await Promise.all([
+    readFile(new URL('../src/services/directFirmwareOta.ts', import.meta.url), 'utf8'),
+    readFile(new URL('../src/services/directFirmwareOtaCore.ts', import.meta.url), 'utf8'),
+  ]);
+  const compiledCore = ts.transpileModule(coreSrc, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
+  const coreMod = { exports: {} };
+  vm.runInNewContext(compiledCore, { module: coreMod, exports: coreMod.exports, URL, URLSearchParams, Date, Buffer, AbortController, setTimeout, clearTimeout });
+
+  const catalog = coreMod.exports.partitionCatalogForFirmwareScreen([
+    {
+      releaseId: 'bundle-1',
+      version: '0.0.15',
+      sequence: 15,
+      channel: 'stable',
+      model: 'THUNDER 01',
+      hardwareRevision: 'arm64-universal',
+      artifactSizeBytes: 1000,
+      artifactSha256: 'a'.repeat(64),
+      artifactType: 'release_bundle',
+      bundleItems: [{ component: 'brainstem', version: '0.0.15' }],
+    },
+    {
+      releaseId: 'brainstem-hotfix',
+      version: '0.0.16',
+      sequence: 16,
+      channel: 'stable',
+      model: 'THUNDER 01',
+      hardwareRevision: 'arm64-universal',
+      artifactSizeBytes: 500,
+      artifactSha256: 'b'.repeat(64),
+      artifactType: 'component_release',
+      component: 'brainstem',
+    },
+  ]);
+  assert.equal(catalog.selectableReleases.some((r) => r.releaseId === 'brainstem-hotfix'), true, 'newer standalone release must stay primary');
+
+  const reqs = [];
+  const fakeNative = {
+    async hasVerifiedFile() { return true; },
+    async uploadFile() { throw new Error('wifi_drop'); },
+    async lanRequest(method, url) {
+      reqs.push(`${method} ${url}`);
+      if (url.endsWith('/v1/ota/jobs')) return { status: 201, body: JSON.stringify({ jobId: 'job-99', version: '0.0.16', phase: 'scheduled', totalBytes: 500, downloadedBytes: 0 }) };
+      return { status: 200, body: JSON.stringify({ jobId: 'job-99', version: '0.0.16', phase: 'cancelled', totalBytes: 500, downloadedBytes: 0 }) };
+    },
+    async lanRequestCancellable(_id, method, url) {
+      return this.lanRequest(method, url);
+    },
+    async cancelLanRequest() { return true; },
+  };
+  const compiledDirect = ts.transpileModule(directSrc, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
+  const directMod = { exports: {} };
+  vm.runInNewContext(compiledDirect, {
+    module: directMod,
+    exports: directMod.exports,
+    URL, Date, Math, Set, Map, Promise, Object, Array, JSON, Error,
+    process: { env: {} },
+    require(name) {
+      if (name === 'expo-modules-core') return { requireOptionalNativeModule: () => fakeNative };
+      if (name === './directFirmwareOtaCore') return coreMod.exports;
+      throw new Error(`Unexpected dep: ${name}`);
+    },
+  });
+  await assert.rejects(() => directMod.exports.pushCachedFirmwareToRobot('192.168.50.1', {
+    release: {
+      releaseId: 'rel-up', version: '0.0.16', sequence: 16, channel: 'stable',
+      model: 'THUNDER 01', hardwareRevision: 'arm64-universal', artifactSizeBytes: 500,
+      artifactSha256: 'b'.repeat(64), artifactType: 'component_release', component: 'voice',
+    },
+    manifest: { payload: 'e30', signature: 'sig' },
+    manifestExpiresAtMs: Date.now() + 60_000,
+    artifacts: [{ version: '0.0.16', artifactSizeBytes: 500, artifactSha256: 'b'.repeat(64), downloadUrl: 'https://api.dosorobotics.com/ota/x', cacheKey: 'k1' }],
+    bootstrapAgent: null,
+  }), /wifi_drop/);
+  assert.ok(reqs.some((r) => r.includes('/v1/ota/jobs/job-99/cancel')), 'upload failure before install must cancel staged job');
+});
+
+test('buildRobotSafetyChecks fails closed on null/missing power telemetry and FirmwareUpdateScreen guards model/host/label contracts', async () => {
+  const nullPower = buildRobotSafetyChecks({
+    profile: { batteryPercent: undefined },
+    safety: { ready: true, motorOutputEnabled: false, cmsState: 'grounded', batteryPercent: null, vbusMinV: null },
+  });
+  const nullChip = nullPower.find((c) => c.key === 'power');
+  assert.equal(nullChip?.ok, false, 'null batteryPercent and null vbusMinV must keep power gate closed');
+  assert.equal(nullChip?.label, '电量未知');
+
+  const zeroProfileNullSafety = buildRobotSafetyChecks({
+    profile: { batteryPercent: 0 },
+    safety: { ready: true, motorOutputEnabled: false, cmsState: 'grounded', batteryPercent: null, vbusMinV: 0 },
+  });
+  assert.equal(zeroProfileNullSafety.find((c) => c.key === 'power')?.ok, false);
+  assert.equal(zeroProfileNullSafety.find((c) => c.key === 'power')?.label, '电量未知');
+
+  const zeroSafetyBattery = buildRobotSafetyChecks({
+    profile: { batteryPercent: 0 },
+    safety: { ready: true, motorOutputEnabled: false, cmsState: 'grounded', batteryPercent: 0, vbusMinV: null },
+  });
+  assert.equal(zeroSafetyBattery.find((c) => c.key === 'power')?.ok, false);
+  assert.equal(zeroSafetyBattery.find((c) => c.key === 'power')?.label, '电量偏低');
+
+  const voltageOnly = buildRobotSafetyChecks({
+    profile: { batteryPercent: 0 },
+    safety: { ready: true, motorOutputEnabled: false, cmsState: 'grounded', batteryPercent: null, vbusMinV: 48.2 },
+  });
+  assert.equal(voltageOnly.find((c) => c.key === 'power')?.ok, true);
+  assert.equal(voltageOnly.find((c) => c.key === 'power')?.label, '48.2V');
+
+  const fwScreenSource = await readFile(new URL('../src/screens/FirmwareUpdateScreen.tsx', import.meta.url), 'utf8');
+  assert.match(fwScreenSource, /cloudTargetRef/, 'must track target model/hardware on cloud catalog refreshes and clear stale mismatched catalogs');
+  assert.match(fwScreenSource, /switchActiveTargetForServiceHost/, 'service inspect/control must keep active OTA target and status bound to the same host');
+  assert.match(fwScreenSource, /if\s*\(selectedCachedPackages\.length\s*>\s*0\)\s*\{\s*return\s*\{\s*label:\s*'下一步',/, 'cached-firmware Next button must keep its action label stable while disabled');
+});
+
+test('selectNonConflictingGroupIds prevents duplicate installs on Select All and FirmwareUpdateScreen enforces target-bound safe prep, transfer lock, cache-first refresh, and target-matched catalog', async () => {
+  const groupsWithBundleAndHotfix = [
+    {
+      id: 'bundle-1',
+      releases: [
+        {
+          releaseId: 'bundle-1',
+          version: '0.0.15',
+          sequence: 15,
+          channel: 'stable',
+          model: 'THUNDER 01',
+          hardwareRevision: 'arm64-universal',
+          artifactSizeBytes: 1000,
+          artifactSha256: 'a'.repeat(64),
+          artifactType: 'release_bundle',
+          bundleItems: [
+            { component: 'brainstem', version: '0.0.15' },
+            { component: 'voice', version: '0.0.15' },
+          ],
+        },
+      ],
+    },
+    {
+      id: 'brainstem-hotfix',
+      releases: [
+        {
+          releaseId: 'brainstem-hotfix',
+          version: '0.0.16',
+          sequence: 16,
+          channel: 'stable',
+          model: 'THUNDER 01',
+          hardwareRevision: 'arm64-universal',
+          artifactSizeBytes: 500,
+          artifactSha256: 'b'.repeat(64),
+          artifactType: 'component_release',
+          component: 'brainstem',
+        },
+      ],
+    },
+    {
+      id: 'lingtu-standalone',
+      releases: [
+        {
+          releaseId: 'lingtu-standalone',
+          version: '0.2.0',
+          sequence: 20,
+          channel: 'stable',
+          model: 'THUNDER 01',
+          hardwareRevision: 'arm64-universal',
+          artifactSizeBytes: 600,
+          artifactSha256: 'c'.repeat(64),
+          artifactType: 'component_release',
+          component: 'lingtu',
+        },
+      ],
+    },
+  ];
+  // Newer standalone hotfix overlaps bundle's brainstem component: Select All must never queue both.
+  const bulkSelected = selectNonConflictingGroupIds(groupsWithBundleAndHotfix);
+  assert.deepEqual(bulkSelected, ['bundle-1', 'lingtu-standalone']);
+  assert.equal(bulkSelected.includes('bundle-1') && bulkSelected.includes('brainstem-hotfix'), false);
+
+  // Standalone brainstem_release and standalone component_release(brainstem) represent the same component:
+  // Select All must never queue both when no bundle is present.
+  const duplicateStandaloneBrainstem = [
+    {
+      id: 'legacy-brainstem',
+      releases: [
+        {
+          releaseId: 'legacy-brainstem',
+          version: '0.0.16',
+          sequence: 16,
+          channel: 'stable',
+          model: 'THUNDER 01',
+          hardwareRevision: 'arm64-universal',
+          artifactSizeBytes: 500,
+          artifactSha256: 'd'.repeat(64),
+          artifactType: 'brainstem_release',
+        },
+      ],
+    },
+    groupsWithBundleAndHotfix[1],
+    groupsWithBundleAndHotfix[2],
+  ];
+  assert.deepEqual(
+    selectNonConflictingGroupIds(duplicateStandaloneBrainstem),
+    ['legacy-brainstem', 'lingtu-standalone'],
+    'brainstem_release and component_release(brainstem) must share one conflict category',
+  );
+
+  const nonOverlappingGroups = [
+    groupsWithBundleAndHotfix[0],
+    groupsWithBundleAndHotfix[2],
+  ];
+  assert.deepEqual(selectNonConflictingGroupIds(nonOverlappingGroups), ['bundle-1', 'lingtu-standalone']);
+  assert.equal(formatDirectOtaError('target_control_mismatch'), '请先连接目标机器狗');
+
+  const [fwScreenSource, appSource] = await Promise.all([
+    readFile(new URL('../src/screens/FirmwareUpdateScreen.tsx', import.meta.url), 'utf8'),
+    readFile(new URL('../App.tsx', import.meta.url), 'utf8'),
+  ]);
+  assert.match(fwScreenSource, /const canControlActiveTarget = Boolean\(/, 'FirmwareUpdateScreen must gate safe-prep on activeRobotHost === robotHost');
+  assert.match(fwScreenSource, /const otaTransferActive = pushing \|\| serviceInitializing \|\| safeStateBusy \|\| Boolean\(activeJob && !isTerminalOtaPhase\(activeJob\.phase\)\)/, 'FirmwareUpdateScreen must block target switching during safe-state prep, active OTA transfer, or nonterminal job');
+  assert.match(fwScreenSource, /function evaluateFreshSafetyForGatedOta\([\s\S]*?if \(!status \|\| !status\.safety\) \{\s*return \{ ok: false, reason: '安全状态未确认' \};/, 'gated firmware must fail closed whenever status or safety telemetry is null');
+  assert.match(fwScreenSource, /waitForSafeRobotStatus[\s\S]*?const ready = evaluateFreshSafetyForGatedOta\(status\)\.ok;/, 'waitForSafeRobotStatus must never treat missing safety as ready');
+  assert.match(fwScreenSource, /handleSafePrepAndPush[\s\S]*?waitForSafeRobotStatus\(targetHost\)[\s\S]*?activeRobotHostRef\.current !== targetHost[\s\S]*?evaluateFreshSafetyForGatedOta\(fresh\)/, 'handleSafePrepAndPush must recheck active target and fresh safety checks before starting upload');
+  assert.match(fwScreenSource, /handleRetrySafeInstall[\s\S]*?evaluateFreshSafetyForGatedOta\(freshStatus\)/, 'handleRetrySafeInstall must verify fresh safety status before retrying install');
+  assert.match(fwScreenSource, /if \(selectedNeedsSafety && powerBlocked\) \{\s*return \{\s*label: selectedGroups\.length > 1 \? `升级已选 \$\{selectedGroups\.length\} 项` : '立即升级',\s*disabled: true,/, 'power-blocked/unknown safety must keep the stable upgrade action label on the disabled button');
+  assert.match(fwScreenSource, /const \[jobUnreachable, setJobUnreachable\] = useState\(false\);/, 'unreachable firmware job must stay pending until reconciled');
+  assert.match(fwScreenSource, /const reconcileTerminalJobBatch = useCallback\([\s\S]*?const hostChanged = verifiedHost !== pending\.host;[\s\S]*?runPushBatchRef\.current\?\.\(pending\.remaining, verifiedHost\);/, 'terminal OTA batch continuation must resume on the host that confirmed status, not a stale pre-interruption host');
+  assert.match(fwScreenSource, /const reconcileMissingJob = useCallback\([\s\S]*?const pendingDeviceId = pending\.deviceId\?\.trim\(\) \|\| null;[\s\S]*?const liveDeviceId = profile\?\.deviceId\?\.trim\(\) \|\| null;[\s\S]*?const sameDeviceConfirmed = Boolean\(pendingDeviceId && liveDeviceId && pendingDeviceId === liveDeviceId\);[\s\S]*?sameDeviceConfirmed[\s\S]*?!isReleaseNewerThanRobot\(pending\.currentPkg\.release, profile!\)[\s\S]*?runPushBatchRef\.current\?\.\(pending\.remaining, verifiedHost\)[\s\S]*?if \(nextCount < 2\) \{\s*return true;/, 'missing OTA job must require confirmed matching deviceId, tolerate transient first miss across manual and poll paths, and retain pendingBatchRef while outcome is unknown');
+  assert.match(fwScreenSource, /const inFlightRobotRefreshRef = useRef<\{/, 'FirmwareUpdateScreen must deduplicate concurrent same-host OTA probes during inline connect');
+  assert.match(fwScreenSource, /const existing = inFlightRobotRefreshRef\.current;\s*if \(existing && existing\.host === targetHost\) \{[\s\S]*?return existing\.promise;\s*\}/, 'concurrent same-host refreshRobot calls must share the in-flight promise');
+  assert.match(fwScreenSource, /const otaTransferActiveRef = useRef\(otaTransferActive\);[\s\S]*?const targetIntentGenRef = useRef\(0\);/, 'FirmwareUpdateScreen must track live transfer state and target intent generation across async awaits');
+  assert.match(fwScreenSource, /const switchActiveTargetForServiceHost = useCallback\([\s\S]*?if \(otaTransferActiveRef\.current\) \{\s*return false;\s*\}[\s\S]*?if \(expectedIntentGen !== undefined && targetIntentGenRef\.current !== expectedIntentGen\) \{\s*return false;\s*\}/, 'service host target switch must recheck live transfer lock and target intent generation after await');
+  assert.match(fwScreenSource, /if \(wasUnreachable\) \{\s*setRobotError\(\(prev\) => \(prev === '设备失联，待重连确认' \? null : prev\)\);\s*\}/, 'routine 1.5s status polls must preserve action errors while clearing only reconnect notice');
+  assert.match(fwScreenSource, /const unreachableThresholdMs = isRestarting \? 90_000 : 20_000;[\s\S]*?\.catch\(\(\) => \{\s*if \(!mountedRef\.current \|\| activeRobotHostRef\.current !== polledHost\) return;\s*unreachableSinceMs \?\?= Date\.now\(\);\s*if \(Date\.now\(\) - unreachableSinceMs > unreachableThresholdMs\) \{[\s\S]*?setRobotStatus\(null\);\s*setJobUnreachable\(true\);/, 'sustained unreachability must be tracked for every nonterminal OTA phase (90s restart grace, 20s otherwise)');
+  assert.match(fwScreenSource, /const \[robotServicesHost, setRobotServicesHost\] = useState<string \| null>\(null\);/, 'service snapshot must be bound to the host that supplied it');
+  assert.match(fwScreenSource, /const servicesForTarget = robotServicesHost === targetHost \? robotServices : null;/, 'service actions must refuse stale snapshots from a different host');
+  assert.match(fwScreenSource, /handleInlineConnect[\s\S]*?refreshRobot\(cleanHost, \{ syncCloud: true \}\)/, 'winning inline connect robot read must refresh cloud catalog for the newly connected target');
+  const refreshCloudIdx = fwScreenSource.indexOf('const refreshCloud = useCallback(');
+  const refreshRobotIdx = fwScreenSource.indexOf('const refreshRobot = useCallback(');
+  assert.ok(refreshCloudIdx > 0 && refreshRobotIdx > refreshCloudIdx, 'refreshCloud must be initialized before refreshRobot and handleInlineConnect');
+  assert.match(fwScreenSource, /selectNonConflictingGroupIds\(firmwareGroups\)/, 'Select All must use conflict resolution');
+  assert.match(fwScreenSource, /const cachePromise = loadCachedFirmwarePackages\(\)[\s\S]*?setCachedPackages\(cachedMap\)/, 'cached packages must publish immediately without awaiting cloud or robot network checks');
+  assert.match(fwScreenSource, /if \(targetHost\) \{[\s\S]*?const robotPromise = refreshRobot\(targetHost\);[\s\S]*?const expectedRobotSeq = robotRefreshSeqRef\.current;[\s\S]*?const robot = await robotPromise;[\s\S]*?refreshAllSeqRef\.current !== allSeq[\s\S]*?robotRefreshSeqRef\.current !== expectedRobotSeq[\s\S]*?await refreshCloud\(robot\?\.profile \?\? null, null\);/, 'superseded robot refresh must abort before calling refreshCloud');
+  assert.match(appSource, /target_control_mismatch/, 'App.tsx handleEnterFirmwareSafeState must verify connected host matches OTA target');
+  const ktSrc = await readFile(
+    new URL('../modules/firmware-cache/android/src/main/java/expo/modules/firmwarecache/FirmwareCacheModule.kt', import.meta.url),
+    'utf8',
+  );
+  assert.match(
+    ktSrc,
+    /internal fun parseBrainstemHealthMotorOutputEnabled\(rawJson: String\): Boolean\?[\s\S]*?val tokener = JSONTokener\(trimmed\)[\s\S]*?if \(tokener\.more\(\)\) return null[\s\S]*?if \(!obj\.has\("motor_output_enabled"\)\) return null[\s\S]*?if \(raw is Boolean\) raw else null/,
+    'FirmwareCacheModule must strictly parse complete JSON and require top-level boolean motor_output_enabled before restarting brainstem',
+  );
+  assert.match(
+    ktSrc,
+    /when \(parseBrainstemHealthMotorOutputEnabled\(h\.stdout\)\) \{\s*false -> Unit[\s\S]*?true -> throw IOException\("motor_output_enabled"\)\s*null -> throw IOException\("safety_check_unreachable"\)/,
+    'controlRobotService must fail closed unless top-level motor_output_enabled is strictly boolean false',
+  );
+  // Round 12/13 P1 #3 & P2 #5: needsSafePrep is decoupled from canControlActiveTarget so uncontrolled
+  // blocked targets disable the upgrade CTA with a stable label, and runPushBatch re-verifies fresh
+  // safety status per gated package inside the batch loop.
+  assert.match(
+    fwScreenSource,
+    /const needsSafePrep = Boolean\(\s*robotConnected\s*&& postureOrMotorBlocked\s*&& \(activeJob\?\.phase === 'waiting_safe_window' \|\| selectedNeedsSafety\),\s*\);/,
+    'needsSafePrep must reflect robot safety state independently of canControlActiveTarget',
+  );
+  assert.match(
+    fwScreenSource,
+    /if \(needsSafePrep\) \{\s*if \(canControlActiveTarget\) \{[\s\S]*?return \{\s*label: selectedGroups\.length > 1 \? `升级已选 \$\{selectedGroups\.length\} 项` : '立即升级',\s*disabled: true,/,
+    'stepTwoAction must disable upgrade button with stable label when safe prep is required on an uncontrolled target',
+  );
+  assert.match(
+    fwScreenSource,
+    /const runPushBatch = useCallback\([\s\S]*?const verifyGatedTargetSafety = async \(\): Promise<boolean> => \{[\s\S]*?readRobotLocalOtaStatus\(targetHost\)[\s\S]*?activeRobotHostRef\.current !== targetHost[\s\S]*?evaluateFreshSafetyForGatedOta\(freshTargetStatus\)[\s\S]*?for \(let i = 0; i < ordered\.length; i \+= 1\) \{[\s\S]*?const requiresSafetyGate = packagesRequireSafetyGate\(\[pkg\]\);[\s\S]*?if \(requiresSafetyGate && !\(await verifyGatedTargetSafety\(\)\)\) \{\s*return;\s*\}/,
+    'runPushBatch must re-verify fresh robot safety telemetry on targetHost before every gated package inside the batch loop',
+  );
+  // Round 12 P1 #3: bootstrapRobotOtaService parses complete multiline /health JSON via dedicated execSshCommand
+  // and inspect/control shell scripts flatten newlines so multiline JSON never truncates.
+  assert.match(
+    ktSrc,
+    /val healthRes = execSshCommand\([\s\S]*?http:\/\/127\.0\.0\.1:5054\/health[\s\S]*?when \(parseBrainstemHealthMotorOutputEnabled\(healthRes\.stdout\)\) \{\s*false -> Unit[\s\S]*?true -> throw IOException\("motor_output_enabled"\)\s*null -> throw IOException\("safety_check_unreachable"\)/,
+    'bootstrapRobotOtaService must fetch complete /health JSON and fail closed unless motor_output_enabled is boolean false',
+  );
+  assert.match(
+    ktSrc,
+    /http:\/\/127\.0\.0\.1:5054\/health 2>\/dev\/null \| tr -d '\\r\\n'/,
+    'inspect/control shell scripts must flatten newlines when capturing /health JSON',
+  );
+  // Round 12 P2 #7: silent pending batch reconciliation resumes once installed version appears even after visible job cleared.
+  assert.match(
+    fwScreenSource,
+    /options\?: \{ allowSilentPending\?: boolean \}[\s\S]*?else if \(pendingBatchRef\.current\) \{[\s\S]*?reconcileMissingJob\(pendingBatchRef\.current\.jobId, status\.profile, targetHost, \{ allowSilentPending: true \}\);/,
+    'refreshRobot must reconcile retained pending batch even after visible job cleared on >=2 misses',
+  );
+  // Round 12 P2 #8: cached-firmware Next button does not block on checkingCloud, and fetchPublicStableFirmwareWithFetch enforces timeoutMs.
+  assert.match(
+    fwScreenSource,
+    /if \(selectedCachedPackages\.length > 0\) \{\s*return \{\s*label: '下一步',\s*disabled: downloading,/,
+    'offline cached firmware proceed button must only disable while downloading, never while checkingCloud',
+  );
+  await assert.rejects(
+    () => fetchPublicStableFirmwareWithFetch({
+      model: 'THUNDER 01',
+      timeoutMs: 25,
+      fetchImpl: (_url, init) => new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(new Error('aborted_on_timeout')), { once: true });
+      }),
+    }),
+    /aborted_on_timeout/,
+    'fetchPublicStableFirmwareWithFetch must abort hung requests after timeoutMs',
+  );
+  // Round 12 P2 #9: standalone FirmwareUpdateScreen exposes backPressRef and App.tsx Android BackHandler invokes it.
+  assert.match(
+    fwScreenSource,
+    /backPressRef\?: RefObject<\(\(\) => void\) \| null>;[\s\S]*?backPressRef\.current = handleBackPress;/,
+    'FirmwareUpdateScreen must bind backPressRef to handleBackPress',
+  );
+  assert.match(
+    appSource,
+    /if \(stage === 'firmware-update'\) \{\s*if \(firmwareBackPressRef\.current\) \{\s*firmwareBackPressRef\.current\(\);/,
+    'App.tsx Android BackHandler must route firmware-update back press through firmwareBackPressRef',
+  );
+  assert.match(
+    appSource,
+    /<FirmwareUpdateScreen[\s\S]*?backPressRef=\{firmwareBackPressRef\}/,
+    'App.tsx must wire firmwareBackPressRef into standalone FirmwareUpdateScreen',
+  );
+  // Round 12 P2 #11: handleInlineConnect claims ownership via inlineConnectHostRef so refreshAll skips duplicate robot/cloud fetches.
+  assert.match(
+    fwScreenSource,
+    /const inlineConnectHostRef = useRef<string \| null>\(null\);[\s\S]*?inlineConnectHostRef\.current = cleanHost;[\s\S]*?if \(inlineConnectHostRef\.current === cleanHost\) \{\s*inlineConnectHostRef\.current = null;\s*\}[\s\S]*?if \(inlineConnectHostRef\.current === targetHost\) \{[\s\S]*?await cachePromise;\s*return;\s*\}/,
+    'inlineConnectHostRef must suppress duplicate refreshAll robot/cloud fetches during handleInlineConnect',
+  );
+  // Round 13 P2 #6: directFirmwareOta Android internetGet fetch adapter must abort in-flight requests when caller signal aborts.
+  {
+    const { createRequire } = await import('node:module');
+    const vm = await import('node:vm');
+    const ts = createRequire(import.meta.url)('typescript');
+    const [otaTs, otaCoreTs] = await Promise.all([
+      readFile(new URL('../src/services/directFirmwareOta.ts', import.meta.url), 'utf8'),
+      readFile(new URL('../src/services/directFirmwareOtaCore.ts', import.meta.url), 'utf8'),
+    ]);
+    const coreCode = ts.transpileModule(otaCoreTs, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
+    const coreMod = { exports: {} };
+    vm.runInNewContext(coreCode, {
+      module: coreMod,
+      exports: coreMod.exports,
+      URL, URLSearchParams, Response, fetch, AbortController, setTimeout, clearTimeout,
+      require(name) {
+        if (name === './firmwareOtaCore') return { compareFirmwareVersions: () => 0 };
+        throw new Error(`Unexpected core dep: ${name}`);
+      },
+    });
+    let capturedTimeoutMs = null;
+    let passedFetchImpl = null;
+    const wrappedCore = {
+      ...coreMod.exports,
+      fetchPublicStableFirmwareWithFetch: async (opts) => {
+        passedFetchImpl = opts.fetchImpl;
+        return await coreMod.exports.fetchPublicStableFirmwareWithFetch({ ...opts, timeoutMs: 25 });
+      },
+    };
+    const otaCode = ts.transpileModule(otaTs, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
+    const otaMod = { exports: {} };
+    vm.runInNewContext(otaCode, {
+      module: otaMod,
+      exports: otaMod.exports,
+      Promise, Error, JSON, Uint8Array, ArrayBuffer, URL, AbortController, setTimeout, clearTimeout,
+      process: { env: {} },
+      require(name) {
+        if (name === 'expo-modules-core') {
+          return {
+            requireOptionalNativeModule: () => ({
+              internetGet: (_url, timeoutMs) => {
+                capturedTimeoutMs = timeoutMs;
+                return new Promise(() => {});
+              },
+            }),
+          };
+        }
+        if (name === './directFirmwareOtaCore') return wrappedCore;
+        throw new Error(`Unexpected directFirmwareOta dep: ${name}`);
+      },
+    });
+    const started = Date.now();
+    await assert.rejects(
+      () => otaMod.exports.fetchPublicStableFirmware({ model: 'THUNDER 01' }),
+      /internet_timeout/,
+      'Android internetGet adapter must reject promptly when caller AbortSignal fires instead of hanging until native timeout',
+    );
+    assert.ok(Date.now() - started < 1000, 'caller abort must resolve well before native 8s timeout');
+    assert.equal(typeof passedFetchImpl, 'function');
+    assert.equal(capturedTimeoutMs, 8000, 'native internetGet timeout must align with 8s catalog budget');
+  }
 });

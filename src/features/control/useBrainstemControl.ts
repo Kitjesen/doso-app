@@ -9,14 +9,16 @@ import { useControllerWifiSignal } from './useControllerWifiSignal';
 export type { ControlBodyHeightState };
 
 /** Account/lifecycle ownership never restores or acquires a lease automatically. */
-export function useBrainstemControl({ ownerKey, ready, autoConnectEndpoint, autoConnectPrincipal = '', autoReconnectEnabled = true, imuNotifyEnabled = true, onConnected }: {
+export function useBrainstemControl({ ownerKey, ready, autoConnectEndpoint, autoConnectPrincipal = '', autoReconnectEnabled = true, canAutoReconnect, imuNotifyEnabled = true, onConnected }: {
   ownerKey: string | null; ready: boolean; autoConnectEndpoint?: BrainstemGrpcEndpoint | null; autoConnectPrincipal?: string;
   autoReconnectEnabled?: boolean;
+  canAutoReconnect?: (endpoint: BrainstemGrpcEndpoint) => boolean;
   imuNotifyEnabled?: boolean;
   onConnected?: (endpoint: BrainstemGrpcEndpoint, principal: string) => void;
 }) {
   const mounted = useRef(true);
   const connectedCallback = useRef(onConnected); connectedCallback.current = onConnected;
+  const canAutoReconnectRef = useRef(canAutoReconnect); canAutoReconnectRef.current = canAutoReconnect;
   const owner = useRef({ ownerKey, ready });
   if (owner.current.ownerKey !== ownerKey) owner.current = { ownerKey, ready };
   else owner.current.ready = ready;
@@ -30,14 +32,19 @@ export function useBrainstemControl({ ownerKey, ready, autoConnectEndpoint, auto
     };
   }
   const session = sessionRef.current.value;
-  const recovery = useMemo(() => new BrainstemConnectionRecovery(session, () => performance.now(),
-    (endpoint, principal) => connectedCallback.current?.(endpoint, principal)), [session]);
+  const recovery = useMemo(() => new BrainstemConnectionRecovery(
+    session,
+    () => performance.now(),
+    (endpoint, principal) => connectedCallback.current?.(endpoint, principal),
+    (endpoint) => (canAutoReconnectRef.current ? canAutoReconnectRef.current(endpoint) : true),
+  ), [session]);
   const callbacks = useMemo(() => ({
     connect: recovery.connect.bind(recovery),
     autoConnect: recovery.autoConnect.bind(recovery),
     action: session.action.bind(session), acquire: session.acquire.bind(session),
     retryNow: () => recovery.retryNow(),
-    manualReconnect: () => recovery.manualReconnect(),
+    manualReconnect: (fallbackEndpoint?: BrainstemGrpcEndpoint | null, fallbackPrincipal?: string) =>
+      recovery.manualReconnect(fallbackEndpoint, fallbackPrincipal),
     setDelegatedAvoid: (active: boolean) => session.setDelegatedAvoid(active),
     setImuNotifyEnabled: (enabled: boolean) => session.setImuNotifyEnabled(enabled),
     setSpeedMode: (mode: 'normal' | 'high') => session.setSpeedMode(mode),
@@ -67,7 +74,10 @@ export function useBrainstemControl({ ownerKey, ready, autoConnectEndpoint, auto
   }), [session, recovery]);
   useEffect(() => { session.setImuNotifyEnabled(imuNotifyEnabled); }, [session, imuNotifyEnabled]);
   useEffect(() => { recovery.setAvailable(ready); }, [recovery, ready]);
-  useEffect(() => { recovery.setAutomaticEnabled(autoReconnectEnabled); }, [recovery, autoReconnectEnabled]);
+  useEffect(() => {
+    recovery.setAutomaticEnabled(autoReconnectEnabled);
+    if (autoReconnectEnabled) void recovery.tick();
+  }, [recovery, autoReconnectEnabled]);
   const autoTargetKey = JSON.stringify([autoConnectEndpoint, autoConnectPrincipal]);
   useEffect(() => {
     if (autoConnectEndpoint && ownerKey && ready) {

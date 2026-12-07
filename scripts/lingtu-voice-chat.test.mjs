@@ -2315,6 +2315,10 @@ test('Adversarial voice-chat regressions: single probe/conversation init, no off
   currentAppActive = false;
   renderAndroid();
   assert.equal(latest.listening, true, 'Android native speech must survive AppState blur from system speech dialog');
+  // Ordinary release (cancelled=false) in Android native mode keeps system speech dialog alive!
+  latest.onFinishHoldVoice(false);
+  renderAndroid();
+  assert.equal(latest.listening, true, 'ordinary hold release must keep native speech dialog alive');
   // System speech activity returns transcript & app resumes.
   currentAppActive = true;
   resolveNativeRecognition('站起来');
@@ -2326,6 +2330,35 @@ test('Adversarial voice-chat regressions: single probe/conversation init, no off
     sentTexts.includes('站起来') || latest.messages.some(m => m.text === '站起来'),
     'transcript returned after Android system speech dialog blur must dispatch instead of being dropped',
   );
+
+  // Explicit slide-up cancel (cancelled=true) in Android native mode MUST invalidate capture so late onFinal is NOT submitted!
+  sentTexts.length = 0;
+  latest.onStartHoldVoice();
+  renderAndroid();
+  assert.equal(latest.listening, true);
+  latest.onFinishHoldVoice(true);
+  renderAndroid();
+  assert.equal(latest.listening, false, 'slide-up cancel must cancel native voice capture immediately');
+  resolveNativeRecognition('误触取消语音');
+  await new Promise(r => setImmediate(r));
+  renderAndroid();
+  await new Promise(r => setImmediate(r));
+  renderAndroid();
+  assert.equal(
+    sentTexts.includes('误触取消语音'),
+    false,
+    'cancelled native speech capture must never submit late transcript',
+  );
   assert.ok(abortedCount >= 1);
   for (const eff of effects) eff?.cleanup?.();
+});
+
+test('onBrakeMove ignores late /api/stop replies after switching to another robot endpoint', async () => {
+  assert.match(hookSource, /const brakeRequestSeqRef = useRef\(0\);/);
+  assert.match(hookSource, /brakeRequestSeqRef\.current \+= 1;\s*setHardwareBusy\(false\);/);
+  assert.match(
+    hookSource,
+    /const brakeSeq = \+\+brakeRequestSeqRef\.current;[\s\S]*?const isBrakeCurrent = \(\) => \([\s\S]*?brakeRequestSeqRef\.current === brakeSeq[\s\S]*?activeOriginRef\.current === targetOrigin[\s\S]*?\);[\s\S]*?\.then\(res => \{\s*if \(!isBrakeCurrent\(\)\) return;/,
+    'late brake replies from robot A must be dropped after switching to robot B',
+  );
 });

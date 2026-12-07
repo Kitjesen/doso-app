@@ -11,7 +11,7 @@ export type StandbySceneSpec = Readonly<{
   source: ImageSourcePropType;
 }>;
 
-export const DEFAULT_STANDBY_SCENE: StandbySceneId = 'forest';
+export const DEFAULT_STANDBY_SCENE: StandbySceneId = 'gallery';
 
 const FOREST_ASSET = require('../../assets/scene/cockpit-standby-forest.jpg') as ImageSourcePropType;
 const CHARCOAL_ASSET = require('../../assets/scene/cockpit-standby-charcoal.jpg') as ImageSourcePropType;

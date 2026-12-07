@@ -8,8 +8,9 @@ import { images } from './src/assets';
 import { AppToast, ToastNotice } from './src/components/AppToast';
 import { RobotMainNav, ROBOT_MAIN_NAV_LANDSCAPE_SPACE, type RobotMainTab } from './src/components/BottomNav';
 import { LandscapeGuard } from './src/components/LandscapeGuard';
-import { checkAndPromptAppUpdate, resumePendingApkInstall } from './src/features/app-update/promptAppUpdate';
+import { checkAndPromptAppUpdate, formatAppUpdateCheckError, resumePendingApkInstall } from './src/features/app-update/promptAppUpdate';
 import { useBrainstemControl } from './src/features/control/useBrainstemControl';
+import { loadControlPreferences, patchControlPreferences } from './src/features/control/controlPreferences';
 import { useBrainstemTelemetry } from './src/features/control/useBrainstemTelemetry';
 import { useG20Input } from './src/features/control/useG20Input';
 import { useRememberedBrainstemConnection } from './src/features/control/useRememberedBrainstemConnection';
@@ -18,9 +19,10 @@ import {
   evaluateSsidPollTransition,
   INITIAL_SSID_POLL_STATE,
   pickAutoReacquireTarget,
+  verifyRememberedHotspotTarget,
   type SsidPollState,
 } from './src/features/robot-lifecycle/autoReacquireRobot';
-import { ROBOT_HOTSPOT_HOST } from './src/features/robot-lifecycle/robotHotspotRules';
+import { matchRobotHotspot, ROBOT_HOTSPOT_HOST } from './src/features/robot-lifecycle/robotHotspotRules';
 import { saveRecentRobot } from './src/features/robot-lifecycle/recentRobotsStore';
 import { createRobotDiagnosticsGateway } from './src/features/robot-lifecycle/robotDiagnosticsGateway';
 import { useDirectRobotConnection } from './src/features/robot-lifecycle/useDirectRobotConnection';
@@ -113,10 +115,28 @@ export default function App() {
   const [openSettingsSignal, setOpenSettingsSignal] = useState(0);
   const [controlStatusCardOpen, setControlStatusCardOpen] = useState(false);
   const [robotConnectionVisible, setRobotConnectionVisible] = useState(false);
+  const robotConnectionVisibleRef = useRef(robotConnectionVisible);
+  robotConnectionVisibleRef.current = robotConnectionVisible;
   const [dataPrivacyVisible, setDataPrivacyVisible] = useState(false);
   const [profileDeviceOpen, setProfileDeviceOpen] = useState(false);
   const [productTheme, setProductTheme] = useState<'light' | 'dark' | null>('dark');
   const [alertsEnabled, setAlertsEnabled] = useState(true);
+  useEffect(() => {
+    let mounted = true;
+    void loadControlPreferences()
+      .then(saved => {
+        if (mounted) setAlertsEnabled(saved.alertsEnabled);
+      })
+      .catch(() => undefined);
+    return () => { mounted = false; };
+  }, []);
+  const handleToggleAlerts = useCallback(() => {
+    setAlertsEnabled(current => {
+      const next = !current;
+      void patchControlPreferences({ alertsEnabled: next }).catch(() => undefined);
+      return next;
+    });
+  }, []);
   const [, setLowLatencyMode] = useState(true);
   const handleLowLatencyChange = useCallback((enabled: boolean) => {
     setLowLatencyMode(enabled);
@@ -135,8 +155,10 @@ export default function App() {
 
   const prepareControlExit = useRef<(() => () => void) | null>(null);
   const dismissControlOverlay = useRef<(() => boolean) | null>(null);
+  const firmwareBackPressRef = useRef<(() => void) | null>(null);
   const controlExitPending = useRef(false);
   const controlExitRevision = useRef(0);
+  const lastHudBackPressAtRef = useRef(0);
   const robotDiagnosticsGateway = useMemo(() => createRobotDiagnosticsGateway({ nowMs: () => Date.now() }), []);
 
   const notify = useCallback((title: string, message: string, tone: ToastNotice['tone'] = 'success', durationMs: number | null = 3200) => {
@@ -163,8 +185,8 @@ export default function App() {
           notify('应用更新', '已是最新', 'info');
         }
       })
-      .catch(() => {
-        notify('应用更新', '检查失败', 'error');
+      .catch((err) => {
+        notify('应用更新', formatAppUpdateCheckError(err), 'error');
       })
       .finally(() => {
         appUpdateCheckBusy.current = false;
@@ -180,7 +202,7 @@ export default function App() {
       if (Date.now() - lastAutoUpdateOkAtRef.current < 60_000) return;
       appUpdateCheckBusy.current = true;
       void checkAndPromptAppUpdate({
-        shouldPrompt: (info) => Boolean(info.forceUpdate || autoUpdatePromptedCodeRef.current !== info.versionCode),
+        shouldPrompt: (info) => Boolean(info.forceUpdate || info.mandatory || autoUpdatePromptedCodeRef.current !== info.versionCode),
         onStatus: label => {
           if (!cancelled && (label.startsWith('下载中') || label === '请允许安装后返回' || label === '正在安装')) {
             notify('应用更新', label, 'info', label.startsWith('下载中') ? null : 3200);
@@ -191,8 +213,8 @@ export default function App() {
             autoUpdatePromptedCodeRef.current = info.versionCode;
           }
         },
-        onDownloadError: () => {
-          if (!cancelled) notify('应用更新', '下载失败', 'error');
+        onDownloadError: (reason) => {
+          if (!cancelled) notify('应用更新', reason || '下载失败', 'error');
         },
       })
         .then(() => {
@@ -203,27 +225,44 @@ export default function App() {
           appUpdateCheckBusy.current = false;
         });
     };
-    const timer = setTimeout(runSilentCheck, 2500);
+    let startupTimer: ReturnType<typeof setTimeout> | null = null;
+    const resumePendingOptions = {
+      onStatus: (label: string) => {
+        if (!cancelled && (label.startsWith('下载中') || label === '请允许安装后返回' || label === '正在安装')) {
+          notify('应用更新', label, 'info', label.startsWith('下载中') ? null : 3200);
+        }
+      },
+      onDownloadError: (reason?: string) => {
+        if (!cancelled) notify('应用更新', reason || '下载失败', 'error');
+      },
+    };
+    // Also check persisted pending APK installs on cold launch (e.g. OS killed the process in Unknown Sources settings).
+    void resumePendingApkInstall(resumePendingOptions)
+      .then(res => {
+        if (!cancelled && !res) {
+          startupTimer = setTimeout(runSilentCheck, 2500);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          startupTimer = setTimeout(runSilentCheck, 2500);
+        }
+      });
     const subscription = AppState.addEventListener('change', (nextState) => {
       const resumed = prevAppState !== 'active' && nextState === 'active';
       prevAppState = nextState;
       if (!resumed) return;
-      void resumePendingApkInstall({
-        onStatus: label => {
-          if (!cancelled && (label.startsWith('下载中') || label === '请允许安装后返回' || label === '正在安装')) {
-            notify('应用更新', label, 'info', label.startsWith('下载中') ? null : 3200);
-          }
-        },
-        onDownloadError: () => {
-          if (!cancelled) notify('应用更新', '下载失败', 'error');
-        },
-      }).then(res => {
-        if (!res) runSilentCheck();
+      if (startupTimer) {
+        clearTimeout(startupTimer);
+        startupTimer = null;
+      }
+      void resumePendingApkInstall(resumePendingOptions).then(res => {
+        if (!cancelled && !res) runSilentCheck();
       });
     });
     return () => {
       cancelled = true;
-      clearTimeout(timer);
+      if (startupTimer) clearTimeout(startupTimer);
       subscription.remove();
     };
   }, [notify]);
@@ -251,6 +290,8 @@ export default function App() {
 
   const directConnection = useDirectRobotConnection(WORKSPACE_OWNER_KEY, true);
   const rememberedControl = useRememberedBrainstemConnection(WORKSPACE_OWNER_KEY, true);
+  const rememberedControlRef = useRef(rememberedControl);
+  rememberedControlRef.current = rememberedControl;
 
   useEffect(() => {
     if (rememberedControl.error) Alert.alert('自动连接设置未保存', rememberedControl.error);
@@ -258,19 +299,209 @@ export default function App() {
 
   const [controlSelection, setControlSelection] = useState<{ ownerKey: string; endpoint: BrainstemGrpcEndpoint } | null>(null);
   const controlEndpoint = controlSelection?.ownerKey === WORKSPACE_OWNER_KEY ? controlSelection.endpoint : null;
+  const controlEndpointRef = useRef<BrainstemGrpcEndpoint | null>(null);
+  controlEndpointRef.current = controlEndpoint;
   const setControlEndpoint = useCallback((endpoint: BrainstemGrpcEndpoint | null) => {
     setControlSelection(endpoint ? { ownerKey: WORKSPACE_OWNER_KEY, endpoint } : null);
   }, []);
 
+  const [hotspotAutoConnectVerified, setHotspotAutoConnectVerified] = useState(false);
+  const hotspotAutoConnectVerifiedRef = useRef(false);
+  const [hotspotVerifyPulse, setHotspotVerifyPulse] = useState(0);
+  const brainstemConnectedRef = useRef(false);
+  const prevBrainstemConnectedRef = useRef(false);
+
+  useEffect(() => {
+    const conn = rememberedControl.connection;
+    const hasHotspotIdentity = Boolean(conn?.deviceId?.trim());
+    if (Platform.OS !== 'android' || !conn || conn.endpoint.host !== ROBOT_HOTSPOT_HOST || !hasHotspotIdentity) {
+      hotspotAutoConnectVerifiedRef.current = false;
+      setHotspotAutoConnectVerified(false);
+      return undefined;
+    }
+    if (robotConnectionVisible) {
+      hotspotAutoConnectVerifiedRef.current = false;
+      setHotspotAutoConnectVerified(false);
+      return undefined;
+    }
+    let cancelled = false;
+    let verifyGen = 0;
+    let activeVerifyGen: number | null = null;
+    let lastCheckedSsid: string | null | undefined = undefined;
+    let verifiedState = false;
+    let lastDiscoveryFallbackAt = 0;
+    const setVerified = (next: boolean) => {
+      verifiedState = next;
+      if (!cancelled) {
+        hotspotAutoConnectVerifiedRef.current = next;
+        setHotspotAutoConnectVerified(next);
+      }
+    };
+    const isProbeCurrent = (gen: number) => !cancelled && verifyGen === gen && AppState.currentState === 'active';
+    const verifyHotspot = async (force = false) => {
+      if (cancelled || robotConnectionVisibleRef.current) return;
+      if (!force && (activeVerifyGen !== null || brainstemConnectedRef.current)) return;
+      if (AppState.currentState !== 'active') return;
+      const myGen = ++verifyGen;
+      activeVerifyGen = myGen;
+      try {
+        const joined = typeof wifiDiscoveryAdapter.joinedHotspotSsid === 'function'
+          ? await wifiDiscoveryAdapter.joinedHotspotSsid().catch(() => null)
+          : null;
+        if (!isProbeCurrent(myGen)) return;
+        const ssid = joined || await wifiDiscoveryAdapter.currentSsid().catch(() => null);
+        if (!isProbeCurrent(myGen)) return;
+        const ssidChanged = ssid !== lastCheckedSsid;
+        if (ssidChanged) {
+          lastDiscoveryFallbackAt = 0;
+          if (!force && verifiedState) {
+            // Network changed away from previously verified hotspot; invalidate before re-probing.
+            setVerified(false);
+          }
+        }
+        lastCheckedSsid = ssid;
+        const initial = verifyRememberedHotspotTarget({
+          currentSsid: ssid,
+          expectedDeviceId: conn.deviceId,
+          expectedHotspotSsid: conn.hotspotSsid,
+        });
+        if (!isProbeCurrent(myGen)) return;
+        if (initial === 'verified') {
+          setVerified(true);
+          return;
+        }
+        if (initial === 'rejected') {
+          setVerified(false);
+          return;
+        }
+        const probedGateway = typeof wifiDiscoveryAdapter.probeRobotHost === 'function'
+          ? await wifiDiscoveryAdapter.probeRobotHost(ROBOT_HOTSPOT_HOST, 1200).catch(() => null)
+          : null;
+        if (!isProbeCurrent(myGen)) return;
+        let candidates = probedGateway ? [probedGateway] : [];
+        let finalVerdict = verifyRememberedHotspotTarget({
+          currentSsid: ssid,
+          expectedDeviceId: conn.deviceId,
+          expectedHotspotSsid: conn.hotspotSsid,
+          discoveredRobots: candidates,
+        });
+        // Direct HTTP gateway probing omits mDNS hotspotSsid and lacks robotId when OTA is stopped.
+        // If no positive identity mismatch was observed, consult bounded discovery for the gateway's
+        // advertised identity before rejecting (rate-limited on background polls to avoid NSD storms).
+        const expectedId = conn.deviceId?.trim() || null;
+        const positiveIdMismatch = Boolean(
+          expectedId
+          && probedGateway?.robotId?.trim()
+          && probedGateway.robotId.trim() !== expectedId,
+        );
+        const missingIdentityEvidence = !probedGateway || !probedGateway.robotId?.trim();
+        const nowMs = Date.now();
+        const canRunDiscoveryFallback = typeof wifiDiscoveryAdapter.discoverLanRobots === 'function'
+          && (force || nowMs - lastDiscoveryFallbackAt >= 15_000);
+        if (
+          finalVerdict !== 'verified'
+          && !positiveIdMismatch
+          && missingIdentityEvidence
+          && canRunDiscoveryFallback
+        ) {
+          lastDiscoveryFallbackAt = nowMs;
+          const discovered = await wifiDiscoveryAdapter.discoverLanRobots!(1500, [ROBOT_HOTSPOT_HOST]).catch(() => null);
+          if (!isProbeCurrent(myGen)) return;
+          const gatewayAds = (discovered?.robots ?? []).filter(r => r.host === ROBOT_HOTSPOT_HOST);
+          if (gatewayAds.length > 0) {
+            candidates = [...gatewayAds, ...candidates];
+            finalVerdict = verifyRememberedHotspotTarget({
+              currentSsid: ssid,
+              expectedDeviceId: conn.deviceId,
+              expectedHotspotSsid: conn.hotspotSsid,
+              discoveredRobots: candidates,
+            });
+          }
+        } else if (
+          finalVerdict !== 'verified'
+          && !positiveIdMismatch
+          && missingIdentityEvidence
+          && !ssidChanged
+          && verifiedState
+        ) {
+          // Discovery fallback was skipped purely due to rate limiting on the same already-verified network;
+          // keep the verified state intact instead of cancelling a slow in-flight auto-connect handshake.
+          return;
+        }
+        if (isProbeCurrent(myGen)) {
+          setVerified(finalVerdict === 'verified');
+        }
+      } catch {
+        if (isProbeCurrent(myGen)) setVerified(false);
+      } finally {
+        if (activeVerifyGen === myGen) activeVerifyGen = null;
+      }
+    };
+    setVerified(false);
+    void verifyHotspot(true);
+    const appStateSub = AppState.addEventListener('change', nextState => {
+      // Advance lifecycle generation on every foreground/background transition so probes
+      // started before backgrounding can never publish or block a fresh foreground check.
+      verifyGen += 1;
+      activeVerifyGen = null;
+      setVerified(false);
+      if (nextState === 'active') {
+        void verifyHotspot(true);
+      }
+    });
+    const pollTimer = setInterval(() => {
+      if (!brainstemConnectedRef.current && AppState.currentState === 'active') {
+        void verifyHotspot(false);
+      }
+    }, 3000);
+    return () => {
+      cancelled = true;
+      verifyGen += 1;
+      activeVerifyGen = null;
+      hotspotAutoConnectVerifiedRef.current = false;
+      appStateSub.remove();
+      clearInterval(pollTimer);
+    };
+  }, [rememberedControl.connection, hotspotVerifyPulse, robotConnectionVisible]);
+
+  const canAutoConnectRemembered = !rememberedControl.connection
+    || Platform.OS !== 'android'
+    || rememberedControl.connection.endpoint.host !== ROBOT_HOTSPOT_HOST
+    || hotspotAutoConnectVerified;
+  const activeAutoHost = controlEndpoint?.host ?? rememberedControl.connection?.endpoint.host ?? null;
+  const canAutoReconnectActive = Platform.OS !== 'android'
+    || activeAutoHost !== ROBOT_HOTSPOT_HOST
+    || hotspotAutoConnectVerified;
+
   const brainstemControl = useBrainstemControl({
     ownerKey: WORKSPACE_OWNER_KEY,
     ready: robotConnectionVisible || isRobotWorkspace || stage === 'firmware-update',
-    autoConnectEndpoint: !robotConnectionVisible ? rememberedControl.connection?.endpoint : null,
+    autoConnectEndpoint: !robotConnectionVisible
+      ? (canAutoConnectRemembered ? rememberedControl.connection?.endpoint : null)
+      : null,
     autoConnectPrincipal: rememberedControl.connection?.principal,
-    autoReconnectEnabled: !robotConnectionVisible,
+    autoReconnectEnabled: !robotConnectionVisible && canAutoReconnectActive,
+    canAutoReconnect: (endpoint) => !robotConnectionVisibleRef.current
+      && (Platform.OS !== 'android' || endpoint.host !== ROBOT_HOTSPOT_HOST || hotspotAutoConnectVerifiedRef.current),
   });
   const brainstemControlRef = useRef(brainstemControl);
   brainstemControlRef.current = brainstemControl;
+  brainstemConnectedRef.current = brainstemControl.state.connected;
+
+  useEffect(() => {
+    const wasConnected = prevBrainstemConnectedRef.current;
+    prevBrainstemConnectedRef.current = brainstemControl.state.connected;
+    if (
+      wasConnected
+      && !brainstemControl.state.connected
+      && Platform.OS === 'android'
+      && rememberedControl.connection?.endpoint.host === ROBOT_HOTSPOT_HOST
+    ) {
+      hotspotAutoConnectVerifiedRef.current = false;
+      setHotspotAutoConnectVerified(false);
+      setHotspotVerifyPulse(n => n + 1);
+    }
+  }, [brainstemControl.state.connected, rememberedControl.connection?.endpoint.host]);
 
   useEffect(() => {
     if (stage !== 'control') setControlStatusCardOpen(false);
@@ -282,10 +513,10 @@ export default function App() {
   }, [brainstemControl.setImuNotifyEnabled, controlStatusCardOpen, stage]);
 
   useEffect(() => {
-    if (rememberedControl.connection && !controlEndpoint && !robotConnectionVisible) {
+    if (rememberedControl.connection && canAutoConnectRemembered && !controlEndpoint && !robotConnectionVisible) {
       setControlEndpoint(rememberedControl.connection.endpoint);
     }
-  }, [rememberedControl.connection, controlEndpoint, robotConnectionVisible, setControlEndpoint]);
+  }, [canAutoConnectRemembered, rememberedControl.connection, controlEndpoint, robotConnectionVisible, setControlEndpoint]);
 
   useEffect(() => {
     if (isRobotWorkspace && !portraitGuardActive) return;
@@ -423,7 +654,10 @@ export default function App() {
       ? { deviceId: currentVideoTarget, gatewayUrl: lanVideoOrigin, viewerToken: undefined, allowLocalHttp: true }
       : null;
 
-  const controlVideo = useControlVideoReceiver(videoConfig, stage === 'control' && !robotConnectionVisible);
+  const controlVideo = useControlVideoReceiver(
+    videoConfig,
+    stage === 'control' && !robotConnectionVisible,
+  );
   const [rearCameraActive, setRearCameraActive] = useState(false);
   const hasDedicatedRearStream = Boolean(controlVideo.streams?.some(name => name === 'rear' || name === 'cam_rear'));
   const rearVideoConfig = videoConfig && videoConfig.allowLocalHttp === true && !videoConfig.viewerToken
@@ -445,8 +679,6 @@ export default function App() {
   const ssidReacquireInFlightRef = useRef(false);
   const ssidMigrationEpochRef = useRef(0);
   const appMountedRef = useRef(true);
-  const robotConnectionVisibleRef = useRef(robotConnectionVisible);
-  robotConnectionVisibleRef.current = robotConnectionVisible;
 
   useEffect(() => {
     appMountedRef.current = true;
@@ -461,6 +693,25 @@ export default function App() {
       ssidMigrationEpochRef.current += 1;
     }
   }, [robotConnectionVisible]);
+
+  const handleHotspotSsidRenamed = useCallback((nextSsid: string, host?: string | null) => {
+    const cleanSsid = nextSsid.trim();
+    if (!cleanSsid) return;
+    const targetHost = host?.trim() || controlEndpointRef.current?.host || directEndpoint?.host || null;
+    connectedHotspotSsidRef.current = cleanSsid;
+    setConnectedRobotMeta(prev => (
+      prev && (!targetHost || prev.host === targetHost)
+        ? { ...prev, hotspotSsid: cleanSsid }
+        : prev
+    ));
+    const remembered = rememberedControl.connection;
+    if (remembered && (!targetHost || remembered.endpoint.host === targetHost)) {
+      rememberedControl.remember(remembered.endpoint, remembered.principal, {
+        ...(remembered.deviceId ? { deviceId: remembered.deviceId } : {}),
+        hotspotSsid: cleanSsid,
+      });
+    }
+  }, [directEndpoint?.host, rememberedControl]);
 
   const resolveEndpointForConnect = useCallback(async (
     nextHost: string,
@@ -478,6 +729,15 @@ export default function App() {
     const cleanRobotId = robotIdCandidate?.trim() ?? '';
     if (cleanRobotId && /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(cleanRobotId) && isBrainstemLocalIdentityAvailable()) {
       try {
+        // Release any active or in-flight control session before local TLS identity lookup so native
+        // BrainstemGrpcModule.runIdentity() does not reject with `busy`.
+        if (
+          brainstemControlRef.current.state.connected
+          || brainstemControlRef.current.state.phase === 'connecting'
+          || brainstemControlRef.current.reconnecting
+        ) {
+          await brainstemControlRef.current.disconnect();
+        }
         const localId = await getBrainstemLocalClientIdentity({
           host: nextHost,
           port: nextPort,
@@ -513,7 +773,11 @@ export default function App() {
   const recordConnectedRobot = useCallback((endpoint: BrainstemGrpcEndpoint, meta?: RobotDiscoveryConnectMeta) => {
     const channel: 'wifi' | 'hotspot' = meta?.channel
       ?? (endpoint.host === ROBOT_HOTSPOT_HOST ? 'hotspot' : 'wifi');
-    const cleanName = meta?.name?.trim()
+    const rawName = meta?.name?.trim() ?? '';
+    const isUuidName = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(rawName);
+    const cleanName = (rawName && !isUuidName ? rawName : '')
+      || meta?.model?.trim()
+      || (meta?.hotspotSsid ? matchRobotHotspot(meta.hotspotSsid)?.label ?? meta.hotspotSsid.trim() : '')
       || (channel === 'hotspot' ? '机器狗热点' : 'DOSO 机器狗');
     connectedHotspotSsidRef.current = meta?.hotspotSsid?.trim() || null;
     const summary: ConnectedRobotSummary = {
@@ -523,6 +787,8 @@ export default function App() {
       host: endpoint.host,
       port: endpoint.port,
       channel,
+      ...(meta?.hotspotSsid ? { hotspotSsid: meta.hotspotSsid } : {}),
+      ...(meta?.firmwareVersion ? { firmwareVersion: meta.firmwareVersion } : {}),
     };
     setConnectedRobotMeta(summary);
     void saveRecentRobot({
@@ -537,10 +803,17 @@ export default function App() {
     }).catch(() => undefined);
   }, []);
 
+  const rememberedHotspotHint = !controlEndpoint
+    && rememberedControl.connection?.endpoint.host === ROBOT_HOTSPOT_HOST
+    && !hotspotAutoConnectVerified
+    ? rememberedControl.connection
+    : null;
+  const migrationProbeHost = controlEndpoint?.host ?? rememberedHotspotHint?.endpoint.host ?? null;
+
   useEffect(() => {
     if (
       Platform.OS !== 'android'
-      || !controlEndpoint
+      || !migrationProbeHost
       || brainstemControl.state.connected
       || brainstemControl.state.failureCode === 'stop_unconfirmed'
       || robotConnectionVisible
@@ -555,7 +828,7 @@ export default function App() {
       if (pollStopped) return;
       const decision = evaluateSsidPollTransition(ssidPollStateRef.current, {
         ssid,
-        currentHost: controlEndpoint.host,
+        currentHost: migrationProbeHost,
         now: Date.now(),
       });
       ssidPollStateRef.current = decision.nextState;
@@ -563,11 +836,21 @@ export default function App() {
       ssidReacquireInFlightRef.current = true;
       const migrationEpoch = ssidMigrationEpochRef.current;
       try {
-        const previousRobotId = connectedRobotMeta?.id ?? robotOtaProfile?.deviceId ?? null;
-        const previousHotspotSsid = connectedHotspotSsidRef.current;
+        const rememberedForEndpoint = rememberedControl.connection?.endpoint.host === migrationProbeHost
+          ? rememberedControl.connection
+          : null;
+        const previousRobotId = connectedRobotMeta?.id
+          ?? robotOtaProfile?.deviceId
+          ?? rememberedForEndpoint?.deviceId
+          ?? null;
+        const previousHotspotSsid = connectedHotspotSsidRef.current
+          ?? rememberedForEndpoint?.hotspotSsid
+          ?? null;
         let discoveredRobots: Parameters<typeof pickAutoReacquireTarget>[0]['discoveredRobots'];
         if (typeof wifiDiscoveryAdapter.discoverLanRobots === 'function') {
-          const hintHosts = Array.from(new Set([ROBOT_HOTSPOT_HOST, controlEndpoint.host]));
+          const hintHosts = controlEndpoint
+            ? Array.from(new Set([ROBOT_HOTSPOT_HOST, controlEndpoint.host]))
+            : [];
           const payload = await wifiDiscoveryAdapter.discoverLanRobots(3000, hintHosts).catch(() => null);
           discoveredRobots = payload?.robots ?? [];
         }
@@ -575,19 +858,29 @@ export default function App() {
         const target = pickAutoReacquireTarget({
           currentSsid: ssid,
           discoveredRobots,
-          previousHost: controlEndpoint.host,
+          previousHost: migrationProbeHost,
           previousRobotId,
           previousHotspotSsid,
         });
-        if (target && target.host !== controlEndpoint.host) {
+        if (target && target.host !== migrationProbeHost && (controlEndpoint || target.host !== ROBOT_HOTSPOT_HOST)) {
           const resolved = await resolveEndpointForConnect(target.host, target.port, target.id ?? previousRobotId);
           if (!resolved) return;
           if (pollStopped || ssidMigrationEpochRef.current !== migrationEpoch || !brainstemControlRef.current.canReconnectAfterFailure) return;
-          const ok = await brainstemControl.autoConnect(resolved.endpoint, resolved.principal);
+          const ok = await brainstemControl.autoConnect(resolved.endpoint, resolved.principal, {
+            allowWhileAutoPaused: true,
+            verifiedTarget: true,
+          });
           // Commit UI/remembered endpoint atomically using migrationEpoch (NOT pollStopped, which flips
           // when autoConnect itself updates busy/connected state before this promise settles).
           if (ok && appMountedRef.current && ssidMigrationEpochRef.current === migrationEpoch && !robotConnectionVisibleRef.current) {
-            rememberedControl.remember(resolved.endpoint, resolved.principal);
+            if (resolved.endpoint.host === ROBOT_HOTSPOT_HOST) {
+              hotspotAutoConnectVerifiedRef.current = true;
+              setHotspotAutoConnectVerified(true);
+            }
+            rememberedControl.remember(resolved.endpoint, resolved.principal, {
+              ...(target.id ? { deviceId: target.id } : {}),
+              ...(target.hotspotSsid ? { hotspotSsid: target.hotspotSsid } : {}),
+            });
             setControlEndpoint(resolved.endpoint);
             recordConnectedRobot(resolved.endpoint, {
               id: target.id,
@@ -605,7 +898,15 @@ export default function App() {
             return;
           }
         }
-        if (!pollStopped && ssidMigrationEpochRef.current === migrationEpoch && decision.reason === 'ssid-changed' && brainstemControlRef.current.canReconnectAfterFailure) {
+        if (
+          !pollStopped
+          && ssidMigrationEpochRef.current === migrationEpoch
+          && brainstemControlRef.current.canReconnectAfterFailure
+          && controlEndpoint
+          && target
+          && target.host === controlEndpoint.host
+          && (controlEndpoint.host !== ROBOT_HOTSPOT_HOST || hotspotAutoConnectVerifiedRef.current)
+        ) {
           brainstemControl.retryNow();
           controlVideo.reconnect();
         }
@@ -621,6 +922,7 @@ export default function App() {
     };
   }, [
     controlEndpoint,
+    migrationProbeHost,
     brainstemControl.state.connected,
     brainstemControl.state.failureCode,
     brainstemControl.autoConnect,
@@ -629,6 +931,9 @@ export default function App() {
     connectedRobotMeta?.id,
     controlVideo.reconnect,
     recordConnectedRobot,
+    rememberedControl.connection?.deviceId,
+    rememberedControl.connection?.endpoint.host,
+    rememberedControl.connection?.hotspotSsid,
     rememberedControl.remember,
     resolveEndpointForConnect,
     robotOtaProfile?.deviceId,
@@ -739,14 +1044,30 @@ export default function App() {
       if (videoViewing) { setVideoViewing(null); return true; }
       if (robotConnectionVisible) { setRobotConnectionVisible(false); return true; }
       if (stage === 'control') {
-        if (!dismissControlOverlay.current?.()) void openRobotPage(null);
+        if (!dismissControlOverlay.current?.()) {
+          const now = Date.now();
+          if (now - lastHudBackPressAtRef.current > 2_000) {
+            lastHudBackPressAtRef.current = now;
+            notify('再按一次退出', '再按一次返回键退出应用', 'info', 2_000);
+            return true;
+          }
+          void openRobotPage(null);
+        }
         return true;
       }
       if (stage === 'joint-status' || stage === 'main') {
         void openRobotPage('control');
         return true;
       }
-      if (stage === 'ble-discovery' || stage === 'provisioning' || stage === 'firmware-update') {
+      if (stage === 'firmware-update') {
+        if (firmwareBackPressRef.current) {
+          firmwareBackPressRef.current();
+        } else {
+          returnToDeviceSettings();
+        }
+        return true;
+      }
+      if (stage === 'ble-discovery' || stage === 'provisioning') {
         returnToDeviceSettings();
         return true;
       }
@@ -778,12 +1099,28 @@ export default function App() {
   const navigationVideoGeneration = videoTargetGeneration.current.generation;
 
   const workspaceConnected = brainstemControl.state.connected || Boolean(statusObservation);
+  const sameHostRobotMeta = connectedRobotMeta && directEndpoint && connectedRobotMeta.host === directEndpoint.host
+    ? connectedRobotMeta
+    : null;
+  // Prefer live OTA profile version; fall back to discovery metadata for the same selected robot
+  // when OTA service is offline — never fall back to locomotion policy IDs (profile.current).
+  const resolvedRobotFirmwareVersion = robotOtaProfile?.currentVersion?.trim()
+    || sameHostRobotMeta?.firmwareVersion?.trim()
+    || undefined;
+  const activeHotspotSsid = sameHostRobotMeta?.hotspotSsid
+    ?? connectedHotspotSsidRef.current
+    ?? (directEndpoint && rememberedControl.connection?.endpoint.host === directEndpoint.host
+      ? rememberedControl.connection.hotspotSsid
+      : undefined)
+    ?? undefined;
   const activeConnectedRobot: ConnectedRobotSummary | null = brainstemControl.state.connected && directEndpoint
     ? (connectedRobotMeta && connectedRobotMeta.host === directEndpoint.host
       ? {
         ...connectedRobotMeta,
         ...(robotOtaProfile?.deviceId && !connectedRobotMeta.id ? { id: robotOtaProfile.deviceId } : {}),
         ...(robotOtaProfile?.model && !connectedRobotMeta.model ? { model: robotOtaProfile.model } : {}),
+        ...(activeHotspotSsid && !connectedRobotMeta.hotspotSsid ? { hotspotSsid: activeHotspotSsid } : {}),
+        ...(resolvedRobotFirmwareVersion && !connectedRobotMeta.firmwareVersion ? { firmwareVersion: resolvedRobotFirmwareVersion } : {}),
       }
       : {
         ...(robotOtaProfile?.deviceId ? { id: robotOtaProfile.deviceId } : {}),
@@ -794,6 +1131,8 @@ export default function App() {
         host: directEndpoint.host,
         port: directEndpoint.port,
         channel: directEndpoint.host === '192.168.50.1' ? 'hotspot' : 'wifi',
+        ...(activeHotspotSsid ? { hotspotSsid: activeHotspotSsid } : {}),
+        ...(resolvedRobotFirmwareVersion ? { firmwareVersion: resolvedRobotFirmwareVersion } : {}),
       })
     : null;
   const workspaceDeviceName = activeConnectedRobot?.name
@@ -808,17 +1147,14 @@ export default function App() {
       : statusObservation
         ? '已连接'
         : '未连接';
-  const workspaceRobotVersion = robotOtaProfile?.currentVersion
-    || brainstemControl.state.profile?.current
-    || statusObservation?.profile?.current
-    || '待同步';
+  const workspaceRobotVersion = resolvedRobotFirmwareVersion || '待同步';
   const workspaceLastSync = statusObservation?.observedAt ? lastSeenLabel(statusObservation.observedAt) : '尚未同步';
 
   useEffect(() => {
     const host = directEndpoint?.host?.trim();
     const port = directEndpoint?.port ?? 13145;
+    setRobotOtaProfile(null);
     if (!host || !workspaceConnected) {
-      setRobotOtaProfile(null);
       return undefined;
     }
     let cancelled = false;
@@ -826,33 +1162,81 @@ export default function App() {
       .then((status) => {
         if (cancelled) return;
         const profile = status.profile;
+        const learnedDeviceId = profile.deviceId?.trim() || undefined;
+        const currentCtrl = controlEndpointRef.current;
+        const remembered = rememberedControlRef.current.connection;
+        const sameRememberedTarget = Boolean(
+          remembered
+          && remembered.endpoint.host === host
+          && remembered.endpoint.port === port,
+        );
+        const rememberedDeviceId = sameRememberedTarget ? (remembered?.deviceId?.trim() || '') : '';
+        if (learnedDeviceId && rememberedDeviceId && rememberedDeviceId !== learnedDeviceId) {
+          // Shared gateway or reassigned IP responded with a different robot than remembered.
+          // Never overwrite the remembered identity; stop auto-connect and wait for user selection.
+          setRobotOtaProfile(null);
+          hotspotAutoConnectVerifiedRef.current = false;
+          setHotspotAutoConnectVerified(false);
+          void brainstemControlRef.current.disconnect();
+          return;
+        }
+        const isConnectedControlTarget = Boolean(
+          brainstemControlRef.current.state.connected
+          && currentCtrl?.host === host
+          && currentCtrl.port === port,
+        );
+        if (host === ROBOT_HOTSPOT_HOST && !isConnectedControlTarget) {
+          // Read-only telemetry on the shared 192.168.50.1 gateway must not populate
+          // identity metadata or backfill remembered control records for an unverified robot.
+          return;
+        }
         setRobotOtaProfile(profile);
+        const learnedVersion = profile.currentVersion?.trim() || undefined;
         const channel: 'wifi' | 'hotspot' = host === '192.168.50.1' ? 'hotspot' : 'wifi';
-        const resolvedName = profile.deviceId?.trim() || profile.model?.trim() || (channel === 'hotspot' ? '机器狗热点' : 'DOSO 机器狗');
+        const resolvedName = learnedDeviceId || profile.model?.trim() || (channel === 'hotspot' ? '机器狗热点' : 'DOSO 机器狗');
+        // Backfill missing deviceId only for an active, verified control session on the same target.
+        if (
+          learnedDeviceId
+          && sameRememberedTarget
+          && !rememberedDeviceId
+          && isConnectedControlTarget
+        ) {
+          const rememberedHotspot = remembered!.hotspotSsid ?? connectedHotspotSsidRef.current ?? undefined;
+          rememberedControlRef.current.remember(remembered!.endpoint, remembered!.principal, {
+            deviceId: learnedDeviceId,
+            ...(rememberedHotspot ? { hotspotSsid: rememberedHotspot } : {}),
+          });
+        }
         setConnectedRobotMeta((prev) => {
-          const keepExistingName = prev && prev.host === host && prev.name && prev.name !== 'DOSO 机器狗' && prev.name !== '机器狗热点' && prev.name !== '机器狗';
+          const sameHost = Boolean(prev && prev.host === host);
+          const keepExistingName = sameHost && prev!.name && prev!.name !== 'DOSO 机器狗' && prev!.name !== '机器狗热点' && prev!.name !== '机器狗';
           return {
-            id: profile.deviceId?.trim() || prev?.id,
-            name: keepExistingName ? prev.name : resolvedName,
-            model: profile.model?.trim() || prev?.model,
+            id: learnedDeviceId || (sameHost ? prev?.id : undefined),
+            name: keepExistingName ? prev!.name : resolvedName,
+            model: profile.model?.trim() || (sameHost ? prev?.model : undefined),
             host,
             port,
-            channel: prev?.host === host && prev.channel ? prev.channel : channel,
+            channel: sameHost && prev?.channel ? prev.channel : channel,
+            ...(sameHost && prev?.hotspotSsid ? { hotspotSsid: prev.hotspotSsid } : {}),
+            ...(learnedVersion || (sameHost && prev?.firmwareVersion)
+              ? { firmwareVersion: learnedVersion || prev?.firmwareVersion }
+              : {}),
           };
         });
         void saveRecentRobot({
-          id: profile.deviceId?.trim() || undefined,
+          id: learnedDeviceId,
           name: resolvedName,
           model: profile.model?.trim() || undefined,
           host,
           port,
           channel,
-          firmwareVersion: profile.currentVersion?.trim() || undefined,
+          ...(connectedHotspotSsidRef.current ? { hotspotSsid: connectedHotspotSsidRef.current } : {}),
+          firmwareVersion: learnedVersion,
         }).catch(() => undefined);
       })
       .catch(() => undefined);
     return () => { cancelled = true; };
-  }, [directEndpoint?.host, directEndpoint?.port, workspaceConnected]);
+  }, [directEndpoint?.host, directEndpoint?.port, workspaceConnected, brainstemControl.state.connected]);
 
   useEffect(() => {
     let cancelled = false;
@@ -889,10 +1273,29 @@ export default function App() {
     return () => { cancelled = true; };
   }, [directEndpoint?.host, robotOtaProfile, workspaceRobotVersion]);
 
-  const handleEnterFirmwareSafeState = useCallback(async (onStep?: (step: SafePrepStep) => void) => {
+  const handleEnterFirmwareSafeState = useCallback(async (
+    onStep?: (step: SafePrepStep) => void,
+    expectedHost?: string | null,
+  ) => {
+    const expected = expectedHost?.trim() ?? '';
+    const connectedHost = controlEndpointRef.current?.host?.trim() ?? '';
+    if (!expected || !connectedHost || expected !== connectedHost || !brainstemControlRef.current.state.connected) {
+      throw new Error('target_control_mismatch');
+    }
     await runRobotSafePrepSequence({
       readSnapshot: () => {
         const ctrl = brainstemControlRef.current;
+        const currentHost = controlEndpointRef.current?.host?.trim() ?? '';
+        if (currentHost !== expected) {
+          return {
+            connected: false,
+            fsmKind: null,
+            motorOutputEnabled: null,
+            owner: null,
+            criticalMotorFault: null,
+            activeModeId: null,
+          };
+        }
         const st = ctrl.state.status;
         return {
           connected: ctrl.state.connected,
@@ -903,8 +1306,18 @@ export default function App() {
           activeModeId: ctrl.state.profile?.activeModeId ?? null,
         };
       },
-      sit: () => brainstemControlRef.current.operationCallbacks.sit(),
-      disableMotor: () => brainstemControlRef.current.operationCallbacks.disableMotor(),
+      sit: () => {
+        if ((controlEndpointRef.current?.host?.trim() ?? '') !== expected) {
+          return Promise.reject(new Error('target_control_mismatch'));
+        }
+        return brainstemControlRef.current.operationCallbacks.sit();
+      },
+      disableMotor: () => {
+        if ((controlEndpointRef.current?.host?.trim() ?? '') !== expected) {
+          return Promise.reject(new Error('target_control_mismatch'));
+        }
+        return brainstemControlRef.current.operationCallbacks.disableMotor();
+      },
       onStep,
     });
   }, []);
@@ -949,6 +1362,8 @@ export default function App() {
           initialPrincipal={rememberedControl.connection?.principal ?? null}
           connectedRobot={activeConnectedRobot}
           onDisconnect={handleDisconnectRobot}
+          onPrepareTargetSwitch={() => brainstemControl.disconnect()}
+          onHotspotSsidRenamed={handleHotspotSsidRenamed}
           onBack={() => setRobotConnectionVisible(false)}
           navigationUseLabel="用于控制台视频"
           allowViewerToken={Boolean(canViewReadOnlyVideo || controlEndpoint)}
@@ -985,6 +1400,7 @@ export default function App() {
           } : undefined}
           onUseConnection={snapshot => {
             if (!directConnection.select(snapshot)) return false;
+            if (typeof ssidMigrationEpochRef !== 'undefined') ssidMigrationEpochRef.current += 1;
             setControlEndpoint(snapshot.endpoint);
             setStage('control');
             setRobotConnectionVisible(false);
@@ -992,15 +1408,33 @@ export default function App() {
           }}
           onOpenControl={async (endpoint, principal, signal, meta) => {
             if (signal.aborted) return false;
+            if (typeof ssidMigrationEpochRef !== 'undefined') ssidMigrationEpochRef.current += 1;
             let committed = false;
             const cancelConnection = () => { if (!committed) void brainstemControl.disconnect(); };
             signal.addEventListener('abort', cancelConnection, { once: true });
             try {
               if (!(await brainstemControl.connect(endpoint, principal)) || signal.aborted) return false;
               committed = true;
-              rememberedControl.remember(endpoint, principal);
+              const connectMeta = meta as { id?: string; idVerified?: boolean; hotspotSsid?: string } | undefined;
+              // Never persist an unverified cached recent-list ID on the shared hotspot gateway;
+              // wait for live gateway/OTA identity evidence so robot A's cache never locks out robot B.
+              const verifiedConnectId = connectMeta?.id?.trim()
+                && (endpoint.host !== ROBOT_HOTSPOT_HOST || connectMeta.idVerified !== false)
+                ? connectMeta.id.trim()
+                : undefined;
+              const rememberMeta = verifiedConnectId || connectMeta?.hotspotSsid
+                ? {
+                    ...(verifiedConnectId ? { deviceId: verifiedConnectId } : {}),
+                    ...(connectMeta?.hotspotSsid ? { hotspotSsid: connectMeta.hotspotSsid } : {}),
+                  }
+                : undefined;
+              rememberedControl.remember(endpoint, principal, rememberMeta);
               setControlEndpoint(endpoint);
-              if (typeof recordConnectedRobot === 'function') recordConnectedRobot(endpoint, meta);
+              if (typeof recordConnectedRobot === 'function') {
+                recordConnectedRobot(endpoint, verifiedConnectId || !connectMeta
+                  ? meta
+                  : { ...meta, id: undefined });
+              }
               setStage('control');
               setRobotConnectionVisible(false);
               return true;
@@ -1037,10 +1471,21 @@ export default function App() {
           <FirmwareUpdateScreen
             deviceName={workspaceDeviceName}
             robotHost={directEndpoint?.host ?? null}
+            backPressRef={firmwareBackPressRef}
             onEnterSafeState={brainstemControl.state.connected ? handleEnterFirmwareSafeState : undefined}
             onQuickConnectRobot={async (nextHost, nextPort = 13145, meta) => {
-              const metaId = (meta as { id?: string } | undefined)?.id;
-              const resolved = await resolveEndpointForConnect(nextHost, nextPort, metaId ?? connectedRobotMeta?.id ?? robotOtaProfile?.deviceId);
+              const cleanNextHost = nextHost.trim();
+              const sameLanHost = Boolean(
+                cleanNextHost
+                && cleanNextHost !== ROBOT_HOTSPOT_HOST
+                && connectedRobotMeta?.host === cleanNextHost,
+              );
+              const trustedOtaId = meta?.id?.trim()
+                && (cleanNextHost !== ROBOT_HOTSPOT_HOST || meta.idVerified !== false)
+                ? meta.id.trim()
+                : undefined;
+              const candidateId = trustedOtaId || (sameLanHost ? connectedRobotMeta?.id : undefined);
+              const resolved = await resolveEndpointForConnect(cleanNextHost, nextPort, candidateId);
               if (!resolved) {
                 setRobotConnectionVisible(true);
                 return false;
@@ -1048,9 +1493,18 @@ export default function App() {
               ssidMigrationEpochRef.current += 1;
               const ok = await brainstemControl.connect(resolved.endpoint, resolved.principal);
               if (ok) {
-                rememberedControl.remember(resolved.endpoint, resolved.principal);
+                const verifiedDeviceId = trustedOtaId
+                  || (resolved.endpoint.host !== ROBOT_HOTSPOT_HOST && connectedRobotMeta?.host === resolved.endpoint.host
+                    ? connectedRobotMeta.id
+                    : undefined);
+                rememberedControl.remember(resolved.endpoint, resolved.principal, {
+                  ...(verifiedDeviceId ? { deviceId: verifiedDeviceId } : {}),
+                  ...(meta?.hotspotSsid ? { hotspotSsid: meta.hotspotSsid } : {}),
+                });
                 setControlEndpoint(resolved.endpoint);
-                recordConnectedRobot(resolved.endpoint, meta);
+                recordConnectedRobot(resolved.endpoint, verifiedDeviceId || !meta
+                  ? meta
+                  : { ...meta, id: undefined });
               }
               return ok;
             }}
@@ -1111,6 +1565,7 @@ export default function App() {
                     g20Controller={g20Controller}
                     video={videoConfig ? controlVideo.presentation : undefined}
                     videoSurface={videoConfig ? controlVideo.surface : undefined}
+                    videoPipSurface={videoConfig ? (controlVideo.pipSurface ?? undefined) : undefined}
                     videoStream={videoConfig ? controlVideo.stream : undefined}
                     videoRotation={videoConfig ? controlVideo.rotation : undefined}
                     rearVideo={shareSingleCameraPip
@@ -1118,6 +1573,9 @@ export default function App() {
                       : rearVideoConfig && hasDedicatedRearStream ? controlRearVideo.presentation : undefined}
                     rearVideoSurface={shareSingleCameraPip
                       ? controlVideo.pipSurface ?? undefined
+                      : rearVideoConfig && hasDedicatedRearStream ? (controlRearVideo.pipSurface ?? controlRearVideo.surface) : undefined}
+                    rearVideoMainSurface={shareSingleCameraPip
+                      ? controlVideo.surface ?? undefined
                       : rearVideoConfig && hasDedicatedRearStream ? controlRearVideo.surface : undefined}
                     rearVideoStream={shareSingleCameraPip
                       ? controlVideo.stream
@@ -1195,15 +1653,188 @@ export default function App() {
                     hasDedicatedRearCamera={hasDedicatedRearStream}
                     onReconnect={!brainstemControl.state.connected && controlEndpoint
                       ? () => {
-                        void brainstemControl.manualReconnect();
-                        controlVideo.reconnect();
+                        const migrationEpoch = ++ssidMigrationEpochRef.current;
+                        const capturedEndpoint = controlEndpoint;
+                        const rememberedForCaptured = rememberedControl.connection?.endpoint.host === capturedEndpoint.host
+                          ? rememberedControl.connection
+                          : null;
+                        const sameHostMeta = connectedRobotMeta?.host === capturedEndpoint.host
+                          ? connectedRobotMeta
+                          : null;
+                        const capturedRobotId = rememberedForCaptured?.deviceId
+                          ?? sameHostMeta?.id
+                          ?? (capturedEndpoint.host === ROBOT_HOTSPOT_HOST ? null : robotOtaProfile?.deviceId)
+                          ?? null;
+                        const capturedHotspotSsid = sameHostMeta?.hotspotSsid
+                          ?? connectedHotspotSsidRef.current
+                          ?? rememberedForCaptured?.hotspotSsid
+                          ?? null;
+                        const isExplicitReconnectStillCurrent = () => (
+                          appMountedRef.current
+                          && ssidMigrationEpochRef.current === migrationEpoch
+                          && !robotConnectionVisibleRef.current
+                          && !brainstemControlRef.current.state.connected
+                        );
+                        const isAutoMigrationAllowed = () => (
+                          isExplicitReconnectStillCurrent()
+                          && brainstemControlRef.current.canReconnectAfterFailure
+                        );
+                        const tryMigrateToDiscoveredRobot = async (ssid: string | null) => {
+                          if (!isAutoMigrationAllowed()) return;
+                          const discovered = typeof wifiDiscoveryAdapter.discoverLanRobots === 'function'
+                            ? await wifiDiscoveryAdapter.discoverLanRobots(2500, [ROBOT_HOTSPOT_HOST, capturedEndpoint.host]).catch(() => null)
+                            : null;
+                          if (!isAutoMigrationAllowed()) return;
+                          const target = pickAutoReacquireTarget({
+                            currentSsid: ssid ?? '',
+                            discoveredRobots: discovered?.robots ?? [],
+                            previousHost: capturedEndpoint.host,
+                            previousRobotId: capturedRobotId,
+                            previousHotspotSsid: capturedHotspotSsid,
+                          });
+                          if (target && target.host !== capturedEndpoint.host) {
+                            const resolved = await resolveEndpointForConnect(
+                              target.host,
+                              target.port,
+                              target.id ?? capturedRobotId,
+                            );
+                            if (!resolved || !isAutoMigrationAllowed()) return;
+                            const migrated = await brainstemControl.autoConnect(resolved.endpoint, resolved.principal, {
+                              allowWhileAutoPaused: true,
+                              verifiedTarget: true,
+                            });
+                            if (migrated && appMountedRef.current && ssidMigrationEpochRef.current === migrationEpoch && !robotConnectionVisibleRef.current) {
+                              if (resolved.endpoint.host === ROBOT_HOTSPOT_HOST) {
+                                hotspotAutoConnectVerifiedRef.current = true;
+                                setHotspotAutoConnectVerified(true);
+                              }
+                              rememberedControl.remember(resolved.endpoint, resolved.principal, {
+                                ...(target.id ? { deviceId: target.id } : {}),
+                                ...(target.hotspotSsid ? { hotspotSsid: target.hotspotSsid } : {}),
+                              });
+                              setControlEndpoint(resolved.endpoint);
+                              recordConnectedRobot(resolved.endpoint, {
+                                id: target.id,
+                                name: target.name,
+                                model: target.model,
+                                channel: target.channel,
+                                hotspotSsid: target.hotspotSsid,
+                                firmwareVersion: target.firmwareVersion,
+                              });
+                              controlVideo.reconnect();
+                              return;
+                            }
+                            if (migrated) {
+                              void brainstemControl.disconnect();
+                              return;
+                            }
+                          }
+                          if (isAutoMigrationAllowed() && capturedEndpoint.host === ROBOT_HOTSPOT_HOST && ssid && !matchRobotHotspot(ssid)) {
+                            notify('未连热点', '请切回机器狗热点', 'info');
+                          } else if (isAutoMigrationAllowed() && (discovered?.robots?.length ?? 0) > 0) {
+                            notify('重连失败', '请从连接页选择设备', 'info');
+                          }
+                        };
+                        void (async () => {
+                          if (Platform.OS === 'android' && capturedEndpoint.host === ROBOT_HOTSPOT_HOST) {
+                            const joined = typeof wifiDiscoveryAdapter.joinedHotspotSsid === 'function'
+                              ? await wifiDiscoveryAdapter.joinedHotspotSsid().catch(() => null)
+                              : null;
+                            if (!isExplicitReconnectStillCurrent()) return;
+                            const ssid = joined || await wifiDiscoveryAdapter.currentSsid().catch(() => null);
+                            if (!isExplicitReconnectStillCurrent()) return;
+                            if (ssid && !matchRobotHotspot(ssid)) {
+                              if (isAutoMigrationAllowed()) {
+                                await tryMigrateToDiscoveredRobot(ssid);
+                              } else {
+                                notify('未连热点', '请切回机器狗热点', 'info');
+                              }
+                              return;
+                            }
+                            // Verify which robot owns the shared 192.168.50.1 gateway BEFORE opening
+                            // control or video, so switching to another robot never connects under A's identity.
+                            // Keep explicit operator reconnect available even when stop_unconfirmed is latched.
+                            const hasCapturedIdentity = Boolean(capturedRobotId?.trim());
+                            let hotspotVerified = false;
+                            if (hasCapturedIdentity) {
+                              let verdict = verifyRememberedHotspotTarget({
+                                currentSsid: ssid,
+                                expectedDeviceId: capturedRobotId,
+                                expectedHotspotSsid: capturedHotspotSsid,
+                              });
+                              if (verdict === 'needs-probe') {
+                                const probedGateway = typeof wifiDiscoveryAdapter.probeRobotHost === 'function'
+                                  ? await wifiDiscoveryAdapter.probeRobotHost(ROBOT_HOTSPOT_HOST, 1200).catch(() => null)
+                                  : null;
+                                if (!isExplicitReconnectStillCurrent()) return;
+                                let candidates = probedGateway ? [probedGateway] : [];
+                                verdict = verifyRememberedHotspotTarget({
+                                  currentSsid: ssid,
+                                  expectedDeviceId: capturedRobotId,
+                                  expectedHotspotSsid: capturedHotspotSsid,
+                                  discoveredRobots: candidates,
+                                });
+                                const expectedId = capturedRobotId?.trim() || null;
+                                const positiveIdMismatch = Boolean(
+                                  expectedId
+                                  && probedGateway?.robotId?.trim()
+                                  && probedGateway.robotId.trim() !== expectedId,
+                                );
+                                const missingIdentityEvidence = !probedGateway || !probedGateway.robotId?.trim();
+                                if (
+                                  verdict !== 'verified'
+                                  && !positiveIdMismatch
+                                  && missingIdentityEvidence
+                                  && typeof wifiDiscoveryAdapter.discoverLanRobots === 'function'
+                                ) {
+                                  const discovered = await wifiDiscoveryAdapter.discoverLanRobots(1500, [ROBOT_HOTSPOT_HOST]).catch(() => null);
+                                  if (!isExplicitReconnectStillCurrent()) return;
+                                  const gatewayAds = (discovered?.robots ?? []).filter(r => r.host === ROBOT_HOTSPOT_HOST);
+                                  if (gatewayAds.length > 0) {
+                                    candidates = [...gatewayAds, ...candidates];
+                                    verdict = verifyRememberedHotspotTarget({
+                                      currentSsid: ssid,
+                                      expectedDeviceId: capturedRobotId,
+                                      expectedHotspotSsid: capturedHotspotSsid,
+                                      discoveredRobots: candidates,
+                                    });
+                                  }
+                                }
+                              }
+                              hotspotVerified = verdict === 'verified';
+                            }
+                            if (!isExplicitReconnectStillCurrent()) return;
+                            if (!hotspotVerified) {
+                              notify('设备未确认', '请从连接页选择设备', 'info');
+                              setRobotConnectionVisible(true);
+                              return;
+                            }
+                            hotspotAutoConnectVerifiedRef.current = true;
+                            setHotspotAutoConnectVerified(true);
+                          }
+                          if (!isExplicitReconnectStillCurrent()) return;
+                          controlVideo.reconnect();
+                          const ok = await brainstemControl.manualReconnect(
+                            capturedEndpoint,
+                            rememberedForCaptured?.principal ?? rememberedControl.connection?.principal ?? '',
+                          );
+                          if (ok || Platform.OS !== 'android' || !isAutoMigrationAllowed()) return;
+                          const ssid = await wifiDiscoveryAdapter.currentSsid().catch(() => null);
+                          if (!isAutoMigrationAllowed()) return;
+                          if (
+                            (capturedEndpoint.host === ROBOT_HOTSPOT_HOST && ssid && !matchRobotHotspot(ssid))
+                            || (capturedEndpoint.host !== ROBOT_HOTSPOT_HOST)
+                          ) {
+                            await tryMigrateToDiscoveredRobot(ssid);
+                          }
+                        })();
                       }
                       : undefined}
                     workspaceSettings={{
                       themePreference: productTheme,
                       onChangeTheme: setProductTheme,
                       alertsEnabled,
-                      onToggleAlerts: () => setAlertsEnabled(current => !current),
+                      onToggleAlerts: handleToggleAlerts,
                       onLowLatencyChange: handleLowLatencyChange,
                       connection: {
                         host: directEndpoint?.host ?? '',
@@ -1214,8 +1845,19 @@ export default function App() {
                         lastSyncLabel: workspaceLastSync,
                         firmwareVersion: workspaceRobotVersion,
                         onConnectControl: async (nextHost, nextPort, meta) => {
-                          const metaId = (meta as { id?: string } | undefined)?.id;
-                          const resolved = await resolveEndpointForConnect(nextHost, nextPort, metaId ?? connectedRobotMeta?.id ?? robotOtaProfile?.deviceId);
+                          const cleanNextHost = nextHost.trim();
+                          const sameLanHost = Boolean(
+                            cleanNextHost
+                            && cleanNextHost !== ROBOT_HOTSPOT_HOST
+                            && connectedRobotMeta?.host === cleanNextHost,
+                          );
+                          const trustedMetaId = meta?.id?.trim()
+                            && (cleanNextHost !== ROBOT_HOTSPOT_HOST || meta.idVerified !== false)
+                            ? meta.id.trim()
+                            : undefined;
+                          const candidateId = trustedMetaId
+                            || (sameLanHost ? (connectedRobotMeta?.id ?? robotOtaProfile?.deviceId) : undefined);
+                          const resolved = await resolveEndpointForConnect(cleanNextHost, nextPort, candidateId);
                           if (!resolved) {
                             setRobotConnectionVisible(true);
                             return false;
@@ -1223,12 +1865,22 @@ export default function App() {
                           ssidMigrationEpochRef.current += 1;
                           const ok = await brainstemControl.connect(resolved.endpoint, resolved.principal);
                           if (ok) {
-                            rememberedControl.remember(resolved.endpoint, resolved.principal);
+                            const effectiveDeviceId = trustedMetaId
+                              || (resolved.endpoint.host !== ROBOT_HOTSPOT_HOST && connectedRobotMeta?.host === resolved.endpoint.host
+                                ? connectedRobotMeta.id
+                                : undefined);
+                            rememberedControl.remember(resolved.endpoint, resolved.principal, {
+                              ...(effectiveDeviceId ? { deviceId: effectiveDeviceId } : {}),
+                              ...(meta?.hotspotSsid ? { hotspotSsid: meta.hotspotSsid } : {}),
+                            });
                             setControlEndpoint(resolved.endpoint);
-                            recordConnectedRobot(resolved.endpoint, meta);
+                            recordConnectedRobot(resolved.endpoint, effectiveDeviceId || !meta
+                              ? meta
+                              : { ...meta, id: undefined });
                           }
                           return ok;
                         },
+                        onHotspotSsidRenamed: handleHotspotSsidRenamed,
                         onDisconnect: handleDisconnectRobot,
                       },
                     }}
@@ -1275,7 +1927,7 @@ export default function App() {
                           onOpenProvisioning={() => setStage('provisioning')}
                           onCheckUpdate={handleCheckAppUpdate}
                           onRetry={() => notify('状态同步', '连接设备后自动同步实时状态', 'info')}
-                          onToggleAlerts={() => setAlertsEnabled(current => !current)}
+                          onToggleAlerts={handleToggleAlerts}
                           runtimeHours={null}
                           safetyLock={null}
                           deviceId={directEndpoint ? directEndpointLabel : '未连接'}

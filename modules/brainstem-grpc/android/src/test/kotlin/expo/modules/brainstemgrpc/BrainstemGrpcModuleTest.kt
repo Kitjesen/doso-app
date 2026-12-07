@@ -595,6 +595,30 @@ private fun wifiSignalOnlyFromActiveWifi() {
 }
 
 private fun controlWifiLockLifecycle() {
+  val failedOpen = Bridge()
+  try {
+    failedOpen.close()
+    ModuleTestTransport.requestClientCertificate = false
+    failedOpen.open().rejected("unauthorized")
+    val failedLock = failedOpen.module.appContext.reactContext.wifi.lastLock
+    check(failedLock == null || !failedLock.isHeld) { "failed open must not hold low-latency WifiLock" }
+  } finally {
+    ModuleTestTransport.requestClientCertificate = true
+    failedOpen.destroy()
+  }
+
+  val connectedOpen = Bridge()
+  try {
+    connectedOpen.close()
+    connectedOpen.module.appContext.reactContext.wifi.lastLock = null
+    connectedOpen.open().success()
+    val heldOnOpen = connectedOpen.module.appContext.reactContext.wifi.lastLock!!
+    check(heldOnOpen.isHeld) { "successful openControl must acquire low-latency WifiLock" }
+    connectedOpen.definition.background()
+    (connectedOpen.field("worker").get(connectedOpen.module) as java.util.concurrent.ExecutorService).submit {}.get(2, TimeUnit.SECONDS)
+    check(!heldOnOpen.isHeld)
+  } finally { connectedOpen.destroy() }
+
   val bridge = Bridge()
   val acquire = BrainstemGrpcModule::class.java.getDeclaredMethod("acquireControlWifiLock").apply { isAccessible = true }
   try {

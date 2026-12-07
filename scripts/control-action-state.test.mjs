@@ -17,8 +17,8 @@ test('terrain modes bind exact advertised profile IDs, not similar filenames or 
     { id: 'stairs_candidate', label: '楼梯' }, { id: 'climb', label: '高台' },
   ] };
   const result = getControlTerrainPolicies(state);
-  assert.deepEqual(result.map(x => x.profileId), ['flat', null, 'platform', null, null]);
-  assert.deepEqual(result.map(x => x.selected), [false, false, true, false, false]);
+  assert.deepEqual(result.map(x => x.profileId), ['flat', null, 'platform', null, null, null]);
+  assert.deepEqual(result.map(x => x.selected), [false, false, true, false, false, false]);
   assert.ok(getControlTerrainPolicies({ ...state, policyCatalogStatus: 'unknown' }).every(x => x.profileId === null && !x.selected));
 });
 
@@ -49,7 +49,7 @@ test('slot bindings keep the actual model ID and reject ambiguous bindings', () 
     { id: 'w5_89999', label: 'flat: W5', terrainModeId: 'flat' },
     { id: 'cts_v39_61128', label: 'stairs: CTS', terrainModeId: 'stairs' },
   ] };
-  assert.deepEqual(getControlTerrainPolicies(state).map(x => x.profileId), ['w5_89999', 'cts_v39_61128', null, null, null]);
+  assert.deepEqual(getControlTerrainPolicies(state).map(x => x.profileId), ['w5_89999', 'cts_v39_61128', null, null, null, null]);
   assert.equal(getControlTerrainPolicies(state)[0].selected, true);
   assert.equal(getControlTerrainPolicies({ ...state, policyOptions: [...state.policyOptions,
     { id: 'other', label: 'flat: duplicate', terrainModeId: 'flat' }] })[0].profileId, null);
@@ -62,11 +62,12 @@ test('slot bindings keep the actual model ID and reject ambiguous bindings', () 
       { id: 'cts_v39_61128', label: 'stairs: CTS', terrainModeId: 'stairs' },
       { id: 'handstand', label: '陀螺模式', terrainModeId: 'spin' },
       { id: 'jump_v1', label: '跳跃模式', terrainModeId: 'jump' },
+      { id: 'runjump_v1', label: '助跑跳模式', terrainModeId: 'runjump' },
     ],
   };
   assert.deepEqual(
     getControlTerrainPolicies(extendedState).map(x => x.profileId),
-    ['w5_89999', 'cts_v39_61128', null, 'handstand', 'jump_v1'],
+    ['w5_89999', 'cts_v39_61128', null, 'handstand', 'jump_v1', 'runjump_v1'],
   );
   assert.equal(getControlTerrainPolicies(extendedState)[3].selected, true);
 });
@@ -110,11 +111,11 @@ test('dual-stance (x and elbow) resolves activated stances, filters stance slots
   assert.equal(getActiveStance(dualState), 'elbow');
 
   const xPolicies = getControlTerrainPolicies(dualState, 'x');
-  assert.deepEqual(xPolicies.map(p => p.profileId), ['flat', null, null, null, null]);
+  assert.deepEqual(xPolicies.map(p => p.profileId), ['flat', null, null, null, null, null]);
   assert.equal(xPolicies.some(p => p.selected), false);
 
   const elbowPolicies = getControlTerrainPolicies(dualState, 'elbow');
-  assert.deepEqual(elbowPolicies.map(p => p.profileId), ['elbow_flat', 'elbow_stairs', null, null, 'elbow_jump']);
+  assert.deepEqual(elbowPolicies.map(p => p.profileId), ['elbow_flat', 'elbow_stairs', null, null, 'elbow_jump', null]);
   assert.equal(elbowPolicies[1].selected, true);
 
   assert.equal(resolveStanceSwitchTarget(dualState, 'x', 'stairs'), 'flat');

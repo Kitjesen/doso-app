@@ -107,6 +107,7 @@ export function MediaGalleryModal({
   const [deleting, setDeleting] = useState(false);
   const [paused, setPaused] = useState(false);
   const [seekRequestMs, setSeekRequestMs] = useState<number | null>(null);
+  const [progressTrackWidth, setProgressTrackWidth] = useState(0);
   const [playback, setPlayback] = useState<VideoPlaybackStateEvent>({
     playing: false,
     positionMs: 0,
@@ -434,7 +435,10 @@ export function MediaGalleryModal({
                     muted={false}
                     onPlaybackState={event => {
                       const next = event?.nativeEvent;
-                      if (next) setPlayback(next);
+                      if (next) {
+                        setPlayback(next);
+                        if (next.ended) setPaused(true);
+                      }
                     }}
                     paused={paused}
                     seekRequestMs={seekRequestMs}
@@ -447,7 +451,8 @@ export function MediaGalleryModal({
                       accessibilityRole="button"
                       onPress={() => {
                         if (playback.ended) {
-                          setSeekRequestMs(0);
+                          setPlayback(prev => ({ ...prev, ended: false, positionMs: 0 }));
+                          setSeekRequestMs(prev => (prev === 0 ? null : 0));
                           setPaused(false);
                         } else {
                           setPaused(prev => !prev);
@@ -462,12 +467,18 @@ export function MediaGalleryModal({
                     <Pressable
                       accessibilityLabel="调整进度"
                       accessibilityRole="adjustable"
+                      hitSlop={10}
+                      onLayout={event => {
+                        const nextWidth = event?.nativeEvent?.layout?.width;
+                        if (typeof nextWidth === 'number' && Number.isFinite(nextWidth) && nextWidth > 0) {
+                          setProgressTrackWidth(nextWidth);
+                        }
+                      }}
                       onPress={event => {
                         if (totalDurationMs <= 0) return;
                         const locX = event?.nativeEvent?.locationX;
                         if (typeof locX !== 'number' || !Number.isFinite(locX)) return;
-                        // Estimate bar width conservatively when layout isn't measured
-                        const ratio = Math.min(1, Math.max(0, locX / 160));
+                        const ratio = Math.min(1, Math.max(0, locX / Math.max(1, progressTrackWidth || 160)));
                         setSeekRequestMs(Math.round(ratio * totalDurationMs));
                       }}
                       style={styles.progressTrack}

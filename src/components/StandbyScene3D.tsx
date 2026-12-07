@@ -130,7 +130,7 @@ export function StandbyScene3D({
     return (
       <View
         pointerEvents="none"
-        style={[StyleSheet.absoluteFill, { backgroundColor: '#121212' }]}
+        style={[StyleSheet.absoluteFill, { backgroundColor: '#141414' }]}
         testID="control-standby-3d-stage"
       />
     );
@@ -149,8 +149,9 @@ function StandbyScene3DInner({
   const normalized = normalizeStandbyScene(scene);
   const [ready, setReady] = useState(false);
   const [failed, setFailed] = useState(false);
-  const [posterHidden, setPosterHidden] = useState(false);
-  const posterOpacity = useRef(new Animated.Value(1)).current;
+  const [curtainHidden, setCurtainHidden] = useState(false);
+  const curtainOpacity = useRef(new Animated.Value(1)).current;
+  const fallbackPosterOpacity = useRef(new Animated.Value(1)).current;
   const webViewRef = useRef<WebViewHandle | null>(null);
 
   const NativeWebView = Platform?.OS === 'android' ? getNativeWebView() : null;
@@ -210,18 +211,18 @@ function StandbyScene3DInner({
   useEffect(() => {
     if (!ready) return;
     if (typeof Animated.timing === 'function') {
-      Animated.timing(posterOpacity, {
+      Animated.timing(curtainOpacity, {
         toValue: 0,
-        duration: 260,
+        duration: 280,
         useNativeDriver: true,
       }).start(({ finished }) => {
-        if (finished) setPosterHidden(true);
+        if (finished) setCurtainHidden(true);
       });
     } else {
-      posterOpacity.setValue(0);
-      setPosterHidden(true);
+      curtainOpacity.setValue(0);
+      setCurtainHidden(true);
     }
-  }, [posterOpacity, ready]);
+  }, [curtainOpacity, ready]);
 
   useEffect(() => {
     if (!ready || !webViewRef.current?.injectJavaScript) return;
@@ -324,17 +325,28 @@ function StandbyScene3DInner({
           testID="control-standby-3d-webview"
         />
       ) : null}
-      {!posterHidden || !canRender3d ? (
-        <StaticPosterLayer opacity={posterOpacity} scene={normalized} />
-      ) : null}
+      {canRender3d ? (
+        !curtainHidden ? (
+          <Animated.View
+            pointerEvents="none"
+            style={[StyleSheet.absoluteFill, styles.darkCurtain, { opacity: curtainOpacity }]}
+            testID="control-standby-3d-curtain"
+          />
+        ) : null
+      ) : (
+        <StaticPosterLayer opacity={fallbackPosterOpacity} scene={normalized} />
+      )}
     </View>
   );
 }
 
 const styles = StyleSheet.create({
   webview: {
-    backgroundColor: '#06090d',
+    backgroundColor: '#141414',
     flex: 1,
+  },
+  darkCurtain: {
+    backgroundColor: '#141414',
   },
   posterImg: {
     height: '100%',

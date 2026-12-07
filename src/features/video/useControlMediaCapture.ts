@@ -70,6 +70,8 @@ export function useControlMediaCapture({
   const [mediaRevision, setMediaRevision] = useState(0);
 
   const mountedRef = useRef(true);
+  const activeRef = useRef(active);
+  activeRef.current = active;
   const sessionRef = useRef<{
     session: ActiveRecordingSession;
     camera: MediaCameraId;
@@ -231,7 +233,7 @@ export function useControlMediaCapture({
     startingRef.current = true;
     try {
       const session = await safeAdapter.startRecording({ camera, stream, rotation });
-      if (!mountedRef.current) {
+      if (!mountedRef.current || !activeRef.current) {
         await session.cancel();
         return;
       }

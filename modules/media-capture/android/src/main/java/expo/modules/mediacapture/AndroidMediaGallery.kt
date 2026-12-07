@@ -45,7 +45,7 @@ internal data class MediaGalleryEntry(
 }
 
 internal object AndroidMediaGallery {
-  private const val MAX_ITEMS = 200
+  private const val MAX_ITEMS_PER_KIND = 120
   private const val MAX_SYNC_VIDEO_THUMBS = 8
   private const val THUMB_CACHE_DIR = "doso-media-thumbs"
 
@@ -56,14 +56,14 @@ internal object AndroidMediaGallery {
     val videoEntries = ArrayList<MediaGalleryEntry>()
     val seenKeys = HashSet<String>()
 
-    // Query photos and videos into independent buckets up to MAX_ITEMS each so
-    // 200 older photos can never starve newly recorded videos before sorting.
+    // Query photos and videos into independent buckets up to MAX_ITEMS_PER_KIND each so
+    // older photos never starve newly recorded videos before sorting or merging.
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
       if (includePhotos) {
-        queryMediaStoreImages(context, photoEntries, seenKeys, MAX_ITEMS)
+        queryMediaStoreImages(context, photoEntries, seenKeys, MAX_ITEMS_PER_KIND)
       }
       if (includeVideos) {
-        queryMediaStoreVideos(context, videoEntries, seenKeys, MAX_ITEMS)
+        queryMediaStoreVideos(context, videoEntries, seenKeys, MAX_ITEMS_PER_KIND)
       }
     }
 
@@ -87,27 +87,31 @@ internal object AndroidMediaGallery {
       )
     }
 
-    val merged = ArrayList<MediaGalleryEntry>(photoEntries.size + videoEntries.size)
-    merged.addAll(photoEntries)
-    merged.addAll(videoEntries)
-    merged.sortByDescending { it.createdAtMs }
-    val limited = if (merged.size > MAX_ITEMS) merged.subList(0, MAX_ITEMS) else merged
+    photoEntries.sortByDescending { it.createdAtMs }
+    videoEntries.sortByDescending { it.createdAtMs }
+    val cappedPhotos = if (photoEntries.size > MAX_ITEMS_PER_KIND) photoEntries.subList(0, MAX_ITEMS_PER_KIND) else photoEntries
+    val cappedVideos = if (videoEntries.size > MAX_ITEMS_PER_KIND) videoEntries.subList(0, MAX_ITEMS_PER_KIND) else videoEntries
 
-    // Populate video thumbnails only for the final sorted top items (reusing disk cache for all,
+    val merged = ArrayList<MediaGalleryEntry>(cappedPhotos.size + cappedVideos.size)
+    merged.addAll(cappedPhotos)
+    merged.addAll(cappedVideos)
+    merged.sortByDescending { it.createdAtMs }
+
+    // Populate video thumbnails only for the final sorted items (reusing disk cache for all,
     // generating at most MAX_SYNC_VIDEO_THUMBS fresh frames so listing stays fast).
     var generatedCount = 0
-    return limited.map { entry ->
+    return merged.map { entry ->
       if (entry.kind != "video" || entry.thumbnailUri != null) {
         entry
       } else {
         val uri = try { Uri.parse(entry.uri) } catch (_: Throwable) { null }
-        val cacheKey = "${entry.uri}:${entry.sizeBytes}:${entry.createdAtMs}"
-        val cached = findCachedVideoThumbnail(context, cacheKey)
+        val thumbName = videoThumbCacheFileName(entry.uri, entry.sizeBytes, entry.createdAtMs, entry.durationMs)
+        val cached = findCachedVideoThumbnail(context, thumbName)
         if (cached != null) {
           entry.copy(thumbnailUri = cached)
         } else if (uri != null && generatedCount < MAX_SYNC_VIDEO_THUMBS) {
           generatedCount += 1
-          entry.copy(thumbnailUri = ensureVideoThumbnail(context, uri, cacheKey))
+          entry.copy(thumbnailUri = ensureVideoThumbnail(context, uri, entry.uri, thumbName))
         } else {
           entry
         }
@@ -278,7 +282,7 @@ internal object AndroidMediaGallery {
     val files = dir.listFiles()?.sortedByDescending { it.lastModified() } ?: return
     var added = 0
     for (file in files) {
-      if (added >= MAX_ITEMS) break
+      if (added >= MAX_ITEMS_PER_KIND) break
       if (!file.isFile || file.length() <= 0L) continue
       val lower = file.name.lowercase()
       val matches = if (kind == "photo") {
@@ -321,16 +325,38 @@ internal object AndroidMediaGallery {
     }
   }
 
-  private fun findCachedVideoThumbnail(context: Context, cacheKey: String): String? {
+  private fun videoThumbCacheFileName(uri: String, sizeBytes: Long, modifiedAtMs: Long, durationMs: Long): String {
+    val uriHash = sha1Short(uri)
+    val revHash = sha1Short("$sizeBytes:$modifiedAtMs:$durationMs")
+    return "${uriHash}_${revHash}.jpg"
+  }
+
+  private fun deleteCachedThumbnailsForUri(context: Context, rawUri: String, keepFileName: String? = null) {
+    try {
+      val cacheDir = File(context.cacheDir, THUMB_CACHE_DIR)
+      if (!cacheDir.isDirectory) return
+      val uriHash = sha1Short(rawUri)
+      val prefix = "${uriHash}_"
+      val legacyName = "${uriHash}.jpg"
+      cacheDir.listFiles()?.forEach { file ->
+        val name = file.name
+        if ((name.startsWith(prefix) || name == legacyName) && name != keepFileName) {
+          file.delete()
+        }
+      }
+    } catch (_: Throwable) {}
+  }
+
+  private fun findCachedVideoThumbnail(context: Context, thumbFileName: String): String? {
     val cacheDir = File(context.cacheDir, THUMB_CACHE_DIR)
-    val thumbFile = File(cacheDir, "${sha1Short(cacheKey)}.jpg")
+    val thumbFile = File(cacheDir, thumbFileName)
     return if (thumbFile.isFile && thumbFile.length() > 0L) Uri.fromFile(thumbFile).toString() else null
   }
 
-  private fun ensureVideoThumbnail(context: Context, uri: Uri, cacheKey: String): String? {
+  private fun ensureVideoThumbnail(context: Context, uri: Uri, rawUri: String, thumbFileName: String): String? {
     val cacheDir = File(context.cacheDir, THUMB_CACHE_DIR)
     if (!cacheDir.exists()) cacheDir.mkdirs()
-    val thumbFile = File(cacheDir, "${sha1Short(cacheKey)}.jpg")
+    val thumbFile = File(cacheDir, thumbFileName)
     if (thumbFile.exists() && thumbFile.length() > 0L) {
       return Uri.fromFile(thumbFile).toString()
     }
@@ -376,6 +402,7 @@ internal object AndroidMediaGallery {
           return null
         }
       }
+      deleteCachedThumbnailsForUri(context, rawUri, keepFileName = thumbFileName)
       Uri.fromFile(thumbFile).toString()
     } catch (_: Throwable) {
       tmpFile.delete()
@@ -487,9 +514,7 @@ internal object AndroidMediaGallery {
       }
       if (ok) {
         deletedCount += 1
-        try {
-          File(File(context.cacheDir, THUMB_CACHE_DIR), "${sha1Short(raw)}.jpg").delete()
-        } catch (_: Throwable) {}
+        deleteCachedThumbnailsForUri(context, raw)
       } else {
         failed.add(raw)
       }

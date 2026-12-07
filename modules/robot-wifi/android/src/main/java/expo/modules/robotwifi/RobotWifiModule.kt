@@ -159,6 +159,10 @@ class RobotWifiModule : Module() {
       discoverLanRobots(timeoutMs, seedHosts, promise)
     }.runOnQueue(Queues.MAIN)
 
+    AsyncFunction("probeRobotHost") { host: String, timeoutMs: Int?, promise: Promise ->
+      probeRobotHost(host, timeoutMs, promise)
+    }.runOnQueue(Queues.MAIN)
+
     AsyncFunction("stopLanDiscovery") {
       stopLanDiscovery(deliverResult = true)
     }.runOnQueue(Queues.MAIN)
@@ -462,6 +466,8 @@ class RobotWifiModule : Module() {
       return
     }
     if (currentSsid() == clean || (bound && joinedSsid == clean)) {
+      // OS-owned Wi-Fi stays unbound at process level (native LAN/gRPC sockets bind per-socket to Wi-Fi)
+      // so leaving that SSID in Android settings cannot strand the process on a dead Network handle.
       promise.resolve("already")
       return
     }
@@ -1058,6 +1064,92 @@ class RobotWifiModule : Module() {
 
     if (hasProbeWork) {
       startLanSubnetProbe(lanWifi?.network, targets, session)
+    }
+  }
+
+  /**
+   * Probes a single private IPv4 robot host (e.g. 192.168.50.1 hotspot gateway) directly
+   * without starting NSD multicast discovery or scanning the Wi-Fi subnet.
+   */
+  private fun probeRobotHost(rawHost: String, timeoutMs: Int?, promise: Promise) {
+    val context = contextOrNull()
+    if (destroyed || context == null) {
+      promise.resolve(null)
+      return
+    }
+    val cleanHost = sanitizeSeedHosts(listOf(rawHost), null).firstOrNull()
+    if (cleanHost == null) {
+      promise.resolve(null)
+      return
+    }
+    val wifi = try {
+      context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+    } catch (_: RuntimeException) {
+      null
+    }
+    val wifiOn = try {
+      @Suppress("DEPRECATION")
+      wifi?.isWifiEnabled == true
+    } catch (_: RuntimeException) {
+      false
+    }
+    if (!wifiOn) {
+      promise.resolve(null)
+      return
+    }
+    val network = (if (bound) joinedNetwork else null) ?: findLanWifiNetwork(context)?.network
+    val windowMs = (timeoutMs ?: 1200).coerceIn(300, 4000).toLong()
+    val finished = AtomicBoolean(false)
+    val pool = Executors.newSingleThreadExecutor { runnable ->
+      Thread(runnable, "doso-host-probe").apply { isDaemon = true }
+    }
+    val timeoutTask = Runnable {
+      if (finished.compareAndSet(false, true)) {
+        try { pool.shutdownNow() } catch (_: RuntimeException) {}
+        if (!destroyed) promise.resolve(null)
+      }
+    }
+    main.postDelayed(timeoutTask, windowMs)
+    try {
+      pool.execute {
+        var result: Map<String, Any?>? = null
+        try {
+          if (!destroyed && !finished.get()) {
+            val probeTimeout = minOf(windowMs.toInt(), LAN_PROBE_TIMEOUT_MS).coerceAtLeast(250)
+            val brainstem = tryTcpConnect(network, cleanHost, LAN_BRAINSTEM_PORT, probeTimeout)
+            if (!destroyed && !finished.get()) {
+              val otaOpen = when (brainstem) {
+                TcpProbeResult.OPEN -> false
+                else -> tryTcpConnect(network, cleanHost, LAN_OTA_PORT, probeTimeout) == TcpProbeResult.OPEN
+              }
+              if (brainstem == TcpProbeResult.OPEN || otaOpen) {
+                result = enrichProbedRobot(
+                  network = network,
+                  host = cleanHost,
+                  brainstemOpen = brainstem == TcpProbeResult.OPEN,
+                  otaTcpOpen = otaOpen,
+                  source = "seed",
+                  isCancelled = { destroyed || finished.get() },
+                )
+              }
+            }
+          }
+        } catch (_: RuntimeException) {
+          result = null
+        } finally {
+          main.removeCallbacks(timeoutTask)
+          if (finished.compareAndSet(false, true) && !destroyed) {
+            main.post { promise.resolve(result) }
+          }
+          try { pool.shutdown() } catch (_: RuntimeException) {}
+        }
+      }
+    } catch (_: RuntimeException) {
+      main.removeCallbacks(timeoutTask)
+      if (finished.compareAndSet(false, true) && !destroyed) {
+        promise.resolve(null)
+      }
+      try { pool.shutdownNow() } catch (_: RuntimeException) {}
     }
   }
 

@@ -62,8 +62,9 @@ export function StandbyScene3D({
   const controllerRef = useRef<Standby3dController | null>(null);
   const [ready, setReady] = useState(false);
   const [failed, setFailed] = useState(false);
-  const [posterHidden, setPosterHidden] = useState(false);
-  const posterOpacity = useRef(new Animated.Value(1)).current;
+  const [curtainHidden, setCurtainHidden] = useState(false);
+  const curtainOpacity = useRef(new Animated.Value(1)).current;
+  const fallbackPosterOpacity = useRef(new Animated.Value(1)).current;
 
   useEffect(() => {
     const hostEl = hostRef.current as unknown as HTMLElement | null;
@@ -139,18 +140,18 @@ export function StandbyScene3D({
   useEffect(() => {
     if (!ready) return;
     if (typeof Animated.timing === 'function') {
-      Animated.timing(posterOpacity, {
+      Animated.timing(curtainOpacity, {
         toValue: 0,
-        duration: 260,
+        duration: 280,
         useNativeDriver: false,
       }).start(({ finished }) => {
-        if (finished) setPosterHidden(true);
+        if (finished) setCurtainHidden(true);
       });
     } else {
-      posterOpacity.setValue(0);
-      setPosterHidden(true);
+      curtainOpacity.setValue(0);
+      setCurtainHidden(true);
     }
-  }, [posterOpacity, ready]);
+  }, [curtainOpacity, ready]);
 
   useEffect(() => {
     controllerRef.current?.setScene(normalized);
@@ -198,14 +199,23 @@ export function StandbyScene3D({
       testID="control-standby-3d-stage"
     >
       <View ref={hostRef} style={StyleSheet.absoluteFill} />
-      {!posterHidden || failed ? (
-        <StaticPosterLayer opacity={posterOpacity} scene={normalized} />
+      {failed ? (
+        <StaticPosterLayer opacity={fallbackPosterOpacity} scene={normalized} />
+      ) : !curtainHidden ? (
+        <Animated.View
+          pointerEvents="none"
+          style={[StyleSheet.absoluteFill, styles.darkCurtain, { opacity: curtainOpacity }]}
+          testID="control-standby-3d-curtain"
+        />
       ) : null}
     </View>
   );
 }
 
 const styles = StyleSheet.create({
+  darkCurtain: {
+    backgroundColor: '#141414',
+  },
   posterImg: {
     height: '100%',
     width: '100%',
