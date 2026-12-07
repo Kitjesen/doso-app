@@ -158,7 +158,7 @@ function WhepVideoElementPlayer({ stream, rotation }: { stream: VideoStream; rot
     }));
 }
 
-export const VideoPlayer = memo(function VideoPlayer({ stream, rotation }: { stream: VideoStream; rotation: number }) {
+export const VideoPlayer = memo(function VideoPlayer({ stream, rotation }: { stream: VideoStream; rotation: number; zOrder?: number }) {
   if ((stream as Partial<LoopbackSimVideoStream>)?.kind === 'doso-dev-sim-canvas') {
     return createElement(SimCanvasVideoPlayer, {
       stream: stream as LoopbackSimVideoStream,

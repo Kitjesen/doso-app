@@ -401,6 +401,20 @@ private fun slowReadDoesNotBlockControl() {
   } finally { KeyChain.release?.countDown(); KeyChain.entered = null; KeyChain.release = null; bridge.destroy() }
 }
 
+private fun openControlPreemptsReadOnlyTelemetry() {
+  val bridge = Bridge()
+  bridge.close()
+  KeyChain.entered = CountDownLatch(1); KeyChain.release = CountDownLatch(1)
+  try {
+    val read = bridge.read("readVoltage")
+    check(KeyChain.entered!!.await(1, TimeUnit.SECONDS)) { "telemetry never reached KeyChain; rejection=${read.error}" }
+    val opened = bridge.open()
+    read.rejected("cancelled")
+    KeyChain.release!!.countDown()
+    opened.success()
+  } finally { KeyChain.release?.countDown(); KeyChain.entered = null; KeyChain.release = null; bridge.destroy() }
+}
+
 private fun settledControlReentryIsNotBusy() {
   val bridge = Bridge()
   try {
@@ -581,6 +595,30 @@ private fun wifiSignalOnlyFromActiveWifi() {
 }
 
 private fun controlWifiLockLifecycle() {
+  val failedOpen = Bridge()
+  try {
+    failedOpen.close()
+    ModuleTestTransport.requestClientCertificate = false
+    failedOpen.open().rejected("unauthorized")
+    val failedLock = failedOpen.module.appContext.reactContext.wifi.lastLock
+    check(failedLock == null || !failedLock.isHeld) { "failed open must not hold low-latency WifiLock" }
+  } finally {
+    ModuleTestTransport.requestClientCertificate = true
+    failedOpen.destroy()
+  }
+
+  val connectedOpen = Bridge()
+  try {
+    connectedOpen.close()
+    connectedOpen.module.appContext.reactContext.wifi.lastLock = null
+    connectedOpen.open().success()
+    val heldOnOpen = connectedOpen.module.appContext.reactContext.wifi.lastLock!!
+    check(heldOnOpen.isHeld) { "successful openControl must acquire low-latency WifiLock" }
+    connectedOpen.definition.background()
+    (connectedOpen.field("worker").get(connectedOpen.module) as java.util.concurrent.ExecutorService).submit {}.get(2, TimeUnit.SECONDS)
+    check(!heldOnOpen.isHeld)
+  } finally { connectedOpen.destroy() }
+
   val bridge = Bridge()
   val acquire = BrainstemGrpcModule::class.java.getDeclaredMethod("acquireControlWifiLock").apply { isAccessible = true }
   try {
@@ -634,6 +672,7 @@ fun main(args: Array<String>) {
     "same-peer-four-reads-and-rejections" to ::samePeerReads,
     "lan-private-ipv4-qa-and-transport-peer-guards" to ::lanEntryGuardsAndPeer,
     "slow-read-independent-control-executor" to ::slowReadDoesNotBlockControl,
+    "open-control-preempts-read-only-telemetry" to ::openControlPreemptsReadOnlyTelemetry,
     "settled-control-success-and-failure-admit-reentry" to ::settledControlReentryIsNotBusy,
     "queued-interrupt-keeps-busy-owner" to ::queuedInterruptKeepsItsBusyOwnership,
     "close-background-destroy-cancellation" to ::lifecycleCancelsReadAndPeer,

@@ -174,6 +174,7 @@ export async function createLocalBrainstemSimServer({
   recoveryConfigured = false,
   extraModeCapabilities = [],
   recoveryDurationMs = 1800,
+  recoveryStartDelayMs = 0,
   recoveryHeartbeatTimeoutMs = 1500,
 } = {}) {
   if (host !== '127.0.0.1') {
@@ -773,37 +774,55 @@ export async function createLocalBrainstemSimServer({
       }
       return buildRecoveryStatus();
     }),
-    Start: unaryHandler(() => {
-      if (!recoveryConfigured) return buildRecoveryStatus();
-      syncRecoveryHeartbeat();
-      if (recoveryPhase < 2) {
-        recoveryReason = 5; // RECOVERY_REJECT_NOT_SELECTED
-        recoveryDetail = '尚未进入摔倒恢复';
-        return buildRecoveryStatus();
-      }
-      motorOutputEnabled = true;
-      clearRecoveryTimer();
-      recoveryPhase = 4; // RECOVERY_PHASE_GETTING_UP
-      recoveryReason = 0;
-      recoveryDetail = '正在执行摔倒起立动作';
-      recoveryHeartbeatAt = elapsedMs();
-      const applyStable = () => {
-        recoveryTimer = null;
-        if (closed) return;
-        recoveryPhase = 5; // RECOVERY_PHASE_STABLE_STAND
-        fsmKind = 2;
-        transitionKind = 0;
-        poseBlend = 1;
-        recoveryDetail = '已恢复稳定站立';
+    Start(call, callback) {
+      const execute = () => {
+        if (call.cancelled || closed) return;
+        try {
+          if (!recoveryConfigured) {
+            callback(null, buildRecoveryStatus());
+            return;
+          }
+          syncRecoveryHeartbeat();
+          if (recoveryPhase < 2) {
+            recoveryReason = 5; // RECOVERY_REJECT_NOT_SELECTED
+            recoveryDetail = '尚未进入摔倒恢复';
+            callback(null, buildRecoveryStatus());
+            return;
+          }
+          motorOutputEnabled = true;
+          clearRecoveryTimer();
+          recoveryPhase = 4; // RECOVERY_PHASE_GETTING_UP
+          recoveryReason = 0;
+          recoveryDetail = '正在执行摔倒起立动作';
+          recoveryHeartbeatAt = elapsedMs();
+          const applyStable = () => {
+            recoveryTimer = null;
+            if (closed) return;
+            recoveryPhase = 5; // RECOVERY_PHASE_STABLE_STAND
+            fsmKind = 2;
+            transitionKind = 0;
+            poseBlend = 1;
+            recoveryDetail = '已恢复稳定站立';
+          };
+          if (recoveryDurationMs <= 0) {
+            applyStable();
+          } else {
+            recoveryTimer = setTimeout(applyStable, recoveryDurationMs);
+            recoveryTimer.unref?.();
+          }
+          callback(null, buildRecoveryStatus());
+        } catch (error) {
+          callback({ code: grpc.status.INTERNAL, message: error instanceof Error ? error.message : 'sim error' });
+        }
       };
-      if (recoveryDurationMs <= 0) {
-        applyStable();
+      if (recoveryStartDelayMs > 0) {
+        const delayTimer = setTimeout(execute, recoveryStartDelayMs);
+        delayTimer.unref?.();
+        call.on('cancelled', () => clearTimeout(delayTimer));
       } else {
-        recoveryTimer = setTimeout(applyStable, recoveryDurationMs);
-        recoveryTimer.unref?.();
+        execute();
       }
-      return buildRecoveryStatus();
-    }),
+    },
     Cancel: unaryHandler(() => {
       if (!recoveryConfigured) return buildRecoveryStatus();
       clearRecoveryTimer();

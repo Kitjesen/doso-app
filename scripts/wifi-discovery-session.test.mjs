@@ -1120,19 +1120,34 @@ test('already-joined 192.168.50.1 hotspot skips redundant joinKnownHotspot even 
   hook.unmount();
 });
 
-test('pickAutoReacquireTarget switches seamlessly to robot hotspot, follows DHCP IP shift by robotId, and refuses ambiguous multi-robot LANs', () => {
+test('pickAutoReacquireTarget switches seamlessly to verified robot hotspot, follows DHCP IP shift by robotId, and refuses unverified migrations', () => {
   const reacquire = load('src/features/robot-lifecycle/autoReacquireRobot.ts', {
     './robotHotspotRules': rules,
   });
 
-  // 1. Switching phone Wi-Fi to DOSO hotspot immediately targets 192.168.50.1.
+  // 1a. Switching phone Wi-Fi to a custom DOSO-* hotspot WITHOUT a remembered previousRobotId
+  // MUST NOT auto-migrate, because provisioning allows multiple robots to share the same SSID.
+  const unverifiedHs = reacquire.pickAutoReacquireTarget({
+    currentSsid: 'DOSO-03',
+    previousHost: '192.168.66.13',
+    previousHotspotSsid: 'DOSO-03',
+  });
+  assert.equal(unverifiedHs, null);
+
+  // 1b. Switching phone Wi-Fi to the remembered robot hotspot WITH confirmed robotId targets 192.168.50.1.
   const hs = reacquire.pickAutoReacquireTarget({
     currentSsid: 'DOSO-03',
     previousHost: '192.168.66.13',
+    previousRobotId: 'THUNDER-03',
+    previousHotspotSsid: 'DOSO-03',
+    discoveredRobots: [
+      { host: '192.168.50.1', port: 13145, robotId: 'THUNDER-03', hotspotSsid: 'DOSO-03', displayName: 'THUNDER-03', brainstemReachable: true },
+    ],
   });
   assert.equal(hs?.host, '192.168.50.1');
   assert.equal(hs?.channel, 'hotspot');
   assert.equal(hs?.hotspotSsid, 'DOSO-03');
+  assert.equal(hs?.id, 'THUNDER-03');
 
   // 2. DHCP IP shift on shared office Wi-Fi matches exact previousRobotId even with multiple robots present.
   const shifted = reacquire.pickAutoReacquireTarget({
@@ -1158,13 +1173,24 @@ test('pickAutoReacquireTarget switches seamlessly to robot hotspot, follows DHCP
   });
   assert.equal(ambiguous, null);
 
-  // 4. Sole reachable robot on new LAN connects automatically.
-  const solo = reacquire.pickAutoReacquireTarget({
+  // 4. Sole reachable robot on LAN with NO remembered robotId MUST return null (even if hotspotSsid matches).
+  const unverifiedSolo = reacquire.pickAutoReacquireTarget({
     currentSsid: 'Office-5G',
     previousHost: '192.168.50.1',
     discoveredRobots: [
       { host: '192.168.66.24', port: 13145, robotId: 'THUNDER-03', displayName: 'THUNDER-03', brainstemReachable: true },
     ],
   });
-  assert.equal(solo?.host, '192.168.66.24');
+  assert.equal(unverifiedSolo, null);
+
+  // 5. Matching renamable hotspotSsid alone without previousRobotId must NOT auto-migrate on LAN.
+  const ssidOnlySolo = reacquire.pickAutoReacquireTarget({
+    currentSsid: 'Office-5G',
+    previousHost: '192.168.50.1',
+    previousHotspotSsid: 'DOSO-03',
+    discoveredRobots: [
+      { host: '192.168.66.24', port: 13145, robotId: 'THUNDER-03', hotspotSsid: 'DOSO-03', displayName: 'THUNDER-03', brainstemReachable: true },
+    ],
+  });
+  assert.equal(ssidOnlySolo, null);
 });

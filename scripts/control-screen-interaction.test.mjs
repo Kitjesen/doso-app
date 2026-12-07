@@ -62,16 +62,16 @@ const gesturePreviewAssetsStub = {
   getGesturePreviewAsset: key => (typeof key === 'string' ? { uri: `asset://gestures/${key}.gif` } : undefined),
 };
 const standbyScenesStub = {
-  DEFAULT_STANDBY_SCENE: 'forest',
+  DEFAULT_STANDBY_SCENE: 'gallery',
   STANDBY_SCENES: [
     { id: 'forest', label: '迷雾森林', shortLabel: '森林', source: { uri: 'asset://scene/cockpit-standby-forest.jpg' } },
     { id: 'charcoal', label: '炭灰影棚', shortLabel: '影棚', source: { uri: 'asset://scene/cockpit-standby-charcoal.jpg' } },
     { id: 'gallery', label: '建筑展厅', shortLabel: '展厅', source: { uri: 'asset://scene/cockpit-standby-gallery.jpg' } },
     { id: 'hangar', label: '星际舱室', shortLabel: '舱室', source: { uri: 'asset://scene/cockpit-standby-hangar.jpg' } },
   ],
-  normalizeStandbyScene: v => (v === 'charcoal' || v === 'gallery' || v === 'hangar' || v === 'forest' ? v : 'forest'),
-  getStandbySceneSpec: v => standbyScenesStub.STANDBY_SCENES.find(s => s.id === (v === 'charcoal' || v === 'gallery' || v === 'hangar' || v === 'forest' ? v : 'forest')),
-  getStandbySceneAsset: v => ({ uri: `asset://scene/cockpit-standby-${v === 'charcoal' || v === 'gallery' || v === 'hangar' || v === 'forest' ? v : 'forest'}.jpg` }),
+  normalizeStandbyScene: v => (v === 'charcoal' || v === 'gallery' || v === 'hangar' || v === 'forest' ? v : 'gallery'),
+  getStandbySceneSpec: v => standbyScenesStub.STANDBY_SCENES.find(s => s.id === (v === 'charcoal' || v === 'gallery' || v === 'hangar' || v === 'forest' ? v : 'gallery')),
+  getStandbySceneAsset: v => ({ uri: `asset://scene/cockpit-standby-${v === 'charcoal' || v === 'gallery' || v === 'hangar' || v === 'forest' ? v : 'gallery'}.jpg` }),
 };
 const hudAnimatedStub = {
   Value: class { setValue() { } interpolate() { return 0; } },
@@ -209,7 +209,7 @@ vm.runInNewContext(ts.transpileModule(readFileSync(new URL('../src/features/cont
 // Executes the real ControlScreen state, handlers and lifecycle effects. The joystick
 // responder math and native layout have their own focused tests; this harness invokes
 // the real child props that ControlScreen supplies to the joystick pair.
-function mount({ dev = true, initialAppState = 'active', dimensions = { fontScale: 1, height: 844, width: 390 }, layoutLoad = async () => joystickLayoutModule.exports.createDefaultJoystickLayoutPreferences(), layoutSave = async () => { }, navigationInset = async () => 0, voiceFetch = async () => ({ status: 503, json: async () => ({ error: 'unavailable' }) }), ...overrides } = {}) {
+function mount({ dev = true, initialAppState = 'active', skipInitialLayout = false, dimensions = { fontScale: 1, height: 844, width: 390 }, layoutLoad = async () => joystickLayoutModule.exports.createDefaultJoystickLayoutPreferences(), layoutSave = async () => { }, navigationInset = async () => 0, voiceFetch = async () => ({ status: 503, json: async () => ({ error: 'unavailable' }) }), ...overrides } = {}) {
   const slots = [];
   const effects = [];
   const pendingEffects = [];
@@ -304,6 +304,7 @@ function mount({ dev = true, initialAppState = 'active', dimensions = { fontScal
     getStandbyDriveInput: () => standbyDriveCurrent,
     subscribeStandbyDriveInput: () => () => { },
   };
+  let storedControlPrefs = controlPrefsModule.exports.createDefaultControlPreferences();
   const dependencies = {
     '../components/standby3d/standbyDriveBus': standbyDriveBusStub,
     '../features/control/useControlRobotVideo': { useControlRobotVideo: () => ({}) },
@@ -317,6 +318,9 @@ function mount({ dev = true, initialAppState = 'active', dimensions = { fontScal
     },
     '../features/app-update/promptAppUpdate': {
       checkAndPromptAppUpdate: async () => { },
+      formatAppUpdateCheckError: () => '检查更新失败',
+      formatAppUpdateDownloadError: () => '下载更新失败',
+      getInstalledAppVersionLabel: () => '0.0.24 (24)',
       openApkDownload: async () => { },
     },
     '../features/control/useKeepScreenAwake': { useKeepScreenAwake: active => { keepAwakeCalls.push(Boolean(active)); } },
@@ -357,8 +361,12 @@ function mount({ dev = true, initialAppState = 'active', dimensions = { fontScal
     '../features/control/g20InputModel': g20Module.exports,
     '../features/control/controlPreferences': {
       ...controlPrefsModule.exports,
-      loadControlPreferences: async () => controlPrefsModule.exports.createDefaultControlPreferences(),
-      saveControlPreferences: async () => { },
+      loadControlPreferences: async () => storedControlPrefs,
+      saveControlPreferences: async (next) => { storedControlPrefs = controlPrefsModule.exports.normalizeControlPreferences(next); },
+      patchControlPreferences: async (patch) => {
+        storedControlPrefs = controlPrefsModule.exports.normalizeControlPreferences({ ...storedControlPrefs, ...patch, version: 1 });
+        return storedControlPrefs;
+      },
       estimateClientStorageGb: async () => ({ usedGb: 1.2, totalGb: 32 }),
     },
     '../components/AppText': { Text: 'Text', TextInput: 'TextInput' },
@@ -542,6 +550,9 @@ function mount({ dev = true, initialAppState = 'active', dimensions = { fontScal
       available: false,
       origin: null,
       state: null,
+      controlState: null,
+      controlBadge: null,
+      controlCue: null,
       modeLabel: '避障遥控',
       modeTone: 'normal',
       panelOpen: false,
@@ -550,11 +561,16 @@ function mount({ dev = true, initialAppState = 'active', dimensions = { fontScal
       maps: [],
       mapsLoading: false,
       pickingMap: false,
+      localization: null,
+      mapSave: { phase: 'idle', operationId: null, mapName: null, stageLabel: null, progress: null, error: null },
       setPickingMap() { },
       refreshMaps: async () => [],
       switchMode: async () => { },
       toggleAvoid: async () => { },
       stopMode: async () => { },
+      saveMap: async () => false,
+      cancelMapSave: async () => { },
+      clearMapSave() { },
       onEstop() { },
       resetEstop: async () => { },
       onManualTakeover() { },
@@ -562,6 +578,15 @@ function mount({ dev = true, initialAppState = 'active', dimensions = { fontScal
   };
   dependencies['../components/LingtuModePanel'] = {
     LingtuModePanel: 'LingtuModePanel',
+  };
+  dependencies['../components/LingtuMapPickerModal'] = {
+    LingtuMapPickerModal: 'LingtuMapPickerModal',
+  };
+  dependencies['../components/MediaGalleryModal'] = {
+    MediaGalleryModal: 'MediaGalleryModal',
+  };
+  dependencies['../services/controlMediaGallery'] = {
+    isMediaGalleryAvailable: () => false,
   };
 
   const statusBentoModule = { exports: {} };
@@ -641,8 +666,10 @@ function mount({ dev = true, initialAppState = 'active', dimensions = { fontScal
   }
 
   render();
-  nodes.find(node => node.props?.testID === 'control-surface').props.onLayout({ nativeEvent: { layout: dimensions } });
-  render();
+  if (!skipInitialLayout) {
+    nodes.find(node => node.props?.testID === 'control-surface').props.onLayout({ nativeEvent: { layout: dimensions } });
+    render();
+  }
   const find = testID => nodes.find(node => node.props?.testID === testID);
   return {
     ControlJoystickPair,
@@ -1272,7 +1299,7 @@ test('production control center exposes truthful status and offline preview stic
   for (const entry of ['map', 'tasks', 'routes', 'connection']) assert.ok(screen.find(`control-open-${entry}`));
   assert.equal(screen.find('control-recall').props.disabled, true);
   assert.ok(screen.find('control-terrain-mode'));
-  for (const mode of ['flat', 'stairs', 'platform']) assert.equal(screen.find(`control-terrain-mode-${mode}`).props.disabled, true);
+  for (const mode of ['flat', 'stairs', 'platform', 'spin', 'jump', 'runjump']) assert.equal(screen.find(`control-terrain-mode-${mode}`).props.disabled, true);
   assert.equal(typeof screen.find('control-terrain-mode-recovery').props.onPress, 'function');
   assert.equal(screen.find('control-preview-toggle'), undefined);
   assert.equal(screen.find('control-stop-disabled'), undefined);
@@ -1552,7 +1579,11 @@ test('real control session feeds slot buttons and dispatches the advertised ID i
     if (landscape) { openSettings(screen, 'control-open-policy'); screen.render(); }
     const prefix = landscape ? 'control-mode-' : 'control-terrain-mode-';
     assert.equal(screen.find(`${prefix}flat`).props.disabled, true);
-    assert.equal(screen.find(`${prefix}platform`).props.disabled, true);
+    if (landscape) {
+      assert.equal(screen.find('control-mode-platform').props.disabled, true);
+    } else {
+      assert.equal(screen.find('control-terrain-mode-platform'), undefined);
+    }
     assert.equal(screen.find(`${prefix}stairs`).props.disabled, false);
     screen.find(`${prefix}stairs`).props.onPress(); screen.render();
     assert.equal(calls.length, 0);
@@ -1592,6 +1623,8 @@ test('landscape mode entry opens real policy selection without executing a polic
   assert.equal(screen.find('control-mode-flat').props.disabled, false);
   assert.equal(screen.find('control-mode-stairs').props.disabled, true);
   assert.equal(screen.find('control-mode-platform').props.disabled, true);
+  assert.equal(screen.find('control-mode-spin').props.disabled, true);
+  assert.equal(screen.find('control-mode-jump').props.disabled, true);
   assert.equal(screen.find('control-mode-recovery'), undefined);
   assert.equal(called, 0);
   assert.equal(screen.pair.disabled, true);
@@ -2643,6 +2676,35 @@ test('touch release uses the neutral callback and blocked posture has a visible 
   screen.unmount();
 });
 
+function expandHudModes(screen) {
+  const toggle = screen.find('control-hud-mode-drawer-toggle');
+  if (toggle && !toggle.props.accessibilityState?.expanded) {
+    toggle.props.onPress();
+    screen.render();
+  }
+}
+
+function expandPrimaryDock(screen) {
+  const toggle = screen.find('control-hud-primary-dock-toggle');
+  if (toggle && toggle.props.accessibilityState?.expanded === false) {
+    toggle.props.onPress();
+    screen.render();
+  }
+}
+
+function expandCameraDock(screen) {
+  const toggle = screen.find('control-hud-camera-dock-toggle');
+  if (toggle && toggle.props.accessibilityState?.expanded === false) {
+    toggle.props.onPress();
+    screen.render();
+  }
+}
+
+function expandBottomDocks(screen) {
+  expandPrimaryDock(screen);
+  expandCameraDock(screen);
+}
+
 function selectLeftCategory(screen, category) {
   if (category === 'policy') {
     if (screen.find('control-hud-action-dock')) {
@@ -2722,9 +2784,10 @@ test('receiving landscape video renders G20 HUD controls and confirms eligible t
   assert.equal(screen.pair.right.axis, 'x');
   assert.equal(screen.pair.left.axis, 'xy');
   assert.match(screen.copy, /THUNDER-01/); assert.match(screen.copy, /已连接/);
-  assert.match(screen.copy, /本设备控制/);
-  assert.match(screen.copy, /设备已解锁/);
+  assert.equal(screen.find('control-hud-local-control'), undefined, 'Redundant local-control tag is removed from driving HUD');
+  assert.equal(screen.find('control-hud-unlocked'), undefined, 'Redundant unlocked tag is removed from driving HUD');
   assert.match(screen.find('control-hud-battery-bar').props.children ? screen.copy : '', /80%/);
+  expandHudModes(screen);
   assert.ok(screen.find('control-hud-terrain-capsule-flat'));
   assert.match(screen.copy, /平地/);
   assert.match(screen.copy, /楼梯/);
@@ -2777,6 +2840,7 @@ test('receiving landscape video renders G20 HUD controls and confirms eligible t
   assert.equal(screen.find('control-hud-local-control'), undefined);
   screen.render({ safetyLock: false, runtimeState: terrainRuntime });
   selectLeftCategory(screen, 'policy');
+  expandHudModes(screen);
   screen.find('control-hud-terrain-capsule-stairs').props.onPress();
   await screen.settle();
   assert.deepEqual(policies, ['stairs'], 'Row 3 HUD terrain capsules switch immediately on 1 tap without modal confirmation');
@@ -3626,11 +3690,14 @@ test('body height panel enforces safety guards, dynamic robot range, mutual excl
     onRefreshBodyHeight: async () => { refreshes += 1; },
   });
 
-  // 1. Disconnected: 升降 sits directly in Row 3 alongside 平地/楼梯/高台; bottom dock stays clean; 1-tap opens vertical left-edge rail.
+  // 1. Disconnected: 升降 sits directly in Row 3 alongside 平地/楼梯/高台; bottom dock starts collapsed cleanly; expanding shows 趴下 on dock.
   assert.equal(screen.find('control-hud-height-toggle'), undefined);
   assert.equal(screen.find('control-hud-category-posture'), undefined);
   assert.equal(screen.find('control-hud-posture-height'), undefined);
+  assert.equal(screen.find('control-hud-primary-dock-toggle').props.accessibilityState.expanded, false);
+  expandPrimaryDock(screen);
   assert.ok(screen.find('control-hud-posture-prone'), '趴下 sits directly on bottom posture dock');
+  expandHudModes(screen);
   assert.ok(screen.find('control-hud-terrain-capsule-height'), '升降 sits at peer level with 平地/楼梯/高台');
   screen.find('control-hud-terrain-capsule-height').props.onPress();
   screen.render();
@@ -3864,6 +3931,7 @@ test('gesture deck retries onListGestures when initial fetch failed transiently 
   assert.equal(attempts, 1);
 
   // Opening the action deck triggers a retry and enables execution once synced.
+  expandPrimaryDock(screen);
   screen.find('control-hud-category-action').props.onPress();
   screen.render();
   await screen.settle();
@@ -3890,6 +3958,7 @@ test('gesture deck retries onListGestures when initial fetch failed transiently 
   });
   await unimplScreen.settle();
   assert.equal(unimplAttempts, 1);
+  expandPrimaryDock(unimplScreen);
   unimplScreen.find('control-hud-category-action').props.onPress();
   unimplScreen.render();
   await unimplScreen.settle();
@@ -3978,7 +4047,7 @@ test('floating Status Bento B card stays on ControlScreen, toggles IMU callback,
 
   // Seamless standby-to-live-video handoff: connecting keeps 3D standby visible underneath with buffering media hidden (opacity 0).
   screen.render({ video: { id: 'cam-1', phase: 'connecting' }, videoSurface: 'plate' });
-  assert.ok(screen.find('control-hud-standby-scene-forest'));
+  assert.ok(screen.find('control-hud-standby-scene-gallery'));
   assert.ok(screen.find('control-media-stage'));
   assert.equal(flat(screen.find('control-media-stage').props.style).opacity, 0);
   assert.ok(screen.find('control-hud-video-empty'));
@@ -3986,7 +4055,7 @@ test('floating Status Bento B card stays on ControlScreen, toggles IMU callback,
 
   // The moment first live frame arrives (phase === 'receiving'), standby yields cleanly and live video reveals.
   screen.render({ video: { id: 'cam-1', phase: 'receiving' }, videoSurface: 'plate' });
-  assert.equal(screen.find('control-hud-standby-scene-forest'), undefined);
+  assert.equal(screen.find('control-hud-standby-scene-gallery'), undefined);
   assert.ok(screen.find('control-media-stage'));
   assert.notEqual(flat(screen.find('control-media-stage').props.style).opacity, 0);
   assert.equal(screen.find('control-hud-video-empty'), undefined);
@@ -4125,6 +4194,7 @@ test('proactive alert banner, physical auto-hide discs, unified openSettingsSign
   await screen.settle();
 
   // 5. Tactile haptics: confirm on stand, step on speed limit & body height, estop on 急停.
+  expandPrimaryDock(screen);
   screen.find('control-hud-quick-stand').props.onPress();
   screen.render();
   assert.equal(stood, 1);
@@ -4151,6 +4221,7 @@ test('proactive alert banner, physical auto-hide discs, unified openSettingsSign
   screen.render();
   assert.equal(screen.hapticCalls.filter(k => k === 'step').length, 1);
 
+  expandHudModes(screen);
   screen.find('control-hud-terrain-capsule-height').props.onPress();
   screen.render();
   screen.find('control-hud-height-inc').props.onPress();
@@ -4206,14 +4277,14 @@ test('proactive alert banner, physical auto-hide discs, unified openSettingsSign
   screen.unmount();
 });
 
-test('FSD matte charcoal 4-scene standby backdrop (forest default), 5-tab settings, hotspot radar, and 2-column Action Studio exclude fall recovery & jargon', async () => {
+test('FSD matte charcoal 4-scene standby backdrop (gallery default), 5-tab settings, hotspot radar, and 2-column Action Studio exclude fall recovery & jargon', async () => {
   const defaults = controlPrefsModule.exports.createDefaultControlPreferences();
-  assert.equal(defaults.standbyScene, 'forest');
+  assert.equal(defaults.standbyScene, 'gallery');
   assert.equal(defaults.accentTone, 'graphite');
   assert.equal(controlPrefsModule.exports.normalizeControlPreferences({ standbyScene: 'charcoal' }).standbyScene, 'charcoal');
   assert.equal(controlPrefsModule.exports.normalizeControlPreferences({ standbyScene: 'gallery' }).standbyScene, 'gallery');
   assert.equal(controlPrefsModule.exports.normalizeControlPreferences({ standbyScene: 'hangar' }).standbyScene, 'hangar');
-  assert.equal(controlPrefsModule.exports.normalizeControlPreferences({ standbyScene: 'aurora' }).standbyScene, 'forest');
+  assert.equal(controlPrefsModule.exports.normalizeControlPreferences({ standbyScene: 'aurora' }).standbyScene, 'gallery');
   assert.equal(controlPrefsModule.exports.normalizeControlPreferences({ accentTone: 'fsdBlue' }).accentTone, 'fsdBlue');
   assert.equal(controlPrefsModule.exports.normalizeControlPreferences({ accentTone: 'neon' }).accentTone, 'graphite');
 
@@ -4247,8 +4318,11 @@ test('FSD matte charcoal 4-scene standby backdrop (forest default), 5-tab settin
   });
   await screen.settle();
 
-  // Default forest standby backdrop renders when live video is absent, and 摔倒恢复 is promoted directly onto center dock.
-  assert.ok(screen.find('control-hud-standby-scene-forest'));
+  // Default gallery standby backdrop renders when live video is absent, bottom docks start collapsed, and 摔倒恢复 is promoted directly onto center dock.
+  assert.ok(screen.find('control-hud-standby-scene-gallery'));
+  assert.equal(screen.find('control-hud-primary-dock-toggle').props.accessibilityState.expanded, false);
+  assert.equal(screen.find('control-hud-camera-dock-toggle').props.accessibilityState.expanded, false);
+  expandPrimaryDock(screen);
   assert.ok(screen.find('control-hud-posture-recover'));
 
   // Action Studio excludes 摔倒恢复 and hides duration seconds + left telemetry.
@@ -4670,9 +4744,12 @@ test('Multi-size phone screens adapt cleanly without overflow and enforce monoto
     const stopStyle = flat(typeof stopStyleProp === 'function' ? stopStyleProp({ pressed: false }) : stopStyleProp);
     assert.ok(stopStyle.marginLeft >= 6, `${vp.name}: E-Stop keeps separation margin from status pill`);
 
-    // 2. Bottom docks stay mounted across every phone width and compact camera rail hides text only on ultra-narrow (<640dp).
+    // 2. Bottom docks stay mounted (collapsed initially with landscapeDocksExpanded=false, then expandable) and compact camera rail hides text only on ultra-narrow (<640dp).
     assert.ok(screen.find('control-hud-primary-card'), `${vp.name}: primary dock`);
     assert.ok(screen.find('control-hud-camera-rail'), `${vp.name}: camera rail`);
+    assert.equal(screen.find('control-hud-primary-dock-toggle').props.accessibilityState.expanded, false, `${vp.name}: primary dock starts collapsed`);
+    assert.equal(screen.find('control-hud-camera-dock-toggle').props.accessibilityState.expanded, false, `${vp.name}: camera dock starts collapsed`);
+    expandBottomDocks(screen);
     assert.ok(screen.find('control-hud-photo-capture'), `${vp.name}: capture button`);
     assert.ok(screen.find('control-hud-voice-toggle'), `${vp.name}: voice bot orb`);
 
@@ -4841,13 +4918,13 @@ test('interactive 3D standby scene accepts open-stage drag while reserving joyst
   });
   await screen.settle();
 
-  const standbyWrapper = screen.find('control-hud-standby-scene-forest');
+  const standbyWrapper = screen.find('control-hud-standby-scene-gallery');
   assert.ok(standbyWrapper, 'renders standby scene layer when disconnected');
   assert.equal(standbyWrapper.props.pointerEvents, 'auto');
   const scene3d = standbyWrapper.props.children;
   assert.equal(scene3d.type, 'StandbyScene3D');
   assert.equal(scene3d.props.interactive, true);
-  assert.equal(scene3d.props.scene, 'forest');
+  assert.equal(scene3d.props.scene, 'gallery');
 
   // Trigger stick-frame layout so configuredJoystickLayout becomes usable, then verify center pass-through prop.
   screen.find('control-immersive-sticks').props.onLayout({ nativeEvent: { layout: { width: 812, height: 240 } } });
@@ -4871,7 +4948,7 @@ test('interactive 3D standby scene accepts open-stage drag while reserving joyst
   // Opening Settings disables 3D drag capture behind the modal without unmounting theme preview.
   screen.find('control-hud-settings').props.onPress();
   screen.render();
-  const standbyUnderModal = screen.find('control-hud-standby-scene-forest');
+  const standbyUnderModal = screen.find('control-hud-standby-scene-gallery');
   assert.ok(standbyUnderModal);
   assert.equal(standbyUnderModal.props.pointerEvents, 'none');
   assert.equal(standbyUnderModal.props.children.props.interactive, false);
@@ -4879,12 +4956,12 @@ test('interactive 3D standby scene accepts open-stage drag while reserving joyst
   // Closing Settings restores 3D interactivity.
   screen.find('control-settings-background').props.onPress({ target: 'backdrop', currentTarget: 'backdrop' });
   screen.render();
-  assert.equal(screen.find('control-hud-standby-scene-forest').props.pointerEvents, 'auto');
-  assert.equal(screen.find('control-hud-standby-scene-forest').props.children.props.interactive, true);
+  assert.equal(screen.find('control-hud-standby-scene-gallery').props.pointerEvents, 'auto');
+  assert.equal(screen.find('control-hud-standby-scene-gallery').props.children.props.interactive, true);
 
   // Once live video receives frames, standby 3D unmounts completely and joystick claims full floating zones.
   screen.render({ connected: true, video: { id: 'cam-1', phase: 'receiving' }, videoSurface: 'plate' });
-  assert.equal(screen.find('control-hud-standby-scene-forest'), undefined);
+  assert.equal(screen.find('control-hud-standby-scene-gallery'), undefined);
   assert.equal(screen.find('control-immersive-sticks').props.children.props.reserveCenterForBackdrop, false);
   screen.unmount();
 });
@@ -5001,6 +5078,7 @@ test('G20 and landscape HUD keep notifications strictly below top bar, clear of 
     assert.equal(screen.find('control-hud-notice'), undefined, `${vp.name}: blocked joystick notice auto-dismisses`);
 
     // 2. Dual-camera PiP open: notice stack right corridor shifts clear of PiP window.
+    expandBottomDocks(screen);
     screen.find('control-hud-camera-count-toggle').props.onPress();
     screen.render();
     const pipStyle = flat(screen.find('control-hud-pip-window').props.style);
@@ -5014,7 +5092,7 @@ test('G20 and landscape HUD keep notifications strictly below top bar, clear of 
     screen.render();
     const speedBarStyle = flat(screen.find('control-hud-speed-limit-bar').props.style);
     if (effH < 410) {
-      assert.ok(speedBarStyle.top >= 126, `${vp.name}: speed limit bar top ${speedBarStyle.top} clears Row 4`);
+      assert.ok(speedBarStyle.top >= 88, `${vp.name}: speed limit bar top ${speedBarStyle.top} clears Row 2/3`);
     }
     screen.find('control-hud-speed-limit-toggle').props.onPress();
     screen.render();
@@ -5085,6 +5163,7 @@ test('G20 and landscape HUD keep notifications strictly below top bar, clear of 
     screen.render();
 
     // 7. Vertical left-edge 升降 rail: opens via Row 3 升降 mode capsule, suppresses passive prompt, anchors active hudNotice at bottom-center, and never shifts rail top.
+    expandHudModes(screen);
     screen.find('control-hud-terrain-capsule-height').props.onPress();
     screen.render();
     const overlayStackBefore = flat(screen.find('control-hud-overlay-stack').props.style);
@@ -5104,6 +5183,7 @@ test('G20 fullscreen, prominent status pill, zeroing tutorial, G20 switch, Andro
   let g20Starts = 0;
   const quickConnectCalls = [];
   const sitCalls = [];
+  const disableMotorCalls = [];
   const setZeroCalls = [];
   const hardware = physicalFixture();
   hardware.controller.state = {
@@ -5137,11 +5217,13 @@ test('G20 fullscreen, prominent status pill, zeroing tutorial, G20 switch, Andro
     },
     operationReadiness: {
       sit: { ready: true },
+      disableMotor: { ready: true },
       setZero: { ready: true },
       stop: { ready: true },
     },
     operationCallbacks: {
       sit() { sitCalls.push('sit'); },
+      disableMotor() { disableMotorCalls.push('disableMotor'); },
       setZero() { setZeroCalls.push('setZero'); },
       stop() {},
     },
@@ -5201,9 +5283,35 @@ test('G20 fullscreen, prominent status pill, zeroing tutorial, G20 switch, Andro
   assert.ok(screen.find('control-zeroing-quick-sit'), 'standing robot exposes quick-sit button inside zeroing guide');
   screen.find('control-zeroing-quick-sit').props.onPress();
   screen.render();
-  assert.equal(sitCalls.length, 1, 'quick-sit inside zeroing tutorial closes settings and dispatches sit');
+  assert.equal(sitCalls.length, 1, 'quick-sit inside zeroing tutorial dispatches sit');
+  assert.ok(screen.find('control-settings-subview-zeroing'), 'quick-sit keeps zeroing tutorial open');
 
-  // Once robot settles into sitting posture, re-open zeroing tutorial and submit -> safety confirmation dialog.
+  // Standing -> sitting (with motors enabled) keeps zeroing tutorial open and exposes quick disable-motor CTA.
+  screen.render({
+    runtimeState: {
+      controlLink: 'connected',
+      controlAuthority: 'not-held',
+      controlOwner: 'none',
+      motorState: 'enabled',
+      posture: 'sitting',
+      faultStatus: 'clear',
+      battery: { voltageV: 56.1 },
+      joints: [{ id: '0', label: '右前髋', source: 'device', online: true, temperatureC: 29 }],
+    },
+  });
+  await screen.settle();
+  const quickDisableBtn = screen.find('control-zeroing-quick-disable-motor');
+  assert.ok(quickDisableBtn, 'sitting enabled robot exposes quick disable-motor button inside zeroing guide');
+  quickDisableBtn.props.onPress();
+  screen.render();
+  assert.equal(disableMotorCalls.length, 0, 'quick disable-motor inside zeroing tutorial requires confirmation first');
+  assert.ok(screen.find('control-immersive-confirm'), 'quick disable-motor opens safety confirmation dialog');
+  screen.find('control-immersive-confirm').props.onPress();
+  await screen.settle();
+  assert.equal(disableMotorCalls.length, 1, 'confirming quick disable-motor inside zeroing tutorial dispatches disableMotor');
+  assert.ok(screen.find('control-settings-subview-zeroing'), 'quick disable-motor keeps zeroing tutorial open');
+
+  // Once robot settles into sitting + disabled posture, submit directly inside open zeroing tutorial -> safety confirmation dialog.
   screen.render({
     runtimeState: {
       controlLink: 'connected',
@@ -5217,12 +5325,6 @@ test('G20 fullscreen, prominent status pill, zeroing tutorial, G20 switch, Andro
     },
   });
   await screen.settle();
-  screen.find('control-hud-settings').props.onPress();
-  screen.render();
-  screen.find('control-settings-tab-机器狗维护').props.onPress();
-  screen.render();
-  screen.find('control-settings-zeroing-guide').props.onPress();
-  screen.render();
   screen.find('control-zeroing-guide-submit').props.onPress();
   screen.render();
   assert.ok(screen.find('control-immersive-confirm'), 'zeroing tutorial submit goes through safety confirmation');
@@ -5386,6 +5488,7 @@ test('gestures, policy switches in stationary walking, clearMotorFault, and norm
       speed: { linearMps: 0, lateralMps: 0, yawRps: 0, source: 'device' },
     },
   });
+  expandHudModes(screen);
   screen.find('control-hud-terrain-capsule-stairs').props.onPress();
   await screen.settle();
   screen.render({
@@ -5547,5 +5650,1103 @@ test('G20 physical stop triggers Brainstem emergency stop without local lease, d
     assert.equal(screen.find('control-hud-depth-toggle').props.accessibilityState?.selected, false);
   }
 
+  screen.unmount();
+});
+
+test('HUD hides misleading avoid toggle, shows control_state badge/cue, and maps yunzhuo_avoid to 遥控避障中', async () => {
+  const screen = mount({
+    dev: false,
+    landscapeDocksExpanded: false,
+    dimensions: { width: 960, height: 600, fontScale: 1 },
+    connected: true,
+    manualControlBlockedReason: '其他设备操控中',
+    runtimeState: {
+      controlLink: 'connected',
+      controlAuthority: 'not-held',
+      controlOwner: 'remote',
+      motorState: 'enabled',
+      posture: 'standing',
+      faultStatus: 'clear',
+    },
+    bodyHeight: {
+      available: true,
+      modeId: 'height',
+      active: false,
+      supported: true,
+      currentHeightM: 0.375,
+      targetHeightM: 0.375,
+      defaultHeightM: 0.375,
+      minHeightM: 0.15,
+      maxHeightM: 0.50,
+      rateMps: 0.1,
+    },
+    onSetBodyHeightMode: async () => { },
+    onSetBodyHeight: async () => { },
+    lingtuControl: {
+      available: true,
+      origin: 'http://192.168.66.13:5050',
+      state: {
+        mode: 'teleop_avoid',
+        activeMap: null,
+        teleopAvoid: true,
+        mapSaveAllowed: false,
+        switching: false,
+        estopActive: false,
+        availableModes: ['teleop', 'teleop_avoid', 'map', 'nav', 'explore'],
+        controlState: {
+          owner: 'yunzhuo_avoid',
+          delegated: true,
+          awaitCenterUnlock: true,
+          delegationDegraded: false,
+        },
+      },
+      controlState: {
+        owner: 'yunzhuo_avoid',
+        delegated: true,
+        awaitCenterUnlock: true,
+        delegationDegraded: false,
+      },
+      controlBadge: { label: '遥控避障', tone: 'ok' },
+      controlCue: { label: '摇杆回中解锁', tone: 'warn' },
+      localization: null,
+      mapSave: { phase: 'idle', operationId: null, mapName: null, stageLabel: null, progress: null, error: null },
+      modeLabel: '避障遥控',
+      modeTone: 'normal',
+      panelOpen: false,
+      setPanelOpen() { },
+      busy: false,
+      maps: [],
+      mapsLoading: false,
+      pickingMap: false,
+      setPickingMap() { },
+      refreshMaps: async () => [],
+      switchMode: async () => { },
+      toggleAvoid: async () => { },
+      stopMode: async () => { },
+      saveMap: async () => false,
+      cancelMapSave: async () => { },
+      clearMapSave() { },
+      onEstop() { },
+      resetEstop: async () => { },
+      onManualTakeover() { },
+    },
+  });
+  await screen.settle();
+
+  // User-selected layout: unified LingTu left tick rail (modes + inline 避障) mounts inside left telemetry.
+  const leftTelemetry = screen.find('control-hud-left-telemetry');
+  assert.ok(leftTelemetry);
+  const lingtuOverlay = screen.find('control-lingtu-overlay');
+  assert.ok(lingtuOverlay);
+  assert.equal(lingtuOverlay.props.children?.props?.controller?.state?.mode, 'teleop_avoid');
+  assert.equal(typeof lingtuOverlay.props.children?.props?.controller?.toggleAvoid, 'function');
+
+  // Concise control badge and unlock cue render cleanly.
+  assert.ok(screen.find('control-hud-lingtu-owner'));
+  assert.match(screen.copy, /遥控避障/);
+  assert.ok(screen.find('control-hud-lingtu-cue'));
+  assert.match(screen.copy, /摇杆回中解锁/);
+
+  // Body height rail reports 遥控避障中 instead of misleading 其他设备操控中.
+  expandHudModes(screen);
+  screen.find('control-hud-terrain-capsule-height').props.onPress();
+  screen.render();
+  assert.equal(screen.find('control-hud-height-hint').props.children, '遥控避障中');
+  assert.doesNotMatch(screen.copy, /其他设备操控中|需自动充电桩/);
+
+  screen.unmount();
+});
+
+test('P0-A/P0-D: G20 physical stop works in touch mode, overlays block sticks, and autonomous nav takeover gates motion', async () => {
+  const hardware = physicalFixture();
+  let stops = 0;
+  let lingtuEstops = 0;
+  let takeovers = 0;
+  let stickSends = 0;
+  const screen = mount({
+    dev: false,
+    landscapeDocksExpanded: false,
+    dimensions: { width: 960, height: 600, fontScale: 1 },
+    connected: true,
+    inputSource: 'touch',
+    g20Controller: hardware.controller,
+    runtimeState: {
+      controlLink: 'connected',
+      controlAuthority: 'not-held',
+      controlOwner: 'remote',
+      motorState: 'enabled',
+      fsmState: 'walking',
+      posture: 'standing',
+      faultStatus: 'clear',
+    },
+    operationReadiness: {
+      stop: { ready: true },
+    },
+    operationCallbacks: {
+      stop: async () => { stops += 1; },
+    },
+    productionInput: {
+      ready: false,
+      touchReady: false,
+      onDrive() {},
+      onTurn() {},
+      onSticks() { stickSends += 1; },
+      onInterrupt() {},
+    },
+    lingtuControl: {
+      available: true,
+      origin: 'http://192.168.50.1:5050',
+      state: {
+        mode: 'nav',
+        activeMap: 'lab_floor_1',
+        teleopAvoid: false,
+        mapSaveAllowed: false,
+        switching: false,
+        estopActive: false,
+        availableModes: ['teleop', 'nav', 'explore'],
+        controlState: { owner: 'autonomy', delegated: false, awaitCenterUnlock: false, delegationDegraded: false },
+      },
+      controlState: { owner: 'autonomy', delegated: false, awaitCenterUnlock: false, delegationDegraded: false },
+      controlBadge: { label: '自主运行', tone: 'ok' },
+      controlCue: null,
+      localization: null,
+      mapSave: { phase: 'idle', operationId: null, mapName: null, stageLabel: null, progress: null, error: null },
+      modeLabel: '导航',
+      modeTone: 'active',
+      panelOpen: false,
+      setPanelOpen() {},
+      busy: false,
+      maps: ['lab_floor_1'],
+      mapsLoading: false,
+      pickingMap: false,
+      setPickingMap() {},
+      refreshMaps: async () => ['lab_floor_1'],
+      switchMode: async () => true,
+      toggleAvoid: async () => {},
+      stopMode: async () => true,
+      saveMap: async () => false,
+      cancelMapSave: async () => {},
+      clearMapSave() {},
+      onEstop: async () => { lingtuEstops += 1; return 'unconfirmed'; },
+      resetEstop: async () => {},
+      onManualTakeover: async () => { takeovers += 1; return false; },
+    },
+  });
+  await screen.settle();
+
+  // 1. Calibrated fresh G20 physical stop key MUST trigger BOTH Brainstem & LingTu E-STOP even in touch input mode!
+  hardware.sample({ pressed: ['stop'] });
+  await screen.settle();
+  assert.equal(stops, 1, 'G20 physical stop must trigger Brainstem stop in touch mode');
+  assert.equal(lingtuEstops, 1, 'G20 physical stop must trigger LingTu E-STOP in touch mode');
+
+  // 2. Switch to physical mode while LingTu is in autonomous nav & Brainstem controlOwner='remote':
+  //    deflecting stick MUST invoke onManualTakeover without sending non-zero stick commands in the same tick!
+  screen.render({ inputSource: 'physical' });
+  hardware.sample({ neutral: true });
+  hardware.sample({ moving: true });
+  await screen.settle();
+  assert.equal(takeovers, 1, 'physical stick deflection during autonomous nav must trigger takeover even when controlOwner=remote');
+  assert.equal(stickSends, 0, 'non-zero stick samples must not be sent while autonomous exit is unconfirmed');
+
+  // 3. When 3D map picker is open (pickingMap=true), physical sticks are blocked even in teleop!
+  screen.render({
+    inputSource: 'physical',
+    runtimeState: {
+      controlLink: 'connected',
+      controlAuthority: 'held',
+      controlOwner: 'this-device',
+      motorState: 'enabled',
+      fsmState: 'standing',
+      posture: 'standing',
+      faultStatus: 'clear',
+    },
+    lingtuControl: {
+      available: true,
+      origin: 'http://192.168.50.1:5050',
+      state: { mode: 'teleop_avoid', activeMap: null, teleopAvoid: true, mapSaveAllowed: false, switching: false, estopActive: false, availableModes: ['teleop', 'nav'], controlState: null },
+      controlState: null, controlBadge: null, controlCue: null, localization: null,
+      mapSave: { phase: 'idle', operationId: null, mapName: null, stageLabel: null, progress: null, error: null },
+      modeLabel: '避障', modeTone: 'normal', panelOpen: false, setPanelOpen() {}, busy: false, maps: [], mapsLoading: false,
+      pickingMap: true, setPickingMap() {}, refreshMaps: async () => [], switchMode: async () => true, toggleAvoid: async () => {},
+      stopMode: async () => true, saveMap: async () => false, cancelMapSave: async () => {}, clearMapSave() {},
+      onEstop: async () => 'confirmed', resetEstop: async () => {}, onManualTakeover: async () => true,
+    },
+  });
+  hardware.sample({ neutral: true });
+  hardware.sample({ moving: true });
+  await screen.settle();
+  assert.equal(stickSends, 0, 'physical sticks must be blocked while 3D map picker overlay is open');
+  screen.unmount();
+});
+
+test('dual-path E-STOP waits for dispatched LingTu stop even when available=false and portrait stop stays enabled while submitted', async () => {
+  let resolveBrainstemStop;
+  let resolveLingtuStop;
+  const screen = mount({
+    dev: false,
+    dimensions: { width: 390, height: 844, fontScale: 1 },
+    connected: true,
+    runtimeState: {
+      controlLink: 'connected',
+      controlAuthority: 'held',
+      controlOwner: 'this-device',
+      motorState: 'enabled',
+      fsmState: 'standing',
+      posture: 'standing',
+      faultStatus: 'clear',
+    },
+    operationReadiness: {
+      stop: { ready: true },
+    },
+    operationCallbacks: {
+      stop: () => new Promise(resolve => { resolveBrainstemStop = resolve; }),
+    },
+    lingtuControl: {
+      available: false,
+      origin: 'http://192.168.50.1:5050',
+      state: null,
+      controlState: null, controlBadge: null, controlCue: null, localization: null,
+      mapSave: { phase: 'idle', operationId: null, mapName: null, stageLabel: null, progress: null, error: null },
+      modeLabel: '避障', modeTone: 'normal', panelOpen: false, setPanelOpen() {}, busy: false, maps: [], mapsLoading: false,
+      pickingMap: false, setPickingMap() {}, refreshMaps: async () => [], switchMode: async () => true, toggleAvoid: async () => {},
+      stopMode: async () => true, saveMap: async () => false, cancelMapSave: async () => {}, clearMapSave() {},
+      onEstop: () => new Promise(resolve => { resolveLingtuStop = resolve; }),
+      resetEstop: async () => {}, onManualTakeover: async () => true,
+    },
+  });
+  await screen.settle();
+
+  // Trigger E-STOP in portrait layout.
+  const stopBtn = screen.find('control-action-stop');
+  assert.ok(stopBtn);
+  stopBtn.props.onPress();
+  await screen.settle();
+  // While submitted, portrait stop button MUST remain enabled so operator can re-press E-STOP!
+  assert.equal(screen.find('control-action-stop')?.props?.disabled, false, 'portrait E-STOP must remain repeatable while submitted');
+
+  // Brainstem stop resolves and robot reports stopped, while LingTu E-STOP is still pending!
+  resolveBrainstemStop();
+  screen.render({
+    runtimeState: {
+      controlLink: 'connected',
+      controlAuthority: 'not-held',
+      controlOwner: 'none',
+      motorState: 'disabled',
+      fsmState: 'grounded',
+      posture: 'sitting',
+      faultStatus: 'clear',
+    },
+  });
+  await screen.settle();
+  const statusPendingNode = screen.find('control-action-status-stop');
+  const statusPending = Array.isArray(statusPendingNode?.props?.children)
+    ? statusPendingNode.props.children.join('')
+    : String(statusPendingNode?.props?.children ?? '');
+  assert.ok(!statusPending.includes('已完成'), `must not report 已完成 while LingTu E-STOP is still pending, got: ${statusPending}`);
+
+  // LingTu E-STOP resolves unconfirmed -> must surface 停止未确认 (failed).
+  resolveLingtuStop('unconfirmed');
+  await screen.settle();
+  const statusFailedNode = screen.find('control-action-status-stop');
+  const statusFailed = Array.isArray(statusFailedNode?.props?.children)
+    ? statusFailedNode.props.children.join('')
+    : String(statusFailedNode?.props?.children ?? '');
+  assert.ok(statusFailed.includes('停止未确认'), `expected 停止未确认 after LingTu unconfirmed, got: ${statusFailed}`);
+  screen.unmount();
+});
+
+test('landscape HUD and portrait mode list support all 5 slots (flat, stairs, platform, spin/handstand, jump)', async () => {
+  const switched = [];
+  const runtimeWithAll5 = {
+    controlLink: 'connected',
+    controlAuthority: 'held',
+    controlOwner: 'this-device',
+    posture: 'standing',
+    fsmState: 'standing',
+    motorState: 'enabled',
+    faultStatus: 'clear',
+    currentPolicy: { id: 'flat', label: '平地模式', terrainModeId: 'flat' },
+    policyCatalogStatus: 'synced',
+    policyOptions: [
+      { id: 'flat', label: '平地模式', terrainModeId: 'flat' },
+      { id: 'stairs', label: '楼梯模式', terrainModeId: 'stairs' },
+      { id: 'platform', label: '高台模式', terrainModeId: 'platform' },
+      { id: 'handstand', label: '陀螺模式', terrainModeId: 'spin' },
+      { id: 'jump', label: '跳跃模式', terrainModeId: 'jump' },
+    ],
+    terrainMode: {
+      current: 'flat',
+      catalogStatus: 'synced',
+      source: 'device',
+      options: [
+        { id: 'flat', label: '平地模式' },
+        { id: 'stairs', label: '楼梯模式' },
+        { id: 'platform', label: '高台模式' },
+        { id: 'spin', label: '陀螺模式' },
+        { id: 'jump', label: '跳跃模式' },
+      ],
+    },
+  };
+  const screen = mount({
+    dev: false,
+    landscapeDocksExpanded: true,
+    dimensions: { width: 844, height: 390, fontScale: 1 },
+    connected: true,
+    runtimeState: runtimeWithAll5,
+    operationReadiness: { switchPolicy: { ready: true } },
+    operationCallbacks: { switchPolicy: async id => { switched.push(id); } },
+  });
+  await screen.settle();
+  expandHudModes(screen);
+  assert.ok(screen.find('control-hud-terrain-row-0'));
+  assert.ok(screen.find('control-hud-terrain-capsule-flat'));
+  assert.ok(screen.find('control-hud-terrain-capsule-stairs'));
+  assert.ok(screen.find('control-hud-terrain-capsule-platform'));
+  assert.ok(screen.find('control-hud-terrain-capsule-spin'));
+  assert.ok(screen.find('control-hud-terrain-capsule-jump'));
+  assert.match(screen.copy, /陀螺/);
+  assert.match(screen.copy, /跳跃/);
+
+  screen.find('control-hud-terrain-capsule-spin').props.onPress();
+  await screen.settle();
+  screen.find('control-hud-terrain-capsule-jump').props.onPress();
+  await screen.settle();
+  assert.deepEqual(switched, ['handstand', 'jump']);
+  screen.unmount();
+});
+
+test('dual-stance X and elbow UI shows only activated modes, hides unactivated height, and switches stance cleanly', async () => {
+  const switched = [];
+  const policyOptions = [
+    { id: 'flat', label: '平地模式', terrainModeId: 'flat' },
+    { id: 'stairs', label: '楼梯模式', terrainModeId: 'stairs' },
+    { id: 'elbow_flat', label: '全肘平地', terrainModeId: 'flat', stance: 'elbow' },
+    { id: 'elbow_jump', label: '全肘跳跃', terrainModeId: 'jump', stance: 'elbow' },
+  ];
+  const baseRuntime = {
+    controlLink: 'connected',
+    controlAuthority: 'held',
+    controlOwner: 'this-device',
+    posture: 'standing',
+    fsmState: 'standing',
+    motorState: 'enabled',
+    faultStatus: 'clear',
+    policyCatalogStatus: 'synced',
+    policyOptions,
+  };
+  const xRuntime = {
+    ...baseRuntime,
+    currentPolicy: { id: 'flat', label: '平地模式', terrainModeId: 'flat' },
+    terrainMode: {
+      current: 'flat',
+      catalogStatus: 'synced',
+      source: 'device',
+      options: [
+        { id: 'flat', label: '平地模式' },
+        { id: 'stairs', label: '楼梯模式' },
+      ],
+    },
+  };
+  const hiddenHeight = {
+    available: false,
+    modeId: null,
+    active: false,
+    supported: false,
+    currentHeightM: null,
+    targetHeightM: null,
+    defaultHeightM: 0.375,
+    minHeightM: 0.25,
+    maxHeightM: 0.50,
+    rateMps: 0.05,
+  };
+  const screen = mount({
+    dev: false,
+    landscapeDocksExpanded: true,
+    dimensions: { width: 844, height: 390, fontScale: 1 },
+    connected: true,
+    runtimeState: xRuntime,
+    bodyHeight: hiddenHeight,
+    operationReadiness: { switchPolicy: { ready: true } },
+    operationCallbacks: { switchPolicy: async id => { switched.push(id); } },
+  });
+  await screen.settle();
+
+  // Starts folded as inline horizontal pill: [ X式 ▸ | 平地 ▸ ].
+  assert.equal(screen.find('control-hud-stance-menu'), undefined);
+  assert.equal(screen.find('control-hud-terrain-row-0'), undefined);
+  assert.equal(screen.find('control-hud-mode-header').props.children.props.children, 'X式 ▸');
+  assert.equal(screen.find('control-hud-mode-drawer-toggle').props.children.props.children, '平地 ▸');
+
+  // Tap [ X式 ▸ ] -> fans out [ X式 全肘 ‹ ] inline; tap 全肘 -> switches policy AND fans out modes inline.
+  screen.find('control-hud-mode-header').props.onPress();
+  await screen.settle();
+  assert.ok(screen.find('control-hud-stance-menu'));
+  assert.ok(screen.find('control-hud-stance-x'));
+  assert.ok(screen.find('control-hud-stance-elbow'));
+  assert.equal(screen.find('control-hud-stance-x').props.disabled, false);
+  assert.equal(screen.find('control-hud-stance-x').props.accessibilityState.selected, true);
+  assert.equal(screen.find('control-hud-stance-elbow').props.disabled, false);
+  assert.equal(screen.find('control-hud-stance-elbow').props.accessibilityState.selected, false);
+
+  screen.find('control-hud-stance-elbow').props.onPress();
+  await screen.settle();
+  assert.deepEqual(switched, ['elbow_flat']);
+
+  screen.render({
+    runtimeState: {
+      ...baseRuntime,
+      currentPolicy: { id: 'elbow_flat', label: '全肘平地', terrainModeId: 'flat', stance: 'elbow' },
+      terrainMode: {
+        current: 'flat',
+        catalogStatus: 'synced',
+        source: 'device',
+        options: [
+          { id: 'flat', label: '全肘平地' },
+          { id: 'jump', label: '全肘跳跃' },
+        ],
+      },
+    },
+    bodyHeight: {
+      ...hiddenHeight,
+      available: true,
+      modeId: 'elbow_height',
+    },
+  });
+  await screen.settle();
+  assert.equal(screen.find('control-hud-stance-menu'), undefined, 'picking stance closes stance menu');
+  assert.equal(screen.find('control-hud-mode-header').props.children.props.children, '全肘 ▸');
+  assert.equal(screen.find('control-hud-mode-drawer-toggle').props.children.props.children, '‹');
+  assert.ok(screen.find('control-hud-terrain-row-0'), 'switching stance auto-expands mode options inline');
+  assert.ok(screen.find('control-hud-terrain-capsule-flat'));
+  assert.ok(screen.find('control-hud-terrain-capsule-jump'));
+  assert.ok(screen.find('control-hud-terrain-capsule-height'));
+  assert.equal(screen.find('control-hud-terrain-capsule-stairs'), undefined);
+  assert.equal(screen.find('control-hud-terrain-capsule-platform'), undefined);
+  assert.equal(screen.find('control-hud-terrain-capsule-spin'), undefined);
+
+  screen.find('control-hud-terrain-capsule-jump').props.onPress();
+  await screen.settle();
+  assert.deepEqual(switched, ['elbow_flat', 'elbow_jump']);
+
+  // Tapping ‹ folds back to [ 全肘 ▸ | 跳跃 ▸ ]; tapping again re-expands inline.
+  screen.find('control-hud-mode-drawer-toggle').props.onPress();
+  await screen.settle();
+  assert.equal(screen.find('control-hud-terrain-row-0'), undefined);
+  screen.find('control-hud-mode-drawer-toggle').props.onPress();
+  await screen.settle();
+  assert.ok(screen.find('control-hud-terrain-row-0'));
+
+  // Bottom primary dock & camera dock fold into compact pills and expand cleanly without mutating motor state.
+  assert.ok(screen.find('control-hud-motor-power'));
+  assert.ok(screen.find('control-hud-quick-stand'));
+  screen.find('control-hud-primary-dock-toggle').props.onPress();
+  await screen.settle();
+  assert.equal(screen.find('control-hud-motor-power'), undefined);
+  assert.equal(screen.find('control-hud-quick-stand'), undefined);
+  assert.ok(screen.find('control-hud-primary-dock-toggle'));
+  screen.find('control-hud-primary-dock-toggle').props.onPress();
+  await screen.settle();
+  assert.ok(screen.find('control-hud-motor-power'));
+  assert.ok(screen.find('control-hud-quick-stand'));
+
+  assert.ok(screen.find('control-hud-photo-capture'));
+  assert.ok(screen.find('control-hud-camera-count-toggle'));
+  screen.find('control-hud-camera-dock-toggle').props.onPress();
+  await screen.settle();
+  assert.equal(screen.find('control-hud-photo-capture'), undefined);
+  assert.equal(screen.find('control-hud-camera-count-toggle'), undefined);
+  assert.ok(screen.find('control-hud-camera-dock-toggle'));
+  screen.find('control-hud-camera-dock-toggle').props.onPress();
+  await screen.settle();
+  assert.ok(screen.find('control-hud-photo-capture'));
+  assert.ok(screen.find('control-hud-camera-count-toggle'));
+
+  // Re-open stance dropdown from [ 全肘 ▸ ] and switch back to X式.
+  screen.find('control-hud-mode-header').props.onPress();
+  await screen.settle();
+  assert.ok(screen.find('control-hud-stance-menu'));
+  screen.find('control-hud-stance-x').props.onPress();
+  await screen.settle();
+  assert.deepEqual(switched, ['elbow_flat', 'elbow_jump', 'flat']);
+
+  screen.render({
+    runtimeState: {
+      ...xRuntime,
+      policyOptions: [
+        { id: 'flat', label: '平地模式', terrainModeId: 'flat' },
+        { id: 'stairs', label: '楼梯模式', terrainModeId: 'stairs' },
+      ],
+    },
+    bodyHeight: hiddenHeight,
+  });
+  await screen.settle();
+  assert.equal(screen.find('control-hud-stance-menu'), undefined);
+  assert.equal(screen.find('control-hud-stance-x'), undefined);
+  assert.equal(screen.find('control-hud-stance-elbow'), undefined);
+  assert.equal(screen.find('control-hud-mode-header').props.children.props.children, '常规');
+  screen.unmount();
+
+  const portraitSwitched = [];
+  const portrait = mount({
+    dev: false,
+    dimensions: { width: 430, height: 900, fontScale: 1 },
+    connected: true,
+    runtimeState: xRuntime,
+    operationReadiness: { switchPolicy: { ready: true } },
+    operationCallbacks: { switchPolicy: async id => { portraitSwitched.push(id); } },
+  });
+  await portrait.settle();
+  assert.ok(portrait.find('control-portrait-stance-x'));
+  assert.ok(portrait.find('control-portrait-stance-elbow'));
+  assert.equal(portrait.find('control-portrait-stance-x').props.disabled, true);
+  assert.equal(portrait.find('control-portrait-stance-elbow').props.disabled, false);
+  assert.ok(portrait.find('control-terrain-mode-flat'));
+  assert.ok(portrait.find('control-terrain-mode-stairs'));
+  assert.equal(portrait.find('control-terrain-mode-platform'), undefined);
+  assert.equal(portrait.find('control-terrain-mode-spin'), undefined);
+  assert.equal(portrait.find('control-terrain-mode-jump'), undefined);
+
+  portrait.find('control-portrait-stance-elbow').props.onPress();
+  await portrait.settle();
+  assert.deepEqual(portraitSwitched, ['elbow_flat']);
+  portrait.unmount();
+});
+
+test('cold-start settling curtain blocks portrait flash before Android orientation settles and app.json keeps dark splash config', () => {
+  const appSource = readFileSync(new URL('../App.tsx', import.meta.url), 'utf8');
+  const curtainIdx = appSource.indexOf('testID="landscape-settling-curtain"');
+  const guardIdx = appSource.indexOf('<LandscapeGuard />');
+  assert.ok(curtainIdx > 0 && guardIdx > curtainIdx, 'App.tsx must render dark settling curtain before LandscapeGuard');
+  assert.match(
+    appSource,
+    /viewportWidth <= 0 \|\| viewportHeight <= 0 \|\| \(portraitGuardActive && Platform\.OS === 'android' && !androidPortraitSettled\)/,
+  );
+
+  const appConfig = JSON.parse(readFileSync(new URL('../app.json', import.meta.url), 'utf8'));
+  const splashPlugin = appConfig.expo.plugins.find(entry => Array.isArray(entry) && entry[0] === 'expo-splash-screen');
+  assert.ok(splashPlugin, 'app.json must configure expo-splash-screen');
+  assert.equal(splashPlugin[1].backgroundColor, '#141414');
+  assert.equal(splashPlugin[1].dark?.backgroundColor, '#141414');
+});
+
+test('first render on landscape viewport renders immersive HUD immediately before onLayout fires', async () => {
+  const screen = mount({
+    skipInitialLayout: true,
+    dev: false,
+    landscapeDocksExpanded: false,
+    dimensions: { width: 853, height: 480, fontScale: 1 },
+  });
+  await screen.settle();
+  assert.ok(screen.find('control-landscape-hud'));
+  assert.ok(screen.find('control-immersive-surface'));
+  assert.equal(screen.scroll, undefined);
+  assert.equal(screen.find('control-runtime-summary'), undefined);
+  assert.equal(screen.navigationCalls.at(-1), true);
+  screen.unmount();
+});
+
+test('disconnected landscape HUD displays X式/全肘 stance switcher preview with 全肘 disabled offline', async () => {
+  const switched = [];
+  const screen = mount({
+    dev: false,
+    landscapeDocksExpanded: false,
+    connected: false,
+    dimensions: { width: 853, height: 480, fontScale: 1 },
+    operationCallbacks: { switchPolicy: async id => { switched.push(id); } },
+  });
+  await screen.settle();
+  assert.equal(screen.find('control-hud-mode-header').props.children.props.children, 'X式 ▸');
+  screen.find('control-hud-mode-header').props.onPress();
+  await screen.settle();
+  assert.ok(screen.find('control-hud-stance-menu'));
+  assert.equal(screen.find('control-hud-stance-x').props.accessibilityState.selected, true);
+  assert.equal(screen.find('control-hud-stance-elbow').props.disabled, true);
+  screen.find('control-hud-stance-elbow').props.onPress();
+  await screen.settle();
+  assert.deepEqual(switched, []);
+  screen.unmount();
+});
+
+test('StandbyScene3D fades directly from #141414 dark curtain into 3D without startup static JPG poster', () => {
+  const nativeSource = readFileSync(new URL('../src/components/StandbyScene3D.tsx', import.meta.url), 'utf8');
+  const webSource = readFileSync(new URL('../src/components/StandbyScene3D.web.tsx', import.meta.url), 'utf8');
+
+  assert.match(nativeSource, /darkCurtain:\s*\{\s*backgroundColor:\s*'#141414'/);
+  assert.match(nativeSource, /canRender3d\s*\?\s*\(\s*!curtainHidden\s*\?/);
+  assert.match(nativeSource, /testID="control-standby-3d-curtain"/);
+  assert.doesNotMatch(nativeSource, /!posterHidden\s*\|\|\s*!canRender3d/);
+
+  assert.match(webSource, /darkCurtain:\s*\{\s*backgroundColor:\s*'#141414'/);
+  assert.match(webSource, /failed\s*\?\s*\(\s*<StaticPosterLayer/);
+  assert.match(webSource, /testID="control-standby-3d-curtain"/);
+  assert.doesNotMatch(webSource, /!posterHidden\s*\|\|\s*failed/);
+});
+
+test('zeroing guide disable-motor shortcut enforces grounded posture and keeps confirmation modal', async () => {
+  let disables = 0;
+  const screen = mount({
+    dev: false,
+    landscapeDocksExpanded: true,
+    dimensions: { width: 960, height: 540, fontScale: 1 },
+    connected: true,
+    runtimeState: {
+      controlLink: 'connected',
+      posture: 'standing',
+      fsmState: 'standing',
+      motorState: 'enabled',
+      controlAuthority: 'not-held',
+    },
+    operationReadiness: {
+      sit: { ready: true },
+      disableMotor: { ready: true },
+      setZero: { ready: false, blockedReason: '请先失能电机' },
+    },
+    operationCallbacks: {
+      sit: async () => { },
+      disableMotor: async () => { disables += 1; },
+      setZero: async () => { },
+    },
+  });
+  await screen.settle();
+  screen.find('control-hud-settings').props.onPress();
+  await screen.settle();
+  screen.find('control-settings-tab-机器狗维护').props.onPress();
+  await screen.settle();
+  screen.find('control-settings-zeroing-guide').props.onPress();
+  await screen.settle();
+
+  // While standing, zeroing disable-motor shortcut MUST NOT be exposed so one tap cannot drop the robot.
+  assert.equal(screen.find('control-zeroing-quick-disable-motor'), undefined);
+  assert.equal(disables, 0);
+
+  // Once grounded/sitting, tapping the shortcut MUST open confirmation instead of skipping confirmation.
+  screen.render({
+    runtimeState: {
+      controlLink: 'connected',
+      posture: 'sitting',
+      fsmState: 'grounded',
+      motorState: 'enabled',
+      controlAuthority: 'not-held',
+    },
+  });
+  await screen.settle();
+  const groundedBtn = screen.find('control-zeroing-quick-disable-motor');
+  assert.ok(groundedBtn, 'grounded enabled robot exposes quick disable-motor button');
+  groundedBtn.props.onPress();
+  await screen.settle();
+  assert.equal(disables, 0, 'disableMotor in zeroing guide must require explicit confirmation');
+  const confirmBtn = screen.find('control-immersive-confirm');
+  assert.ok(confirmBtn, 'confirmation modal must render above open zeroing guide');
+  confirmBtn.props.onPress();
+  await screen.settle();
+  assert.equal(disables, 1, 'confirming inside zeroing guide must execute disableMotor');
+  screen.unmount();
+});
+
+test('HUD emergency stop stays reachable via known LingTu origin after Brainstem gRPC link drops', async () => {
+  let estopCalls = 0;
+  const screen = mount({
+    dev: false,
+    landscapeDocksExpanded: true,
+    dimensions: { width: 960, height: 540, fontScale: 1 },
+    connected: false,
+    runtimeState: { controlLink: 'disconnected' },
+    operationReadiness: { stop: { ready: false, blockedReason: '控制链未连接' } },
+    operationCallbacks: {},
+    lingtuControl: {
+      available: false,
+      origin: 'http://192.168.1.94:8080',
+      state: null,
+      controlState: null,
+      controlBadge: null,
+      controlCue: null,
+      modeLabel: '避障遥控',
+      modeTone: 'normal',
+      panelOpen: false,
+      setPanelOpen() { },
+      busy: false,
+      maps: [],
+      mapsLoading: false,
+      pickingMap: false,
+      localization: null,
+      mapSave: { phase: 'idle', operationId: null, mapName: null, stageLabel: null, progress: null, error: null },
+      setPickingMap() { },
+      refreshMaps: async () => [],
+      switchMode: async () => { },
+      toggleAvoid: async () => { },
+      stopMode: async () => { },
+      saveMap: async () => false,
+      cancelMapSave: async () => { },
+      clearMapSave() { },
+      onEstop: async () => { estopCalls += 1; return 'confirmed'; },
+      resetEstop: async () => { },
+      onManualTakeover() { },
+    },
+  });
+  await screen.settle();
+  const stopBtn = screen.find('control-hud-stop');
+  assert.ok(stopBtn);
+  assert.equal(stopBtn.props.disabled, false, 'HUD E-STOP must stay enabled whenever LingTu origin is known');
+  stopBtn.props.onPress();
+  await screen.settle();
+  assert.equal(estopCalls, 1, 'HUD E-STOP must dispatch LingTu HTTP safety stop after gRPC link loss');
+  screen.unmount();
+});
+
+test('recovery cancel stays reachable and dispatches immediately while recovery start is still in flight', async () => {
+  const sent = [];
+  let releaseStart;
+  const idleStatus = {
+    service: 'ready', phase: 'absent', sessionSelected: false, modelConfigured: true,
+    enableSequenceVerified: true, stableStand: false, locomotionAvailable: true,
+    activeModeId: 'flat', reason: 'none', detail: '', heartbeatFresh: null, heartbeatError: null,
+  };
+  const recoveryProfile = {
+    current: 'flat', available: ['flat'], descriptions: [], currentDescription: '',
+    modeCapabilities: [{ id: 'recovery', kind: 'recovery-action', label: '摔倒恢复', available: true, availability: 'available', profileId: 'recovery', unavailableReason: '' }],
+  };
+  const onCommand = async (cmd) => {
+    sent.push(cmd);
+    if (cmd === 'enter') return { ...idleStatus, phase: 'selected', sessionSelected: true };
+    if (cmd === 'enable') return { ...idleStatus, phase: 'enabled', sessionSelected: true };
+    if (cmd === 'start') {
+      return new Promise(resolve => {
+        releaseStart = () => resolve({ ...idleStatus, phase: 'getting-up', sessionSelected: true });
+      });
+    }
+    return idleStatus;
+  };
+
+  // Landscape HUD path
+  const screen = mount({
+    dev: false,
+    landscapeDocksExpanded: true,
+    dimensions: { width: 960, height: 540, fontScale: 1 },
+    connected: true,
+    runtimeState: { controlLink: 'connected', posture: 'sitting', fsmState: 'grounded', motorState: 'enabled' },
+    recovery: { status: idleStatus, profile: recoveryProfile, onCommand },
+  });
+  await screen.settle();
+  screen.find('control-hud-posture-recover').props.onPress();
+  await screen.settle();
+  screen.find('control-recovery-confirm-submit').props.onPress();
+  await screen.settle();
+  assert.deepEqual(sent, ['enter', 'enable', 'start']);
+
+  // While start is still pending (status still idle), landscape posture recover chip must offer enabled Cancel.
+  const cancelChip = screen.find('control-hud-posture-recover');
+  assert.ok(cancelChip);
+  assert.equal(cancelChip.props.disabled, false, 'Cancel must remain clickable while recovery Start is in flight');
+  assert.equal(cancelChip.props.accessibilityLabel, '取消恢复');
+  cancelChip.props.onPress();
+  await screen.settle();
+  assert.deepEqual(sent, ['enter', 'enable', 'start', 'cancel']);
+  releaseStart?.();
+  await screen.settle();
+  screen.unmount();
+
+  // Portrait path
+  sent.length = 0;
+  const portrait = mount({
+    dev: false,
+    dimensions: { width: 430, height: 900, fontScale: 1 },
+    connected: true,
+    runtimeState: { controlLink: 'connected', posture: 'sitting', fsmState: 'grounded', motorState: 'enabled' },
+    recovery: { status: idleStatus, profile: recoveryProfile, onCommand },
+  });
+  await portrait.settle();
+  portrait.find('control-recovery-begin').props.onPress();
+  await portrait.settle();
+  portrait.find('control-recovery-confirm-submit').props.onPress();
+  await portrait.settle();
+  const portraitCancel = portrait.find('control-recovery-cancel');
+  assert.ok(portraitCancel);
+  assert.equal(portraitCancel.props.disabled, false);
+  portraitCancel.props.onPress();
+  await portrait.settle();
+  assert.deepEqual(sent, ['enter', 'enable', 'start', 'cancel']);
+  releaseStart?.();
+  await portrait.settle();
+  portrait.unmount();
+});
+
+test('swapping primary camera assigns zOrder 0 surface to full-screen slot and zOrder 1 surface to PiP slot', async () => {
+  const frontMain = { type: 'VideoPlayer', props: { camera: 'front', zOrder: 0 } };
+  const frontPip = { type: 'VideoPlayer', props: { camera: 'front', zOrder: 1 } };
+  const rearMain = { type: 'VideoPlayer', props: { camera: 'rear', zOrder: 0 } };
+  const rearPip = { type: 'VideoPlayer', props: { camera: 'rear', zOrder: 1 } };
+  const findVideoPlayers = (node, acc = []) => {
+    if (!node || typeof node !== 'object') return acc;
+    if (Array.isArray(node)) {
+      for (const item of node) findVideoPlayers(item, acc);
+      return acc;
+    }
+    if (node.type === 'VideoPlayer') acc.push(node.props);
+    if (node.props?.surface) findVideoPlayers(node.props.surface, acc);
+    if (node.props?.children) findVideoPlayers(node.props.children, acc);
+    return acc;
+  };
+  const screen = mount({
+    dev: false,
+    landscapeDocksExpanded: true,
+    defaultDualCameraEnabled: true,
+    dimensions: { width: 960, height: 540, fontScale: 1 },
+    connected: true,
+    video: { id: 'front', phase: 'receiving', error: null },
+    videoSurface: frontMain,
+    videoPipSurface: frontPip,
+    rearVideo: { id: 'rear', phase: 'receiving', error: null },
+    rearVideoSurface: rearPip,
+    rearVideoMainSurface: rearMain,
+  });
+  await screen.settle();
+  const pipBefore = findVideoPlayers(screen.find('control-hud-pip-window'));
+  assert.deepEqual(pipBefore, [{ camera: 'rear', zOrder: 1 }]);
+  const allBefore = findVideoPlayers(screen.find('control-immersive-surface'));
+  assert.ok(allBefore.some(p => p.camera === 'front' && p.zOrder === 0));
+
+  // Swap primary camera to rear -> rear becomes zOrder 0 main feed, front becomes zOrder 1 PiP feed.
+  screen.find('control-hud-camera-swap').props.onPress();
+  await screen.settle();
+  const pipAfter = findVideoPlayers(screen.find('control-hud-pip-window'));
+  assert.deepEqual(pipAfter, [{ camera: 'front', zOrder: 1 }]);
+  const allAfter = findVideoPlayers(screen.find('control-immersive-surface'));
+  assert.ok(allAfter.some(p => p.camera === 'rear' && p.zOrder === 0));
+  assert.equal(allAfter.some(p => p.camera === 'rear' && p.zOrder === 1), false);
+  screen.unmount();
+});
+
+test('patchControlPreferences serializes concurrent alert and HUD preference writes without clobbering fields', async () => {
+  const storage = new Map();
+  const realPrefsMod = { exports: {} };
+  const localStorageStub = {
+    getItem: key => storage.get(key) ?? null,
+    setItem: (key, val) => { storage.set(key, String(val)); },
+  };
+  vm.runInNewContext(ts.transpileModule(readFileSync(new URL('../src/features/control/controlPreferences.ts', import.meta.url), 'utf8'), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText, {
+    module: realPrefsMod,
+    exports: realPrefsMod.exports,
+    require(name) {
+      if (name === 'react-native') return { Platform: { OS: 'web' } };
+      throw new Error(`Unexpected controlPreferences dep: ${name}`);
+    },
+    localStorage: localStorageStub,
+    Promise,
+    JSON,
+    Math,
+    Number,
+    Object,
+    Array,
+    setTimeout,
+    clearTimeout,
+  });
+  const [afterAlerts, afterSensitivity] = await Promise.all([
+    realPrefsMod.exports.patchControlPreferences({ alertsEnabled: false }),
+    realPrefsMod.exports.patchControlPreferences({ sensitivityPercent: 130 }),
+  ]);
+  assert.equal(afterAlerts.alertsEnabled, false);
+  assert.equal(afterSensitivity.alertsEnabled, false, 'HUD sensitivity patch must preserve alertsEnabled toggled concurrently');
+  assert.equal(afterSensitivity.sensitivityPercent, 130);
+  const reloaded = await realPrefsMod.exports.loadControlPreferences();
+  assert.equal(reloaded.alertsEnabled, false);
+  assert.equal(reloaded.sensitivityPercent, 130);
+});
+
+test('leaveFirmwareSubview uses web confirm instead of no-op react-native-web Alert.alert when firmware update is busy', () => {
+  const controlSrc = readFileSync(new URL('../src/screens/ControlScreen.tsx', import.meta.url), 'utf8');
+  const fwSrc = readFileSync(new URL('../src/screens/FirmwareUpdateScreen.tsx', import.meta.url), 'utf8');
+  assert.match(
+    controlSrc,
+    /const leaveFirmwareSubview = \(onLeave: \(\) => void\) => \{[\s\S]*?if \(Platform\.OS === 'web'\)[\s\S]*?confirmFn/,
+    'ControlScreen leaveFirmwareSubview must use a web-capable confirmation on Platform.OS === web',
+  );
+  assert.match(
+    fwSrc,
+    /const handleBackPress = useCallback\(\(\) => \{[\s\S]*?if \(Platform\.OS === 'web'\)[\s\S]*?confirmFn/,
+    'FirmwareUpdateScreen handleBackPress must use a web-capable confirmation on Platform.OS === web',
+  );
+});
+
+test('explicit stop of G20 input is respected across background and foreground even with saved calibration', () => {
+  // 1. User starts with physical G20 active and hasSavedCalibration: true, then explicitly taps 停止读取.
+  {
+    const hardware = physicalFixture();
+    let starts = 0;
+    let stops = 0;
+    const sources = [];
+    hardware.controller.state = {
+      ...hardware.controller.state,
+      hasSavedCalibration: true,
+    };
+    hardware.controller.start = () => {
+      starts += 1;
+      hardware.controller.state = { ...hardware.controller.state, reading: true, status: 'reading' };
+    };
+    hardware.controller.stop = () => {
+      stops += 1;
+      hardware.controller.state = { ...hardware.controller.state, reading: false, status: 'stopped', sample: null };
+    };
+    const screen = mount({
+      dev: false,
+      ...capableProps(),
+      g20Controller: hardware.controller,
+      onInputSourceChange: next => sources.push(next),
+    });
+    screen.find('control-input-source-physical').props.onPress();
+    screen.render();
+    assert.equal(sources.at(-1), 'physical');
+
+    openSettings(screen, 'control-open-input');
+    screen.render();
+    assert.ok(screen.inputPanel, 'expected G20InputPanel to open');
+    screen.inputPanel.onStop();
+    screen.render();
+    assert.equal(stops, 1);
+    assert.equal(sources.at(-1), 'touch', 'explicit G20 stop must fall back to touch input');
+
+    // Background and return to foreground: must NOT auto-restart G20 or re-arm physical restore.
+    screen.background();
+    screen.render();
+    screen.background('active');
+    screen.render();
+    assert.equal(starts, 0, 'explicitly stopped G20 must not restart on foreground even with hasSavedCalibration: true');
+    assert.equal(sources.at(-1), 'touch');
+
+    // Reopening input settings after an explicit stop must also wait for an explicit 开始读取 tap.
+    screen.inputPanel.onClose();
+    screen.render();
+    openSettings(screen, 'control-open-input');
+    screen.render();
+    assert.equal(starts, 0, 'reopening input settings must not undo an explicit stop');
+
+    // Explicitly tapping 开始读取 resumes normally.
+    screen.inputPanel.onStart();
+    screen.render();
+    assert.equal(starts, 1);
+    screen.unmount();
+  }
+
+  // 2. Active G20 reading (without explicit stop) DOES resume on foreground after OS background suspension.
+  {
+    const hardware = physicalFixture();
+    let starts = 0;
+    hardware.controller.state = {
+      ...hardware.controller.state,
+      hasSavedCalibration: true,
+    };
+    hardware.controller.start = () => {
+      starts += 1;
+      hardware.controller.state = { ...hardware.controller.state, reading: true, status: 'reading' };
+    };
+    const screen = mount({
+      dev: false,
+      ...capableProps(),
+      g20Controller: hardware.controller,
+    });
+    // Simulate OS suspension stopping native G20 while app goes background.
+    hardware.controller.state = { ...hardware.controller.state, reading: false, status: 'stopped', sample: null };
+    screen.background();
+    screen.render();
+    screen.background('active');
+    screen.render();
+    assert.equal(starts, 1, 'G20 that was actively reading before suspension should resume on foreground');
+    screen.unmount();
+  }
+
+  // 3. Saved calibration alone while stopped from the start must NOT trigger auto-start on foreground.
+  {
+    const hardware = physicalFixture();
+    let starts = 0;
+    hardware.controller.state = {
+      ...hardware.controller.state,
+      reading: false,
+      status: 'stopped',
+      calibrated: false,
+      hasSavedCalibration: true,
+      sample: null,
+    };
+    hardware.controller.start = () => { starts += 1; };
+    const screen = mount({
+      dev: false,
+      ...capableProps(),
+      g20Controller: hardware.controller,
+    });
+    screen.background();
+    screen.render();
+    screen.background('active');
+    screen.render();
+    assert.equal(starts, 0, 'saved calibration alone is not a request to start G20 on foreground');
+    screen.unmount();
+  }
+});
+
+test('Android back dismisses active motor confirmation inside zeroing guide before exiting the zeroing subview', async () => {
+  const dismissRef = { current: null };
+  const screen = mount({
+    dev: false,
+    ...capableProps(),
+    dimensions: { fontScale: 1, width: 960, height: 540 },
+    landscapeDocksExpanded: true,
+    video: { id: 'front', phase: 'receiving', error: null },
+    dismissWorkspaceOverlayRef: dismissRef,
+    runtimeState: {
+      controlLink: 'connected',
+      controlOwner: 'none',
+      controlAuthority: 'not-held',
+      motorState: 'enabled',
+      posture: 'sitting',
+      fsmState: 'grounded',
+      motionState: 'standing',
+      faultStatus: 'none',
+      policyCatalogStatus: 'synced',
+      currentPolicy: { id: 'flat', label: '平地模式' },
+    },
+    operationReadiness: {
+      sit: { ready: true },
+      disableMotor: { ready: true },
+      setZero: { ready: false, blockedReason: '请先失能电机' },
+    },
+    operationCallbacks: {
+      stand: () => Promise.resolve(),
+      sit: () => Promise.resolve(),
+      stop: () => Promise.resolve(),
+      enableMotor: () => Promise.resolve(),
+      disableMotor: () => Promise.resolve(),
+      setZero: () => Promise.resolve(),
+      clearMotorFault: () => Promise.resolve(),
+      switchPolicy: () => Promise.resolve(),
+    },
+  });
+  await screen.settle();
+
+  // Open settings in camera HUD -> 机器狗维护 -> zeroing guide -> trigger motor disable (opens confirmation overlay inside settings).
+  screen.find('control-hud-settings').props.onPress();
+  await screen.settle();
+  screen.find('control-settings-tab-机器狗维护').props.onPress();
+  await screen.settle();
+  const guideBtn = screen.find('control-settings-zeroing-guide');
+  assert.ok(guideBtn, 'expected zeroing guide button on 机器狗维护 settings tab');
+  guideBtn.props.onPress();
+  await screen.settle();
+  assert.match(screen.copy, /电机标零教程/, 'expected zeroing guide subview to open');
+  const disableBtn = screen.find('control-zeroing-quick-disable-motor');
+  assert.ok(disableBtn, 'expected quick disable-motor button inside zeroing guide');
+  disableBtn.props.onPress();
+  await screen.settle();
+  assert.ok(screen.find('control-immersive-confirm'), 'expected motor confirmation overlay');
+
+  // First Back dismisses the motor confirmation while keeping the zeroing guide open.
+  assert.equal(dismissRef.current?.(), true);
+  await screen.settle();
+  assert.equal(screen.find('control-immersive-confirm'), undefined, 'first Back must dismiss motor confirmation');
+  assert.match(screen.copy, /电机标零教程/, 'first Back must keep zeroing guide open');
+
+  // Second Back exits the zeroing guide subview.
+  assert.equal(dismissRef.current?.(), true);
+  await screen.settle();
+  assert.doesNotMatch(screen.copy, /电机标零教程/, 'second Back exits zeroing guide');
   screen.unmount();
 });

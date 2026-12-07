@@ -48,16 +48,24 @@ import java.util.concurrent.atomic.AtomicInteger
 class RobotWifiModule : Module() {
   private val main = Handler(Looper.getMainLooper())
   private val lanLock = Any()
-  private var destroyed = false
+  @Volatile private var destroyed = false
   private var scanReceiver: BroadcastReceiver? = null
+  private var scanReceiverContext: Context? = null
+  private var pendingScanPromise: Promise? = null
   private var scanTimeout: Runnable? = null
   private var networkCallback: ConnectivityManager.NetworkCallback? = null
+  private var networkCallbackContext: Context? = null
+  private var pendingJoinPromise: Promise? = null
   private var joinDhcpTimeout: Runnable? = null
+  private var joinLostGrace: Runnable? = null
   private var joinGeneration = 0
   private var bound = false
   private var joinedSsid: String? = null
   private var joinedNetwork: Network? = null
   private var activeLanSession: LanDiscoverySession? = null
+  private var qrReceiver: BroadcastReceiver? = null
+  private var pendingQrPromise: Promise? = null
+  private var pendingQrRequestId: String? = null
 
   private data class PendingResolve(
     val serviceInfo: NsdServiceInfo,
@@ -139,12 +147,20 @@ class RobotWifiModule : Module() {
       openWifiSettings()
     }.runOnQueue(Queues.MAIN)
 
+    AsyncFunction("scanRobotQrCode") { promise: Promise ->
+      launchQrScanner(promise)
+    }.runOnQueue(Queues.MAIN)
+
     AsyncFunction("releaseJoinedNetwork") {
       release()
     }.runOnQueue(Queues.MAIN)
 
     AsyncFunction("discoverLanRobots") { timeoutMs: Int?, seedHosts: List<String>?, promise: Promise ->
       discoverLanRobots(timeoutMs, seedHosts, promise)
+    }.runOnQueue(Queues.MAIN)
+
+    AsyncFunction("probeRobotHost") { host: String, timeoutMs: Int?, promise: Promise ->
+      probeRobotHost(host, timeoutMs, promise)
     }.runOnQueue(Queues.MAIN)
 
     AsyncFunction("stopLanDiscovery") {
@@ -155,6 +171,7 @@ class RobotWifiModule : Module() {
       destroyed = true
       release()
       clearScan()
+      clearQrScanner(resolveCancelled = true)
       stopLanDiscovery(deliverResult = false)
     }
   }
@@ -316,14 +333,20 @@ class RobotWifiModule : Module() {
     return mapOf("ssids" to names, "securedSsids" to secured, "throttled" to true)
   }
 
-  private fun clearScan() {
+  private fun clearScan(cancelPending: Boolean = true) {
     scanTimeout?.let { main.removeCallbacks(it) }
     scanTimeout = null
-    val context = contextOrNull()
+    val context = scanReceiverContext ?: contextOrNull()
     val receiver = scanReceiver
     scanReceiver = null
+    scanReceiverContext = null
     if (context != null && receiver != null) {
       try { context.unregisterReceiver(receiver) } catch (_: RuntimeException) {}
+    }
+    if (cancelPending) {
+      val stale = pendingScanPromise
+      pendingScanPromise = null
+      stale?.reject("scan_cancelled", "scan_cancelled", null)
     }
   }
 
@@ -337,12 +360,15 @@ class RobotWifiModule : Module() {
       promise.reject(problem, problem, null)
       return
     }
-    clearScan()
-    val wifi = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+    clearScan(cancelPending = true)
+    val appCtx = context.applicationContext ?: context
+    val wifi = appCtx.getSystemService(Context.WIFI_SERVICE) as WifiManager
     val settled = AtomicBoolean(false)
+    pendingScanPromise = promise
     fun deliver(throttled: Boolean) {
       if (destroyed || !settled.compareAndSet(false, true)) return
-      clearScan()
+      if (pendingScanPromise === promise) pendingScanPromise = null
+      clearScan(cancelPending = false)
       val (names, securedNames) = try {
         collectCachedScanSnapshot(wifi)
       } catch (_: SecurityException) {
@@ -358,14 +384,16 @@ class RobotWifiModule : Module() {
       }
     }
     scanReceiver = receiver
+    scanReceiverContext = appCtx
     val filter = IntentFilter(WifiManager.SCAN_RESULTS_AVAILABLE_ACTION)
-    if (Build.VERSION.SDK_INT >= 33) context.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
-    else context.registerReceiver(receiver, filter)
+    if (Build.VERSION.SDK_INT >= 33) appCtx.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+    else appCtx.registerReceiver(receiver, filter)
     val started = try {
       @Suppress("DEPRECATION")
       wifi.startScan()
     } catch (_: SecurityException) {
-      clearScan()
+      if (pendingScanPromise === promise) pendingScanPromise = null
+      clearScan(cancelPending = false)
       promise.reject("permission_denied", "permission_denied", null)
       return
     }
@@ -392,11 +420,19 @@ class RobotWifiModule : Module() {
   private fun release() {
     joinDhcpTimeout?.let { main.removeCallbacks(it) }
     joinDhcpTimeout = null
-    if (networkCallback == null && !bound && joinedSsid == null && joinedNetwork == null) return
+    joinLostGrace?.let { main.removeCallbacks(it) }
+    joinLostGrace = null
+    val staleJoin = pendingJoinPromise
+    pendingJoinPromise = null
+    if (networkCallback == null && !bound && joinedSsid == null && joinedNetwork == null) {
+      staleJoin?.resolve("cancelled")
+      return
+    }
     joinGeneration += 1
-    val context = contextOrNull()
+    val context = networkCallbackContext ?: contextOrNull()
     val callback = networkCallback
     networkCallback = null
+    networkCallbackContext = null
     if (context != null) {
       val connectivity = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
       if (callback != null) {
@@ -407,6 +443,7 @@ class RobotWifiModule : Module() {
     bound = false
     joinedSsid = null
     joinedNetwork = null
+    staleJoin?.resolve("cancelled")
   }
 
   private fun join(ssid: String, passphrase: String?, promise: Promise) {
@@ -429,10 +466,13 @@ class RobotWifiModule : Module() {
       return
     }
     if (currentSsid() == clean || (bound && joinedSsid == clean)) {
+      // OS-owned Wi-Fi stays unbound at process level (native LAN/gRPC sockets bind per-socket to Wi-Fi)
+      // so leaving that SSID in Android settings cannot strand the process on a dead Network handle.
       promise.resolve("already")
       return
     }
     release()
+    val appCtx = context.applicationContext ?: context
     val generation = joinGeneration
     val specifierBuilder = WifiNetworkSpecifier.Builder().setSsid(clean)
     if (cleanPass != null) {
@@ -444,15 +484,17 @@ class RobotWifiModule : Module() {
       .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
       .setNetworkSpecifier(specifier)
       .build()
-    val connectivity = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+    val connectivity = appCtx.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
     val settled = AtomicBoolean(false)
     var availableNetwork: Network? = null
-    fun finishJoinAvailable(network: Network) {
+    pendingJoinPromise = promise
+    // All join state mutations and bindProcessToNetwork calls run strictly on Main thread to prevent
+    // ConnectivityThread vs release()/OnDestroy ghost network binding races.
+    fun finishJoinAvailableOnMain(network: Network) {
       if (!settled.compareAndSet(false, true)) return
-      main.post {
-        joinDhcpTimeout?.let { main.removeCallbacks(it) }
-        joinDhcpTimeout = null
-      }
+      if (pendingJoinPromise === promise) pendingJoinPromise = null
+      joinDhcpTimeout?.let { main.removeCallbacks(it) }
+      joinDhcpTimeout = null
       if (destroyed || generation != joinGeneration) {
         promise.resolve("cancelled")
         return
@@ -465,29 +507,39 @@ class RobotWifiModule : Module() {
     }
     val callback = object : ConnectivityManager.NetworkCallback() {
       override fun onAvailable(network: Network) {
-        if (settled.get()) return
-        if (destroyed || generation != joinGeneration) {
-          finishJoinAvailable(network)
-          return
-        }
-        availableNetwork = network
-        connectivity.bindProcessToNetwork(network)
-        bound = true
-        joinedSsid = clean
-        joinedNetwork = network
-        val props = try {
-          connectivity.getLinkProperties(network)
-        } catch (_: RuntimeException) {
-          null
-        }
-        if (props == null || hasUsableIpv4(props)) {
-          finishJoinAvailable(network)
-          return
-        }
-        val dhcpFallback = Runnable {
-          finishJoinAvailable(network)
-        }
         main.post {
+          if (settled.get()) {
+            if (destroyed || generation != joinGeneration) return@post
+            joinLostGrace?.let { main.removeCallbacks(it) }
+            joinLostGrace = null
+            availableNetwork = network
+            connectivity.bindProcessToNetwork(network)
+            bound = true
+            joinedSsid = clean
+            joinedNetwork = network
+            return@post
+          }
+          if (destroyed || generation != joinGeneration) {
+            finishJoinAvailableOnMain(network)
+            return@post
+          }
+          availableNetwork = network
+          connectivity.bindProcessToNetwork(network)
+          bound = true
+          joinedSsid = clean
+          joinedNetwork = network
+          val props = try {
+            connectivity.getLinkProperties(network)
+          } catch (_: RuntimeException) {
+            null
+          }
+          if (props == null || hasUsableIpv4(props)) {
+            finishJoinAvailableOnMain(network)
+            return@post
+          }
+          val dhcpFallback = Runnable {
+            finishJoinAvailableOnMain(network)
+          }
           if (settled.get() || destroyed || generation != joinGeneration) return@post
           joinDhcpTimeout?.let { main.removeCallbacks(it) }
           joinDhcpTimeout = dhcpFallback
@@ -496,22 +548,53 @@ class RobotWifiModule : Module() {
       }
 
       override fun onLinkPropertiesChanged(network: Network, linkProperties: android.net.LinkProperties) {
-        if (availableNetwork == network && hasUsableIpv4(linkProperties)) {
-          finishJoinAvailable(network)
+        main.post {
+          if (availableNetwork == network && hasUsableIpv4(linkProperties)) {
+            finishJoinAvailableOnMain(network)
+          }
         }
       }
 
       override fun onUnavailable() {
-        if (!settled.compareAndSet(false, true)) return
-        main.post { if (generation == joinGeneration) release() }
-        promise.resolve("cancelled")
+        main.post {
+          if (!settled.compareAndSet(false, true)) return@post
+          if (pendingJoinPromise === promise) pendingJoinPromise = null
+          if (generation == joinGeneration) release()
+          promise.resolve("cancelled")
+        }
       }
 
       override fun onLost(network: Network) {
-        main.post { if (generation == joinGeneration) release() }
+        main.post {
+          if (destroyed || generation != joinGeneration) return@post
+          // Ignore stale loss notifications from an already-replaced network handle.
+          if (joinedNetwork != null && joinedNetwork != network) return@post
+          if (joinedNetwork == null && availableNetwork != null && availableNetwork != network) return@post
+          if (!settled.get()) {
+            release()
+            return@post
+          }
+          // Unbind process from the dead interface immediately so sockets fail fast instead of
+          // hanging, but keep the WifiNetworkSpecifier NetworkCallback alive through a grace window
+          // so brief outdoor 5 GHz fades can re-associate without tearing down the robot hotspot.
+          if (bound) {
+            try { connectivity.bindProcessToNetwork(null) } catch (_: RuntimeException) {}
+          }
+          bound = false
+          joinedNetwork = null
+          if (joinLostGrace != null) return@post
+          val grace = Runnable {
+            if (joinLostGrace != null && generation == joinGeneration && !bound) {
+              release()
+            }
+          }
+          joinLostGrace = grace
+          main.postDelayed(grace, JOIN_LOST_GRACE_MS)
+        }
       }
     }
     networkCallback = callback
+    networkCallbackContext = appCtx
     try {
       connectivity.requestNetwork(request, callback, 30_000)
     } catch (_: SecurityException) {
@@ -542,6 +625,70 @@ class RobotWifiModule : Module() {
       }
     }
     return false
+  }
+
+  private fun clearQrScanner(resolveCancelled: Boolean) {
+    val context = contextOrNull()
+    val receiver = qrReceiver
+    qrReceiver = null
+    if (receiver != null && context != null) {
+      try { context.unregisterReceiver(receiver) } catch (_: IllegalArgumentException) {}
+    }
+    pendingQrRequestId = null
+    val pending = pendingQrPromise
+    pendingQrPromise = null
+    if (resolveCancelled && pending != null) {
+      pending.resolve(mapOf("status" to "cancelled", "payload" to null))
+    }
+  }
+
+  private fun launchQrScanner(promise: Promise) {
+    val context = contextOrNull()
+    if (context == null || destroyed) {
+      promise.resolve(mapOf("status" to "unavailable", "payload" to null))
+      return
+    }
+    if (!granted(context, Manifest.permission.CAMERA)) {
+      promise.resolve(mapOf("status" to "permission_denied", "payload" to null))
+      return
+    }
+    clearQrScanner(resolveCancelled = true)
+
+    val reqId = java.util.UUID.randomUUID().toString()
+    pendingQrPromise = promise
+    pendingQrRequestId = reqId
+
+    val receiver = object : BroadcastReceiver() {
+      override fun onReceive(ctx: Context, intent: Intent) {
+        val incomingId = intent.getStringExtra(QR_EXTRA_REQUEST_ID)
+        if (incomingId != reqId || pendingQrRequestId != reqId) return
+        val status = intent.getStringExtra(QR_EXTRA_STATUS) ?: "cancelled"
+        val payload = intent.getStringExtra(QR_EXTRA_PAYLOAD)
+        val target = pendingQrPromise
+        clearQrScanner(resolveCancelled = false)
+        target?.resolve(mapOf("status" to status, "payload" to payload))
+      }
+    }
+    qrReceiver = receiver
+    val filter = IntentFilter(QR_ACTION_RESULT)
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+      context.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+    } else {
+      @Suppress("DEPRECATION")
+      context.registerReceiver(receiver, filter)
+    }
+
+    try {
+      val launch = Intent().apply {
+        setClassName(context.packageName, "expo.modules.robotwifi.QrScannerActivity")
+        putExtra(QR_EXTRA_REQUEST_ID, reqId)
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+      }
+      context.startActivity(launch)
+    } catch (_: RuntimeException) {
+      clearQrScanner(resolveCancelled = false)
+      promise.resolve(mapOf("status" to "unavailable", "payload" to null))
+    }
   }
 
   private fun findLanWifiNetwork(context: Context): LanWifiInfo? {
@@ -920,6 +1067,92 @@ class RobotWifiModule : Module() {
     }
   }
 
+  /**
+   * Probes a single private IPv4 robot host (e.g. 192.168.50.1 hotspot gateway) directly
+   * without starting NSD multicast discovery or scanning the Wi-Fi subnet.
+   */
+  private fun probeRobotHost(rawHost: String, timeoutMs: Int?, promise: Promise) {
+    val context = contextOrNull()
+    if (destroyed || context == null) {
+      promise.resolve(null)
+      return
+    }
+    val cleanHost = sanitizeSeedHosts(listOf(rawHost), null).firstOrNull()
+    if (cleanHost == null) {
+      promise.resolve(null)
+      return
+    }
+    val wifi = try {
+      context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+    } catch (_: RuntimeException) {
+      null
+    }
+    val wifiOn = try {
+      @Suppress("DEPRECATION")
+      wifi?.isWifiEnabled == true
+    } catch (_: RuntimeException) {
+      false
+    }
+    if (!wifiOn) {
+      promise.resolve(null)
+      return
+    }
+    val network = (if (bound) joinedNetwork else null) ?: findLanWifiNetwork(context)?.network
+    val windowMs = (timeoutMs ?: 1200).coerceIn(300, 4000).toLong()
+    val finished = AtomicBoolean(false)
+    val pool = Executors.newSingleThreadExecutor { runnable ->
+      Thread(runnable, "doso-host-probe").apply { isDaemon = true }
+    }
+    val timeoutTask = Runnable {
+      if (finished.compareAndSet(false, true)) {
+        try { pool.shutdownNow() } catch (_: RuntimeException) {}
+        if (!destroyed) promise.resolve(null)
+      }
+    }
+    main.postDelayed(timeoutTask, windowMs)
+    try {
+      pool.execute {
+        var result: Map<String, Any?>? = null
+        try {
+          if (!destroyed && !finished.get()) {
+            val probeTimeout = minOf(windowMs.toInt(), LAN_PROBE_TIMEOUT_MS).coerceAtLeast(250)
+            val brainstem = tryTcpConnect(network, cleanHost, LAN_BRAINSTEM_PORT, probeTimeout)
+            if (!destroyed && !finished.get()) {
+              val otaOpen = when (brainstem) {
+                TcpProbeResult.OPEN -> false
+                else -> tryTcpConnect(network, cleanHost, LAN_OTA_PORT, probeTimeout) == TcpProbeResult.OPEN
+              }
+              if (brainstem == TcpProbeResult.OPEN || otaOpen) {
+                result = enrichProbedRobot(
+                  network = network,
+                  host = cleanHost,
+                  brainstemOpen = brainstem == TcpProbeResult.OPEN,
+                  otaTcpOpen = otaOpen,
+                  source = "seed",
+                  isCancelled = { destroyed || finished.get() },
+                )
+              }
+            }
+          }
+        } catch (_: RuntimeException) {
+          result = null
+        } finally {
+          main.removeCallbacks(timeoutTask)
+          if (finished.compareAndSet(false, true) && !destroyed) {
+            main.post { promise.resolve(result) }
+          }
+          try { pool.shutdown() } catch (_: RuntimeException) {}
+        }
+      }
+    } catch (_: RuntimeException) {
+      main.removeCallbacks(timeoutTask)
+      if (finished.compareAndSet(false, true) && !destroyed) {
+        promise.resolve(null)
+      }
+      try { pool.shutdownNow() } catch (_: RuntimeException) {}
+    }
+  }
+
   private fun stopLanDiscovery(deliverResult: Boolean) {
     val current = synchronized(lanLock) { activeLanSession } ?: return
     finishLanSession(current, errorCode = null, timedOut = false, deliver = deliverResult)
@@ -1068,6 +1301,18 @@ class RobotWifiModule : Module() {
     val executor = Executor { command -> main.post(command) }
     try {
       nsd.registerServiceInfoCallback(serviceInfo, executor, callback)
+      // Re-check session.finished after registering outside lanLock to close Android 14+ leak race.
+      val finishedNow = synchronized(lanLock) {
+        if (session.finished) {
+          session.serviceInfoCallbacks.remove(callback)
+          true
+        } else {
+          false
+        }
+      }
+      if (finishedNow) {
+        try { nsd.unregisterServiceInfoCallback(callback) } catch (_: RuntimeException) {}
+      }
     } catch (_: SecurityException) {
       synchronized(lanLock) { session.serviceInfoCallbacks.remove(callback) }
     } catch (_: RuntimeException) {
@@ -1439,7 +1684,9 @@ class RobotWifiModule : Module() {
     brainstemOpen: Boolean,
     otaTcpOpen: Boolean,
     source: String,
+    isCancelled: () -> Boolean = { false },
   ): Map<String, Any?>? {
+    if (isCancelled()) return null
     var robotId: String? = null
     var model: String? = null
     var firmwareVersion: String? = null
@@ -1448,6 +1695,7 @@ class RobotWifiModule : Module() {
 
     // 1. Query :13147/v1/ota/status via Wi-Fi-bound raw Socket (works even with usesCleartextTraffic=false).
     val otaStatus = httpGetOverBoundSocket(network, host, LAN_OTA_PORT, "/v1/ota/status")
+    if (isCancelled()) return null
     if (otaStatus != null) {
       if (otaStatus.statusCode == 200) {
         val profile = extractJsonObject(otaStatus.body, "profile")
@@ -1470,7 +1718,9 @@ class RobotWifiModule : Module() {
 
     // If only :13147 was open and /v1/ota/status didn't confirm, check :13147/health for doso-ota fingerprint.
     if (otaTcpOpen && !otaConfirmed) {
+      if (isCancelled()) return null
       val otaHealth = httpGetOverBoundSocket(network, host, LAN_OTA_PORT, "/health")
+      if (isCancelled()) return null
       if (otaHealth != null && otaHealth.statusCode == 200) {
         val service = extractJsonString(otaHealth.body, "service")
         if (service.equals("doso-ota", ignoreCase = true) || otaHealth.body.contains("\"lanDirectOta\"")) {
@@ -1481,7 +1731,9 @@ class RobotWifiModule : Module() {
 
     // 2. Fallback to :5054/health (accepts BOTH HTTP 200 and HTTP 503 JSON from Rust brainstem).
     if (!otaConfirmed || firmwareVersion == null) {
+      if (isCancelled()) return null
       val bsHealth = httpGetOverBoundSocket(network, host, LAN_HEALTH_PORT, "/health")
+      if (isCancelled()) return null
       if (bsHealth != null && (bsHealth.statusCode == 200 || bsHealth.statusCode == 503)) {
         val body = bsHealth.body
         val isBrainstemHealth = body.contains("\"brainstem_ready\"") ||
@@ -1586,6 +1838,7 @@ class RobotWifiModule : Module() {
                 brainstemOpen = brainstem == TcpProbeResult.OPEN,
                 otaTcpOpen = otaOpen,
                 source = target.source,
+                isCancelled = { destroyed || synchronized(lanLock) { session.finished } },
               )
               if (enriched != null) {
                 upsertLanRobot(session, "${target.host}:$LAN_BRAINSTEM_PORT", enriched)
@@ -1843,6 +2096,7 @@ class RobotWifiModule : Module() {
     private const val ROBOT_HOTSPOT_HOST = "192.168.50.1"
     private const val SCAN_TIMEOUT_MS = 5_000L
     private const val JOIN_DHCP_WAIT_MS = 4_000L
+    private const val JOIN_LOST_GRACE_MS = 20_000L
     private const val DEFAULT_LAN_TIMEOUT_MS = 5_000
     private const val MIN_LAN_TIMEOUT_MS = 1_500
     private const val MAX_LAN_TIMEOUT_MS = 8_000
@@ -1862,5 +2116,9 @@ class RobotWifiModule : Module() {
     private const val LAN_HTTP_CONNECT_TIMEOUT_MS = 600
     private const val LAN_HTTP_READ_TIMEOUT_MS = 800
     private const val LAN_PROBE_CONCURRENCY = 64
+    private const val QR_ACTION_RESULT = "expo.modules.robotwifi.QR_RESULT"
+    private const val QR_EXTRA_REQUEST_ID = "requestId"
+    private const val QR_EXTRA_STATUS = "status"
+    private const val QR_EXTRA_PAYLOAD = "payload"
   }
 }

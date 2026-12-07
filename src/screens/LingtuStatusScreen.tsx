@@ -51,8 +51,16 @@ function localizationLabel(snapshot: LingtuReadOnlySnapshot): string {
   return labelFor(locations, state, '未知');
 }
 
-export function LingtuStatusScreen({ onBack, allowLocalHttp = false, onUseNavigation, onViewVideo, useNavigationLabel = '用于控制台视频', allowViewerToken = false }: {
-  onBack: () => void; allowLocalHttp?: boolean; onUseNavigation?: (endpoint: string, viewerToken?: string) => boolean; onViewVideo?: (endpoint: string, viewerToken?: string) => boolean; useNavigationLabel?: string; allowViewerToken?: boolean;
+function robotOnlineLabel(snapshot: LingtuReadOnlySnapshot, brainstemOnline?: boolean | null): string {
+  if (typeof brainstemOnline === 'boolean') return brainstemOnline ? '在线' : '离线';
+  if (typeof snapshot.robotOnline === 'boolean') return snapshot.robotOnline ? '在线' : '离线';
+  if (snapshot.readiness.dataReady === true) return '在线';
+  if (snapshot.readiness.dataReady === false) return '离线';
+  return '未知';
+}
+
+export function LingtuStatusScreen({ onBack, allowLocalHttp = false, onUseNavigation, onViewVideo, useNavigationLabel = '用于控制台视频', allowViewerToken = false, robotOnline = null }: {
+  onBack: () => void; allowLocalHttp?: boolean; onUseNavigation?: (endpoint: string, viewerToken?: string) => boolean; onViewVideo?: (endpoint: string, viewerToken?: string) => boolean; useNavigationLabel?: string; allowViewerToken?: boolean; robotOnline?: boolean | null;
 }) {
   const { colors, isDark } = useAppTheme();
   const appearance = getProductAppearance(isDark);
@@ -141,7 +149,7 @@ export function LingtuStatusScreen({ onBack, allowLocalHttp = false, onUseNaviga
           autoCapitalize="none" autoCorrect={false} keyboardType="url" placeholder={allowLocalHttp ? 'http://局域网IP:端口' : 'https://主机:端口'}
           placeholderTextColor={appearance.secondary} style={[styles.input, { backgroundColor: colors.background, color: appearance.ink }]}
           testID="lingtu-endpoint" />
-        {allowViewerToken ? <><Text style={[typography.label, { color: appearance.ink }]}>视频观看凭据（可选）</Text>
+        {allowViewerToken ? <><Text style={[typography.label, { color: appearance.ink }]}>视频观看凭据</Text>
           <TextInput accessibilityLabel="视频观看凭据" value={viewerToken} onChangeText={setViewerToken} secureTextEntry
             autoCapitalize="none" autoCorrect={false} placeholder="受保护的视频服务需要凭据" placeholderTextColor={appearance.secondary}
             style={[styles.input, { backgroundColor: colors.background, color: appearance.ink }]} testID="lingtu-viewer-token" /></> : null}
@@ -151,15 +159,14 @@ export function LingtuStatusScreen({ onBack, allowLocalHttp = false, onUseNaviga
           <Text style={[typography.label, { color: appearance.blueInk }]}>{busy ? '取消读取' : '读取状态'}</Text>
         </Pressable>
         <Text accessibilityLiveRegion="polite" style={[typography.supporting, { color: appearance.secondary }]} testID="lingtu-result">{message}</Text>
-        <Text style={[typography.supporting, { color: appearance.secondary }]}>只读状态，不获取控制权</Text>
       </View>
       {snapshot ? <View style={[styles.panel, { backgroundColor: appearance.surface }]} testID="lingtu-observation">
         {row('environment', '运行环境', snapshot.environment === 'real' ? '实机' : snapshot.environment === 'sim' ? '仿真' : '未知')}
         {row('product', '运行模式', snapshot.product ? labelFor(products, snapshot.product, '未知模式') : '未知')}
-        {row('robot-online', '本体在线', '未知')}
+        {row('robot-online', '本体在线', robotOnlineLabel(snapshot, robotOnline))}
         {row('localization', '定位', localizationLabel(snapshot))}
         {row('data-ready', '数据就绪', readinessLabel(snapshot.readiness.dataReady))}
-        {row('motion-ready', '导航运动就绪（服务报告）', readinessLabel(snapshot.readiness.motionReady))}
+        {row('motion-ready', '导航运动就绪', readinessLabel(snapshot.readiness.motionReady))}
         {row('control-source', '控制来源', labelFor(authorities, snapshot.controlAuthority, '未知'))}
         {row('map', '当前地图', snapshot.mapName ?? '未知')}
         {snapshot.resumeRequired ? <Text style={[typography.supporting, { color: appearance.secondary }]} testID="lingtu-resume-required">需显式恢复</Text> : null}
@@ -184,7 +191,7 @@ export function LingtuStatusScreen({ onBack, allowLocalHttp = false, onUseNaviga
             if (viewerToken && !snapshot.endpoint.startsWith('https://')) { setMessage('视频观看凭据需要 HTTPS 连接。'); return; }
             if (onViewVideo(snapshot.endpoint, viewerToken || undefined)) { stop(); setViewerToken(''); mounted.current = false; }
             else setMessage('当前会话不可查看视频，请重新进入');
-          }}><Text style={[typography.label, { color: appearance.blueInk }]}>仅查看视频（不控制）</Text></Pressable> : null}
+          }}><Text style={[typography.label, { color: appearance.blueInk }]}>查看视频</Text></Pressable> : null}
       </View> : null}
       {snapshot && cameraDiagnostics ? <View style={[styles.panel, { backgroundColor: appearance.surface }]} testID="lingtu-camera-diagnostics">
         <Text style={[typography.label, { color: appearance.ink }]}>相机与视频链路</Text>
@@ -195,7 +202,7 @@ export function LingtuStatusScreen({ onBack, allowLocalHttp = false, onUseNaviga
         {row('camera-whep', '实时图传', cameraDiagnostics.whepAvailable === true ? '可用' : cameraDiagnostics.whepAvailable === false ? '不可用' : '未知')}
         {cameraDiagnostics.depthFrames !== null && cameraDiagnostics.depthFrames > 0 ? <View style={styles.depthPreview} testID="lingtu-depth-preview">
           <Text style={[typography.label, { color: appearance.ink }]}>深度预览</Text>
-          {depthPreviewError ? <Text style={[typography.supporting, { color: appearance.secondary }]}>深度预览暂不可用</Text> : <Image
+          {depthPreviewError ? <Text style={[typography.supporting, { color: appearance.secondary }]}>深度预览不可用</Text> : <Image
             accessibilityLabel="机器狗深度预览"
             onError={() => setDepthPreviewError(true)}
             resizeMode="contain"

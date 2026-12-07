@@ -362,3 +362,117 @@ test('devLanBridge projects kind=3 body-height capability from real-robot GetPro
     await sim.close();
   }
 });
+
+test('devLanBridge enforces Android-parity motor interlocks (set-zero requires disabled motors, sit-down rejects active lease)', async () => {
+  const sim = await createLocalBrainstemSimServer({
+    port: 0,
+    transitionDurationMs: 0,
+    leaseDurationMs: 5_000,
+    imuIntervalMs: 30,
+  });
+  const bridgeA = await createDevLanBridge({ listenPort: 0 });
+  const bridgeB = await createDevLanBridge({ listenPort: 0 });
+  try {
+    const openA = await postJson(bridgeA.origin, '/api/v1/dev-lan/session/open', {
+      host: sim.host, port: sim.port, requestId: 'r-open-interlock-a',
+    });
+    assert.equal(openA.status, 200);
+    const sessionA = openA.body.data.sessionId;
+
+    // 1. Grounded with motors ENABLED must reject set-zero with 409 precondition.
+    const enabled = await postJson(bridgeA.origin, '/api/v1/dev-lan/session/action', {
+      sessionId: sessionA, action: 'enable',
+    });
+    assert.equal(enabled.status, 200);
+    assert.equal(enabled.body.data.status.fsmKind, 'grounded');
+    assert.equal(enabled.body.data.status.motorOutputEnabled, true);
+
+    const zeroWhileEnabled = await postJson(bridgeA.origin, '/api/v1/dev-lan/session/action', {
+      sessionId: sessionA, action: 'set-zero',
+    });
+    assert.equal(zeroWhileEnabled.status, 409, 'set-zero must be rejected while motor output is enabled');
+    assert.equal(zeroWhileEnabled.body.code, 'precondition');
+
+    // Disabling motors while grounded allows set-zero.
+    const disabled = await postJson(bridgeA.origin, '/api/v1/dev-lan/session/action', {
+      sessionId: sessionA, action: 'disable',
+    });
+    assert.equal(disabled.status, 200);
+    const zeroWhileDisabled = await postJson(bridgeA.origin, '/api/v1/dev-lan/session/action', {
+      sessionId: sessionA, action: 'set-zero',
+    });
+    assert.equal(zeroWhileDisabled.status, 200);
+
+    // 2. Standing while another controller holds an active gRPC lease must reject sit-down with 409 precondition.
+    await postJson(bridgeA.origin, '/api/v1/dev-lan/session/action', { sessionId: sessionA, action: 'enable' });
+    const stood = await postJson(bridgeA.origin, '/api/v1/dev-lan/session/action', { sessionId: sessionA, action: 'stand-up' });
+    assert.equal(stood.status, 200);
+
+    const openB = await postJson(bridgeB.origin, '/api/v1/dev-lan/session/open', {
+      host: sim.host, port: sim.port, requestId: 'r-open-interlock-b',
+    });
+    assert.equal(openB.status, 200);
+    const sessionB = openB.body.data.sessionId;
+    const acqB = await postJson(bridgeB.origin, '/api/v1/dev-lan/session/acquire', { sessionId: sessionB });
+    assert.equal(acqB.status, 200);
+    assert.equal(acqB.body.data.leaseActive, true);
+
+    const sitWhileOtherLease = await postJson(bridgeA.origin, '/api/v1/dev-lan/session/action', {
+      sessionId: sessionA, action: 'sit-down',
+    });
+    assert.equal(sitWhileOtherLease.status, 409, 'sit-down must be rejected while an active control lease is held');
+    assert.equal(sitWhileOtherLease.body.code, 'precondition');
+
+    // Releasing B's lease lets A sit down cleanly.
+    await postJson(bridgeB.origin, '/api/v1/dev-lan/session/interrupt', { sessionId: sessionB });
+    const sitAfterRelease = await postJson(bridgeA.origin, '/api/v1/dev-lan/session/action', {
+      sessionId: sessionA, action: 'sit-down',
+    });
+    assert.equal(sitAfterRelease.status, 200);
+    assert.equal(sitAfterRelease.body.data.status.fsmKind, 'grounded');
+  } finally {
+    await bridgeB.close();
+    await bridgeA.close();
+    await sim.close();
+  }
+});
+
+test('devLanBridge recovery cancel preempts an in-flight slow Start without waiting behind the session queue', async () => {
+  const sim = await createLocalBrainstemSimServer({
+    port: 0,
+    transitionDurationMs: 0,
+    leaseDurationMs: 5_000,
+    imuIntervalMs: 30,
+    recoveryConfigured: true,
+    recoveryStartDelayMs: 2_000,
+    recoveryDurationMs: 1_500,
+  });
+  const bridge = await createDevLanBridge({ listenPort: 0, actionDeadlineMs: 3_500 });
+  try {
+    const opened = await postJson(bridge.origin, '/api/v1/dev-lan/session/open', {
+      host: sim.host, port: sim.port, requestId: 'r-open-preempt',
+    });
+    assert.equal(opened.status, 200);
+    const { sessionId } = opened.body.data;
+
+    assert.equal((await postJson(bridge.origin, '/api/v1/dev-lan/session/recovery', { sessionId, command: 'enter' })).status, 200);
+    assert.equal((await postJson(bridge.origin, '/api/v1/dev-lan/session/recovery', { sessionId, command: 'enable' })).status, 200);
+
+    // Launch slow Start (2000ms RPC delay), then issue Cancel 40ms later.
+    const startPromise = postJson(bridge.origin, '/api/v1/dev-lan/session/recovery', { sessionId, command: 'start' });
+    await sleep(40);
+    const t0 = Date.now();
+    const cancelRes = await postJson(bridge.origin, '/api/v1/dev-lan/session/recovery', { sessionId, command: 'cancel' });
+    const cancelElapsedMs = Date.now() - t0;
+    const startRes = await startPromise;
+
+    assert.equal(cancelRes.status, 200);
+    assert.equal(cancelRes.body.data.phase, 'absent');
+    assert.ok(cancelElapsedMs < 800, `Cancel must preempt slow Start immediately instead of queuing behind it (took ${cancelElapsedMs}ms)`);
+    assert.equal(startRes.body.ok, false, 'preempted Start must fail as cancelled');
+    assert.equal(startRes.body.code, 'cancelled');
+  } finally {
+    await bridge.close();
+    await sim.close();
+  }
+});

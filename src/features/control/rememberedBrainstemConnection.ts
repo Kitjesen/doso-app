@@ -1,6 +1,11 @@
 import { validateBrainstemEndpoint, type BrainstemGrpcEndpoint } from '../../services/brainstemGrpc';
 
-export type RememberedBrainstemConnection = Readonly<{ endpoint: BrainstemGrpcEndpoint; principal: string }>;
+export type RememberedBrainstemConnection = Readonly<{
+  endpoint: BrainstemGrpcEndpoint;
+  principal: string;
+  deviceId?: string;
+  hotspotSsid?: string;
+}>;
 type Storage = Readonly<{
   getItem(key: string): Promise<string | null>;
   setItem(key: string, value: string): Promise<void>;
@@ -13,11 +18,26 @@ function record(value: unknown): value is Record<string, unknown> {
 function exact(value: Record<string, unknown>, keys: readonly string[]) {
   return Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
 }
+function exactWithOptional(value: Record<string, unknown>, required: readonly string[], optional: readonly string[]) {
+  const allowed = new Set([...required, ...optional]);
+  return required.every(key => Object.hasOwn(value, key))
+    && Object.keys(value).every(key => allowed.has(key));
+}
+function normalizeOptionalMetaText(raw: unknown, maxLen: number): string | undefined | null {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > maxLen || /[\x00-\x1f\x7f]/.test(trimmed)) return null;
+  return trimmed;
+}
 
 /** Restored preferences select a target; they carry no device observation or motion authority. */
 export function normalizeRememberedBrainstemConnection(value: unknown): RememberedBrainstemConnection | null {
-  if (!record(value) || !exact(value, ['endpoint', 'principal']) || !record(value.endpoint)
+  if (!record(value) || !exactWithOptional(value, ['endpoint', 'principal'], ['deviceId', 'hotspotSsid']) || !record(value.endpoint)
     || typeof value.principal !== 'string') return null;
+  const deviceId = normalizeOptionalMetaText(value.deviceId, 128);
+  const hotspotSsid = normalizeOptionalMetaText(value.hotspotSsid, 64);
+  if (deviceId === null || hotspotSsid === null) return null;
   const e = value.endpoint, lan = e.transport === 'lan-dev';
   if (e.transport !== 'tls' && !lan || !exact(e, lan ? ['host', 'port', 'transport']
     : ['host', 'port', 'transport', 'clientIdentityAlias']) || typeof e.host !== 'string'
@@ -30,8 +50,12 @@ export function normalizeRememberedBrainstemConnection(value: unknown): Remember
     const transport = lan ? 'lan-dev' as const : 'tls' as const;
     const alias = lan ? undefined : e.clientIdentityAlias as string;
     const checked = validateBrainstemEndpoint(e.host, e.port, transport, alias);
-    return { endpoint: { ...checked, transport, ...(alias === undefined ? {} : { clientIdentityAlias: alias }) },
-      principal: value.principal };
+    return {
+      endpoint: { ...checked, transport, ...(alias === undefined ? {} : { clientIdentityAlias: alias }) },
+      principal: value.principal,
+      ...(deviceId === undefined ? {} : { deviceId }),
+      ...(hotspotSsid === undefined ? {} : { hotspotSsid }),
+    };
   } catch { return null; }
 }
 
@@ -56,8 +80,16 @@ export function createRememberedBrainstemConnectionStore(storage: Storage) {
         const text = await storage.getItem(key);
         if (!text || text.length > 2048) return null;
         const parsed: unknown = JSON.parse(text);
-        if (!record(parsed) || parsed.version !== 1 || !exact(parsed, ['version', 'endpoint', 'principal'])) return null;
-        return normalizeRememberedBrainstemConnection({ endpoint: parsed.endpoint, principal: parsed.principal });
+        if (!record(parsed) || parsed.version !== 1
+          || !exactWithOptional(parsed, ['version', 'endpoint', 'principal'], ['deviceId', 'hotspotSsid'])) {
+          return null;
+        }
+        return normalizeRememberedBrainstemConnection({
+          endpoint: parsed.endpoint,
+          principal: parsed.principal,
+          ...(parsed.deviceId !== undefined ? { deviceId: parsed.deviceId } : {}),
+          ...(parsed.hotspotSsid !== undefined ? { hotspotSsid: parsed.hotspotSsid } : {}),
+        });
       } catch { return null; }
     },
     async save(ownerKey: string, connection: RememberedBrainstemConnection): Promise<void> {

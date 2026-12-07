@@ -27,10 +27,10 @@ export const HUD_LEGS: readonly HudLegSpec[] = Object.freeze([
     label: '左前腿',
     shortLabel: '左前',
     joints: Object.freeze([
-      Object.freeze({ id: '3', label: '侧摆关节', metric: 'deg' as const }),
-      Object.freeze({ id: '4', label: '髋关节', metric: 'deg' as const }),
-      Object.freeze({ id: '5', label: '膝关节', metric: 'deg' as const }),
-      Object.freeze({ id: '13', label: '轮关节', metric: 'rad/s' as const }),
+      Object.freeze({ id: '3', label: '髋关节', metric: 'deg' as const }),
+      Object.freeze({ id: '4', label: '大腿', metric: 'deg' as const }),
+      Object.freeze({ id: '5', label: '小腿', metric: 'deg' as const }),
+      Object.freeze({ id: '13', label: '足轮', metric: 'rad/s' as const }),
     ]) as readonly [HudJointSlot, HudJointSlot, HudJointSlot, HudJointSlot],
   }),
   Object.freeze({
@@ -38,10 +38,10 @@ export const HUD_LEGS: readonly HudLegSpec[] = Object.freeze([
     label: '左后腿',
     shortLabel: '左后',
     joints: Object.freeze([
-      Object.freeze({ id: '9', label: '侧摆关节', metric: 'deg' as const }),
-      Object.freeze({ id: '10', label: '髋关节', metric: 'deg' as const }),
-      Object.freeze({ id: '11', label: '膝关节', metric: 'deg' as const }),
-      Object.freeze({ id: '15', label: '轮关节', metric: 'rad/s' as const }),
+      Object.freeze({ id: '9', label: '髋关节', metric: 'deg' as const }),
+      Object.freeze({ id: '10', label: '大腿', metric: 'deg' as const }),
+      Object.freeze({ id: '11', label: '小腿', metric: 'deg' as const }),
+      Object.freeze({ id: '15', label: '足轮', metric: 'rad/s' as const }),
     ]) as readonly [HudJointSlot, HudJointSlot, HudJointSlot, HudJointSlot],
   }),
   Object.freeze({
@@ -49,10 +49,10 @@ export const HUD_LEGS: readonly HudLegSpec[] = Object.freeze([
     label: '右前腿',
     shortLabel: '右前',
     joints: Object.freeze([
-      Object.freeze({ id: '0', label: '侧摆关节', metric: 'deg' as const }),
-      Object.freeze({ id: '1', label: '髋关节', metric: 'deg' as const }),
-      Object.freeze({ id: '2', label: '膝关节', metric: 'deg' as const }),
-      Object.freeze({ id: '12', label: '轮关节', metric: 'rad/s' as const }),
+      Object.freeze({ id: '0', label: '髋关节', metric: 'deg' as const }),
+      Object.freeze({ id: '1', label: '大腿', metric: 'deg' as const }),
+      Object.freeze({ id: '2', label: '小腿', metric: 'deg' as const }),
+      Object.freeze({ id: '12', label: '足轮', metric: 'rad/s' as const }),
     ]) as readonly [HudJointSlot, HudJointSlot, HudJointSlot, HudJointSlot],
   }),
   Object.freeze({
@@ -60,10 +60,10 @@ export const HUD_LEGS: readonly HudLegSpec[] = Object.freeze([
     label: '右后腿',
     shortLabel: '右后',
     joints: Object.freeze([
-      Object.freeze({ id: '6', label: '侧摆关节', metric: 'deg' as const }),
-      Object.freeze({ id: '7', label: '髋关节', metric: 'deg' as const }),
-      Object.freeze({ id: '8', label: '膝关节', metric: 'deg' as const }),
-      Object.freeze({ id: '14', label: '轮关节', metric: 'rad/s' as const }),
+      Object.freeze({ id: '6', label: '髋关节', metric: 'deg' as const }),
+      Object.freeze({ id: '7', label: '大腿', metric: 'deg' as const }),
+      Object.freeze({ id: '8', label: '小腿', metric: 'deg' as const }),
+      Object.freeze({ id: '14', label: '足轮', metric: 'rad/s' as const }),
     ]) as readonly [HudJointSlot, HudJointSlot, HudJointSlot, HudJointSlot],
   }),
 ]);
@@ -130,7 +130,7 @@ export function classifyJointTemperature(tempC: number | null | undefined, hasFa
   const valid = typeof tempC === 'number' && Number.isFinite(tempC);
   if (hasFault && (!valid || tempC >= 65)) return 'protect';
   if (!valid) return hasFault ? 'protect' : 'unknown';
-  if (tempC >= 80) return 'protect';
+  if (tempC >= 75) return 'protect';
   if (tempC >= 65) return 'warn';
   return 'normal';
 }
@@ -212,10 +212,17 @@ export function collectHudFaults({
 }): readonly HudFaultItem[] {
   const items: HudFaultItem[] = [];
   if (runtimeState?.faultStatus === 'active') {
+    const jointFaultNotes = (runtimeState.joints ?? [])
+      .filter(j => j.source === 'device' && (j.fault === 'active' || (j.errors?.length ?? 0) > 0))
+      .map(j => j.label);
+    const detail = runtimeState.faultSummary
+      || (jointFaultNotes.length > 0
+        ? `异常关节：${jointFaultNotes.join('、')}`
+        : '控制器上报核心异常，请检查关节状态或立即急停。');
     items.push({
       id: 'robot-critical-fault',
       title: '机器狗本体异常',
-      detail: runtimeState.faultSummary || '控制器上报核心异常，请检查关节状态或立即急停。',
+      detail,
       severity: 'critical',
     });
   }
@@ -226,7 +233,7 @@ export function collectHudFaults({
       items.push({
         id: `joint-offline-${joint.id}`,
         title: `${joint.label} 离线`,
-        detail: `关节 ID ${joint.id} 未响应心跳，请检查通信链路。`,
+        detail: '检查关节连接',
         severity: 'critical',
       });
     } else if (joint.fault === 'active' || errors.length > 0) {
@@ -237,7 +244,7 @@ export function collectHudFaults({
         severity: 'critical',
       });
     } else if (typeof joint.temperatureC === 'number' && Number.isFinite(joint.temperatureC) && joint.temperatureC >= 65) {
-      const overheat = joint.temperatureC >= 80;
+      const overheat = joint.temperatureC >= 75;
       items.push({
         id: `joint-temp-${joint.id}`,
         title: `${joint.label} ${overheat ? '电机过热保护' : '电机温度预警'}`,
@@ -643,6 +650,7 @@ export function projectBodyHeightUi({
   faulted,
   leased,
   remoteControlled = false,
+  remoteAvoidControlled = false,
   otherDeviceControlled = false,
   moving,
   busy,
@@ -656,6 +664,7 @@ export function projectBodyHeightUi({
   faulted: boolean;
   leased: boolean;
   remoteControlled?: boolean;
+  remoteAvoidControlled?: boolean;
   otherDeviceControlled?: boolean;
   moving: boolean;
   busy: boolean;
@@ -679,9 +688,9 @@ export function projectBodyHeightUi({
       : liveCurrentM !== null
         ? clampBodyHeightM(liveCurrentM, resolved)
         : bounds.defaultM;
-  const modeToggleDisabled = !connected || faulted || remoteControlled || otherDeviceControlled || leased || moving || busy || !hasModeCallback
+  const modeToggleDisabled = !connected || faulted || remoteControlled || remoteAvoidControlled || otherDeviceControlled || leased || moving || busy || !hasModeCallback
     || (!resolved.active && !resolved.available);
-  const adjustDisabled = !connected || faulted || remoteControlled || otherDeviceControlled || leased || busy || !hasSetCallback
+  const adjustDisabled = !connected || faulted || remoteControlled || remoteAvoidControlled || otherDeviceControlled || leased || busy || !hasSetCallback
     || !resolved.active || !resolved.supported || !standing;
   const decDisabled = adjustDisabled || effectiveTargetM <= bounds.minM + 0.0005;
   const incDisabled = adjustDisabled || effectiveTargetM >= bounds.maxM - 0.0005;
@@ -702,6 +711,7 @@ export function projectBodyHeightUi({
   if (!connected) hint = '请先连接机器狗';
   else if (faulted) hint = '存在本体故障';
   else if (remoteControlled) hint = '遥控器使用中';
+  else if (remoteAvoidControlled) hint = '遥控避障中';
   else if (otherDeviceControlled) hint = '其他设备操控中';
   else if (leased) hint = '请先停止移动';
   else if (moving) hint = '行走中不可调节';

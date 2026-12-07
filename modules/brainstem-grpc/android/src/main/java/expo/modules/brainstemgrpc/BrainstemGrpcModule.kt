@@ -77,6 +77,7 @@ class BrainstemGrpcModule : Module() {
   private var control: ControlSession? = null
   private var controlPeer: IdentityChoice? = null
   private var controlOpening: Promise? = null
+  private var openingCandidate: ControlSession? = null
   private var controlOperation: Any? = null
   private var controlGeneration = 0L
   private var controlWifiLock: WifiManager.WifiLock? = null
@@ -90,12 +91,14 @@ class BrainstemGrpcModule : Module() {
   private var factoryTarget: FactoryTarget? = null
   private var factoryApproval: FactoryApproval? = null
   private var factoryReceiver: BroadcastReceiver? = null
+  private var factoryReceiverContext: Context? = null
   private var factoryExpiry: ScheduledFuture<*>? = null
   private var localIdentityStore: LocalClientIdentityStore? = null
   private var voiceSpeechPromise: Promise? = null
   private var voiceTts: TextToSpeech? = null
   private var voiceTtsReady = false
   private var pendingVoiceUtterance: Pair<String, Float>? = null
+  private val activeToneGenerators = java.util.Collections.synchronizedSet(mutableSetOf<ToneGenerator>())
   private fun localStore(): LocalClientIdentityStore = synchronized(lock) {
     localIdentityStore ?: LocalClientIdentityStore(appContext.reactContext ?: throw ControlSession.Failure("identity_unavailable")).also { localIdentityStore = it }
   }
@@ -185,29 +188,64 @@ class BrainstemGrpcModule : Module() {
 
     AsyncFunction("speakVoiceText") { text: String, volume: Double ->
       val clean = text.trim().take(320)
-      if (clean.isEmpty() || synchronized(lock) { destroyed || paused }) return@AsyncFunction false
+      if (clean.isEmpty()) return@AsyncFunction false
       val context = appContext.reactContext ?: return@AsyncFunction false
       val clampedVolume = volume.toFloat().coerceIn(0f, 1f)
       if (clampedVolume <= 0f) return@AsyncFunction false
-      val existing = voiceTts
-      if (existing != null && voiceTtsReady) {
+      var speakNow: TextToSpeech? = null
+      var shouldCreate = false
+      synchronized(lock) {
+        if (destroyed || paused) return@AsyncFunction false
+        val existing = voiceTts
+        if (existing != null && voiceTtsReady) {
+          speakNow = existing
+        } else {
+          pendingVoiceUtterance = clean to clampedVolume
+          if (existing == null) shouldCreate = true
+        }
+      }
+      speakNow?.let { tts ->
         val params = Bundle().apply { putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, clampedVolume) }
-        existing.speak(clean, TextToSpeech.QUEUE_FLUSH, params, "doso_voice_${SystemClock.elapsedRealtime()}")
+        tts.speak(clean, TextToSpeech.QUEUE_FLUSH, params, "doso_voice_${SystemClock.elapsedRealtime()}")
         return@AsyncFunction true
       }
-      pendingVoiceUtterance = clean to clampedVolume
-      if (existing == null) {
-        voiceTts = TextToSpeech(context.applicationContext) { status ->
-          if (status == TextToSpeech.SUCCESS && !synchronized(lock) { destroyed }) {
-            voiceTts?.setLanguage(Locale.SIMPLIFIED_CHINESE)
-            voiceTtsReady = true
-            pendingVoiceUtterance?.let { (utterance, vol) ->
+      if (shouldCreate) {
+        var created: TextToSpeech? = null
+        created = TextToSpeech(context.applicationContext) { status ->
+          var ttsToSpeak: TextToSpeech? = null
+          var utteranceToSpeak: Pair<String, Float>? = null
+          var ttsToShutdown: TextToSpeech? = null
+          synchronized(lock) {
+            if (status == TextToSpeech.SUCCESS && !destroyed && voiceTts === created) {
+              voiceTtsReady = true
+              if (!paused) {
+                ttsToSpeak = created
+                utteranceToSpeak = pendingVoiceUtterance
+              }
               pendingVoiceUtterance = null
-              val params = Bundle().apply { putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, vol) }
-              voiceTts?.speak(utterance, TextToSpeech.QUEUE_FLUSH, params, "doso_voice_init")
+            } else {
+              pendingVoiceUtterance = null
+              if (voiceTts === created) {
+                voiceTts = null
+                voiceTtsReady = false
+              }
+              ttsToShutdown = created
             }
+          }
+          ttsToShutdown?.let { runCatching { it.stop(); it.shutdown() } }
+          ttsToSpeak?.let { tts ->
+            runCatching { tts.setLanguage(Locale.SIMPLIFIED_CHINESE) }
+            utteranceToSpeak?.let { (utterance, vol) ->
+              val params = Bundle().apply { putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, vol) }
+              tts.speak(utterance, TextToSpeech.QUEUE_FLUSH, params, "doso_voice_init")
+            }
+          }
+        }
+        synchronized(lock) {
+          if (destroyed || voiceTts != null) {
+            runCatching { created.stop(); created.shutdown() }
           } else {
-            pendingVoiceUtterance = null
+            voiceTts = created
           }
         }
       }
@@ -215,20 +253,37 @@ class BrainstemGrpcModule : Module() {
     }.runOnQueue(Queues.MAIN)
 
     AsyncFunction("stopVoiceSpeech") {
-      pendingVoiceUtterance = null
-      runCatching { voiceTts?.stop() }
+      val tts = synchronized(lock) {
+        pendingVoiceUtterance = null
+        voiceTts
+      }
+      runCatching { tts?.stop() }
     }.runOnQueue(Queues.MAIN)
 
     AsyncFunction("playFeedbackTone") { volume: Double ->
-      if (synchronized(lock) { destroyed || paused }) return@AsyncFunction false
       val pct = (volume.coerceIn(0.0, 1.0) * 100.0).toInt().coerceIn(0, 100)
       if (pct <= 0) return@AsyncFunction false
+      var tone: ToneGenerator? = null
       runCatching {
-        val tone = ToneGenerator(AudioManager.STREAM_MUSIC, pct)
-        val started = tone.startTone(ToneGenerator.TONE_PROP_BEEP, 140)
-        timer.schedule({ runCatching { tone.release() } }, 260, TimeUnit.MILLISECONDS)
-        started
-      }.getOrDefault(false)
+        synchronized(lock) {
+          if (destroyed || paused) return@AsyncFunction false
+          tone = ToneGenerator(AudioManager.STREAM_MUSIC, pct)
+          activeToneGenerators.add(tone!!)
+          val started = tone!!.startTone(ToneGenerator.TONE_PROP_BEEP, 140)
+          val ref = tone!!
+          timer.schedule({
+            if (activeToneGenerators.remove(ref)) {
+              runCatching { ref.release() }
+            }
+          }, 260, TimeUnit.MILLISECONDS)
+          started
+        }
+      }.getOrElse {
+        tone?.let { ref ->
+          if (activeToneGenerators.remove(ref)) runCatching { ref.release() }
+        }
+        false
+      }
     }.runOnQueue(Queues.MAIN)
 
     AsyncFunction("getLocalClientIdentity") { host: String, port: Int, robotId: String, promise: Promise ->
@@ -322,7 +377,7 @@ class BrainstemGrpcModule : Module() {
       openControl(host, port, null, "lan-${UUID.randomUUID().toString().replace("-", "")}@dev", requestId, promise, true)
     }.runOnQueue(Queues.MAIN)
     AsyncFunction("readControlStatus") { sessionId: String, promise: Promise ->
-      runControl(sessionId, promise) { session, _ -> session.status() }
+      runControl(sessionId, promise) { session, epoch -> session.status(epoch = epoch) }
     }.runOnQueue(Queues.MAIN)
     AsyncFunction("controlAction") { sessionId: String, action: String, profileName: String?, promise: Promise ->
       runControl(sessionId, promise) { session, epoch -> session.action(action, profileName, epoch) }
@@ -374,10 +429,20 @@ class BrainstemGrpcModule : Module() {
       runControl(sessionId, promise, allowBusy = true) { session, _ -> session.emergencyStop() }
     }.runOnQueue(Queues.MAIN)
     AsyncFunction("readRecoveryStatus") { sessionId: String, promise: Promise ->
-      runControl(sessionId, promise) { session, _ -> session.recovery("status") }
+      val recoveryEpoch = synchronized(lock) { control?.takeIf { it.id == sessionId }?.captureRecoveryEpoch() }
+      runControl(sessionId, promise) { session, epoch -> session.recovery("status", epoch, recoveryEpoch) }
     }.runOnQueue(Queues.MAIN)
     AsyncFunction("recoveryCommand") { sessionId: String, command: String, promise: Promise ->
-      runControl(sessionId, promise) { session, _ -> session.recovery(command) }
+      if (command == "cancel") {
+        val selected = synchronized(lock) { control?.takeIf { it.id == sessionId } }
+        selected?.haltRecoveryOnly()
+        runControl(sessionId, promise, allowBusy = true, enforceEpoch = true) { session, epoch ->
+          session.cancelRecovery(epoch)
+        }
+      } else {
+        val recoveryEpoch = synchronized(lock) { control?.takeIf { it.id == sessionId }?.captureRecoveryEpoch() }
+        runControl(sessionId, promise) { session, epoch -> session.recovery(command, epoch, recoveryEpoch) }
+      }
     }.runOnQueue(Queues.MAIN)
     AsyncFunction("setRecoveryHeartbeat") { sessionId: String, enabled: Boolean ->
       synchronized(lock) { control?.takeIf { it.id == sessionId }?.setRecoveryHeartbeat(enabled) }
@@ -451,20 +516,22 @@ class BrainstemGrpcModule : Module() {
       }
     }
     OnActivityEntersBackground {
-      synchronized(lock) {
+      val ttsToStop = synchronized(lock) {
         paused = true
         retireIdentity("background")
         active?.let { finish(it, "background") }
         retireControl("background")
+        pendingVoiceUtterance = null
+        voiceTts
       }
-      pendingVoiceUtterance = null
-      runCatching { voiceTts?.stop() }
+      runCatching { ttsToStop?.stop() }
       appContext.currentActivity?.runOnUiThread {
         updateControlNavigation(false)
         updateKeepScreenOn(false)
       }
     }
     OnDestroy {
+      var ttsToShutdown: TextToSpeech? = null
       synchronized(lock) {
         destroyed = true
         retireIdentity("cancelled")
@@ -476,14 +543,19 @@ class BrainstemGrpcModule : Module() {
         voiceSpeechPromise = null
         approvedIdentities.clear()
         retireControl("cancelled")
+        pendingVoiceUtterance = null
+        voiceTtsReady = false
+        ttsToShutdown = voiceTts
+        voiceTts = null
         worker.shutdown()
         readWorker.shutdownNow()
         timer.shutdownNow()
       }
-      pendingVoiceUtterance = null
-      voiceTtsReady = false
-      runCatching { voiceTts?.stop(); voiceTts?.shutdown() }
-      voiceTts = null
+      runCatching { ttsToShutdown?.stop(); ttsToShutdown?.shutdown() }
+      synchronized(activeToneGenerators) {
+        activeToneGenerators.forEach { runCatching { it.release() } }
+        activeToneGenerators.clear()
+      }
       hideControlNavigation = false
       keepScreenOn = false
       appContext.currentActivity?.runOnUiThread {
@@ -567,8 +639,9 @@ class BrainstemGrpcModule : Module() {
 
   private fun unregisterFactory() {
     factoryExpiry?.cancel(false); factoryExpiry = null
-    factoryReceiver?.let { receiver -> runCatching { appContext.reactContext?.unregisterReceiver(receiver) } }
-    factoryReceiver = null; factoryTarget = null; factoryApproval = null
+    val ctx = factoryReceiverContext ?: appContext.reactContext
+    factoryReceiver?.let { receiver -> runCatching { ctx?.unregisterReceiver(receiver) } }
+    factoryReceiver = null; factoryReceiverContext = null; factoryTarget = null; factoryApproval = null
   }
 
   private fun retireIdentity(reason: String) {
@@ -627,10 +700,11 @@ class BrainstemGrpcModule : Module() {
         }
       }
     }
+    val appCtx = context.applicationContext ?: context
     // Signature/privileged sender permission keeps ordinary apps out of the USB factory channel.
-    if (Build.VERSION.SDK_INT >= 33) context.registerReceiver(receiver, IntentFilter(action), "android.permission.MANAGE_DEBUGGING", null, Context.RECEIVER_EXPORTED)
-    else context.registerReceiver(receiver, IntentFilter(action), "android.permission.MANAGE_DEBUGGING", null)
-    factoryReceiver = receiver; factoryTarget = target
+    if (Build.VERSION.SDK_INT >= 33) appCtx.registerReceiver(receiver, IntentFilter(action), "android.permission.MANAGE_DEBUGGING", null, Context.RECEIVER_EXPORTED)
+    else appCtx.registerReceiver(receiver, IntentFilter(action), "android.permission.MANAGE_DEBUGGING", null)
+    factoryReceiver = receiver; factoryReceiverContext = appCtx; factoryTarget = target
     factoryExpiry = timer.schedule({ synchronized(lock) {
       if (factoryTarget == target && identityGeneration == generation) unregisterFactory()
     } }, 5, TimeUnit.MINUTES)
@@ -749,7 +823,7 @@ class BrainstemGrpcModule : Module() {
   }
 
   private class LowLatencySocketFactory(
-    private val delegate: SocketFactory,
+    private val delegateProvider: () -> SocketFactory,
     private val trafficClassTos: Int = DSCP_EF_TOS,
   ) : SocketFactory() {
     private fun tune(socket: Socket): Socket {
@@ -757,23 +831,25 @@ class BrainstemGrpcModule : Module() {
       runCatching { socket.trafficClass = trafficClassTos }
       return socket
     }
-    override fun createSocket(): Socket = tune(delegate.createSocket())
-    override fun createSocket(host: String?, port: Int): Socket = tune(delegate.createSocket(host, port))
+    override fun createSocket(): Socket = tune(delegateProvider().createSocket())
+    override fun createSocket(host: String?, port: Int): Socket = tune(delegateProvider().createSocket(host, port))
     override fun createSocket(host: String?, port: Int, localHost: InetAddress?, localPort: Int): Socket =
-      tune(delegate.createSocket(host, port, localHost, localPort))
-    override fun createSocket(host: InetAddress?, port: Int): Socket = tune(delegate.createSocket(host, port))
+      tune(delegateProvider().createSocket(host, port, localHost, localPort))
+    override fun createSocket(host: InetAddress?, port: Int): Socket = tune(delegateProvider().createSocket(host, port))
     override fun createSocket(address: InetAddress?, port: Int, localAddress: InetAddress?, localPort: Int): Socket =
-      tune(delegate.createSocket(address, port, localAddress, localPort))
+      tune(delegateProvider().createSocket(address, port, localAddress, localPort))
   }
 
   private fun lowLatencySocketFactory(host: String): SocketFactory {
-    val base = runCatching {
-      if (!isPrivateWifiTarget(host)) return@runCatching SocketFactory.getDefault()
-      val context = appContext.reactContext ?: return@runCatching SocketFactory.getDefault()
-      val connectivity = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-      findWifiNetwork(connectivity, host)?.socketFactory ?: SocketFactory.getDefault()
-    }.getOrDefault(SocketFactory.getDefault())
-    return LowLatencySocketFactory(base)
+    val privateTarget = isPrivateWifiTarget(host)
+    return LowLatencySocketFactory({
+      if (!privateTarget) return@LowLatencySocketFactory SocketFactory.getDefault()
+      runCatching {
+        val context = appContext.reactContext ?: return@runCatching SocketFactory.getDefault()
+        val connectivity = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        findWifiNetwork(connectivity, host)?.socketFactory ?: SocketFactory.getDefault()
+      }.getOrDefault(SocketFactory.getDefault())
+    })
   }
 
   private fun acquireControlWifiLock() {
@@ -815,15 +891,25 @@ class BrainstemGrpcModule : Module() {
         || !requestId.matches(Regex("[A-Za-z0-9_-]{1,80}"))) { reject(promise, "config"); return }
     synchronized(lock) {
       if (destroyed || paused || !isForeground()) { reject(promise, "background"); return }
-      if (control != null || controlOpening != null || active != null || picker != null || identityOperation != null || factoryBusy) { reject(promise, "busy"); return }
+      if (control != null || controlOpening != null || picker != null || identityOperation != null || factoryBusy) { reject(promise, "busy"); return }
       if (!lanDev && (alias == null || approvedIdentities[endpointKey(host, port)] != alias)) { reject(promise, "identity_unavailable"); return }
+      // Control connect/reconnect takes priority over read-only background telemetry probes.
+      active?.let { read -> finish(read, "cancelled") }
       controlPeer = null
       controlOpening = promise
-      acquireControlWifiLock()
       val generation = ++controlGeneration
-      val timeout = timer.schedule({ synchronized(lock) {
-        if (controlOpening === promise) { controlOpening = null; controlPeer = null; controlGeneration++; releaseControlWifiLock(); reject(promise, "timeout") }
-      } }, DEADLINE_MS, TimeUnit.MILLISECONDS)
+      val timeout = timer.schedule({
+        val staleCandidate = synchronized(lock) {
+          if (controlOpening === promise) {
+            controlOpening = null; controlPeer = null; controlGeneration++; releaseControlWifiLock(); reject(promise, "timeout")
+            val stale = openingCandidate
+            openingCandidate = null
+            stale?.haltImmediately()
+            stale
+          } else null
+        }
+        if (staleCandidate != null) runCatching { staleCandidate.close() }
+      }, OPEN_DEADLINE_MS, TimeUnit.MILLISECONDS)
       worker.execute {
         var candidate: ControlSession? = null
         try {
@@ -831,22 +917,44 @@ class BrainstemGrpcModule : Module() {
           val builder = OkHttpChannelBuilder.forAddress(host, port)
             .socketFactory(lowLatencySocketFactory(host))
           if (lanDev) builder.usePlaintext() else builder.useTransportSecurity().sslSocketFactory(tls!!.context.socketFactory)
+          // Avoid aggressive client HTTP/2 PING keepAliveTime: standard gRPC servers enforce >=5m ping
+          // intervals and kick clients with GOAWAY(too_many_pings), while ControlSession already runs
+          // active 500ms status polling & 50Hz motion ACKs for real-time link liveness.
           val channel = builder.maxInboundMessageSize(ControlStatusParser.MAX_BYTES)
-            .maxInboundMetadataSize(8192).disableRetry().build()
+            .maxInboundMetadataSize(8192)
+            .disableRetry().build()
           candidate = ControlSession(channel, principal, lanDev) { cleanup -> if (!worker.isShutdown) worker.execute(cleanup) }
+          val abortedEarly = synchronized(lock) {
+            if (controlOpening !== promise || generation != controlGeneration || destroyed || paused || !isForeground()) {
+              true
+            } else {
+              openingCandidate = candidate
+              false
+            }
+          }
+          if (abortedEarly) {
+            candidate.close()
+            return@execute
+          }
           val value = candidate.initialStatus()
           // A public status response from server-only TLS is not a mutually authenticated session.
           if (!lanDev && !tls!!.identity.requested.get()) throw ControlSession.Failure("unauthorized")
+          var shouldCloseStale = false
           synchronized(lock) {
+            if (openingCandidate === candidate) openingCandidate = null
             if (controlOpening !== promise || generation != controlGeneration || destroyed || paused || !isForeground()) {
-              candidate.close(); return@synchronized
+              shouldCloseStale = true
+              return@synchronized
             }
             controlOpening = null; control = candidate; controlPeer = IdentityChoice(host, port, alias, lanDev)
+            acquireControlWifiLock()
             promise.resolve(value + mapOf("requestId" to requestId, "transport" to if (lanDev) "grpc-lan" else "grpc-mtls",
               "clientIdentitySelected" to !lanDev, "mutualTlsVerified" to !lanDev) +
               if (lanDev) mapOf("sessionPrincipal" to principal) else emptyMap())
           }
+          if (shouldCloseStale) candidate.close()
         } catch (error: Exception) {
+          synchronized(lock) { if (openingCandidate === candidate) openingCandidate = null }
           candidate?.close()
           synchronized(lock) { if (controlOpening === promise) {
             controlOpening = null; controlPeer = null; releaseControlWifiLock()
@@ -857,7 +965,13 @@ class BrainstemGrpcModule : Module() {
     }
   }
 
-  private fun runControl(sessionId: String, promise: Promise, allowBusy: Boolean = false, operation: (ControlSession, Long) -> Map<String, Any>) {
+  private fun runControl(
+    sessionId: String,
+    promise: Promise,
+    allowBusy: Boolean = false,
+    enforceEpoch: Boolean = !allowBusy,
+    operation: (ControlSession, Long) -> Map<String, Any>,
+  ) {
     synchronized(lock) {
       val selected = control
       if (destroyed || paused || !isForeground()) { reject(promise, "background"); return }
@@ -873,7 +987,7 @@ class BrainstemGrpcModule : Module() {
         var failure: String? = null
         try {
           synchronized(lock) { if (control !== selected || paused || destroyed) throw ControlSession.Failure("cancelled") }
-          if (!allowBusy) selected.requireEpoch(expectedEpoch)
+          if (enforceEpoch) selected.requireEpoch(expectedEpoch)
           value = operation(selected, expectedEpoch)
         } catch (error: Exception) {
           failure = (error as? ControlSession.Failure)?.code ?: "invalid_response"
@@ -884,7 +998,7 @@ class BrainstemGrpcModule : Module() {
         synchronized(lock) {
           if (failure != null) reject(promise, failure)
           else if (control === selected && !paused && !destroyed && isForeground()
-              && (allowBusy || selected.captureEpoch() == expectedEpoch)) promise.resolve(value)
+              && (!enforceEpoch || selected.captureEpoch() == expectedEpoch)) promise.resolve(value)
           else reject(promise, "cancelled")
         }
       }
@@ -895,11 +1009,15 @@ class BrainstemGrpcModule : Module() {
   private fun retireControl(reason: String) {
     controlGeneration++
     controlOpening?.let { reject(it, reason) }; controlOpening = null
+    val pendingOpen = openingCandidate
+    openingCandidate = null
+    pendingOpen?.haltImmediately()
     val selected = control
     selected?.haltImmediately()
     control = null
     controlPeer = null
     controlOperation = null
+    if (pendingOpen != null) closeRetiredControl(pendingOpen)
     if (selected != null) closeRetiredControl(selected) else releaseControlWifiLock()
   }
 
@@ -946,19 +1064,22 @@ class BrainstemGrpcModule : Module() {
   private fun performRead(read: Read, host: String, port: Int, alias: String?, lanDev: Boolean = false) {
     try {
       if (read.finished.get()) return
-      val selectedTls = alias?.let { selectedIdentityTls(host, port, it) }
-      val tls = if (lanDev) null else if (selectedTls == null) SSLContext.getInstance("TLS").apply {
-        // No selected identity: platform server trust and no automatic client credential.
-        init(emptyArray<KeyManager>(), null, null)
-      } else selectedTls.context
-      if (read.finished.get()) return
-      val sharedChannel = if (lanDev) synchronized(lock) {
-        control?.takeIf { !destroyed && !paused && controlPeer == IdentityChoice(host, port, alias, true) }?.channel
+      // Reuse active plaintext LAN control channel (mTLS reads always validate KeyChain fresh).
+      val sharedChannel = if (lanDev) {
+        synchronized(lock) {
+          control?.takeIf { !destroyed && !paused && controlPeer == IdentityChoice(host, port, null, true) }?.channel
+        }
       } else null
+      val selectedTls = if (sharedChannel == null) alias?.let { selectedIdentityTls(host, port, it) } else null
       val channel = if (sharedChannel != null) {
         read.ownsChannel = false
         sharedChannel
       } else {
+        val tls = if (lanDev) null else if (selectedTls == null) SSLContext.getInstance("TLS").apply {
+          // No selected identity: platform server trust and no automatic client credential.
+          init(emptyArray<KeyManager>(), null, null)
+        } else selectedTls.context
+        if (read.finished.get()) return
         val builder = OkHttpChannelBuilder.forAddress(host, port)
           .socketFactory(lowLatencySocketFactory(host))
         if (lanDev) builder.usePlaintext() else builder.useTransportSecurity().sslSocketFactory(tls!!.socketFactory)
@@ -1147,6 +1268,7 @@ class BrainstemGrpcModule : Module() {
 
   companion object {
     private const val DEADLINE_MS = 3000L
+    private const val OPEN_DEADLINE_MS = 5000L
     private const val VOICE_SPEECH_REQUEST_CODE = 13149
     // NetworkCapabilities.TRANSPORT_VPN (4) and NET_CAPABILITY_VALIDATED (16).
     private const val TRANSPORT_VPN_COMPAT = 4

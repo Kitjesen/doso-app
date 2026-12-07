@@ -355,6 +355,40 @@ test('a negotiated peer that never connects has a bounded transport startup', as
   assert.equal(h.latest.error, 'connection'); assert.ok(h.peers[0].closed); h.receiver.stop();
 });
 
+test('transient ICE disconnected self-heals within grace window while sustained disconnect reconnects', async () => {
+  const h = harness();
+  h.receiver.start();
+  await flush();
+  const pc = h.peers[0];
+  pc.connect();
+  pc.track();
+  pc.decoded = 1;
+  await h.advance(500);
+  assert.equal(h.latest.phase, 'receiving');
+
+  // Brief outdoor 5 GHz fade: disconnected -> connected within 2500ms keeps the same peer alive.
+  pc.connectionState = 'disconnected';
+  pc.listeners.get('connectionstatechange')?.();
+  await h.advance(1500);
+  assert.equal(pc.closed, false);
+  pc.decoded = 2;
+  pc.connect();
+  await h.advance(1500);
+  assert.equal(h.peers.length, 1);
+  assert.equal(pc.closed, false);
+  assert.equal(h.latest.phase, 'receiving');
+
+  // Sustained disconnected past 2500ms cleanly fails and retires the peer.
+  pc.decoded = 3;
+  await h.advance(500);
+  pc.connectionState = 'disconnected';
+  pc.listeners.get('connectionstatechange')?.();
+  await h.advance(2500);
+  assert.equal(pc.closed, true);
+  assert.equal(h.latest.error, 'connection');
+  await h.receiver.stop();
+});
+
 test('the browser adapter calls global timers without binding the runtime as their receiver', () => {
   const result = { exports: {} };
   const callback = () => {};
@@ -519,4 +553,46 @@ test('rear camera selects advertised rear stream and single-camera gateways expo
   assert.notEqual(rendered.surface, rendered.pipSurface, 'distinct VideoPlayer elements share the same decoded MediaStream');
   assert.equal(rendered.surface.props.stream, rendered.pipSurface.props.stream);
   h.unmount();
+});
+
+test('steady healthy video emits zero redundant snapshots, transient getStats timeout cannot defeat freeze detection, and replaced tracks release prior streams', async () => {
+  const h = harness();
+  h.receiver.start();
+  await flush();
+  const pc = h.peers[0];
+  pc.connect();
+  pc.track();
+  const firstStream = pc.stream;
+  pc.decoded = 1;
+  await h.advance(500);
+  assert.equal(h.latest.phase, 'receiving');
+  const snapsAtReceiving = h.snapshots.length;
+
+  // 1. 10 seconds (20 stats polls) of healthy advancing frames must emit ZERO redundant snapshots.
+  for (let i = 2; i <= 21; i += 1) {
+    pc.decoded = i;
+    await h.advance(500);
+  }
+  assert.equal(h.snapshots.length, snapsAtReceiving, 'steady receiving must not trigger 2 Hz re-render storm');
+
+  // 2. Replacing the video track releases the previous MediaStream instead of leaking native buffers.
+  pc.track();
+  assert.equal(firstStream.released, true, 'prior stream must be released when a new video track replaces it');
+  assert.equal(h.snapshots.length, snapsAtReceiving + 1, 'new stream identity must publish once');
+
+  // 3. A transient getStats() timeout (>450ms) followed by a frozen decoder (same framesDecoded=21)
+  // MUST NOT zero session.decoded and defeat the 3000ms freeze detector!
+  const origGetStats = pc.getStats.bind(pc);
+  let hangOnce = true;
+  pc.getStats = () => {
+    if (hangOnce) {
+      hangOnce = false;
+      return new Promise(() => {}); // exceeds statsTimeoutMs (450ms)
+    }
+    return origGetStats(); // returns framesDecoded=21 (frozen!)
+  };
+  await h.advance(3500);
+  assert.equal(h.latest.phase, 'stalled', 'frozen decoder after transient stats timeout must still trigger stalled');
+  assert.equal(h.latest.error, 'frozen');
+  await h.receiver.stop();
 });

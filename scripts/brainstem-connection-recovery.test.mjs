@@ -250,3 +250,273 @@ test('manualReconnect recovers cleanly after stop_unconfirmed while automatic re
   assert.equal(f.session.state.failureCode, null);
   await f.recovery.disconnect();
 });
+
+test('autoConnect enforces stop_unconfirmed lock during network switch while allowing clean automatic migration', async t => {
+  t.mock.method(console, 'info', () => {});
+  const f = fixture();
+  await f.recovery.connect(endpoint, '');
+  await dispatchOnce(f);
+  f.transport.read = async () => { throw { code: 'unavailable' }; };
+  f.transport.interrupt = async () => { throw { code: 'stop_unconfirmed' }; };
+  await f.session.refresh();
+  assert.equal(f.session.state.failureCode, 'stop_unconfirmed');
+  assert.equal(f.session.canReconnectAfterFailure, false);
+
+  // Automatic network-switch reconnect to another host MUST be blocked while stop_unconfirmed is latched.
+  f.transport.read = async () => f.reply();
+  f.transport.interrupt = async () => f.reply();
+  const secondHost = { host: '192.168.50.1', port: 13145, transport: 'lan-dev' };
+  const blocked = await f.recovery.autoConnect(secondHost, '');
+  assert.equal(blocked, false, 'autoConnect must not bypass stop_unconfirmed lock');
+  assert.equal(f.session.state.connected, false);
+  assert.equal(f.session.state.failureCode, 'stop_unconfirmed');
+
+  // Explicit operator manual reconnect clears the lock, after which autoConnect works on normal transient drops.
+  assert.equal(await f.recovery.manualReconnect(), true);
+  await f.session.disconnect();
+  const migrated = await f.recovery.autoConnect(secondHost, '');
+  assert.equal(migrated, true);
+  assert.equal(f.session.state.connected, true);
+  await f.recovery.disconnect();
+});
+
+test('failed connect or autoConnect preserves target so manualReconnect and retryNow never brick', async t => {
+  t.mock.method(console, 'info', () => {});
+  const f = fixture();
+  const originalOpen = f.transport.open;
+
+  // 1. Failed manual connect keeps target so subsequent manualReconnect works when Wi-Fi returns.
+  f.transport.open = async () => { f.calls.push(['open-fail']); throw { code: 'timeout' }; };
+  assert.equal(await f.recovery.connect(endpoint, ''), false);
+  f.transport.open = originalOpen;
+  assert.equal(await f.recovery.manualReconnect(), true);
+  assert.equal(f.session.state.connected, true);
+
+  // 2. Failed autoConnect migration to a different host restores previous target for retryNow/manualReconnect.
+  const otherHost = { host: '192.168.1.237', port: 13145, transport: 'lan-dev' };
+  f.transport.open = async () => { f.calls.push(['open-fail-lan']); throw { code: 'unavailable' }; };
+  assert.equal(await f.recovery.autoConnect(otherHost, ''), false);
+  f.transport.open = originalOpen;
+  f.recovery.retryNow();
+  await tick();
+  assert.equal(f.session.state.connected, true);
+  assert.equal(f.connected.at(-1)[0].host, endpoint.host);
+
+  // 3. manualReconnect accepts an explicit fallback endpoint even before restore/connect succeeded.
+  const cold = fixture();
+  assert.equal(await cold.recovery.manualReconnect(endpoint, ''), true);
+  assert.equal(cold.session.state.connected, true);
+
+  await f.recovery.disconnect();
+  await cold.recovery.disconnect();
+});
+
+test('failed connect to another candidate never replaces active robot A for tick or manualReconnect', async t => {
+  t.mock.method(console, 'info', () => {});
+  const f = fixture();
+  const originalOpen = f.transport.open;
+  const robotA = { host: '192.168.50.1', port: 13145, transport: 'lan-dev' };
+  const robotB = { host: '192.168.1.240', port: 13145, transport: 'lan-dev' };
+
+  assert.equal(await f.recovery.connect(robotA, ''), true);
+  assert.equal(f.connected.at(-1)[0].host, robotA.host);
+
+  // Attempting to switch to B fails (App.tsx leaves HUD/camera on A).
+  f.transport.open = async (target, principal) => {
+    f.calls.push(['open-fail', target.host, principal]);
+    throw { code: 'timeout' };
+  };
+  assert.equal(await f.recovery.connect(robotB, ''), false);
+
+  // Later automatic tick() MUST reconnect to active robot A, never uncommitted candidate B.
+  f.transport.open = originalOpen;
+  await f.advance(0);
+  await f.advance(2000);
+  assert.equal(f.session.state.connected, true);
+  assert.equal(f.connected.at(-1)[0].host, robotA.host);
+
+  // Drop again and verify manualReconnect(robotA) also reconnects A, never B.
+  f.transport.open = async (target, principal) => {
+    f.calls.push(['open-fail', target.host, principal]);
+    throw { code: 'timeout' };
+  };
+  assert.equal(await f.recovery.connect(robotB, ''), false);
+  f.transport.open = originalOpen;
+  assert.equal(await f.recovery.manualReconnect(robotA, ''), true);
+  assert.equal(f.connected.at(-1)[0].host, robotA.host);
+
+  // Cold connect failure to uncommitted candidate must NOT enter background tick().
+  const cold = fixture();
+  cold.transport.open = async () => { cold.calls.push(['open-cold-fail']); throw { code: 'timeout' }; };
+  assert.equal(await cold.recovery.connect(robotB, ''), false);
+  cold.transport.open = originalOpen;
+  for (let i = 0; i < 5; i++) await cold.advance(20000);
+  assert.equal(cold.session.state.connected, false);
+  assert.equal(cold.recovery.reconnecting, false);
+
+  await f.recovery.disconnect();
+  await cold.recovery.disconnect();
+});
+
+test('failed autoConnect migration preserves selectedKey so disconnect still suppresses active robot A', async t => {
+  t.mock.method(console, 'info', () => {});
+  const f = fixture();
+  const originalOpen = f.transport.open;
+  const robotA = { host: '192.168.50.1', port: 13145, transport: 'lan-dev' };
+  const robotB = { host: '192.168.1.237', port: 13145, transport: 'lan-dev' };
+
+  assert.equal(await f.recovery.connect(robotA, ''), true);
+  f.transport.open = async () => { f.calls.push(['open-fail-b']); throw { code: 'unavailable' }; };
+  assert.equal(await f.recovery.autoConnect(robotB, ''), false);
+
+  // Explicit operator disconnect must suppress A (not B), so restore(A) cannot reconnect it.
+  await f.recovery.disconnect();
+  f.transport.open = originalOpen;
+  f.recovery.restore(robotA, '');
+  await f.advance(0);
+  await f.advance(20000);
+  assert.equal(f.session.state.connected, false);
+  assert.equal(f.connected.length, 1);
+});
+
+test('setAutomaticEnabled(false) pauses retries without disconnecting a live session', async t => {
+  t.mock.method(console, 'info', () => {});
+  const f = fixture();
+  const robotA = { host: '192.168.1.240', port: 13145, transport: 'lan-dev' };
+
+  assert.equal(await f.recovery.connect(robotA, ''), true);
+  assert.equal(f.session.state.connected, true);
+
+  // Disabling automatic reconnect while connected keeps the live channel open.
+  f.recovery.setAutomaticEnabled(false);
+  await f.advance(0);
+  assert.equal(f.session.state.connected, true);
+  assert.equal(f.recovery.reconnecting, false);
+
+  // If the link drops later while disabled, tick() stays paused until re-enabled.
+  f.transport.read = async () => { throw { code: 'unavailable' }; };
+  await f.session.refresh();
+  await f.advance(20000);
+  assert.equal(f.session.state.connected, false);
+  assert.equal(f.recovery.reconnecting, false);
+
+  f.recovery.setAutomaticEnabled(true);
+  await f.advance(0);
+  assert.equal(f.session.state.connected, true);
+  await f.recovery.disconnect();
+});
+
+test('canAutomaticConnect gate revokes hotspot retries across resume/in-flight opens while allowing verified LAN migration', async t => {
+  t.mock.method(console, 'info', () => {});
+  let at = 0;
+  let foreground = true;
+  let seq = 0;
+  let hotspotVerified = true;
+  const calls = [];
+  const connected = [];
+  const hotspotEndpoint = { host: '192.168.50.1', port: 13145, transport: 'lan-dev' };
+  const lanEndpoint = { host: '192.168.1.94', port: 13145, transport: 'lan-dev' };
+  const reply = () => ({
+    transport: 'grpc-lan', principalVerified: false, leaseActive: false, leaseOwnerMatched: false,
+    status: {
+      fsmKind: 'grounded', transition: 'none', motorOutputEnabled: false,
+      owner: 'none', criticalMotorFault: false, grpcLeaseActive: false, readyForWalk: false,
+    },
+  });
+  let releaseOpen = null;
+  let delayNextOpen = false;
+  const transport = {
+    async open(target, principal) {
+      calls.push(['open', target.host, principal]);
+      if (delayNextOpen) {
+        delayNextOpen = false;
+        await new Promise(resolve => { releaseOpen = resolve; });
+      }
+      return {
+        ...reply(),
+        sessionId: `s${++seq}`,
+        mutualTlsVerified: false,
+        clientIdentitySelected: false,
+        profile: { current: 'flat', available: ['flat'], descriptions: [], currentDescription: '' },
+      };
+    },
+    async read(id) { calls.push(['read', id]); return reply(); },
+    async interrupt(id) { calls.push(['interrupt', id]); return reply(); },
+    async close(id) { calls.push(['close', id]); },
+    async action() { throw Error('recovery must not dispatch actions'); },
+    async acquire() { throw Error('recovery must not acquire'); },
+    async input() { throw Error('recovery must not replay input'); },
+  };
+  const session = new BrainstemControlSession(transport, () => foreground, () => at);
+  const recovery = new BrainstemConnectionRecovery(
+    session,
+    () => at,
+    (target, principal) => { connected.push([target.host, principal]); },
+    (target) => target.host !== '192.168.50.1' || hotspotVerified,
+  );
+
+  // 1. Connect to robot A on hotspot, background, revoke verification before resume -> resume tick MUST NOT open 192.168.50.1.
+  assert.equal(await recovery.connect(hotspotEndpoint, ''), true);
+  foreground = false;
+  recovery.setActive(false);
+  await tick();
+  hotspotVerified = false;
+  foreground = true;
+  recovery.setActive(true);
+  await recovery.tick();
+  at += 15000;
+  await recovery.tick();
+  recovery.retryNow();
+  await tick();
+  assert.equal(calls.filter(c => c[0] === 'open').length, 1, 'revoked hotspot verification must block resume tick and retryNow');
+  assert.equal(recovery.reconnecting, false);
+  assert.equal(session.state.connected, false);
+
+  // 2. If verification is revoked while a hotspot tick() open is in flight, the late open must disconnect immediately.
+  hotspotVerified = true;
+  delayNextOpen = true;
+  const inflightTick = recovery.tick();
+  await tick();
+  assert.equal(calls.filter(c => c[0] === 'open').length, 2);
+  hotspotVerified = false;
+  releaseOpen();
+  await inflightTick;
+  await tick();
+  assert.equal(session.state.connected, false, 'stale in-flight hotspot open must disconnect when revoked mid-open');
+  assert.equal(connected.length, 1, 'onConnected must not fire for revoked open');
+
+  // 3. Cold-start / paused-auto LAN migration: autoReconnect is disabled for unverified hotspot,
+  //    yet autoConnect(..., { allowWhileAutoPaused: true }) connects verified LAN target while still rejecting unverified hotspot.
+  recovery.setAutomaticEnabled(false);
+  assert.equal(await recovery.autoConnect(hotspotEndpoint, '', { allowWhileAutoPaused: true }), false);
+  assert.equal(await recovery.autoConnect(lanEndpoint, '', { allowWhileAutoPaused: true }), true);
+  assert.equal(session.state.connected, true);
+  assert.equal(connected.at(-1)?.[0], lanEndpoint.host);
+
+  // 4. Verified LAN-to-hotspot migration: when remembered endpoint was LAN (hotspotVerified=false),
+  //    passing verifiedTarget:true allows autoConnect onto the verified hotspot target.
+  await session.disconnect();
+  assert.equal(
+    await recovery.autoConnect(hotspotEndpoint, '', { allowWhileAutoPaused: true, verifiedTarget: true }),
+    true,
+    'verified LAN-to-hotspot migration must not be blocked by remembered-hotspot flag',
+  );
+  assert.equal(session.state.connected, true);
+  assert.equal(connected.at(-1)?.[0], hotspotEndpoint.host);
+
+  // 5. Pausing automatic retries (setAutomaticEnabled(false)) while an explicit manual connect() is opening
+  //    MUST NOT invalidate or disconnect the operator-selected switch.
+  hotspotVerified = true;
+  recovery.setAutomaticEnabled(true);
+  delayNextOpen = true;
+  const manualSwitch = recovery.connect(lanEndpoint, '');
+  await tick();
+  // Simulates App.tsx observing disconnect of previous hotspot and pausing background retries mid-switch.
+  hotspotVerified = false;
+  recovery.setAutomaticEnabled(false);
+  releaseOpen();
+  assert.equal(await manualSwitch, true, 'setAutomaticEnabled(false) must not cancel an in-flight manual connect');
+  assert.equal(session.state.connected, true);
+  assert.equal(connected.at(-1)?.[0], lanEndpoint.host);
+  await recovery.disconnect();
+});

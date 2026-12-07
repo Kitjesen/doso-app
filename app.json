@@ -3,7 +3,7 @@
     "name": "DOSO",
     "slug": "hongsen",
     "scheme": "doso",
-    "version": "0.0.17",
+    "version": "0.0.27",
     "orientation": "landscape",
     "icon": "./assets/brand/doso-robot-app-icon.png",
     "userInterfaceStyle": "automatic",
@@ -23,7 +23,7 @@
       },
       "predictiveBackGestureEnabled": false,
       "package": "com.doso.robot",
-      "versionCode": 17,
+      "versionCode": 27,
       "intentFilters": [
         {
           "action": "VIEW",
@@ -82,6 +82,15 @@
           "isAndroidBackgroundLocationEnabled": false,
           "isAndroidForegroundServiceEnabled": false,
           "isAndroidMotionActivityEnabled": false
+        }
+      ],
+      [
+        "expo-splash-screen",
+        {
+          "backgroundColor": "#141414",
+          "dark": {
+            "backgroundColor": "#141414"
+          }
         }
       ],
       "./plugins/withLegacyBleLocationPermissions",

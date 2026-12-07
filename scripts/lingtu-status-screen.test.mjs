@@ -13,7 +13,7 @@ const deferred = () => { let resolve, reject; const promise = new Promise((yes, 
 const settle = async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); };
 
 // Real screen handlers with HTTP, native lifecycle and time controlled locally; no robot or gateway calls.
-function mount({ read, readCamera, allowLocalHttp = false, onUseNavigation, onViewVideo, allowViewerToken = false } = {}) {
+function mount({ read, readCamera, allowLocalHttp = false, onUseNavigation, onViewVideo, allowViewerToken = false, robotOnline = null } = {}) {
   let at = 1000, cursor = 0, nodes = [], lateUpdates = 0, unmounted = false, timerId = 0, backCalls = 0;
   const slots = [], cleanups = [], listeners = new Set(), timers = new Map(), calls = [];
   const react = {
@@ -62,7 +62,7 @@ function mount({ read, readCamera, allowLocalHttp = false, onUseNavigation, onVi
       if (typeof node !== 'object') { nodes.push({ type: 'copy', value: String(node) }); return; }
       nodes.push(node); walk(node.props.children);
     };
-    walk(module.exports.LingtuStatusScreen({ onBack: () => backCalls++, allowLocalHttp, onUseNavigation, onViewVideo, allowViewerToken }));
+    walk(module.exports.LingtuStatusScreen({ onBack: () => backCalls++, allowLocalHttp, onUseNavigation, onViewVideo, allowViewerToken, robotOnline }));
   };
   render();
   return {
@@ -161,13 +161,19 @@ test('navigation status starts empty and only explicitly reads without granting 
   host.fill('http://192.168.1.3:5050'); await host.start();
   assert.equal(host.calls.length, 1); assert.equal(host.calls[0].endpoint, 'http://192.168.1.3:5050');
   assert.equal(host.calls[0].allowLocalHttp, true); assert.ok(host.calls[0].signal instanceof AbortSignal);
-  assert.match(host.copy, /网关可达/); assert.match(host.copy, /实机/); assert.match(host.copy, /只读状态，不获取控制权/);
+  assert.match(host.copy, /网关可达/); assert.match(host.copy, /实机/);
+  assert.doesNotMatch(host.copy, /只读状态，不获取控制权|（服务报告）|（不控制）|（可选）|暂不可用/);
   assert.ok(host.element('lingtu-motion-ready')); assert.ok(host.element('lingtu-robot-online'));
-  assert.equal(host.element('lingtu-robot-online').props.children[1].props.children, '未知');
+  assert.equal(host.element('lingtu-robot-online').props.children[1].props.children, '在线');
   assert.equal(host.element('lingtu-feature-inspection').props.children[1].props.children, '未声明');
   assert.equal(host.element('lingtu-feature-cloud').props.children[1].props.children, '未声明');
   assert.doesNotMatch(host.copy, /已获取控制权|可以运动|fixture-session|fixture-model/);
   host.unmount();
+
+  const offline = mount({ allowLocalHttp: true, robotOnline: false });
+  offline.fill('http://192.168.1.3:5050'); await offline.start();
+  assert.equal(offline.element('lingtu-robot-online').props.children[1].props.children, '离线');
+  offline.unmount();
 });
 
 test('degraded service remains reachable and unknown reasons never expose raw server text', async () => {

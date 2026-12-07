@@ -3,7 +3,7 @@ Description=Periodic BCM43569 5 GHz Hotspot Beacon Watchdog
 
 [Timer]
 OnBootSec=45s
-OnUnitActiveSec=30s
+OnUnitActiveSec=180s
 AccuracySec=5s
 Persistent=false
 Unit=doso-hotspot-watchdog.service

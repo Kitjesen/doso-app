@@ -48,7 +48,19 @@ export function useControlVideoReceiver(config: (VideoConfiguration & { expected
     const update = (snapshot: VideoSnapshot) => {
       if (retired || owner.current.generation !== generation) return;
       if (snapshot.error === 'authorization') denied.current = { key, retry, credential: config?.viewerToken };
-      setOwned({ generation, snapshot });
+      setOwned(prev => {
+        if (
+          prev.generation === generation
+          && prev.snapshot.id === snapshot.id
+          && prev.snapshot.phase === snapshot.phase
+          && prev.snapshot.stream === snapshot.stream
+          && prev.snapshot.rotation === snapshot.rotation
+          && prev.snapshot.error === snapshot.error
+        ) {
+          return prev;
+        }
+        return { generation, snapshot };
+      });
     };
     if (!config || !enabled) return;
     if (authorizationBlocked) { update({ ...empty, id: `video-authorization-${generation}`, phase: 'error', error: 'authorization' }); return; }
@@ -77,11 +89,11 @@ export function useControlVideoReceiver(config: (VideoConfiguration & { expected
     [snapshot.id, snapshot.phase, snapshot.error],
   );
   const surface = useMemo(
-    () => (snapshot.stream ? createElement(VideoPlayer, { stream: snapshot.stream, rotation: snapshot.rotation }) : null),
+    () => (snapshot.stream ? createElement(VideoPlayer, { stream: snapshot.stream, rotation: snapshot.rotation, zOrder: 0 }) : null),
     [snapshot.stream, snapshot.rotation],
   );
   const pipSurface = useMemo(
-    () => (snapshot.stream ? createElement(VideoPlayer, { stream: snapshot.stream, rotation: snapshot.rotation }) : null),
+    () => (snapshot.stream ? createElement(VideoPlayer, { stream: snapshot.stream, rotation: snapshot.rotation, zOrder: 1 }) : null),
     [snapshot.stream, snapshot.rotation],
   );
   return {

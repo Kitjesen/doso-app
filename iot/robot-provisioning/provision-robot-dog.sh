@@ -9,7 +9,8 @@ set -euo pipefail
 PROFILE="30fps"
 HOTSPOT_CONN=""
 HOTSPOT_IFACE="wlan1"
-HOTSPOT_CHANNEL="149"
+PROBE_IFACE="wlan0"
+HOTSPOT_CHANNEL="auto"
 HOTSPOT_CIDR="192.168.50.1/28"
 LINGTU_SRC="/home/sunrise/lingtu-src"
 EXTRA_LAN_IP=""
@@ -24,6 +25,7 @@ Options:
                             30fps: 848x480@30 (16:9) MJPG + 1200 kbps zero-buffer H.264
                             15fps: 640x480@15 (4:3)  MJPG + 800 kbps low-power H.264
   --hotspot-conn NAME     NetworkManager hotspot profile (default: auto-detect DOSO-Hotspot or dog-hotspot)
+  --channel CH            5 GHz non-DFS channel or auto (default: auto; avoids wlan0 149-161 interference via ch 165)
   --extra-lan-ip IP       Optional extra LAN IP (e.g. wlan0 192.168.66.64) for go2rtc & whitelist
   --lingtu-src DIR        Path to lingtu-src checkout (default: /home/sunrise/lingtu-src)
   --verify-seconds N      Post-deploy stability check duration (default: 30)
@@ -35,6 +37,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --profile) PROFILE="$2"; shift 2 ;;
     --hotspot-conn) HOTSPOT_CONN="$2"; shift 2 ;;
+    --channel) HOTSPOT_CHANNEL="$2"; shift 2 ;;
     --extra-lan-ip) EXTRA_LAN_IP="$2"; shift 2 ;;
     --lingtu-src) LINGTU_SRC="$2"; shift 2 ;;
     --verify-seconds) VERIFY_SECONDS="$2"; shift 2 ;;
@@ -42,6 +45,28 @@ while [[ $# -gt 0 ]]; do
     *) echo "Unknown option: $1" >&2; usage; exit 2 ;;
   esac
 done
+
+case "$HOTSPOT_CHANNEL" in
+  auto|36|40|44|48|149|153|157|161|165) ;;
+  *) echo "ERROR: Unsupported --channel '$HOTSPOT_CHANNEL'. Use auto or a non-DFS 5 GHz channel (36,40,44,48,149,153,157,161,165)." >&2; exit 2 ;;
+esac
+
+resolve_hotspot_channel() {
+  if [[ "$HOTSPOT_CHANNEL" != "auto" ]]; then
+    return 0
+  fi
+  local probe_freq=""
+  if command -v iw >/dev/null 2>&1 && [[ -n "$PROBE_IFACE" ]]; then
+    probe_freq="$(iw dev "$PROBE_IFACE" link 2>/dev/null | awk '/freq:/ {split($2, a, "."); print a[1]; exit}' || true)"
+  fi
+  if [[ "$probe_freq" =~ ^[0-9]+$ ]] && (( probe_freq >= 5735 && probe_freq <= 5815 )); then
+    HOTSPOT_CHANNEL="165"
+    echo "  -> Auto-selected 5 GHz channel 165 (5825 MHz) to avoid co-channel interference with ${PROBE_IFACE} (${probe_freq} MHz)."
+  else
+    HOTSPOT_CHANNEL="149"
+    echo "  -> Auto-selected default 5 GHz non-DFS channel 149 (5745 MHz)."
+  fi
+}
 
 if [[ "$EUID" -ne 0 ]]; then
   echo "ERROR: Please run with sudo: sudo bash $0 $*" >&2
@@ -87,6 +112,7 @@ install_lf() {
   chmod "$mode" "$dst"
 }
 
+resolve_hotspot_channel
 echo "[2/7] Configuring 5 GHz hotspot ($HOTSPOT_CONN on $HOTSPOT_IFACE ch $HOTSPOT_CHANNEL $HOTSPOT_CIDR), DHCP, & usb0 route guard ..."
 if lsusb -d 0a5c:0bdc >/dev/null 2>&1 && [[ -f "$SCRIPT_DIR/fix-bcm43569-hotspot.sh" ]]; then
   KREL="$(uname -r)"
@@ -114,6 +140,7 @@ if nmcli -t -f NAME connection show | grep -Fxq "$HOTSPOT_CONN"; then
     802-11-wireless-security.pairwise ccmp \
     802-11-wireless-security.group ccmp \
     802-11-wireless-security.pmf disable \
+    802-11-wireless-security.wps-method 1 \
     ipv4.method shared \
     ipv4.addresses "$HOTSPOT_CIDR" \
     ipv4.never-default yes \
@@ -137,10 +164,11 @@ if [[ -f /etc/brainstem/brainstem.env ]]; then
     /etc/brainstem/brainstem.env
 fi
 
-echo "[4/7] Installing USB power, sysctl WebRTC buffer, wlan1 18 dBm TX power, and hotspot beacon watchdog ..."
+echo "[4/7] Installing USB power, sysctl WebRTC buffer, anti-self-loop guard, wlan1 18 dBm TX power, and hotspot beacon watchdog ..."
 install_lf "$SCRIPT_DIR/configs/99-doso-usb-no-autosuspend.rules" /etc/udev/rules.d/99-doso-usb-no-autosuspend.rules 0644
 install_lf "$SCRIPT_DIR/configs/99-doso-webrtc.conf" /etc/sysctl.d/99-doso-webrtc.conf 0644
 install_lf "$SCRIPT_DIR/configs/99-doso-wlan1-txpower" /etc/NetworkManager/dispatcher.d/99-doso-wlan1-txpower 0755
+install_lf "$SCRIPT_DIR/configs/99-doso-prevent-self-loop" /etc/NetworkManager/dispatcher.d/99-doso-prevent-self-loop 0755
 install_lf "$SCRIPT_DIR/configs/doso-usb-stability.service" /etc/systemd/system/doso-usb-stability.service 0644
 install_lf "$SCRIPT_DIR/configs/doso-hotspot-watchdog.sh" /usr/local/sbin/doso-hotspot-watchdog.sh 0755
 install_lf "$SCRIPT_DIR/configs/doso-hotspot-watchdog.service" /etc/systemd/system/doso-hotspot-watchdog.service 0644
@@ -153,7 +181,36 @@ PROBE_IFACE="wlan0"
 TXPOWER_DBM="18"
 EOF
 chmod 0644 /etc/doso/hotspot-watchdog.env
-chown root:root /etc/NetworkManager/dispatcher.d/99-doso-wlan1-txpower /usr/local/sbin/doso-hotspot-watchdog.sh /etc/doso/hotspot-watchdog.env
+chown root:root /etc/NetworkManager/dispatcher.d/99-doso-wlan1-txpower /etc/NetworkManager/dispatcher.d/99-doso-prevent-self-loop /usr/local/sbin/doso-hotspot-watchdog.sh /etc/doso/hotspot-watchdog.env
+
+# Disable autoconnect on unpinned or self-BSSID STA Wi-Fi profiles sharing the robot's AP hotspot SSID.
+AP_SSID="$(nmcli -g 802-11-wireless.ssid connection show id "$HOTSPOT_CONN" 2>/dev/null | head -n 1 || true)"
+AP_IFACE_NAME="$(nmcli -g connection.interface-name connection show id "$HOTSPOT_CONN" 2>/dev/null | head -n 1 || true)"
+AP_IFACE_NAME="${AP_IFACE_NAME:-wlan1}"
+AP_MAC_LC=""
+if [[ -r "/sys/class/net/${AP_IFACE_NAME}/address" ]]; then
+  AP_MAC_LC="$(tr '[:upper:]' '[:lower:]' < "/sys/class/net/${AP_IFACE_NAME}/address" 2>/dev/null || true)"
+fi
+if [[ -n "$AP_SSID" ]]; then
+  AP_SSID_LC="$(printf '%s' "$AP_SSID" | tr '[:upper:]' '[:lower:]')"
+  while IFS=: read -r P_NAME P_TYPE; do
+    [[ "$P_TYPE" == "802-11-wireless" || "$P_TYPE" == "wifi" ]] || continue
+    [[ "$P_NAME" == "$HOTSPOT_CONN" ]] && continue
+    P_MODE="$(nmcli -g 802-11-wireless.mode connection show id "$P_NAME" 2>/dev/null | head -n 1 | tr '[:upper:]' '[:lower:]' || true)"
+    P_METHOD="$(nmcli -g ipv4.method connection show id "$P_NAME" 2>/dev/null | head -n 1 | tr '[:upper:]' '[:lower:]' || true)"
+    [[ "$P_MODE" == "ap" || "$P_METHOD" == "shared" ]] && continue
+    P_SSID="$(nmcli -g 802-11-wireless.ssid connection show id "$P_NAME" 2>/dev/null | head -n 1 || true)"
+    if [[ -n "$P_SSID" && "$(printf '%s' "$P_SSID" | tr '[:upper:]' '[:lower:]')" == "$AP_SSID_LC" ]]; then
+      P_BSSID="$(nmcli -g 802-11-wireless.bssid connection show id "$P_NAME" 2>/dev/null | head -n 1 | tr '[:upper:]' '[:lower:]' || true)"
+      if [[ -n "$P_BSSID" && -n "$AP_MAC_LC" && "$P_BSSID" != "$AP_MAC_LC" ]]; then
+        echo "  -> Keeping external STA profile '$P_NAME' autoconnect (pinned BSSID '$P_BSSID' != AP '$AP_MAC_LC')."
+        continue
+      fi
+      echo "  -> Disabling autoconnect on same-SSID STA profile '$P_NAME' (matches AP '$AP_SSID') ..."
+      nmcli connection modify id "$P_NAME" connection.autoconnect no || true
+    fi
+  done < <(nmcli -t -f NAME,TYPE connection show 2>/dev/null || true)
+fi
 
 udevadm control --reload-rules
 sysctl --system >/dev/null

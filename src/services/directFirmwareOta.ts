@@ -43,6 +43,18 @@ type NativeFirmwareCacheModule = {
     jsonBody: string | null,
     timeoutMs: number | null,
   ) => Promise<{ status: number; body: string }>;
+  internetGet?: (
+    url: string,
+    timeoutMs: number | null,
+  ) => Promise<{ status: number; body: string }>;
+  lanRequestCancellable?: (
+    requestId: string,
+    method: 'GET' | 'POST',
+    url: string,
+    jsonBody: string | null,
+    timeoutMs: number | null,
+  ) => Promise<{ status: number; body: string }>;
+  cancelLanRequest?: (requestId: string) => Promise<boolean>;
   downloadFile(
     url: string,
     cacheKey: string,
@@ -117,6 +129,14 @@ const nativeCache = requireOptionalNativeModule<NativeFirmwareCacheModule>('Doso
 const memoryPackages = new Map<string, CachedFirmwarePackage>();
 const memoryBlobs = new Map<string, Uint8Array>();
 
+// Serializes read-modify-write cache metadata mutations so concurrent package saves/clears never clobber each other.
+let metadataWriteChain: Promise<unknown> = Promise.resolve();
+function withMetadataLock<T>(fn: () => Promise<T>): Promise<T> {
+  const next = metadataWriteChain.then(fn, fn);
+  metadataWriteChain = next.catch(() => undefined);
+  return next;
+}
+
 type MultiPackageCacheEnvelope = {
   version: 2;
   packages: Record<string, CachedFirmwarePackage>;
@@ -173,6 +193,47 @@ async function computeSha256HexWeb(bytes: Uint8Array): Promise<string> {
     .join('');
 }
 
+function createInternetFetchImpl(timeoutMs = 8_000): typeof fetch | undefined {
+  const internetGet = nativeCache?.internetGet?.bind(nativeCache);
+  if (!internetGet) return undefined;
+  return (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string'
+      ? input
+      : 'url' in input
+        ? input.url
+        : String(input);
+    const signal = init?.signal;
+    if (signal?.aborted) {
+      throw new Error('internet_timeout');
+    }
+    const pending = internetGet(url, timeoutMs);
+    const res = signal
+      ? await new Promise<{ status: number; body: string }>((resolve, reject) => {
+          const onAbort = () => reject(new Error('internet_timeout'));
+          signal.addEventListener('abort', onAbort, { once: true });
+          pending.then(
+            (value) => {
+              signal.removeEventListener('abort', onAbort);
+              resolve(value);
+            },
+            (err) => {
+              signal.removeEventListener('abort', onAbort);
+              reject(err);
+            },
+          );
+        })
+      : await pending;
+    const bodyText = typeof res?.body === 'string' ? res.body : '';
+    const status = typeof res?.status === 'number' ? res.status : 0;
+    return {
+      ok: status >= 200 && status < 300,
+      status,
+      text: async () => bodyText,
+      json: async () => JSON.parse(bodyText),
+    } as unknown as Response;
+  }) as typeof fetch;
+}
+
 export async function fetchPublicStableFirmware(options?: {
   model?: string | null;
   hardwareRevision?: string | null;
@@ -183,6 +244,7 @@ export async function fetchPublicStableFirmware(options?: {
     model: options?.model,
     hardwareRevision: options?.hardwareRevision,
     releaseId: options?.releaseId,
+    fetchImpl: createInternetFetchImpl(8_000),
   });
 }
 
@@ -242,72 +304,72 @@ export async function updateCachedPackageManifest(
   manifest: CachedFirmwarePackage['manifest'],
   manifestExpiresAtMs: number,
 ): Promise<CachedFirmwarePackage | null> {
-  const existing = await loadCachedFirmwarePackages();
-  const current = existing[releaseId];
-  if (!current) return null;
-  const updated: CachedFirmwarePackage = {
-    ...current,
-    manifest,
-    manifestExpiresAtMs,
-  };
-  if (nativeCache) {
-    existing[releaseId] = updated;
-    await nativeCache.writeMetadata(serializeCacheMetadata(existing));
-  } else {
-    memoryPackages.set(releaseId, updated);
-  }
-  return updated;
+  return await withMetadataLock(async () => {
+    const existing = await loadCachedFirmwarePackages();
+    const current = existing[releaseId];
+    if (!current) return null;
+    const updated: CachedFirmwarePackage = {
+      ...current,
+      manifest,
+      manifestExpiresAtMs,
+    };
+    if (nativeCache) {
+      existing[releaseId] = updated;
+      await nativeCache.writeMetadata(serializeCacheMetadata(existing));
+    } else {
+      memoryPackages.set(releaseId, updated);
+    }
+    return updated;
+  });
 }
 
 export async function clearCachedFirmwarePackage(releaseId?: string): Promise<void> {
-  if (!releaseId) {
-    memoryPackages.clear();
-    memoryBlobs.clear();
-    if (nativeCache) {
-      await nativeCache.clearCache();
-    }
-    return;
-  }
-  const removedMem = memoryPackages.get(releaseId);
-  memoryPackages.delete(releaseId);
-  if (removedMem) {
-    const remainingMemKeys = new Set<string>();
-    for (const pkg of memoryPackages.values()) {
-      for (const item of pkg.artifacts) remainingMemKeys.add(item.cacheKey);
-      if (pkg.bootstrapAgent) remainingMemKeys.add(pkg.bootstrapAgent.cacheKey);
-    }
-    for (const item of removedMem.artifacts) {
-      if (!remainingMemKeys.has(item.cacheKey)) {
-        memoryBlobs.delete(item.cacheKey);
-      }
-    }
-  }
-  if (nativeCache) {
-    try {
-      const existing = await loadCachedFirmwarePackages();
-      const removed = existing[releaseId];
-      delete existing[releaseId];
-      if (Object.keys(existing).length === 0) {
+  return await withMetadataLock(async () => {
+    if (!releaseId) {
+      memoryPackages.clear();
+      memoryBlobs.clear();
+      if (nativeCache) {
         await nativeCache.clearCache();
-      } else {
-        await nativeCache.writeMetadata(serializeCacheMetadata(existing));
-        if (removed && nativeCache.deleteFile) {
-          const stillUsedKeys = new Set<string>();
-          for (const pkg of Object.values(existing)) {
-            for (const item of pkg.artifacts) stillUsedKeys.add(item.cacheKey);
-            if (pkg.bootstrapAgent) stillUsedKeys.add(pkg.bootstrapAgent.cacheKey);
-          }
-          for (const item of removed.artifacts) {
-            if (!stillUsedKeys.has(item.cacheKey)) {
-              await nativeCache.deleteFile(item.cacheKey).catch(() => false);
-            }
-          }
+      }
+      return;
+    }
+    const removedMem = memoryPackages.get(releaseId);
+    memoryPackages.delete(releaseId);
+    if (removedMem) {
+      const remainingMemKeys = new Set<string>();
+      for (const pkg of memoryPackages.values()) {
+        for (const item of pkg.artifacts) remainingMemKeys.add(item.cacheKey);
+        if (pkg.bootstrapAgent) remainingMemKeys.add(pkg.bootstrapAgent.cacheKey);
+      }
+      for (const item of removedMem.artifacts) {
+        if (!remainingMemKeys.has(item.cacheKey)) {
+          memoryBlobs.delete(item.cacheKey);
         }
       }
-    } catch {
-      await nativeCache.clearCache();
     }
-  }
+    if (nativeCache) {
+      const raw = await nativeCache.readMetadata().catch(() => null);
+      const existing = raw ? parseCacheMetadataRaw(raw) : {};
+      const removed = existing[releaseId];
+      delete existing[releaseId];
+      await nativeCache.writeMetadata(serializeCacheMetadata(existing));
+      if (removed && nativeCache.deleteFile) {
+        const stillUsedKeys = new Set<string>();
+        for (const pkg of Object.values(existing)) {
+          for (const item of pkg.artifacts) stillUsedKeys.add(item.cacheKey);
+          if (pkg.bootstrapAgent) stillUsedKeys.add(pkg.bootstrapAgent.cacheKey);
+        }
+        for (const item of removed.artifacts) {
+          if (!stillUsedKeys.has(item.cacheKey)) {
+            await nativeCache.deleteFile(item.cacheKey).catch(() => false);
+          }
+        }
+        if (removed.bootstrapAgent && !stillUsedKeys.has(removed.bootstrapAgent.cacheKey)) {
+          await nativeCache.deleteFile(removed.bootstrapAgent.cacheKey).catch(() => false);
+        }
+      }
+    }
+  });
 }
 
 export async function downloadFirmwareToPhone(
@@ -397,9 +459,11 @@ export async function downloadFirmwareToPhone(
         artifacts: cachedArtifacts,
         bootstrapAgent: cachedAgent,
       };
-      const existing = await loadCachedFirmwarePackages();
-      existing[payload.release.releaseId] = pkg;
-      await nativeCache.writeMetadata(serializeCacheMetadata(existing));
+      await withMetadataLock(async () => {
+        const existing = await loadCachedFirmwarePackages();
+        existing[payload.release.releaseId] = pkg;
+        await nativeCache.writeMetadata(serializeCacheMetadata(existing));
+      });
       return pkg;
     } finally {
       subscription?.remove();
@@ -453,14 +517,41 @@ export async function downloadFirmwareToPhone(
   return pkg;
 }
 
+let lanOtaRequestSeq = 0;
+
 function createLanFetchImpl(timeoutMs = 8_000): typeof fetch | undefined {
-  if (!nativeCache?.lanRequest) return undefined;
-  const lanRequest = nativeCache.lanRequest.bind(nativeCache);
+  if (!nativeCache?.lanRequest && !nativeCache?.lanRequestCancellable) return undefined;
+  const lanRequestCancellable = nativeCache.lanRequestCancellable?.bind(nativeCache);
+  const cancelLanRequest = nativeCache.cancelLanRequest?.bind(nativeCache);
+  const lanRequest = nativeCache.lanRequest?.bind(nativeCache);
   return (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-    const method = (init?.method?.toUpperCase() === 'POST' ? 'POST' : 'GET') as 'GET' | 'POST';
+    const rawMethod = (init?.method ?? 'GET').toUpperCase();
+    const method = (
+      rawMethod === 'POST' || rawMethod === 'PATCH' || rawMethod === 'DELETE'
+        ? rawMethod
+        : 'GET'
+    ) as 'GET' | 'POST';
     const bodyStr = typeof init?.body === 'string' ? init.body : null;
-    const res = await lanRequest(method, url, bodyStr, timeoutMs);
+    const signal = init?.signal;
+    if (signal?.aborted) {
+      throw new Error('lan_request_cancelled');
+    }
+    let res: { status: number; body: string };
+    if (lanRequestCancellable && cancelLanRequest && signal) {
+      const reqId = `ota-${++lanOtaRequestSeq}-${Date.now().toString(36)}`;
+      const onAbort = () => { void cancelLanRequest(reqId).catch(() => undefined); };
+      signal.addEventListener('abort', onAbort, { once: true });
+      try {
+        res = await lanRequestCancellable(reqId, method, url, bodyStr, timeoutMs);
+      } finally {
+        signal.removeEventListener('abort', onAbort);
+      }
+    } else if (lanRequest) {
+      res = await lanRequest(method, url, bodyStr, timeoutMs);
+    } else {
+      throw new Error('lan_transport_unavailable');
+    }
     const bodyText = typeof res?.body === 'string' ? res.body : '';
     const status = typeof res?.status === 'number' ? res.status : 0;
     return {
@@ -492,6 +583,25 @@ export async function pushCachedFirmwareToRobot(
 ): Promise<RobotLocalOtaJob> {
   const port = options?.port ?? DEFAULT_ROBOT_OTA_PORT;
   const origin = buildRobotOtaOrigin(host, port);
+
+  // Verify every cached artifact's SHA-256 locally BEFORE scheduling a robot OTA job
+  // or pushing hundreds of megabytes over Wi-Fi. If corrupted, evict both the bad file
+  // and stale metadata entry so the UI cleanly prompts re-download instead of looping.
+  if (nativeCache?.hasVerifiedFile) {
+    for (const item of pkg.artifacts) {
+      const ok = await nativeCache.hasVerifiedFile(
+        item.cacheKey,
+        item.artifactSizeBytes,
+        item.artifactSha256,
+      ).catch(() => false);
+      if (!ok) {
+        await clearCachedFirmwarePackage(pkg.release.releaseId).catch(() => undefined);
+        await nativeCache.deleteFile?.(item.cacheKey).catch(() => false);
+        throw new Error('artifact_hash_mismatch');
+      }
+    }
+  }
+
   const rand = Math.random().toString(36).slice(2, 10);
   const idempotencyKey = `lan-${pkg.release.releaseId.slice(0, 24)}-${Date.now().toString(36)}-${rand}`;
   const lanFetch = createLanFetchImpl(15_000);
@@ -504,77 +614,89 @@ export async function pushCachedFirmwareToRobot(
   const isBundle = pkg.release.artifactType === 'release_bundle';
   const totalBytes = pkg.artifacts.reduce((sum, item) => sum + item.artifactSizeBytes, 0);
   let sentBefore = 0;
+  let uploadCompleted = false;
 
-  if (nativeCache) {
-    let currentKey = '';
-    const startedAt = Date.now();
-    const subscription = nativeCache.addListener?.('onTransferProgress', (ev) => {
-      if (ev.kind === 'upload' && ev.key === currentKey) {
-        const transferredBytes = Math.min(totalBytes, sentBefore + ev.bytesTransferred);
-        const elapsedSec = Math.max(0.2, (Date.now() - startedAt) / 1000);
-        options?.onUploadProgress?.({
-          transferredBytes,
-          totalBytes,
-          bytesPerSec: transferredBytes / elapsedSec,
-        });
+  try {
+    if (nativeCache) {
+      let currentKey = '';
+      const startedAt = Date.now();
+      const subscription = nativeCache.addListener?.('onTransferProgress', (ev) => {
+        if (ev.kind === 'upload' && ev.key === currentKey) {
+          const transferredBytes = Math.min(totalBytes, sentBefore + ev.bytesTransferred);
+          const elapsedSec = Math.max(0.2, (Date.now() - startedAt) / 1000);
+          options?.onUploadProgress?.({
+            transferredBytes,
+            totalBytes,
+            bytesPerSec: transferredBytes / elapsedSec,
+          });
+        }
+      });
+      try {
+        for (const item of pkg.artifacts) {
+          currentKey = item.cacheKey;
+          const uploadPath = isBundle && item.component
+            ? `/v1/ota/jobs/${encodeURIComponent(scheduled.jobId)}/upload/${encodeURIComponent(item.component)}`
+            : `/v1/ota/jobs/${encodeURIComponent(scheduled.jobId)}/upload`;
+          const res = await nativeCache.uploadFile(item.cacheKey, `${origin}${uploadPath}`);
+          if (res.status < 200 || res.status >= 300) {
+            let errCode = `robot_upload_http_${res.status}`;
+            try {
+              const parsed = JSON.parse(res.body) as { error?: string };
+              if (parsed.error) errCode = parsed.error;
+            } catch {
+              // Keep HTTP status error.
+            }
+            throw new Error(errCode);
+          }
+          sentBefore += item.artifactSizeBytes;
+          options?.onUploadProgress?.({ transferredBytes: sentBefore, totalBytes });
+        }
+      } finally {
+        subscription?.remove();
       }
-    });
-    try {
+    } else {
       for (const item of pkg.artifacts) {
-        currentKey = item.cacheKey;
+        const bytes = memoryBlobs.get(item.cacheKey);
+        if (!bytes) {
+          throw new Error('本地固件包已失效，请重新下载');
+        }
         const uploadPath = isBundle && item.component
           ? `/v1/ota/jobs/${encodeURIComponent(scheduled.jobId)}/upload/${encodeURIComponent(item.component)}`
           : `/v1/ota/jobs/${encodeURIComponent(scheduled.jobId)}/upload`;
-        const res = await nativeCache.uploadFile(item.cacheKey, `${origin}${uploadPath}`);
-        if (res.status < 200 || res.status >= 300) {
-          let errCode = `robot_upload_http_${res.status}`;
-          try {
-            const parsed = JSON.parse(res.body) as { error?: string };
-            if (parsed.error) errCode = parsed.error;
-          } catch {
-            // Keep HTTP status error.
-          }
-          throw new Error(errCode);
+        const bodyBuffer = bytes.buffer instanceof ArrayBuffer
+          ? bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)
+          : new Uint8Array(bytes).buffer;
+        const resp = await fetch(`${origin}${uploadPath}`, {
+          method: 'PUT',
+          headers: {
+            'content-type': 'application/octet-stream',
+            Accept: 'application/json',
+          },
+          body: bodyBuffer,
+        });
+        if (!resp.ok) {
+          const errBody = (await resp.json().catch(() => null)) as { error?: string } | null;
+          throw new Error(errBody?.error || `robot_upload_http_${resp.status}`);
         }
-        sentBefore += item.artifactSizeBytes;
+        sentBefore += bytes.byteLength;
         options?.onUploadProgress?.({ transferredBytes: sentBefore, totalBytes });
       }
-    } finally {
-      subscription?.remove();
     }
-  } else {
-    for (const item of pkg.artifacts) {
-      const bytes = memoryBlobs.get(item.cacheKey);
-      if (!bytes) {
-        throw new Error('本地固件包已失效，请重新下载');
-      }
-      const uploadPath = isBundle && item.component
-        ? `/v1/ota/jobs/${encodeURIComponent(scheduled.jobId)}/upload/${encodeURIComponent(item.component)}`
-        : `/v1/ota/jobs/${encodeURIComponent(scheduled.jobId)}/upload`;
-      const bodyBuffer = bytes.buffer instanceof ArrayBuffer
-        ? bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)
-        : new Uint8Array(bytes).buffer;
-      const resp = await fetch(`${origin}${uploadPath}`, {
-        method: 'PUT',
-        headers: {
-          'content-type': 'application/octet-stream',
-          Accept: 'application/json',
-        },
-        body: bodyBuffer,
-      });
-      if (!resp.ok) {
-        const errBody = (await resp.json().catch(() => null)) as { error?: string } | null;
-        throw new Error(errBody?.error || `robot_upload_http_${resp.status}`);
-      }
-      sentBefore += bytes.byteLength;
-      options?.onUploadProgress?.({ transferredBytes: sentBefore, totalBytes });
-    }
-  }
+    uploadCompleted = true;
 
-  return await triggerRobotLocalOtaInstallWithFetch(host, scheduled.jobId, {
-    port,
-    fetchImpl: createLanFetchImpl(30_000),
-  });
+    return await triggerRobotLocalOtaInstallWithFetch(host, scheduled.jobId, {
+      port,
+      fetchImpl: createLanFetchImpl(30_000),
+    });
+  } catch (err) {
+    if (!uploadCompleted) {
+      await cancelRobotLocalOtaJobWithFetch(host, scheduled.jobId, {
+        port,
+        fetchImpl: createLanFetchImpl(6_000),
+      }).catch(() => undefined);
+    }
+    throw err;
+  }
 }
 
 export async function retryRobotLocalOtaInstall(

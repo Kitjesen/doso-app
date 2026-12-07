@@ -38,7 +38,8 @@ HOTSPOT_IFACE="wlan1"
 PROBE_IFACE="wlan0"
 HOTSPOT_SSID=""
 HOTSPOT_PSK=""
-HOTSPOT_CHANNEL="149"
+HOTSPOT_CHANNEL="auto"
+HOTSPOT_CHANNEL_EXPLICIT=0
 HOTSPOT_CIDR=""
 TXPOWER_DBM="18"
 KERNEL_BASE_VER=""
@@ -89,7 +90,7 @@ Options:
   --identity-file PATH     Persisted hotspot identity file (default: /etc/doso/hotspot-identity.env)
   --qr-out PATH            Write standard Wi-Fi QR payload (WIFI:T:WPA;S:...;P:...;;) with 0600 mode for factory label printing
   --sync-avahi             Sync /etc/avahi/services/doso-robot.service with the hotspot SSID (auto-enabled with --provision-consumer-identity)
-  --channel CH             Non-DFS 5 GHz channel: 36,40,44,48,149,153,157,161,165 (default: 149)
+  --channel CH             Non-DFS 5 GHz channel: auto,36,40,44,48,149,153,157,161,165 (default: auto; prefers 44 when wlan0 uses 149-165, 149 when wlan0 uses 36-48)
   --cidr IP/PREFIX         Hotspot gateway CIDR (optional for existing profile; default on create: 192.168.50.1/24)
   --txpower-dbm DBM        TX power cap in dBm (default: 18)
   --kernel-version X.Y.Z   Upstream Linux version for brcm80211 sources (default: parsed from uname -r)
@@ -157,7 +158,7 @@ provision_consumer_identity() {
 
   local id_output
   id_output="$(python3 - "$IDENTITY_FILE" "$HOTSPOT_SSID" "$HOTSPOT_PSK" "$ROTATE_PSK" "$DRY_RUN" "$existing_nm_psk" << 'PYEOF'
-import hashlib, os, pathlib, re, secrets, sys
+import hashlib, os, pathlib, re, secrets, shlex, sys
 
 # 31 unambiguous uppercase alphanumeric chars (excludes 0, O, 1, I, L)
 ALPHABET = "23456789ABCDEFGHJKMNPQRSTUVWXYZ"
@@ -171,6 +172,24 @@ rotate_psk = sys.argv[4] == "1"
 dry_run = sys.argv[5] == "1"
 existing_nm_psk = sys.argv[6].strip()
 
+def parse_env_value(raw):
+    val = raw.strip()
+    if len(val) >= 2 and (val[0] in ("'", '"') or val[-1] in ("'", '"')):
+        try:
+            tokens = shlex.split(val, posix=True)
+            if len(tokens) == 1:
+                return tokens[0]
+        except ValueError:
+            pass
+        if val[0] == val[-1] and val[0] in ("'", '"'):
+            return val[1:-1]
+    return val
+
+def format_env_value(val):
+    if re.fullmatch(r"[A-Za-z0-9_./:-]+", val):
+        return val
+    return shlex.quote(val)
+
 existing = {}
 if identity_path.is_file():
     for line in identity_path.read_text(encoding="utf-8", errors="ignore").splitlines():
@@ -178,17 +197,20 @@ if identity_path.is_file():
         if not line or line.startswith("#") or "=" not in line:
             continue
         k, v = line.split("=", 1)
-        existing[k.strip()] = v.strip().strip('"').strip("'")
+        existing[k.strip()] = parse_env_value(v)
 
 def read_device_seed():
-    ota_env = pathlib.Path("/etc/doso/ota.env")
-    if ota_env.is_file():
-        for line in ota_env.read_text(encoding="utf-8", errors="ignore").splitlines():
-            m = re.match(r"^\s*(?:export\s+)?DOSO_OTA_DEVICE_ID\s*=\s*(.+?)\s*$", line)
-            if m:
-                val = m.group(1).strip().strip('"').strip("'")
-                if val:
-                    return f"ota-device-id:{val}"
+    for ota_env in (
+        pathlib.Path("/etc/doso/robot-cloud/ota/ota.env"),
+        pathlib.Path("/etc/doso/ota.env"),
+    ):
+        if ota_env.is_file():
+            for line in ota_env.read_text(encoding="utf-8", errors="ignore").splitlines():
+                m = re.match(r"^\s*(?:export\s+)?DOSO_(?:OTA_)?DEVICE_ID\s*=\s*(.+?)\s*$", line)
+                if m:
+                    val = m.group(1).strip().strip('"').strip("'")
+                    if val:
+                        return f"ota-device-id:{val}"
     mid = pathlib.Path("/etc/machine-id")
     if mid.is_file():
         val = mid.read_text(encoding="utf-8", errors="ignore").strip()
@@ -238,10 +260,10 @@ if not dry_run:
     tmp = identity_path.with_suffix(".tmp")
     fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        fh.write(f"DOSO_HOTSPOT_SSID={ssid}\n")
+        fh.write(f"DOSO_HOTSPOT_SSID={format_env_value(ssid)}\n")
         if psk:
-            fh.write(f"DOSO_HOTSPOT_PSK={psk}\n")
-        fh.write(f"DOSO_HOTSPOT_IDENTITY_SOURCE={seed.split(':', 1)[0]}\n")
+            fh.write(f"DOSO_HOTSPOT_PSK={format_env_value(psk)}\n")
+        fh.write(f"DOSO_HOTSPOT_IDENTITY_SOURCE={format_env_value(seed.split(':', 1)[0])}\n")
     os.replace(str(tmp), str(identity_path))
 
 print(ssid)
@@ -320,9 +342,32 @@ EOF
 
 validate_channel() {
   case "$1" in
-    36|40|44|48|149|153|157|161|165) return 0 ;;
-    *) fail "Unsupported --channel '$1'. Use a non-DFS 5 GHz channel (36,40,44,48,149,153,157,161,165)." ;;
+    auto|36|40|44|48|149|153|157|161|165) return 0 ;;
+    *) fail "Unsupported --channel '$1'. Use auto or a non-DFS 5 GHz channel (36,40,44,48,149,153,157,161,165)." ;;
   esac
+}
+
+resolve_hotspot_channel() {
+  if [[ "$HOTSPOT_CHANNEL" != "auto" ]]; then
+    return 0
+  fi
+  local probe_freq=""
+  if command -v iw >/dev/null 2>&1 && [[ -n "$PROBE_IFACE" ]]; then
+    probe_freq="$(iw dev "$PROBE_IFACE" link 2>/dev/null | awk '/freq:/ {split($2, a, "."); print a[1]; exit}' || true)"
+  fi
+  # Avoid co-channel self-jamming with PROBE_IFACE (wlan0):
+  #   - When PROBE_IFACE uses the upper 5 GHz band (5735-5835 MHz), place AP on ch 44 (5220 MHz, >500 MHz isolation).
+  #   - When PROBE_IFACE uses the lower 5 GHz band (5170-5250 MHz), place AP on ch 149 (5745 MHz).
+  if [[ "$probe_freq" =~ ^[0-9]+$ ]] && (( probe_freq >= 5735 && probe_freq <= 5835 )); then
+    HOTSPOT_CHANNEL="44"
+    log "Auto-selected 5 GHz channel 44 (5220 MHz) to avoid co-channel interference with ${PROBE_IFACE} (${probe_freq} MHz)."
+  elif [[ "$probe_freq" =~ ^[0-9]+$ ]] && (( probe_freq >= 5170 && probe_freq <= 5250 )); then
+    HOTSPOT_CHANNEL="149"
+    log "Auto-selected 5 GHz channel 149 (5745 MHz) to avoid co-channel interference with ${PROBE_IFACE} (${probe_freq} MHz)."
+  else
+    HOTSPOT_CHANNEL="44"
+    log "Auto-selected default 5 GHz non-DFS channel 44 (5220 MHz)."
+  fi
 }
 
 validate_positive_int() {
@@ -405,6 +450,16 @@ check_only_audit() {
       warn "FAIL: $HOTSPOT_IFACE power_save is not off ($ps_state)"
       failures=$((failures + 1))
     fi
+    local ap_freq_audit probe_freq_audit
+    ap_freq_audit="$(awk '/^[[:space:]]*channel / {gsub(/[()]/, "", $3); print $3; exit}' <<< "$iw_info" || true)"
+    probe_freq_audit="$(iw dev "$PROBE_IFACE" link 2>/dev/null | awk '/freq:/ {split($2, a, "."); print a[1]; exit}' || true)"
+    if [[ "$ap_freq_audit" =~ ^[0-9]+$ && "$probe_freq_audit" =~ ^[0-9]+$ ]]; then
+      if (( ap_freq_audit == probe_freq_audit )) \
+        || (( ap_freq_audit >= 5735 && ap_freq_audit <= 5815 && probe_freq_audit >= 5735 && probe_freq_audit <= 5815 )) \
+        || (( ap_freq_audit >= 5170 && ap_freq_audit <= 5250 && probe_freq_audit >= 5170 && probe_freq_audit <= 5250 )); then
+        warn "WARN: Co-channel overlap detected between ${HOTSPOT_IFACE} (${ap_freq_audit} MHz) and ${PROBE_IFACE} (${probe_freq_audit} MHz); re-run with --channel auto to isolate bands."
+      fi
+    fi
   else
     warn "FAIL: Wi-Fi interface $HOTSPOT_IFACE not present"
     failures=$((failures + 1))
@@ -448,6 +503,17 @@ check_only_audit() {
         fi
       fi
     fi
+  fi
+
+  if [[ -x /etc/NetworkManager/dispatcher.d/99-doso-prevent-self-loop ]]; then
+    log "PASS: Same-SSID STA self-loop dispatcher guard installed"
+  else
+    warn "FAIL: /etc/NetworkManager/dispatcher.d/99-doso-prevent-self-loop missing"
+    failures=$((failures + 1))
+  fi
+
+  if ! guard_same_ssid_sta_profiles "$conn" 0; then
+    failures=$((failures + 1))
   fi
 
   if command -v curl >/dev/null 2>&1; then
@@ -737,6 +803,90 @@ EOF
     systemctl enable NetworkManager-dispatcher.service >/dev/null 2>&1 || true
   fi
 
+  local nm_ps_dropin="/etc/NetworkManager/conf.d/99-doso-wifi-powersave-off.conf"
+  local nm_ps_default="/etc/NetworkManager/conf.d/default-wifi-powersave-on.conf"
+  log "Disabling Wi-Fi power_save globally and on ${PROBE_IFACE} + rtw88_pci ASPM ..."
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    log "[dry-run] Write ${nm_ps_dropin} (wifi.powersave = 2), disable power_save on ${PROBE_IFACE}, and add options rtw88_pci disable_aspm=y"
+  else
+    if [[ -d /etc/NetworkManager/conf.d ]]; then
+      printf '[connection]\nwifi.powersave = 2\n' > "$nm_ps_dropin"
+      chmod 0644 "$nm_ps_dropin"
+      chown root:root "$nm_ps_dropin"
+      if [[ -f "$nm_ps_default" ]] && grep -Eq '^\s*wifi\.powersave\s*=\s*3\b' "$nm_ps_default" 2>/dev/null; then
+        printf '[connection]\nwifi.powersave = 2\n' > "$nm_ps_default"
+        chmod 0644 "$nm_ps_default"
+      fi
+      nmcli general reload conf >/dev/null 2>&1 || true
+    fi
+    if [[ -n "$PROBE_IFACE" ]] && command -v iw >/dev/null 2>&1 && iw dev "$PROBE_IFACE" info >/dev/null 2>&1; then
+      iw dev "$PROBE_IFACE" set power_save off 2>/dev/null || true
+      local probe_conn
+      probe_conn="$(nmcli -t -f DEVICE,CONNECTION dev status 2>/dev/null | awk -F: -v dev="$PROBE_IFACE" '$1==dev {print $2; exit}' || true)"
+      if [[ -n "$probe_conn" && "$probe_conn" != "--" ]]; then
+        nmcli connection modify id "$probe_conn" 802-11-wireless.powersave 2 2>/dev/null || true
+      fi
+    fi
+    if [[ -d /sys/module/rtw88_pci || -f /etc/modprobe.d/rtw88.conf ]] && [[ -d /etc/modprobe.d ]]; then
+      touch /etc/modprobe.d/rtw88.conf
+      grep -Eq '^\s*options\s+rtw88_core\s+disable_lps_deep=y\b' /etc/modprobe.d/rtw88.conf 2>/dev/null \
+        || printf 'options rtw88_core disable_lps_deep=y\n' >> /etc/modprobe.d/rtw88.conf
+      grep -Eq '^\s*options\s+rtw88_pci\s+disable_aspm=y\b' /etc/modprobe.d/rtw88.conf 2>/dev/null \
+        || printf 'options rtw88_pci disable_aspm=y\n' >> /etc/modprobe.d/rtw88.conf
+      chmod 0644 /etc/modprobe.d/rtw88.conf
+    fi
+  fi
+
+  local loop_disp="/etc/NetworkManager/dispatcher.d/99-doso-prevent-self-loop"
+  local loop_src="${SCRIPT_DIR}/configs/99-doso-prevent-self-loop"
+  log "Installing NetworkManager anti-self-loop guard ($loop_disp, AP_IFACE=${HOTSPOT_IFACE}) ..."
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    log "[dry-run] Write $loop_disp to disconnect any STA interface associating with $HOTSPOT_IFACE"
+  else
+    mkdir -p "$(dirname "$loop_disp")"
+    if [[ -f "$loop_src" ]]; then
+      sed "s|AP_IFACE=\"\${DOSO_WIFI_AP_IFACE:-wlan1}\"|AP_IFACE=\"\${DOSO_WIFI_AP_IFACE:-${HOTSPOT_IFACE}}\"|" "$loop_src" | tr -d '\r' > "$loop_disp"
+    else
+      cat > "$loop_disp" << EOF
+#!/bin/bash
+IFACE="\$1"
+ACTION="\$2"
+AP_IFACE="\${DOSO_WIFI_AP_IFACE:-${HOTSPOT_IFACE}}"
+[ "\$IFACE" = "\$AP_IFACE" ] && exit 0
+case "\$ACTION" in up|dhcp4-change|connectivity-change) ;; *) exit 0 ;; esac
+[ -d "/sys/class/net/\${AP_IFACE}" ] || exit 0
+/usr/sbin/iw dev "\$AP_IFACE" info 2>/dev/null | grep -q "type AP" || exit 0
+AP_MAC="\$(tr '[:upper:]' '[:lower:]' < "/sys/class/net/\${AP_IFACE}/address" 2>/dev/null || true)"
+AP_SSID="\$(/usr/sbin/iw dev "\$AP_IFACE" info 2>/dev/null | awk '/ssid / {\$1=""; sub(/^ /, ""); print tolower(\$0)}' | head -n 1)"
+AP_IP="\$(/usr/sbin/ip -4 -o addr show dev "\$AP_IFACE" 2>/dev/null | awk '{print \$4}' | head -n 1)"
+AP_PREFIX="\${AP_IP%.*}."
+STA_LINK="\$(/usr/sbin/iw dev "\$IFACE" link 2>/dev/null || true)"
+STA_BSSID="\$(echo "\$STA_LINK" | awk '/Connected to/ {print tolower(\$3)}' | head -n 1)"
+STA_SSID="\$(echo "\$STA_LINK" | awk '/SSID:/ {\$1=""; sub(/^ /, ""); print tolower(\$0)}' | head -n 1)"
+STA_IP="\$(/usr/sbin/ip -4 -o addr show dev "\$IFACE" 2>/dev/null | awk '{print \$4}' | cut -d/ -f1 | head -n 1)"
+SELF_LOOP=0
+if [ -n "\$AP_MAC" ] && [ -n "\$STA_BSSID" ]; then
+  if [ "\$AP_MAC" = "\$STA_BSSID" ]; then
+    SELF_LOOP=1
+  fi
+elif [ -z "\$STA_BSSID" ] && [ -n "\$AP_SSID" ] && [ -n "\$STA_SSID" ] && [ "\$AP_SSID" = "\$STA_SSID" ] \
+  && [ -n "\$AP_IP" ] && [ -n "\$STA_IP" ] && [ "\${STA_IP#\${AP_PREFIX}}" != "\$STA_IP" ]; then
+  SELF_LOOP=1
+fi
+if [ "\$SELF_LOOP" -eq 1 ]; then
+  logger -t doso-wifi-guard "Blocking self-hotspot loop on \${IFACE}" || true
+  [ -n "\${CONNECTION_UUID:-}" ] && /usr/bin/nmcli con modify uuid "\$CONNECTION_UUID" connection.autoconnect no 2>/dev/null || true
+  /usr/bin/nmcli dev disconnect "\$IFACE" 2>/dev/null || true
+elif [ -n "\$AP_IP" ] && [ -n "\$STA_IP" ] && [ "\${STA_IP#\${AP_PREFIX}}" != "\$STA_IP" ]; then
+  logger -t doso-wifi-guard "Warning: \${IFACE} shares subnet with \${AP_IFACE} but BSSID differs; keeping external STA connected" || true
+fi
+EOF
+    fi
+    chmod 0755 "$loop_disp"
+    chown root:root "$loop_disp"
+    systemctl enable NetworkManager-dispatcher.service >/dev/null 2>&1 || true
+  fi
+
   local udev_src="${SCRIPT_DIR}/configs/99-doso-usb-no-autosuspend.rules"
   if [[ -f "$udev_src" && ! -f /etc/udev/rules.d/99-doso-usb-no-autosuspend.rules ]]; then
     log "Installing USB no-autosuspend udev rule ..."
@@ -853,6 +1003,7 @@ configure_hotspot_profile() {
       802-11-wireless-security.pairwise ccmp \
       802-11-wireless-security.group ccmp \
       802-11-wireless-security.pmf disable \
+      802-11-wireless-security.wps-method 1 \
       802-11-wireless-security.psk "$HOTSPOT_PSK" \
       ipv4.method shared \
       ipv4.addresses "$create_cidr" \
@@ -873,6 +1024,7 @@ configure_hotspot_profile() {
       802-11-wireless-security.pairwise ccmp
       802-11-wireless-security.group ccmp
       802-11-wireless-security.pmf disable
+      802-11-wireless-security.wps-method 1
       ipv4.method shared
       ipv4.never-default yes
       ipv4.route-metric 3000
@@ -896,6 +1048,85 @@ configure_hotspot_profile() {
   fi
 }
 
+guard_same_ssid_sta_profiles() {
+  local conn="$1"
+  local remediate="${2:-1}"
+  command -v nmcli >/dev/null 2>&1 || return 0
+
+  local ap_ssid="${HOTSPOT_SSID:-}"
+  if [[ -z "$ap_ssid" ]]; then
+    ap_ssid="$(nmcli -g 802-11-wireless.ssid connection show id "$conn" 2>/dev/null | head -n 1 || true)"
+  fi
+  [[ -n "$ap_ssid" ]] || return 0
+  local ap_ssid_lower
+  ap_ssid_lower="$(printf '%s' "$ap_ssid" | tr '[:upper:]' '[:lower:]')"
+
+  local ap_mac_for_profiles=""
+  if [[ -r "/sys/class/net/${HOTSPOT_IFACE}/address" ]]; then
+    ap_mac_for_profiles="$(tr '[:upper:]' '[:lower:]' < "/sys/class/net/${HOTSPOT_IFACE}/address" 2>/dev/null || true)"
+  fi
+  local conflicts=0
+  while IFS=: read -r prof_name prof_type; do
+    [[ "$prof_type" == "802-11-wireless" || "$prof_type" == "wifi" ]] || continue
+    [[ "$prof_name" == "$conn" ]] && continue
+    local prof_mode prof_method prof_ssid prof_auto prof_bssid
+    prof_mode="$(nmcli -g 802-11-wireless.mode connection show id "$prof_name" 2>/dev/null | head -n 1 | tr '[:upper:]' '[:lower:]' || true)"
+    prof_method="$(nmcli -g ipv4.method connection show id "$prof_name" 2>/dev/null | head -n 1 | tr '[:upper:]' '[:lower:]' || true)"
+    [[ "$prof_mode" == "ap" || "$prof_method" == "shared" ]] && continue
+    prof_ssid="$(nmcli -g 802-11-wireless.ssid connection show id "$prof_name" 2>/dev/null | head -n 1 || true)"
+    [[ -n "$prof_ssid" ]] || continue
+    if [[ "$(printf '%s' "$prof_ssid" | tr '[:upper:]' '[:lower:]')" == "$ap_ssid_lower" ]]; then
+      prof_bssid="$(nmcli -g 802-11-wireless.bssid connection show id "$prof_name" 2>/dev/null | head -n 1 | tr '[:upper:]' '[:lower:]' || true)"
+      if [[ -n "$prof_bssid" && -n "$ap_mac_for_profiles" && "$prof_bssid" != "$ap_mac_for_profiles" ]]; then
+        log "INFO: STA profile '$prof_name' shares SSID '$prof_ssid' but is pinned to external BSSID '$prof_bssid' (AP='$ap_mac_for_profiles'); preserving autoconnect."
+        continue
+      fi
+      prof_auto="$(nmcli -g connection.autoconnect connection show id "$prof_name" 2>/dev/null | head -n 1 | tr '[:upper:]' '[:lower:]' || true)"
+      if [[ "$remediate" -eq 1 ]]; then
+        warn "STA profile '$prof_name' shares SSID '$prof_ssid' with AP '$conn' — disabling autoconnect to prevent outdoor self-loop (consider --provision-consumer-identity for a unique DOSO-XXXXXX hotspot SSID)."
+        run_cmd nmcli connection modify id "$prof_name" connection.autoconnect no
+      elif [[ "$prof_auto" != "no" ]]; then
+        warn "FAIL: STA profile '$prof_name' (autoconnect=${prof_auto:-yes}) shares SSID '$prof_ssid' with AP '$conn' — causes outdoor self-connect routing loop."
+        conflicts=$((conflicts + 1))
+      else
+        log "INFO: STA profile '$prof_name' shares SSID with AP '$conn' (autoconnect already disabled)."
+      fi
+    fi
+  done < <(nmcli -t -f NAME,TYPE connection show 2>/dev/null || true)
+
+  if [[ "$remediate" -eq 1 && "$DRY_RUN" -eq 0 && -d "/sys/class/net/${HOTSPOT_IFACE}" ]]; then
+    local ap_mac ap_ip ap_prefix
+    ap_mac="$(tr '[:upper:]' '[:lower:]' < "/sys/class/net/${HOTSPOT_IFACE}/address" 2>/dev/null || true)"
+    ap_ip="$(ip -4 -o addr show dev "$HOTSPOT_IFACE" 2>/dev/null | awk '{print $4}' | head -n 1 || true)"
+    ap_prefix="${ap_ip%.*}."
+    while IFS=: read -r dev_name dev_type dev_state _; do
+      [[ "$dev_type" == "wifi" && "$dev_name" != "$HOTSPOT_IFACE" && "$dev_state" == "connected" ]] || continue
+      local sta_link sta_bssid sta_ssid sta_ip
+      sta_link="$(iw dev "$dev_name" link 2>/dev/null || true)"
+      sta_bssid="$(echo "$sta_link" | awk '/Connected to/ {print tolower($3)}' | head -n 1 || true)"
+      sta_ssid="$(echo "$sta_link" | awk '/^[[:space:]]*SSID:/ {$1=""; sub(/^[[:space:]]+/, ""); print; exit}' || true)"
+      sta_ip="$(ip -4 -o addr show dev "$dev_name" 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n 1 || true)"
+      if [[ -n "$ap_mac" && -n "$sta_bssid" && "$ap_mac" == "$sta_bssid" ]]; then
+        warn "Disconnecting $dev_name from self-hotspot loop (bssid=${sta_bssid:-none}, ip=${sta_ip:-none})."
+        nmcli dev disconnect "$dev_name" 2>/dev/null || true
+      elif [[ -z "$sta_bssid" && -n "$ap_ssid" && -n "$sta_ssid" && "$ap_ssid" == "$sta_ssid" && -n "$ap_ip" && -n "$sta_ip" && "${sta_ip#${ap_prefix}}" != "$sta_ip" ]]; then
+        warn "Disconnecting $dev_name from self-hotspot loop (ssid=${sta_ssid}, ip=${sta_ip:-none})."
+        nmcli dev disconnect "$dev_name" 2>/dev/null || true
+      elif [[ -n "$ap_ip" && -n "$sta_ip" && "${sta_ip#${ap_prefix}}" != "$sta_ip" ]]; then
+        warn "Subnet overlap on $dev_name (bssid=${sta_bssid:-none} != own AP ${ap_mac:-none}, ip=${sta_ip}); keeping external STA connected."
+      fi
+    done < <(nmcli -t -f DEVICE,TYPE,STATE,CONNECTION dev status 2>/dev/null || true)
+  fi
+
+  if (( conflicts > 0 )); then
+    return 1
+  fi
+  if [[ "$remediate" -eq 0 ]]; then
+    log "PASS: No autoconnect STA profile shares SSID '$ap_ssid' with AP '$conn'"
+  fi
+  return 0
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --check-only) CHECK_ONLY=1; shift ;;
@@ -910,7 +1141,7 @@ while [[ $# -gt 0 ]]; do
     --identity-file) IDENTITY_FILE="${2:?--identity-file requires a value}"; shift 2 ;;
     --qr-out) QR_OUT_FILE="${2:?--qr-out requires a value}"; shift 2 ;;
     --sync-avahi) SYNC_AVAHI=1; shift ;;
-    --channel) HOTSPOT_CHANNEL="${2:?--channel requires a value}"; shift 2 ;;
+    --channel) HOTSPOT_CHANNEL="${2:?--channel requires a value}"; HOTSPOT_CHANNEL_EXPLICIT=1; shift 2 ;;
     --cidr) HOTSPOT_CIDR="${2:?--cidr requires a value}"; shift 2 ;;
     --txpower-dbm) TXPOWER_DBM="${2:?--txpower-dbm requires a value}"; shift 2 ;;
     --kernel-version) KERNEL_BASE_VER="${2:?--kernel-version requires a value}"; shift 2 ;;
@@ -942,6 +1173,8 @@ if [[ "$CHECK_ONLY" -eq 1 ]]; then
   check_only_audit "$KREL" "$RESOLVED_CONN"
 fi
 
+resolve_hotspot_channel
+
 if [[ "$DRY_RUN" -eq 0 && "$EUID" -ne 0 ]]; then
   fail "Please run with sudo: sudo bash $0 $*"
 fi
@@ -962,6 +1195,7 @@ fi
 ensure_dnsmasq_base
 install_txpower_and_usb_guards
 configure_hotspot_profile "$RESOLVED_CONN"
+guard_same_ssid_sta_profiles "$RESOLVED_CONN" 1
 
 if [[ "$SKIP_WATCHDOG" -eq 0 ]]; then
   install_hotspot_watchdog "$RESOLVED_CONN"

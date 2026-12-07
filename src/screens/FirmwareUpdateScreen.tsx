@@ -1,12 +1,12 @@
 import { Ionicons } from '@expo/vector-icons';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Alert, Pressable, ScrollView, StyleSheet, useWindowDimensions, View } from 'react-native';
+import { type RefObject, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Alert, Platform, Pressable, ScrollView, StyleSheet, useWindowDimensions, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { Text, TextInput } from '../components/AppText';
 import { controlSettingsColors as c } from '../components/ControlReferenceUi';
 import { INSTALLED_APP_VERSION_NAME } from '../features/app-update/appVersion';
-import { checkAndPromptAppUpdate } from '../features/app-update/promptAppUpdate';
+import { checkAndPromptAppUpdate, formatAppUpdateCheckError } from '../features/app-update/promptAppUpdate';
 import { WifiDiscoveryPanel } from './WifiDiscoveryPanel';
 import {
   bootstrapRobotOtaService,
@@ -14,6 +14,8 @@ import {
   cancelRobotLocalOtaJob,
   clearCachedFirmwarePackage,
   controlRobotServiceOverHotspot,
+  DEFAULT_ROBOT_HW_REV,
+  DEFAULT_ROBOT_MODEL,
   describeRobotServiceLabel,
   DIRECT_OTA_STAGE_STEPS,
   downloadFirmwareToPhone,
@@ -47,6 +49,7 @@ import {
   resolveDownloadHardwareRevision,
   retryRobotLocalOtaInstall,
   ROBOT_OTA_SERVICE_UNIT,
+  selectNonConflictingGroupIds,
   shouldDisplayRobotService,
   totalCachedPackageBytes,
   updateCachedPackageManifest,
@@ -164,8 +167,10 @@ type Props = {
   wizardStep?: FirmwareWizardStep;
   onWizardStepChange?: (step: FirmwareWizardStep) => void;
   onStepOneReadyChange?: (ready: boolean) => void;
-  onEnterSafeState?: (onStep?: (step: SafePrepStep) => void) => Promise<void>;
-  onQuickConnectRobot?: (host: string, port?: number, meta?: { name?: string; model?: string; channel?: 'wifi' | 'hotspot'; hotspotSsid?: string | null; firmwareVersion?: string | null }) => Promise<boolean | void> | void;
+  onEnterSafeState?: (onStep?: (step: SafePrepStep) => void, targetHost?: string | null) => Promise<void>;
+  onQuickConnectRobot?: (host: string, port?: number, meta?: { id?: string; idVerified?: boolean; name?: string; model?: string; channel?: 'wifi' | 'hotspot'; hotspotSsid?: string | null; firmwareVersion?: string | null }) => Promise<boolean | void> | void;
+  onBusyChange?: (busy: boolean) => void;
+  backPressRef?: RefObject<(() => void) | null>;
   onOpenConnection?: () => void;
   onBack: () => void;
 };
@@ -203,6 +208,22 @@ function latestPublishedAt(releases: readonly CloudOtaRelease[]): number | undef
   return best > 0 ? best : undefined;
 }
 
+function formatChangelogText(raw: string): string {
+  return raw
+    .replace(/\r/g, '')
+    .split('\n')
+    .map((line) =>
+      line
+        .trim()
+        .replace(/^[0-9a-f]{7,40}\s+/i, '')
+        .replace(/^(?:feat|fix|chore|refactor|perf|docs|style|test|build|ci)(?:\([^)]+\))?!?:\s*/i, '')
+        .trim(),
+    )
+    .filter((line) => line.length > 0)
+    .join('\n')
+    .trim();
+}
+
 function buildFirmwareGroups(releases: CloudOtaRelease[]): FirmwareGroup[] {
   const bundles = releases.filter((r) => r.artifactType === 'release_bundle');
   const brainstem = releases.find((r) => r.artifactType === 'brainstem_release');
@@ -229,23 +250,23 @@ function buildFirmwareGroups(releases: CloudOtaRelease[]): FirmwareGroup[] {
     });
   }
   if (brainstem) {
-    const members = [brainstem, ...policies];
     groups.push({
       id: brainstem.releaseId,
       title: describeReleaseTitle(brainstem),
       version: brainstem.version,
-      totalBytes: members.reduce((sum, item) => sum + item.artifactSizeBytes, 0),
-      publishedAtMs: latestPublishedAt(members),
-      releases: members,
+      totalBytes: brainstem.artifactSizeBytes,
+      publishedAtMs: brainstem.publishedAtMs,
+      releases: [brainstem],
     });
-  } else if (policies.length > 0) {
+  }
+  for (const policy of policies) {
     groups.push({
-      id: policies[0].releaseId,
-      title: '运动控制策略',
-      version: policies[0].version,
-      totalBytes: policies.reduce((sum, item) => sum + item.artifactSizeBytes, 0),
-      publishedAtMs: latestPublishedAt(policies),
-      releases: policies,
+      id: policy.releaseId,
+      title: describeReleaseTitle(policy),
+      version: policy.version,
+      totalBytes: policy.artifactSizeBytes,
+      publishedAtMs: policy.publishedAtMs,
+      releases: [policy],
     });
   }
   for (const item of others) {
@@ -261,6 +282,30 @@ function buildFirmwareGroups(releases: CloudOtaRelease[]): FirmwareGroup[] {
   return groups;
 }
 
+function evaluateFreshSafetyForGatedOta(
+  status: RobotLocalOtaStatus | null,
+): { ok: boolean; reason: string | null } {
+  if (!status || !status.safety) {
+    return { ok: false, reason: '安全状态未确认' };
+  }
+  const checks = buildRobotSafetyChecks(status);
+  const failedPower = checks.find((item) => item.key === 'power' && !item.ok);
+  const failedPostureOrMotor = checks.find((item) => (item.key === 'posture' || item.key === 'motor') && !item.ok);
+  if (failedPower) {
+    return {
+      ok: false,
+      reason: status.safety.reason ? formatDirectOtaError(status.safety.reason) : failedPower.label,
+    };
+  }
+  if (failedPostureOrMotor || !status.safety.ready) {
+    return {
+      ok: false,
+      reason: formatDirectOtaError(status.safety.reason || 'cms_state_not_grounded'),
+    };
+  }
+  return { ok: true, reason: null };
+}
+
 export function FirmwareUpdateScreen({
   deviceName,
   robotHost,
@@ -268,6 +313,8 @@ export function FirmwareUpdateScreen({
   wizardStep: wizardStepProp,
   onWizardStepChange,
   onStepOneReadyChange,
+  onBusyChange,
+  backPressRef,
   onEnterSafeState,
   onQuickConnectRobot,
   onOpenConnection,
@@ -303,6 +350,9 @@ export function FirmwareUpdateScreen({
   const [uploadProgress, setUploadProgress] = useState<TransferProgress | null>(null);
   const [pushBatchInfo, setPushBatchInfo] = useState<{ currentIndex: number; totalCount: number; currentTitle: string } | null>(null);
   const [activeJob, setActiveJob] = useState<RobotLocalOtaJob | null>(null);
+  const activeJobRef = useRef(activeJob);
+  activeJobRef.current = activeJob;
+  const [jobUnreachable, setJobUnreachable] = useState(false);
   const [completedBatchLabels, setCompletedBatchLabels] = useState<string[]>([]);
   const [jobActionBusy, setJobActionBusy] = useState(false);
   const [safeStateBusy, setSafeStateBusy] = useState(false);
@@ -312,7 +362,9 @@ export function FirmwareUpdateScreen({
   const hasUserEditedSelectionRef = useRef(false);
   const pendingBatchRef = useRef<{
     host: string;
+    deviceId: string | null;
     jobId: string;
+    currentPkg: CachedFirmwarePackage;
     remaining: CachedFirmwarePackage[];
     completedLabels: string[];
   } | null>(null);
@@ -330,10 +382,11 @@ export function FirmwareUpdateScreen({
   const [connectedOverrideHost, setConnectedOverrideHost] = useState<string | null>(null);
   const [servicesBusyUnit, setServicesBusyUnit] = useState<string | null>(null);
   const [robotServices, setRobotServices] = useState<RobotServiceStatus[] | null>(null);
+  const [robotServicesHost, setRobotServicesHost] = useState<string | null>(null);
   const [serviceInitializing, setServiceInitializing] = useState(false);
   const [serviceInitProgress, setServiceInitProgress] = useState<TransferProgress | null>(null);
   const [deviceHost, setDeviceHost] = useState(robotHost ?? '');
-  const [deviceAccount, setDeviceAccount] = useState('sunrise');
+  const [deviceAccount, setDeviceAccount] = useState('');
   const [devicePasscode, setDevicePasscode] = useState('');
 
   const knownReleases = useMemo(() => {
@@ -352,11 +405,20 @@ export function FirmwareUpdateScreen({
 
   useEffect(() => {
     if (robotHost) {
+      targetIntentGenRef.current += 1;
       setDeviceHost(robotHost);
       setConnectedOverrideHost(null);
       setConnectDrawerOpen(false);
     }
   }, [robotHost]);
+
+  useEffect(() => {
+    const trimmed = deviceHost.trim();
+    if (robotServicesHost && trimmed !== robotServicesHost) {
+      setRobotServices(null);
+      setRobotServicesHost(null);
+    }
+  }, [deviceHost, robotServicesHost]);
 
   useEffect(() => {
     if (wizardStep === 'device' && !connectedOverrideHost && !robotHost && !robotStatus && !servicesPanelOpen && !firstInitPromptOpen) {
@@ -365,6 +427,30 @@ export function FirmwareUpdateScreen({
   }, [wizardStep, connectedOverrideHost, robotHost, robotStatus, servicesPanelOpen, firstInitPromptOpen]);
 
   const activeRobotHost = connectedOverrideHost || robotHost || deviceHost.trim() || null;
+  const activeRobotHostRef = useRef(activeRobotHost);
+  activeRobotHostRef.current = activeRobotHost;
+  const robotRefreshSeqRef = useRef(0);
+  const inlineConnectHostRef = useRef<string | null>(null);
+  const inFlightRobotRefreshRef = useRef<{
+    host: string;
+    seq: number;
+    syncCloud: boolean;
+    promise: Promise<RobotLocalOtaStatus | null>;
+  } | null>(null);
+  const missingJobPollsRef = useRef<{ jobId: string; count: number }>({ jobId: '', count: 0 });
+  const refreshAllSeqRef = useRef(0);
+  const cloudRefreshSeqRef = useRef(0);
+  const cloudTargetRef = useRef<{ model: string; hw: string } | null>(null);
+  const otaTransferActive = pushing || serviceInitializing || safeStateBusy || Boolean(activeJob && !isTerminalOtaPhase(activeJob.phase));
+  const otaTransferActiveRef = useRef(otaTransferActive);
+  otaTransferActiveRef.current = otaTransferActive;
+  const targetIntentGenRef = useRef(0);
+  const canControlActiveTarget = Boolean(
+    onEnterSafeState
+    && robotHost
+    && activeRobotHost
+    && activeRobotHost.trim() === robotHost.trim(),
+  );
 
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const mountedRef = useRef(true);
@@ -384,46 +470,261 @@ export function FirmwareUpdateScreen({
     };
   }, [stopPolling]);
 
-  const refreshRobot = useCallback(async (overrideHost?: string | null): Promise<RobotLocalOtaStatus | null> => {
-    const targetHost = overrideHost ?? connectedOverrideHost ?? robotHost;
+  const refreshCloud = useCallback(async (
+    profile?: RobotLocalOtaStatus['profile'] | null,
+    releaseId?: string | null,
+  ) => {
+    const seq = ++cloudRefreshSeqRef.current;
+    const targetModel = (profile?.model?.trim() || DEFAULT_ROBOT_MODEL).toLowerCase();
+    const targetHw = (profile?.hardwareRevision?.trim() || DEFAULT_ROBOT_HW_REV).toLowerCase();
+    const targetChanged = Boolean(
+      cloudTargetRef.current
+      && (cloudTargetRef.current.model !== targetModel || cloudTargetRef.current.hw !== targetHw),
+    );
+    if (targetChanged) {
+      cloudTargetRef.current = null;
+      setCloudLatest(null);
+    }
+    setCheckingCloud(true);
+    setCloudError(null);
+    setCloudOffline(false);
+    try {
+      const latest = await fetchPublicStableFirmware({
+        model: profile?.model,
+        hardwareRevision: profile?.hardwareRevision,
+        releaseId: releaseId ?? undefined,
+      });
+      if (!mountedRef.current || cloudRefreshSeqRef.current !== seq) return;
+      cloudTargetRef.current = { model: targetModel, hw: targetHw };
+      setCloudLatest(latest);
+      if (latest && !hasUserEditedSelectionRef.current) {
+        setSelectedGroupIds((prev) => (prev.length > 0 ? prev : [latest.release.releaseId]));
+      }
+    } catch (err) {
+      if (!mountedRef.current || cloudRefreshSeqRef.current !== seq) return;
+      const msg = formatDirectOtaError(err);
+      if (msg === '当前无外网连接' || msg === '连接超时') {
+        setCloudOffline(true);
+      } else {
+        cloudTargetRef.current = null;
+        setCloudLatest(null);
+        setCloudError(msg);
+      }
+    } finally {
+      if (mountedRef.current && cloudRefreshSeqRef.current === seq) setCheckingCloud(false);
+    }
+  }, []);
+
+  const reconcileTerminalJobBatch = useCallback((
+    job: RobotLocalOtaJob,
+    profile: RobotLocalOtaStatus['profile'] | null | undefined,
+    verifiedHost: string,
+  ) => {
+    const pending = pendingBatchRef.current;
+    if (!pending || pending.jobId !== job.jobId) return;
+    pendingBatchRef.current = null;
+    if (job.phase !== 'succeeded' || pending.remaining.length === 0) return;
+    const pendingId = pending.deviceId?.trim() || null;
+    const liveId = profile?.deviceId?.trim() || null;
+    const hostChanged = verifiedHost !== pending.host;
+    // Require matching deviceId before continuing; across host changes (e.g. hotspot -> Wi-Fi),
+    // require positive non-empty deviceId equality and always push to the host that confirmed status.
+    const deviceMatches = hostChanged
+      ? Boolean(pendingId && liveId && pendingId === liveId)
+      : pendingId
+        ? liveId === pendingId
+        : true;
+    if (!deviceMatches || activeRobotHostRef.current !== verifiedHost) {
+      setRobotError('设备地址变化，请确认后继续');
+      return;
+    }
+    const finishedLabel = formatDirectOtaJobStatusMessage(job, { knownReleases }).targetLabel;
+    const nextCompleted = finishedLabel && !pending.completedLabels.includes(finishedLabel)
+      ? [...pending.completedLabels, finishedLabel]
+      : pending.completedLabels;
+    setCompletedBatchLabels(nextCompleted);
+    void runPushBatchRef.current?.(pending.remaining, verifiedHost, nextCompleted);
+  }, [knownReleases]);
+
+  const reconcileMissingJob = useCallback((
+    prevJobId: string,
+    profile: RobotLocalOtaStatus['profile'] | null | undefined,
+    verifiedHost: string,
+    options?: { allowSilentPending?: boolean },
+  ): boolean => {
+    const pending = pendingBatchRef.current;
+    // Check independent installed-version proof first; if confirmed on the same device, resume immediately.
+    if (pending && pending.jobId === prevJobId) {
+      const pendingDeviceId = pending.deviceId?.trim() || null;
+      const liveDeviceId = profile?.deviceId?.trim() || null;
+      const sameDeviceConfirmed = Boolean(pendingDeviceId && liveDeviceId && pendingDeviceId === liveDeviceId);
+      const confirmedInstalled = sameDeviceConfirmed
+        && Boolean(profile)
+        && isCachedPackageCompatibleWithRobot(pending.currentPkg, profile!)
+        && !isReleaseNewerThanRobot(pending.currentPkg.release, profile!);
+      if (confirmedInstalled) {
+        missingJobPollsRef.current = { jobId: '', count: 0 };
+        pendingBatchRef.current = null;
+        if (pending.remaining.length > 0 && activeRobotHostRef.current === verifiedHost) {
+          const finishedLabel = formatDirectOtaJobStatusMessage(
+            {
+              releaseId: pending.currentPkg.release.releaseId,
+              version: pending.currentPkg.release.version,
+              phase: 'succeeded',
+              error: null,
+            },
+            { knownReleases },
+          ).targetLabel;
+          const nextCompleted = finishedLabel && !pending.completedLabels.includes(finishedLabel)
+            ? [...pending.completedLabels, finishedLabel]
+            : pending.completedLabels;
+          setCompletedBatchLabels(nextCompleted);
+          void runPushBatchRef.current?.(pending.remaining, verifiedHost, nextCompleted);
+        }
+        return false; // Job resolved; clear activeJob.
+      }
+    }
+    // When activeJob has already cleared after >=2 missing observations, a later manual refresh
+    // only checks whether installed-version proof has finally arrived without resetting counters.
+    if (options?.allowSilentPending) {
+      return false;
+    }
+    // Require at least two missing observations across both manual refresh and interval polling
+    // before concluding a restarting job is gone, and retain pendingBatchRef while outcome is unknown
+    // so later status returning the same jobId as succeeded (or the installed version) can still resume.
+    const nextCount = missingJobPollsRef.current.jobId === prevJobId
+      ? missingJobPollsRef.current.count + 1
+      : 1;
+    missingJobPollsRef.current = { jobId: prevJobId, count: nextCount };
+    if (nextCount < 2) {
+      return true; // Transient miss: keep activeJob and pendingBatchRef intact.
+    }
+    missingJobPollsRef.current = { jobId: '', count: 0 };
+    if (pending && pending.jobId === prevJobId) {
+      setRobotError('升级结果未确认，请检查版本后重试');
+    }
+    return false; // Confirmed missing across >=2 observations; unlock UI while preserving pendingBatchRef.
+  }, [knownReleases]);
+
+  const refreshRobot = useCallback(async (
+    overrideHost?: string | null,
+    options?: { syncCloud?: boolean },
+  ): Promise<RobotLocalOtaStatus | null> => {
+    const targetHost = (overrideHost ?? connectedOverrideHost ?? robotHost)?.trim() || null;
     if (!targetHost) {
+      inFlightRobotRefreshRef.current = null;
+      robotRefreshSeqRef.current += 1;
       setRobotStatus(null);
       setRobotError(null);
       setCheckingRobot(false);
       return null;
     }
+    // Deduplicate concurrent probes for the same host (e.g. handleInlineConnect + refreshAll effect)
+    // so neither caller treats same-host supersession as an unreachable robot.
+    const existing = inFlightRobotRefreshRef.current;
+    if (existing && existing.host === targetHost) {
+      if (options?.syncCloud) existing.syncCloud = true;
+      return existing.promise;
+    }
+    const seq = ++robotRefreshSeqRef.current;
     setCheckingRobot(true);
     setRobotError(null);
-    try {
-      const status = await readRobotLocalOtaStatus(targetHost);
-      if (!mountedRef.current) return null;
-      setRobotStatus(status);
-      if (status.job && !isTerminalOtaPhase(status.job.phase)) {
-        setActiveJob(status.job);
-        setWizardStep('device');
+    const entry: {
+      host: string;
+      seq: number;
+      syncCloud: boolean;
+      promise: Promise<RobotLocalOtaStatus | null>;
+    } = {
+      host: targetHost,
+      seq,
+      syncCloud: Boolean(options?.syncCloud),
+      promise: Promise.resolve(null),
+    };
+    entry.promise = (async () => {
+      try {
+        const status = await readRobotLocalOtaStatus(targetHost);
+        if (!mountedRef.current || robotRefreshSeqRef.current !== seq) return null;
+        if (activeRobotHostRef.current && activeRobotHostRef.current !== targetHost) {
+          return null;
+        }
+        setRobotStatus(status);
+        setJobUnreachable(false);
+        if (status.job) {
+          missingJobPollsRef.current = { jobId: '', count: 0 };
+          setActiveJob(status.job);
+          if (!isTerminalOtaPhase(status.job.phase)) {
+            setWizardStep('device');
+          } else {
+            reconcileTerminalJobBatch(status.job, status.profile, targetHost);
+          }
+        } else {
+          const prevJob = activeJobRef.current;
+          if (prevJob && !isTerminalOtaPhase(prevJob.phase)) {
+            const keepActive = reconcileMissingJob(prevJob.jobId, status.profile, targetHost);
+            if (!keepActive) {
+              setActiveJob(null);
+            }
+          } else if (pendingBatchRef.current) {
+            // Reconcile a retained pending batch even after the visible job cleared on >=2 misses
+            // once a subsequent status response publishes the installed component version.
+            reconcileMissingJob(pendingBatchRef.current.jobId, status.profile, targetHost, { allowSilentPending: true });
+          }
+        }
+        if (entry.syncCloud) {
+          void refreshCloud(status.profile ?? null, null);
+        }
+        return status;
+      } catch (err) {
+        console.warn('[FirmwareUpdate] refreshRobot failed:', err);
+        if (!mountedRef.current || robotRefreshSeqRef.current !== seq) return null;
+        if (activeRobotHostRef.current && activeRobotHostRef.current !== targetHost) {
+          return null;
+        }
+        setRobotStatus(null);
+        setRobotError(formatDirectOtaError(err));
+        if (entry.syncCloud) {
+          void refreshCloud(null, null);
+        }
+        return null;
+      } finally {
+        if (inFlightRobotRefreshRef.current === entry) {
+          inFlightRobotRefreshRef.current = null;
+        }
+        if (mountedRef.current && robotRefreshSeqRef.current === seq) setCheckingRobot(false);
       }
-      return status;
-    } catch (err) {
-      console.warn('[FirmwareUpdate] refreshRobot failed:', err);
-      if (!mountedRef.current) return null;
-      setRobotStatus(null);
-      setRobotError(formatDirectOtaError(err));
-      return null;
-    } finally {
-      if (mountedRef.current) setCheckingRobot(false);
-    }
-  }, [connectedOverrideHost, robotHost, setWizardStep]);
+    })();
+    inFlightRobotRefreshRef.current = entry;
+    return entry.promise;
+  }, [connectedOverrideHost, reconcileMissingJob, reconcileTerminalJobBatch, refreshCloud, robotHost, setWizardStep]);
 
   const handleInlineConnect = useCallback(async (
     rawHost: string,
     port = 13145,
-    meta?: { name?: string; model?: string; channel?: 'wifi' | 'hotspot'; hotspotSsid?: string | null; firmwareVersion?: string | null },
+    meta?: { id?: string; idVerified?: boolean; name?: string; model?: string; channel?: 'wifi' | 'hotspot'; hotspotSsid?: string | null; firmwareVersion?: string | null },
   ): Promise<boolean> => {
     const cleanHost = rawHost.trim();
     if (!cleanHost) {
       setRobotError('地址无效');
       return false;
     }
+    const switchingHost = Boolean(activeRobotHostRef.current && activeRobotHostRef.current !== cleanHost);
+    if (switchingHost && otaTransferActiveRef.current) {
+      setRobotError('设备正在更新中');
+      return false;
+    }
+    targetIntentGenRef.current += 1;
+    if (switchingHost) {
+      stopPolling();
+      pendingBatchRef.current = null;
+      missingJobPollsRef.current = { jobId: '', count: 0 };
+      setJobUnreachable(false);
+      setActiveJob(null);
+      setRobotStatus(null);
+    }
+    // Claim ownership of the robot status + cloud catalog refresh for cleanHost so the
+    // connectedOverrideHost -> refreshAll() effect does not issue duplicate probes/fetches.
+    inlineConnectHostRef.current = cleanHost;
+    activeRobotHostRef.current = cleanHost;
     setDeviceHost(cleanHost);
     setConnectedOverrideHost(cleanHost);
     setConnectingInline(true);
@@ -438,7 +739,7 @@ export function FirmwareUpdateScreen({
           // Keep probing device upgrade service directly even if control handshake is unavailable.
         }
       }
-      const status = await refreshRobot(cleanHost);
+      const status = await refreshRobot(cleanHost, { syncCloud: true });
       if (!mountedRef.current) return false;
       if (status || controlConnected) {
         setConnectDrawerOpen(false);
@@ -446,50 +747,51 @@ export function FirmwareUpdateScreen({
       }
       return false;
     } finally {
+      if (inlineConnectHostRef.current === cleanHost) {
+        inlineConnectHostRef.current = null;
+      }
       if (mountedRef.current) setConnectingInline(false);
     }
-  }, [onQuickConnectRobot, refreshRobot]);
-
-  const refreshCloud = useCallback(async (
-    profile?: RobotLocalOtaStatus['profile'] | null,
-    releaseId?: string | null,
-  ) => {
-    setCheckingCloud(true);
-    setCloudError(null);
-    setCloudOffline(false);
-    try {
-      const latest = await fetchPublicStableFirmware({
-        model: profile?.model,
-        hardwareRevision: profile?.hardwareRevision,
-        releaseId: releaseId ?? undefined,
-      });
-      if (!mountedRef.current) return;
-      setCloudLatest(latest);
-      if (latest && !hasUserEditedSelectionRef.current) {
-        setSelectedGroupIds((prev) => (prev.length > 0 ? prev : [latest.release.releaseId]));
-      }
-    } catch (err) {
-      if (!mountedRef.current) return;
-      const msg = formatDirectOtaError(err);
-      if (msg === '当前无外网连接' || msg === '连接超时') {
-        setCloudOffline(true);
-      } else {
-        setCloudLatest(null);
-        setCloudError(msg);
-      }
-    } finally {
-      if (mountedRef.current) setCheckingCloud(false);
-    }
-  }, []);
+  }, [onQuickConnectRobot, otaTransferActive, refreshRobot, stopPolling]);
 
   const refreshAll = useCallback(async () => {
-    const cachedMap = await loadCachedFirmwarePackages();
-    if (!mountedRef.current) return;
-    setCachedPackages(cachedMap);
-    const robot = await refreshRobot();
-    if (!mountedRef.current) return;
-    await refreshCloud(robot?.profile ?? null, null);
-  }, [refreshCloud, refreshRobot]);
+    const allSeq = ++refreshAllSeqRef.current;
+    // Publish cached firmware immediately without waiting for network checks (robot hotspots lack internet).
+    const cachePromise = loadCachedFirmwarePackages()
+      .then((cachedMap) => {
+        if (mountedRef.current) setCachedPackages(cachedMap);
+      })
+      .catch(() => undefined);
+
+    const targetHost = connectedOverrideHost ?? robotHost;
+    if (targetHost) {
+      if (inlineConnectHostRef.current === targetHost) {
+        // handleInlineConnect owns the robot probe + cloud sync for this target host.
+        await cachePromise;
+        return;
+      }
+      // Resolve the connected robot's model/hardware before publishing cloud releases so a
+      // default-model catalog is never shown or left selectable for another model.
+      const robotPromise = refreshRobot(targetHost);
+      const expectedRobotSeq = robotRefreshSeqRef.current;
+      const robot = await robotPromise;
+      if (
+        !mountedRef.current
+        || refreshAllSeqRef.current !== allSeq
+        || robotRefreshSeqRef.current !== expectedRobotSeq
+        || activeRobotHostRef.current !== targetHost
+      ) {
+        return;
+      }
+      await refreshCloud(robot?.profile ?? null, null);
+    } else {
+      await Promise.all([
+        refreshRobot(null),
+        refreshCloud(null, null),
+      ]);
+    }
+    await cachePromise;
+  }, [connectedOverrideHost, refreshCloud, refreshRobot, robotHost]);
 
   useEffect(() => {
     void refreshAll();
@@ -500,54 +802,50 @@ export function FirmwareUpdateScreen({
     if (!activeRobotHost || !activeJob || isTerminalOtaPhase(activeJob.phase)) {
       return;
     }
-    let missingJobPolls = 0;
+    const polledHost = activeRobotHost;
+    let unreachableSinceMs: number | null = null;
+    const isRestarting = isRestartingOtaPhase(activeJob.phase);
+    const unreachableThresholdMs = isRestarting ? 90_000 : 20_000;
     pollRef.current = setInterval(() => {
-      void readRobotLocalOtaStatus(activeRobotHost)
+      void readRobotLocalOtaStatus(polledHost)
         .then((status) => {
-          if (!mountedRef.current) return;
+          if (!mountedRef.current || activeRobotHostRef.current !== polledHost) return;
+          const wasUnreachable = unreachableSinceMs !== null;
+          unreachableSinceMs = null;
+          setJobUnreachable(false);
+          if (wasUnreachable) {
+            setRobotError((prev) => (prev === '设备失联，待重连确认' ? null : prev));
+          }
           setRobotStatus(status);
           if (status.job) {
-            missingJobPolls = 0;
+            missingJobPollsRef.current = { jobId: '', count: 0 };
             setActiveJob(status.job);
             if (isTerminalOtaPhase(status.job.phase)) {
               stopPolling();
-              const pending = pendingBatchRef.current;
-              if (pending && pending.jobId === status.job.jobId) {
-                pendingBatchRef.current = null;
-                if (status.job.phase === 'succeeded' && pending.remaining.length > 0) {
-                  const finishedLabel = formatDirectOtaJobStatusMessage(status.job, { knownReleases }).targetLabel;
-                  const nextCompleted = finishedLabel && !pending.completedLabels.includes(finishedLabel)
-                    ? [...pending.completedLabels, finishedLabel]
-                    : pending.completedLabels;
-                  setCompletedBatchLabels(nextCompleted);
-                  void runPushBatchRef.current?.(pending.remaining, pending.host, nextCompleted);
-                }
-              }
+              reconcileTerminalJobBatch(status.job, status.profile, polledHost);
             }
           } else {
-            missingJobPolls += 1;
-            if (missingJobPolls >= 2) {
+            const keepActive = reconcileMissingJob(activeJob.jobId, status.profile, polledHost);
+            if (!keepActive) {
               stopPolling();
               setActiveJob(null);
-              const pending = pendingBatchRef.current;
-              if (pending && pending.jobId === activeJob.jobId) {
-                pendingBatchRef.current = null;
-                if (pending.remaining.length > 0) {
-                  const finishedLabel = formatDirectOtaJobStatusMessage(activeJob, { knownReleases }).targetLabel;
-                  const nextCompleted = finishedLabel && !pending.completedLabels.includes(finishedLabel)
-                    ? [...pending.completedLabels, finishedLabel]
-                    : pending.completedLabels;
-                  setCompletedBatchLabels(nextCompleted);
-                  void runPushBatchRef.current?.(pending.remaining, pending.host, nextCompleted);
-                }
-              }
             }
           }
         })
-        .catch(() => undefined);
+        .catch(() => {
+          if (!mountedRef.current || activeRobotHostRef.current !== polledHost) return;
+          unreachableSinceMs ??= Date.now();
+          if (Date.now() - unreachableSinceMs > unreachableThresholdMs) {
+            // Keep activeJob, pendingBatchRef, and polling alive until a fresh read confirms the
+            // job's real outcome on the robot; mark the connection stale so no second push can start.
+            setRobotStatus(null);
+            setJobUnreachable(true);
+            setRobotError('设备失联，待重连确认');
+          }
+        });
     }, 1500);
     return stopPolling;
-  }, [activeJob, activeRobotHost, knownReleases, stopPolling]);
+  }, [activeJob, activeRobotHost, reconcileMissingJob, reconcileTerminalJobBatch, stopPolling]);
 
   const validCachedPackages = useMemo(() => {
     const out: Record<string, CachedFirmwarePackage> = {};
@@ -637,8 +935,13 @@ export function FirmwareUpdateScreen({
     [selectedItems, validCachedPackages],
   );
 
-  const allSelected = firmwareGroups.length > 0
-    && firmwareGroups.every((g) => selectedGroupSet.has(g.id));
+  const bulkSelectableGroupIds = useMemo(
+    () => selectNonConflictingGroupIds(firmwareGroups),
+    [firmwareGroups],
+  );
+
+  const allSelected = bulkSelectableGroupIds.length > 0
+    && bulkSelectableGroupIds.every((id) => selectedGroupSet.has(id));
 
   const validCached = selectedCachedPackages[0] ?? null;
   const sharedBootstrapAgent = useMemo(
@@ -687,14 +990,14 @@ export function FirmwareUpdateScreen({
   }, [allSelectableGroups, downloading, effectiveSelectedGroupIds, pushing, serviceInitializing]);
 
   const handleToggleSelectAll = useCallback(() => {
-    if (downloading || pushing || serviceInitializing || firmwareGroups.length === 0) return;
+    if (downloading || pushing || serviceInitializing || bulkSelectableGroupIds.length === 0) return;
     hasUserEditedSelectionRef.current = true;
     if (allSelected) {
       setSelectedGroupIds([]);
     } else {
-      setSelectedGroupIds(firmwareGroups.map((g) => g.id));
+      setSelectedGroupIds(bulkSelectableGroupIds);
     }
-  }, [allSelected, downloading, firmwareGroups, pushing, serviceInitializing]);
+  }, [allSelected, bulkSelectableGroupIds, downloading, pushing, serviceInitializing]);
 
   const handleDownloadSelected = useCallback(async () => {
     if (selectedToDownload.length === 0 || downloading || pushing || serviceInitializing) return;
@@ -804,6 +1107,8 @@ export function FirmwareUpdateScreen({
   ) => {
     const targetHost = overrideHost ?? activeRobotHost;
     if (!targetHost || pkgs.length === 0) return;
+    targetIntentGenRef.current += 1;
+    otaTransferActiveRef.current = true;
     pendingBatchRef.current = null;
     const ordered = [...pkgs].sort(
       (a, b) => (releasePushOrder(a.release) - releasePushOrder(b.release)) || (a.release.sequence - b.release.sequence),
@@ -816,16 +1121,45 @@ export function FirmwareUpdateScreen({
     let skippedLatestCount = 0;
     let currentPkg: CachedFirmwarePackage | null = null;
     try {
+      let liveProfile = (!overrideHost || overrideHost === activeRobotHost) ? (robotStatus?.profile ?? null) : null;
+      let batchDeviceId: string | null = null;
+      const verifyGatedTargetSafety = async (): Promise<boolean> => {
+        const freshTargetStatus = await readRobotLocalOtaStatus(targetHost);
+        if (!mountedRef.current || activeRobotHostRef.current !== targetHost) return false;
+        const freshDeviceId = freshTargetStatus.profile?.deviceId?.trim() || null;
+        if (batchDeviceId && freshDeviceId && freshDeviceId !== batchDeviceId) {
+          setRobotError('目标设备已变更');
+          return false;
+        }
+        if (freshDeviceId) {
+          batchDeviceId = freshDeviceId;
+        }
+        setRobotStatus(freshTargetStatus);
+        liveProfile = freshTargetStatus.profile ?? liveProfile;
+        const safetyVerdict = evaluateFreshSafetyForGatedOta(freshTargetStatus);
+        if (!safetyVerdict.ok) {
+          setRobotError(safetyVerdict.reason || '安全状态未确认');
+          return false;
+        }
+        return true;
+      };
       for (let i = 0; i < ordered.length; i += 1) {
         let pkg = ordered[i];
         currentPkg = pkg;
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || activeRobotHostRef.current !== targetHost) return;
+        const requiresSafetyGate = packagesRequireSafetyGate([pkg]);
         setPushBatchInfo(
           ordered.length > 1
             ? { currentIndex: i + 1, totalCount: ordered.length, currentTitle: describeReleaseTitle(pkg.release) }
             : null,
         );
-        const targetProfile = robotStatus?.profile ?? null;
+        // Hardware safety gate: re-read fresh status from the target right before
+        // each gated package so conditions that changed while waiting on an earlier
+        // item never slip past the client gate.
+        if (requiresSafetyGate && !(await verifyGatedTargetSafety())) {
+          return;
+        }
+        const targetProfile = liveProfile ?? robotStatus?.profile ?? null;
         if (
           targetProfile
           && isUniversalHardwareRevision(pkg.release.hardwareRevision)
@@ -836,7 +1170,7 @@ export function FirmwareUpdateScreen({
             hardwareRevision: resolveDownloadHardwareRevision(pkg.release.hardwareRevision, targetProfile.hardwareRevision),
             releaseId: pkg.release.releaseId,
           }).catch(() => null);
-          if (!mountedRef.current) return;
+          if (!mountedRef.current || activeRobotHostRef.current !== targetHost) return;
           if (refreshed) {
             const saved = await updateCachedPackageManifest(
               pkg.release.releaseId,
@@ -845,6 +1179,9 @@ export function FirmwareUpdateScreen({
             );
             pkg = saved ?? { ...pkg, manifest: refreshed.manifest, manifestExpiresAtMs: refreshed.manifestExpiresAtMs };
             setCachedPackages((prev) => ({ ...prev, [pkg.release.releaseId]: pkg }));
+          }
+          if (requiresSafetyGate && !(await verifyGatedTargetSafety())) {
+            return;
           }
         }
         const total = totalCachedPackageBytes(pkg);
@@ -868,7 +1205,7 @@ export function FirmwareUpdateScreen({
               hardwareRevision: targetProfile.hardwareRevision,
               releaseId: pkg.release.releaseId,
             }).catch(() => null);
-            if (!mountedRef.current) return;
+            if (!mountedRef.current || activeRobotHostRef.current !== targetHost) return;
             if (boardSigned) {
               const saved = await updateCachedPackageManifest(
                 pkg.release.releaseId,
@@ -877,6 +1214,9 @@ export function FirmwareUpdateScreen({
               );
               pkg = saved ?? { ...pkg, manifest: boardSigned.manifest, manifestExpiresAtMs: boardSigned.manifestExpiresAtMs };
               setCachedPackages((prev) => ({ ...prev, [pkg.release.releaseId]: pkg }));
+              if (requiresSafetyGate && !(await verifyGatedTargetSafety())) {
+                return;
+              }
               job = await pushCachedFirmwareToRobot(targetHost, pkg, {
                 onUploadProgress: (progress) => {
                   if (mountedRef.current) setUploadProgress(progress);
@@ -906,22 +1246,29 @@ export function FirmwareUpdateScreen({
         if (ordered.length > 1 && i < ordered.length - 1) {
           // Wait for current item to finish on robot before pushing next item in queue.
           let currentJob = job;
+          batchDeviceId = targetProfile?.deviceId?.trim() || batchDeviceId;
           if (currentJob.phase === 'waiting_safe_window') {
             pendingBatchRef.current = {
               host: targetHost,
+              deviceId: batchDeviceId,
               jobId: currentJob.jobId,
+              currentPkg: pkg,
               remaining: ordered.slice(i + 1),
               completedLabels: [...completedLabels],
             };
             return;
           }
           const deadline = Date.now() + 180_000;
-          while (mountedRef.current && !isTerminalOtaPhase(currentJob.phase) && Date.now() < deadline) {
+          while (mountedRef.current && activeRobotHostRef.current === targetHost && !isTerminalOtaPhase(currentJob.phase) && Date.now() < deadline) {
             await new Promise((resolve) => setTimeout(resolve, 1500));
             const status = await readRobotLocalOtaStatus(targetHost).catch(() => null);
-            if (!mountedRef.current) return;
+            if (!mountedRef.current || activeRobotHostRef.current !== targetHost) return;
             if (status) {
               setRobotStatus(status);
+              liveProfile = status.profile ?? liveProfile;
+              if (status.profile?.deviceId?.trim()) {
+                batchDeviceId = status.profile.deviceId.trim();
+              }
               if (status.job && status.job.jobId === currentJob.jobId) {
                 currentJob = status.job;
                 setActiveJob(status.job);
@@ -930,7 +1277,9 @@ export function FirmwareUpdateScreen({
             if (currentJob.phase === 'waiting_safe_window') {
               pendingBatchRef.current = {
                 host: targetHost,
+                deviceId: batchDeviceId,
                 jobId: currentJob.jobId,
+                currentPkg: pkg,
                 remaining: ordered.slice(i + 1),
                 completedLabels: [...completedLabels],
               };
@@ -993,6 +1342,8 @@ export function FirmwareUpdateScreen({
       setRobotError('请输入密码');
       return;
     }
+    targetIntentGenRef.current += 1;
+    otaTransferActiveRef.current = true;
     setServiceInitializing(true);
     setRobotError(null);
     setServiceInitProgress({
@@ -1011,11 +1362,12 @@ export function FirmwareUpdateScreen({
       if (!mountedRef.current) return;
       if (bootRes.services?.length) {
         setRobotServices(bootRes.services);
+        setRobotServicesHost(targetHost);
       }
       setFirstInitPromptOpen(false);
       setServiceInitializing(false);
       setServiceInitProgress(null);
-      const fresh = await refreshRobot(targetHost);
+      const fresh = await refreshRobot(targetHost, { syncCloud: true });
       if (!mountedRef.current) return;
       if (fresh?.lanDirectOta) {
         const eligible = selectedCachedPackages.filter(
@@ -1024,6 +1376,13 @@ export function FirmwareUpdateScreen({
             && isReleaseNewerThanRobot(pkg.release, fresh.profile),
         );
         if (eligible.length > 0) {
+          if (packagesRequireSafetyGate(eligible)) {
+            const safetyVerdict = evaluateFreshSafetyForGatedOta(fresh);
+            if (!safetyVerdict.ok) {
+              setRobotError(safetyVerdict.reason || '安全状态未确认');
+              return;
+            }
+          }
           await runPushBatch(eligible, targetHost);
         }
       }
@@ -1046,8 +1405,28 @@ export function FirmwareUpdateScreen({
     sharedBootstrapAgent,
   ]);
 
+  const switchActiveTargetForServiceHost = useCallback((targetHost: string, expectedIntentGen?: number): boolean => {
+    if (activeRobotHostRef.current === targetHost) return true;
+    // Always read live refs after async service inspection/control so a late response for B
+    // can never preempt an OTA transfer or target switch started for A in the meantime.
+    if (otaTransferActiveRef.current) {
+      return false;
+    }
+    if (expectedIntentGen !== undefined && targetIntentGenRef.current !== expectedIntentGen) {
+      return false;
+    }
+    stopPolling();
+    pendingBatchRef.current = null;
+    activeRobotHostRef.current = targetHost;
+    setConnectedOverrideHost(targetHost);
+    setJobUnreachable(false);
+    setActiveJob(null);
+    setRobotStatus(null);
+    return true;
+  }, [stopPolling]);
+
   const handleInspectServices = useCallback(async () => {
-    const targetHost = activeRobotHost;
+    const targetHost = deviceHost.trim() || activeRobotHost;
     if (servicesBusyUnit || serviceInitializing) return;
     if (!targetHost) {
       setRobotError('请输入设备地址');
@@ -1061,6 +1440,7 @@ export function FirmwareUpdateScreen({
       setRobotError('请输入密码');
       return;
     }
+    const intentGen = targetIntentGenRef.current;
     setServicesBusyUnit('inspect');
     setRobotError(null);
     try {
@@ -1069,9 +1449,13 @@ export function FirmwareUpdateScreen({
         password: devicePasscode,
       });
       if (!mountedRef.current) return;
-      setRobotServices(snap.services);
-      if (snap.lanDirectOta) {
-        void refreshRobot(targetHost);
+      const canSyncTarget = switchActiveTargetForServiceHost(targetHost, intentGen);
+      if (canSyncTarget || activeRobotHostRef.current === targetHost) {
+        setRobotServices(snap.services);
+        setRobotServicesHost(targetHost);
+      }
+      if (snap.lanDirectOta && canSyncTarget) {
+        void refreshRobot(targetHost, { syncCloud: true });
       }
     } catch (err) {
       if (!mountedRef.current) return;
@@ -1079,21 +1463,36 @@ export function FirmwareUpdateScreen({
     } finally {
       if (mountedRef.current) setServicesBusyUnit(null);
     }
-  }, [activeRobotHost, deviceAccount, devicePasscode, refreshRobot, serviceInitializing, servicesBusyUnit]);
+  }, [
+    activeRobotHost,
+    deviceAccount,
+    deviceHost,
+    devicePasscode,
+    refreshRobot,
+    serviceInitializing,
+    servicesBusyUnit,
+    switchActiveTargetForServiceHost,
+  ]);
 
   const handleControlService = useCallback(async (unit: string, action: RobotServiceAction) => {
-    const targetHost = activeRobotHost;
+    const targetHost = deviceHost.trim() || activeRobotHost;
     if (servicesBusyUnit || serviceInitializing) return;
     if (!targetHost || !deviceAccount.trim() || !devicePasscode) {
       setRobotError('请输入用户名、地址和密码');
       return;
     }
+    const servicesForTarget = robotServicesHost === targetHost ? robotServices : null;
+    if (!servicesForTarget) {
+      setRobotError('请先读取服务状态');
+      return;
+    }
+    const intentGen = targetIntentGenRef.current;
     setServicesBusyUnit(unit);
     setRobotError(null);
     try {
       const otaMissing = unit === 'all'
-        && Boolean(robotServices?.some((s) => s.unit === ROBOT_OTA_SERVICE_UNIT && !s.installed));
-      if ((unit === ROBOT_OTA_SERVICE_UNIT && action === 'start' && !robotServices?.find((s) => s.unit === ROBOT_OTA_SERVICE_UNIT)?.installed) || otaMissing) {
+        && Boolean(servicesForTarget.some((s) => s.unit === ROBOT_OTA_SERVICE_UNIT && !s.installed));
+      if ((unit === ROBOT_OTA_SERVICE_UNIT && action === 'start' && !servicesForTarget.find((s) => s.unit === ROBOT_OTA_SERVICE_UNIT)?.installed) || otaMissing) {
         if (sharedBootstrapAgent) {
           const bootRes = await bootstrapRobotOtaService(targetHost, {
             username: deviceAccount.trim(),
@@ -1101,10 +1500,14 @@ export function FirmwareUpdateScreen({
             agent: sharedBootstrapAgent,
           });
           if (!mountedRef.current) return;
-          if (bootRes.services?.length) {
+          const canSyncTarget = switchActiveTargetForServiceHost(targetHost, intentGen);
+          if ((canSyncTarget || activeRobotHostRef.current === targetHost) && bootRes.services?.length) {
             setRobotServices(bootRes.services);
+            setRobotServicesHost(targetHost);
           }
-          await refreshRobot(targetHost);
+          if (canSyncTarget) {
+            await refreshRobot(targetHost, { syncCloud: true });
+          }
           return;
         }
       }
@@ -1115,9 +1518,13 @@ export function FirmwareUpdateScreen({
         action,
       });
       if (!mountedRef.current) return;
-      setRobotServices(snap.services);
-      if (snap.lanDirectOta || unit === ROBOT_OTA_SERVICE_UNIT || unit === 'all') {
-        void refreshRobot(targetHost);
+      const canSyncTarget = switchActiveTargetForServiceHost(targetHost, intentGen);
+      if (canSyncTarget || activeRobotHostRef.current === targetHost) {
+        setRobotServices(snap.services);
+        setRobotServicesHost(targetHost);
+      }
+      if (canSyncTarget && (snap.lanDirectOta || unit === ROBOT_OTA_SERVICE_UNIT || unit === 'all')) {
+        void refreshRobot(targetHost, { syncCloud: true });
       }
     } catch (err) {
       if (!mountedRef.current) return;
@@ -1125,19 +1532,46 @@ export function FirmwareUpdateScreen({
     } finally {
       if (mountedRef.current) setServicesBusyUnit(null);
     }
-  }, [activeRobotHost, deviceAccount, devicePasscode, refreshRobot, robotServices, serviceInitializing, servicesBusyUnit, sharedBootstrapAgent]);
+  }, [
+    activeRobotHost,
+    deviceAccount,
+    deviceHost,
+    devicePasscode,
+    refreshRobot,
+    robotServices,
+    robotServicesHost,
+    serviceInitializing,
+    servicesBusyUnit,
+    sharedBootstrapAgent,
+    switchActiveTargetForServiceHost,
+  ]);
 
   const handleRetrySafeInstall = useCallback(async () => {
     if (!activeRobotHost || !activeJob || jobActionBusy) return;
+    const expectedHost = activeRobotHost;
     setJobActionBusy(true);
     setRobotError(null);
     try {
-      const job = await retryRobotLocalOtaInstall(activeRobotHost, activeJob.jobId);
-      if (mountedRef.current) setActiveJob(job);
+      const freshStatus = await readRobotLocalOtaStatus(expectedHost).catch(() => null);
+      if (!mountedRef.current || activeRobotHostRef.current !== expectedHost) return;
+      if (freshStatus) {
+        setRobotStatus(freshStatus);
+        if (freshStatus.job && freshStatus.job.jobId === activeJob.jobId && freshStatus.job.phase !== 'waiting_safe_window') {
+          setActiveJob(freshStatus.job);
+          return;
+        }
+      }
+      const verdict = evaluateFreshSafetyForGatedOta(freshStatus);
+      if (!verdict.ok) {
+        setRobotError(verdict.reason || '安全状态未确认');
+        return;
+      }
+      const job = await retryRobotLocalOtaInstall(expectedHost, activeJob.jobId);
+      if (mountedRef.current && activeRobotHostRef.current === expectedHost) setActiveJob(job);
     } catch (err) {
       if (isAlreadyAdvancingInstallError(err)) {
-        const fresh = await readRobotLocalOtaStatus(activeRobotHost).catch(() => null);
-        if (mountedRef.current && fresh?.job && fresh.job.jobId === activeJob.jobId && fresh.job.phase !== 'waiting_safe_window') {
+        const fresh = await readRobotLocalOtaStatus(expectedHost).catch(() => null);
+        if (mountedRef.current && activeRobotHostRef.current === expectedHost && fresh?.job && fresh.job.jobId === activeJob.jobId && fresh.job.phase !== 'waiting_safe_window') {
           setRobotStatus(fresh);
           setActiveJob(fresh.job);
           return;
@@ -1188,10 +1622,7 @@ export function FirmwareUpdateScreen({
           setActiveJob(status.job);
           return status;
         }
-        const ready = !status.safety
-          || (status.safety.ready
-            && !status.safety.motorOutputEnabled
-            && (!(status.safety.cmsState ?? '').trim() || (status.safety.cmsState ?? '').trim().toLowerCase() === 'grounded'));
+        const ready = evaluateFreshSafetyForGatedOta(status).ok;
         if (ready) {
           return status;
         }
@@ -1201,33 +1632,33 @@ export function FirmwareUpdateScreen({
   }, []);
 
   const handleEnterSafeState = useCallback(async () => {
-    if (!onEnterSafeState || safeStateBusy) return;
+    if (!canControlActiveTarget || !onEnterSafeState || !activeRobotHost || safeStateBusy) return;
+    const expectedHost = activeRobotHost;
+    targetIntentGenRef.current += 1;
+    otaTransferActiveRef.current = true;
     setSafeStateBusy(true);
     setSafePrepStep('sitting');
     setRobotError(null);
     try {
       await onEnterSafeState((step) => {
         if (mountedRef.current) setSafePrepStep(step);
-      });
+      }, expectedHost);
       if (mountedRef.current) setSafePrepStep('verifying');
       const waitingId = activeJob?.phase === 'waiting_safe_window' ? activeJob.jobId : null;
-      const fresh = await waitForSafeRobotStatus(activeRobotHost, waitingId);
-      if (!mountedRef.current) return;
+      const fresh = await waitForSafeRobotStatus(expectedHost, waitingId);
+      if (!mountedRef.current || activeRobotHostRef.current !== expectedHost) return;
       if (waitingId && fresh?.job && fresh.job.jobId === waitingId && fresh.job.phase !== 'waiting_safe_window') {
         setActiveJob(fresh.job);
         return;
       }
-      if (
-        activeRobotHost
-        && waitingId
-        && (!fresh?.safety || fresh.safety.ready)
-      ) {
+      const safetyVerdict = evaluateFreshSafetyForGatedOta(fresh);
+      if (expectedHost && waitingId && safetyVerdict.ok) {
         try {
-          const retried = await retryRobotLocalOtaInstall(activeRobotHost, waitingId);
+          const retried = await retryRobotLocalOtaInstall(expectedHost, waitingId);
           if (mountedRef.current) setActiveJob(retried);
         } catch (retryErr) {
           if (isAlreadyAdvancingInstallError(retryErr)) {
-            const latest = await readRobotLocalOtaStatus(activeRobotHost).catch(() => null);
+            const latest = await readRobotLocalOtaStatus(expectedHost).catch(() => null);
             if (mountedRef.current && latest?.job && latest.job.jobId === waitingId) {
               setRobotStatus(latest);
               setActiveJob(latest.job);
@@ -1236,8 +1667,8 @@ export function FirmwareUpdateScreen({
           }
           throw retryErr;
         }
-      } else if (fresh?.safety && !fresh.safety.ready) {
-        setRobotError(formatDirectOtaError(fresh.safety.reason || 'cms_state_not_grounded'));
+      } else if (!safetyVerdict.ok) {
+        setRobotError(safetyVerdict.reason || '安全状态未确认');
       }
     } catch (err) {
       if (mountedRef.current) setRobotError(formatDirectOtaError(err));
@@ -1247,27 +1678,43 @@ export function FirmwareUpdateScreen({
         setSafePrepStep(null);
       }
     }
-  }, [activeJob, activeRobotHost, onEnterSafeState, safeStateBusy, waitForSafeRobotStatus]);
+  }, [activeJob, activeRobotHost, canControlActiveTarget, onEnterSafeState, safeStateBusy, waitForSafeRobotStatus]);
 
   const handleSafePrepAndPush = useCallback(async (pkgs: CachedFirmwarePackage[], overrideHost?: string | null) => {
     const targetHost = overrideHost ?? activeRobotHost;
-    if (!onEnterSafeState || !targetHost || pkgs.length === 0 || safeStateBusy || pushing || serviceInitializing) return;
+    if (
+      !canControlActiveTarget
+      || !onEnterSafeState
+      || !targetHost
+      || !robotHost
+      || targetHost.trim() !== robotHost.trim()
+      || pkgs.length === 0
+      || safeStateBusy
+      || pushing
+      || serviceInitializing
+    ) return;
+    targetIntentGenRef.current += 1;
+    otaTransferActiveRef.current = true;
     setSafeStateBusy(true);
     setSafePrepStep('sitting');
     setRobotError(null);
     try {
       await onEnterSafeState((step) => {
         if (mountedRef.current) setSafePrepStep(step);
-      });
+      }, targetHost);
       if (mountedRef.current) setSafePrepStep('verifying');
       const fresh = await waitForSafeRobotStatus(targetHost);
-      if (!mountedRef.current) return;
-      if (fresh?.safety && !fresh.safety.ready) {
-        setRobotError(formatDirectOtaError(fresh.safety.reason || 'cms_state_not_grounded'));
-        return;
+      if (!mountedRef.current || activeRobotHostRef.current !== targetHost) return;
+      if (packagesRequireSafetyGate(pkgs)) {
+        const safetyVerdict = evaluateFreshSafetyForGatedOta(fresh);
+        if (!safetyVerdict.ok) {
+          setRobotError(safetyVerdict.reason || '安全状态未确认');
+          return;
+        }
       }
       setSafeStateBusy(false);
       setSafePrepStep(null);
+      if (activeRobotHostRef.current !== targetHost) return;
       await runPushBatch(pkgs, targetHost);
     } catch (err) {
       if (mountedRef.current) setRobotError(formatDirectOtaError(err));
@@ -1277,22 +1724,47 @@ export function FirmwareUpdateScreen({
         setSafePrepStep(null);
       }
     }
-  }, [activeRobotHost, onEnterSafeState, pushing, runPushBatch, safeStateBusy, serviceInitializing, waitForSafeRobotStatus]);
+  }, [activeRobotHost, canControlActiveTarget, onEnterSafeState, pushing, robotHost, runPushBatch, safeStateBusy, serviceInitializing, waitForSafeRobotStatus]);
 
   const handleBackPress = useCallback(() => {
-    if (pushing || downloading || serviceInitializing) {
+    const activeJobBusy = Boolean(activeJob && !isTerminalOtaPhase(activeJob.phase));
+    if (pushing || downloading || serviceInitializing || safeStateBusy || activeJobBusy) {
+      const title = serviceInitializing
+        ? '正在准备设备服务'
+        : pushing || activeJobBusy || safeStateBusy
+          ? '正在更新固件'
+          : '正在下载固件';
+      if (Platform.OS === 'web') {
+        const confirmFn = typeof globalThis !== 'undefined'
+          ? (globalThis as { confirm?: (message?: string) => boolean }).confirm
+          : undefined;
+        if (typeof confirmFn !== 'function' || confirmFn(`${title}，确认离开？`)) {
+          onBack();
+        }
+        return;
+      }
       Alert.alert(
-        serviceInitializing ? '正在准备设备服务' : pushing ? '正在推送固件' : '正在下载固件',
-        '返回将中断当前操作，是否继续？',
+        title,
+        '确认离开当前页面？',
         [
           { text: '继续等待', style: 'cancel' },
-          { text: '确定返回', style: 'destructive', onPress: onBack },
+          { text: '确定离开', style: 'destructive', onPress: onBack },
         ],
       );
       return;
     }
     onBack();
-  }, [downloading, onBack, pushing, serviceInitializing]);
+  }, [activeJob, downloading, onBack, pushing, safeStateBusy, serviceInitializing]);
+
+  useEffect(() => {
+    if (!backPressRef) return undefined;
+    backPressRef.current = handleBackPress;
+    return () => {
+      if (backPressRef.current === handleBackPress) {
+        backPressRef.current = null;
+      }
+    };
+  }, [backPressRef, handleBackPress]);
 
   const batchDownloadBytes = useMemo(
     () => selectedToDownload.reduce((sum, item) => {
@@ -1330,8 +1802,7 @@ export function FirmwareUpdateScreen({
     [eligibleCachedForRobot],
   );
   const needsSafePrep = Boolean(
-    onEnterSafeState
-    && robotConnected
+    robotConnected
     && postureOrMotorBlocked
     && (activeJob?.phase === 'waiting_safe_window' || selectedNeedsSafety),
   );
@@ -1340,7 +1811,7 @@ export function FirmwareUpdateScreen({
     const seen = new Set<string>();
     for (const group of selectedGroups) {
       const note = group.releases
-        .map((r) => (r.changelog ?? '').trim())
+        .map((r) => formatChangelogText(r.changelog ?? ''))
         .find((text) => text.length > 0);
       if (!note || seen.has(note)) continue;
       seen.add(note);
@@ -1373,6 +1844,7 @@ export function FirmwareUpdateScreen({
   const hasConnectedRobot = Boolean(robotHost && activeRobotHost === robotHost);
   const needsFirstInit = Boolean(
     selectedCachedPackages.length > 0
+    && Boolean(activeRobotHost)
     && sharedBootstrapAgent
     && (!robotConnected || !robotStatus?.lanDirectOta),
   );
@@ -1405,25 +1877,29 @@ export function FirmwareUpdateScreen({
     setRobotError(null);
     try {
       const info = await checkAndPromptAppUpdate({
-        onDownloadError: () => {
-          if (mountedRef.current) setCloudError('下载 App 更新失败');
+        onDownloadError: (reason) => {
+          if (mountedRef.current) setCloudError(reason || '下载 App 更新失败');
         },
       });
       if (!mountedRef.current) return;
       if (!info?.updateAvailable && requiredAppVersion) {
         setCloudError(`请先升级 App 至 v${requiredAppVersion}`);
       }
-    } catch {
-      if (mountedRef.current && requiredAppVersion) {
-        setCloudError(`请先升级 App 至 v${requiredAppVersion}`);
-      }
+    } catch (err) {
+      if (!mountedRef.current) return;
+      setCloudError(requiredAppVersion ? `请先升级 App 至 v${requiredAppVersion}` : formatAppUpdateCheckError(err));
     } finally {
       if (mountedRef.current) setCheckingAppUpdate(false);
     }
   }, [checkingAppUpdate, requiredAppVersion]);
 
   const busy = downloading || pushing || serviceInitializing || jobBusy || safeStateBusy || checkingAppUpdate;
+  const transferBusy = downloading || pushing || serviceInitializing || jobBusy || safeStateBusy;
   const refreshBusy = checkingCloud || checkingRobot || busy;
+
+  useEffect(() => {
+    onBusyChange?.(transferBusy);
+  }, [onBusyChange, transferBusy]);
 
   const selectedSummaryLabel = useMemo(() => {
     if (selectedGroups.length === 0) return '未选择固件';
@@ -1470,7 +1946,7 @@ export function FirmwareUpdateScreen({
     if (selectedCachedPackages.length > 0) {
       return {
         label: '下一步',
-        disabled: false,
+        disabled: downloading,
         onPress: () => {
           setRobotError(null);
           setWizardStep('device');
@@ -1516,7 +1992,7 @@ export function FirmwareUpdateScreen({
       return { label, disabled: true, onPress: () => undefined };
     }
     if (activeJob?.phase === 'waiting_safe_window') {
-      if (postureOrMotorBlocked && onEnterSafeState) {
+      if (postureOrMotorBlocked && canControlActiveTarget) {
         return {
           label: '趴下失能并继续',
           disabled: false,
@@ -1524,7 +2000,7 @@ export function FirmwareUpdateScreen({
         };
       }
       if (powerBlocked && !postureOrMotorBlocked) {
-        return { label: '请先充电', disabled: true, onPress: () => undefined };
+        return { label: '继续安装', disabled: true, onPress: () => undefined };
       }
       return {
         label: jobActionBusy ? '处理中…' : '继续安装',
@@ -1533,6 +2009,13 @@ export function FirmwareUpdateScreen({
       };
     }
     if (jobBusy) {
+      if (jobUnreachable) {
+        return {
+          label: checkingRobot ? '确认中…' : '重连确认',
+          disabled: checkingRobot,
+          onPress: () => { void refreshRobot(activeRobotHost); },
+        };
+      }
       return {
         label: restartingPhase ? '重启自检中…' : formatDirectOtaPhaseLabel(activeJob?.phase, false),
         disabled: true,
@@ -1559,14 +2042,25 @@ export function FirmwareUpdateScreen({
     if (robotConnected && robotStatus?.lanDirectOta) {
       if (!anySelectedCompatible) return { label: '机型不匹配', disabled: true, onPress: () => undefined };
       if (eligibleCachedForRobot.length === 0) return { label: '已是最新版本', disabled: true, onPress: () => undefined };
-      if (selectedNeedsSafety && powerBlocked && !postureOrMotorBlocked) {
-        return { label: '请先充电', disabled: true, onPress: () => undefined };
-      }
-      if (needsSafePrep && onEnterSafeState) {
+      if (selectedNeedsSafety && powerBlocked) {
         return {
-          label: '趴下失能并升级',
-          disabled: false,
-          onPress: () => { void handleSafePrepAndPush(eligibleCachedForRobot, activeRobotHost); },
+          label: selectedGroups.length > 1 ? `升级已选 ${selectedGroups.length} 项` : '立即升级',
+          disabled: true,
+          onPress: () => undefined,
+        };
+      }
+      if (needsSafePrep) {
+        if (canControlActiveTarget) {
+          return {
+            label: '趴下失能并升级',
+            disabled: false,
+            onPress: () => { void handleSafePrepAndPush(eligibleCachedForRobot, activeRobotHost); },
+          };
+        }
+        return {
+          label: selectedGroups.length > 1 ? `升级已选 ${selectedGroups.length} 项` : '立即升级',
+          disabled: true,
+          onPress: () => undefined,
         };
       }
       return {
@@ -1601,7 +2095,9 @@ export function FirmwareUpdateScreen({
     activeJob?.phase,
     activeRobotHost,
     anySelectedCompatible,
+    canControlActiveTarget,
     checkingAppUpdate,
+    checkingRobot,
     connectDrawerOpen,
     eligibleCachedForRobot,
     handleEnterSafeState,
@@ -1611,13 +2107,14 @@ export function FirmwareUpdateScreen({
     initRatio,
     jobActionBusy,
     jobBusy,
+    jobUnreachable,
     needsFirstInit,
     needsSafePrep,
-    onEnterSafeState,
     postureOrMotorBlocked,
     powerBlocked,
     pushBatchInfo,
     pushing,
+    refreshRobot,
     requiredAppVersion,
     restartingPhase,
     robotConnected,
@@ -2028,7 +2525,7 @@ export function FirmwareUpdateScreen({
                       } : null}
                       currentHost={deviceHost}
                       currentPort="13145"
-                      disabled={connectingInline}
+                      disabled={connectingInline || otaTransferActive}
                       embedded
                       onApplyAddress={(host) => setDeviceHost(host)}
                       onQuickConnect={(host, port, meta) => handleInlineConnect(host, port, meta)}
@@ -2056,7 +2553,7 @@ export function FirmwareUpdateScreen({
                         </Text>
                       </View>
                     ))}
-                    {needsSafePrep ? (
+                    {needsSafePrep && canControlActiveTarget ? (
                       <Pressable
                         disabled={safeStateBusy}
                         onPress={() => { void handleEnterSafeState(); }}
@@ -2132,12 +2629,16 @@ export function FirmwareUpdateScreen({
                         testID="firmware-services-inspect"
                       >
                         <Text numberOfLines={1} style={st.confirmMiniBtnText}>
-                          {servicesBusyUnit === 'inspect' ? '读取中…' : robotServices ? '刷新' : '读取'}
+                          {servicesBusyUnit === 'inspect'
+                            ? '读取中…'
+                            : robotServices && robotServicesHost === (deviceHost.trim() || activeRobotHost)
+                              ? '刷新'
+                              : '读取'}
                         </Text>
                       </Pressable>
                     </View>
 
-                    {robotServices ? (
+                    {robotServices && robotServicesHost === (deviceHost.trim() || activeRobotHost) ? (
                       <View style={st.serviceList}>
                         {robotServices.filter(shouldDisplayRobotService).map((svc) => {
                           const isOtaMissing = svc.unit === ROBOT_OTA_SERVICE_UNIT && !svc.installed;
@@ -2358,6 +2859,7 @@ export function FirmwareUpdateScreen({
                         {formatTransferSpeed(uploadProgress.bytesPerSec) || `${Math.round(uploadRatio * 100)}%`}
                       </Text>
                     </View>
+                    <Text style={st.warnText}>正在推送固件，请勿断电</Text>
                   </View>
                 ) : null}
 

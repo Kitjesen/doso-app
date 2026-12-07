@@ -4,8 +4,10 @@ import { Animated, Easing, Linking, Pressable, StyleSheet, View } from 'react-na
 
 import { getProductAppearance } from '../appearance';
 import { Text, TextInput } from '../components/AppText';
-import type { RecentRobotsStore } from '../features/robot-lifecycle/recentRobotsStore';
+import { type RecentRobotsStore } from '../features/robot-lifecycle/recentRobotsStore';
+import { LEGACY_ROBOT_HOTSPOT_SSID, matchRobotHotspot } from '../features/robot-lifecycle/robotHotspotRules';
 import {
+  parseManualRobotInput,
   useRobotDiscovery,
   type ConnectRobotMeta,
   type RobotDiscoveryCandidate,
@@ -55,10 +57,13 @@ export type ConnectedRobotSummary = Readonly<{
   host?: string;
   port?: number;
   channel?: 'wifi' | 'hotspot';
+  hotspotSsid?: string;
+  firmwareVersion?: string;
 }>;
 
 export type RobotDiscoveryConnectMeta = Readonly<{
   id?: string;
+  idVerified?: boolean;
   name?: string;
   model?: string;
   channel?: 'wifi' | 'hotspot';
@@ -90,14 +95,69 @@ export type WifiDiscoveryPanelProps = {
     & Partial<Pick<RecentRobotsStore, 'getCached' | 'subscribe'>>;
 };
 
-function isSameConnectedCandidate(
+function isUuidLike(text: string | null | undefined): boolean {
+  if (typeof text !== 'string') return false;
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(text.trim());
+}
+
+function friendlyRobotTitle(
+  name: string,
+  model?: string,
+  hotspotSsid?: string,
+): string {
+  const clean = name.trim();
+  if (clean && !isUuidLike(clean)) return clean;
+  if (model?.trim()) return model.trim();
+  if (hotspotSsid?.trim()) {
+    return matchRobotHotspot(hotspotSsid)?.label ?? hotspotSsid.trim();
+  }
+  return clean || '机器狗';
+}
+
+function verifiedRobotId(value: string | null | undefined): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.includes(':')) return null;
+  return trimmed;
+}
+
+function isSharedLegacyHotspotSsid(ssid: string | null | undefined): boolean {
+  return typeof ssid === 'string' && ssid.trim().toLowerCase() === LEGACY_ROBOT_HOTSPOT_SSID.toLowerCase();
+}
+
+export function isSameConnectedCandidate(
   candidate: RobotDiscoveryCandidate,
   connectedRobot: ConnectedRobotSummary | null | undefined,
 ): boolean {
   if (!connectedRobot) return false;
+  const connectedId = verifiedRobotId(connectedRobot.id);
+  const candidateId = verifiedRobotId(candidate.id);
+  if (connectedId && candidateId) {
+    return connectedId === candidateId;
+  }
   if (connectedRobot.id && candidate.id === connectedRobot.id) return true;
+  const connectedSsid = connectedRobot.hotspotSsid?.trim() || null;
+  const candidateSsid = candidate.hotspotSsid?.trim() || null;
+  if (
+    connectedSsid
+    && candidateSsid
+    && !isSharedLegacyHotspotSsid(connectedSsid)
+    && !isSharedLegacyHotspotSsid(candidateSsid)
+    && candidateSsid === connectedSsid
+  ) {
+    return true;
+  }
   if (connectedRobot.host && candidate.host.toLowerCase() === connectedRobot.host.trim().toLowerCase()) {
     if (connectedRobot.port && candidate.port !== connectedRobot.port) return false;
+    if (
+      candidate.channel === 'hotspot'
+      && connectedRobot.channel === 'hotspot'
+      && connectedSsid
+      && candidateSsid
+      && candidateSsid !== connectedSsid
+    ) {
+      return false;
+    }
     return true;
   }
   return false;
@@ -154,16 +214,16 @@ export function RobotDiscoveryPanel({
     firmwareVersion?: string;
   }) => Promise<void>>(async () => {});
 
-  const handleConnectHost = async (host: string, port: number, meta: ConnectRobotMeta) => {
+  const handleConnectHost = async (host: string, port: number, meta: ConnectRobotMeta): Promise<boolean> => {
     setConnectFeedback(null);
     onApplyAddress?.(host, port);
-    if (!onQuickConnect) return;
+    if (!onQuickConnect) return true;
     try {
       const result = await Promise.resolve(onQuickConnect(host, port, meta));
-      if (!mountedRef.current) return;
+      if (!mountedRef.current) return false;
       if (result === false) {
         setConnectFeedback(ROBOT_DISCOVERY_COPY.connectFailed);
-        return;
+        return false;
       }
       setConnectFeedback(null);
       await recordRecentRef.current({
@@ -176,10 +236,12 @@ export function RobotDiscoveryPanel({
         hotspotSsid: meta.hotspotSsid,
         firmwareVersion: meta.firmwareVersion,
       });
+      return true;
     } catch {
       if (mountedRef.current) {
         setConnectFeedback(ROBOT_DISCOVERY_COPY.connectFailed);
       }
+      return false;
     }
   };
 
@@ -204,9 +266,7 @@ export function RobotDiscoveryPanel({
 
   useEffect(() => {
     if (!releaseRef) return undefined;
-    releaseRef.current = () => {
-      void discovery.releaseHotspot();
-    };
+    releaseRef.current = () => discovery.releaseHotspot();
     return () => {
       releaseRef.current = () => {};
     };
@@ -225,8 +285,9 @@ export function RobotDiscoveryPanel({
     }
   }, [discovery.startScan, scanTrigger]);
 
-  const busyConnecting = discovery.connectingCandidateId !== null || discovery.switchingHotspot;
+  const busyConnecting = discovery.connectingCandidateId !== null || discovery.switchingHotspot || discovery.scanningQr;
   const isActionBusy = disabled || disconnecting || busyConnecting;
+  const [qrNeedsSettings, setQrNeedsSettings] = useState(false);
 
   useEffect(() => {
     if (!HAS_RN_ANIMATED || !pulseARef.current || !pulseBRef.current) return undefined;
@@ -285,10 +346,27 @@ export function RobotDiscoveryPanel({
   const handleManualConnect = async () => {
     if (isActionBusy) return;
     setConnectFeedback(null);
+    setQrNeedsSettings(false);
     const raw = manualDraft.trim() || currentHost.trim();
+    if (!parseManualRobotInput(raw)) {
+      if (mountedRef.current) setConnectFeedback(ROBOT_DISCOVERY_COPY.invalidAddress);
+      return;
+    }
     const ok = await discovery.connectManualAddress(raw);
     if (!ok && mountedRef.current) {
-      setConnectFeedback(ROBOT_DISCOVERY_COPY.invalidAddress);
+      setConnectFeedback(ROBOT_DISCOVERY_COPY.connectFailed);
+    }
+  };
+
+  const handleScanQr = async () => {
+    if (isActionBusy || !discovery.canScanQr) return;
+    setConnectFeedback(null);
+    setQrNeedsSettings(false);
+    const res = await discovery.scanQrAndConnect();
+    if (!mountedRef.current) return;
+    if (!res.ok && res.message) {
+      setConnectFeedback(res.message);
+      setQrNeedsSettings(Boolean(res.openSettings));
     }
   };
 
@@ -371,7 +449,7 @@ export function RobotDiscoveryPanel({
               style={[typography.label, styles.rowTitle, { color: isOffline ? mutedColor : inkColor }]}
               testID={`wifi-discovery-title-${candidate.id}`}
             >
-              {candidate.name}
+              {friendlyRobotTitle(candidate.name, candidate.model, candidate.hotspotSsid)}
             </Text>
             <Text
               numberOfLines={1}
@@ -569,16 +647,44 @@ export function RobotDiscoveryPanel({
             </Pressable>
           ) : null}
 
-          {discovery.canOpenSettings ? (
+          {discovery.canOpenSettings || qrNeedsSettings ? (
             <Pressable
               accessibilityLabel={ROBOT_DISCOVERY_COPY.openSettings}
               accessibilityRole="button"
-              onPress={() => { void Linking.openSettings(); }}
+              onPress={() => {
+                if (discovery.error === 'location_off' && typeof Linking?.sendIntent === 'function') {
+                  void Linking.sendIntent('android.settings.LOCATION_SOURCE_SETTINGS').catch(() => Linking.openSettings());
+                  return;
+                }
+                void Linking.openSettings();
+              }}
               style={({ pressed }) => [styles.headerGhostBtn, { backgroundColor: ghostBg }, pressed && styles.pressed]}
               testID="wifi-discovery-settings"
             >
               <Text numberOfLines={1} style={[styles.headerGhostText, { color: inkColor }]}>
                 {ROBOT_DISCOVERY_COPY.openSettings}
+              </Text>
+            </Pressable>
+          ) : null}
+
+          {discovery.canScanQr ? (
+            <Pressable
+              accessibilityLabel={ROBOT_DISCOVERY_COPY.scanQr}
+              accessibilityRole="button"
+              accessibilityState={{ disabled: isActionBusy, busy: discovery.scanningQr }}
+              disabled={isActionBusy}
+              onPress={() => { void handleScanQr(); }}
+              style={({ pressed }) => [
+                styles.headerActionBtn,
+                { backgroundColor: ghostBg },
+                isActionBusy && styles.disabled,
+                pressed && !isActionBusy && styles.pressed,
+              ]}
+              testID="wifi-discovery-scan-qr"
+            >
+              <Ionicons color={inkColor} name="qr-code-outline" size={14} />
+              <Text numberOfLines={1} style={[styles.headerActionText, { color: inkColor }]}>
+                {ROBOT_DISCOVERY_COPY.scanQr}
               </Text>
             </Pressable>
           ) : null}
@@ -627,7 +733,7 @@ export function RobotDiscoveryPanel({
           <View style={[styles.statusDot, { backgroundColor: FSD_DISCOVERY.emerald }]} />
           <View style={styles.rowCopy}>
             <Text numberOfLines={1} style={[typography.label, styles.rowTitle, { color: inkColor }]}>
-              {connectedRobot.name}
+              {friendlyRobotTitle(connectedRobot.name, connectedRobot.model, connectedRobot.hotspotSsid)}
             </Text>
             <Text numberOfLines={1} style={[typography.supporting, styles.rowSub, { color: FSD_DISCOVERY.emerald }]}>
               {[

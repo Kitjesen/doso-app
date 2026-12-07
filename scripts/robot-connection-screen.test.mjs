@@ -41,6 +41,8 @@ function mount({
   available = true,
   controlAvailable = true,
   lanAvailable = true,
+  localIdentityAvailable = false,
+  getBrainstemLocalClientIdentity = async () => null,
   strictEndpoints = true,
   ...props
 } = {}) {
@@ -95,6 +97,8 @@ function mount({
     'react/jsx-runtime': require('react/jsx-runtime'),
     'react-native': {
       AppState: appState,
+      KeyboardAvoidingView: 'KeyboardAvoidingView',
+      Platform: { OS: 'android' },
       ScrollView: 'ScrollView',
       View: 'View',
       StyleSheet: { create: value => value },
@@ -106,8 +110,10 @@ function mount({
     '../services/brainstemControl': { isBrainstemControlAvailable: () => controlAvailable },
     '../services/brainstemGrpc': {
       BrainstemGrpcError: strictEndpoints ? grpcModule.exports.BrainstemGrpcError : BrainstemGrpcError,
+      getBrainstemLocalClientIdentity,
       isBrainstemGrpcAvailable: () => available,
       isBrainstemLanAvailable: () => lanAvailable,
+      isBrainstemLocalIdentityAvailable: () => localIdentityAvailable,
       validateBrainstemEndpoint: strictEndpoints
         ? grpcModule.exports.validateBrainstemEndpoint
         : (host, port) => {
@@ -357,4 +363,88 @@ test('unavailable native transport blocks connection with concise update message
   assert.equal(attempts, 0);
   assert.equal(host.element('robot-connection-feedback').props.children.props.children, '请更新应用');
   host.unmount();
+});
+
+test('tapping Wi-Fi handover while quick-connect is in flight never strands busyRef or locks the connection screen', async () => {
+  const firstOpen = deferred();
+  const calls = [];
+  const host = mount({
+    lanAvailable: true,
+    connectedRobot: { id: 'robot-A', name: 'THUNDER-A', host: '192.168.50.1', port: 13145, channel: 'hotspot' },
+    onOpenControl: async (endpoint) => {
+      calls.push(endpoint.host);
+      if (calls.length === 1) return await firstOpen.promise;
+      return true;
+    },
+  });
+
+  // 1. Start a quick-connect handshake (busyRef becomes true).
+  const firstConnect = host.element('connection-wifi-discovery').props.onQuickConnect('192.168.66.82', 13145);
+  host.render();
+  assert.equal(host.element('connection-wifi-discovery').props.disabled, true);
+
+  // 2. Operator taps Wi-Fi handover ("切至此 IP") while firstConnect is still in flight.
+  await host.element('connection-robot-wifi-provision').props.onSwitchToRobotIp('192.168.1.94');
+  // Handover must reject immediately without invalidating firstConnect or stranding busyRef.
+  assert.deepEqual(calls, ['192.168.66.82']);
+
+  // 3. First quick-connect settles -> busyRef MUST clear so the screen remains interactive for new connects!
+  firstOpen.resolve(false);
+  assert.equal(await firstConnect, false);
+  host.render();
+  assert.equal(host.element('connection-wifi-discovery').props.disabled, false, 'screen must not be stranded in connecting state');
+
+  // 4. Subsequent quick-connect succeeds cleanly.
+  const secondOk = await host.element('connection-wifi-discovery').props.onQuickConnect('192.168.1.94', 13145);
+  assert.equal(secondOk, true);
+  assert.deepEqual(calls, ['192.168.66.82', '192.168.1.94']);
+  host.unmount();
+});
+
+test('TLS target switch awaits onPrepareTargetSwitch before requesting native local client identity', async () => {
+  const events = [];
+  const opened = [];
+  const host = mount({
+    lanAvailable: false,
+    localIdentityAvailable: true,
+    connectedRobot: { id: 'robot-A', name: 'THUNDER-A', host: '192.168.66.64', port: 13145, channel: 'wifi' },
+    onPrepareTargetSwitch: async () => {
+      events.push('prepare-start');
+      await new Promise(resolve => setImmediate(resolve));
+      events.push('prepare-done');
+    },
+    getBrainstemLocalClientIdentity: async (req) => {
+      events.push(`identity:${req.host}:${req.robotId}`);
+      return { status: 'ready', identityAlias: 'local:robot-B', principal: 'doso-local-b' };
+    },
+    onOpenControl: async (endpoint, principal) => {
+      events.push(`open:${endpoint.host}:${endpoint.clientIdentityAlias}:${principal}`);
+      opened.push({ endpoint, principal });
+      return true;
+    },
+  });
+
+  const ok = await host.element('connection-wifi-discovery').props.onQuickConnect('192.168.66.65', 13145, {
+    id: 'robot-B',
+    idVerified: true,
+    channel: 'wifi',
+  });
+  assert.equal(ok, true);
+  assert.deepEqual(events, [
+    'prepare-start',
+    'prepare-done',
+    'identity:192.168.66.65:robot-B',
+    'open:192.168.66.65:local:robot-B:doso-local-b',
+  ]);
+  assert.equal(opened.length, 1);
+  assert.equal(opened[0].endpoint.transport, 'tls');
+  host.unmount();
+
+  // Verify App.tsx wires onPrepareTargetSwitch into RobotConnectionScreen and releases control before TLS identity lookup.
+  const appSrc = readFileSync(new URL('../App.tsx', import.meta.url), 'utf8');
+  assert.match(appSrc, /<RobotConnectionScreen[\s\S]*?onPrepareTargetSwitch=\{\(\) => brainstemControl\.disconnect\(\)\}/);
+  assert.match(
+    appSrc,
+    /brainstemControlRef\.current\.state\.connected[\s\S]*?await brainstemControlRef\.current\.disconnect\(\);[\s\S]*?getBrainstemLocalClientIdentity\(/,
+  );
 });

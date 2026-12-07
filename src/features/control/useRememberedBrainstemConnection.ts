@@ -7,7 +7,7 @@ export type RememberedBrainstemConnectionState = Readonly<{
   connection: RememberedBrainstemConnection | null;
   loaded: boolean;
   error: string | null;
-  remember(endpoint: BrainstemGrpcEndpoint, principal: string): void;
+  remember(endpoint: BrainstemGrpcEndpoint, principal: string, meta?: { deviceId?: string; hotspotSsid?: string }): void;
   forget(): void;
 }>;
 
@@ -24,9 +24,14 @@ export function useRememberedBrainstemConnection(ownerKey: string | null, ready:
       if (current() && captured.revision === revision) setFailure({ owner: captured, revision, message });
     };
     return {
-      remember(endpoint: BrainstemGrpcEndpoint, principal: string) {
+      remember(endpoint: BrainstemGrpcEndpoint, principal: string, meta?: { deviceId?: string; hotspotSsid?: string }) {
         if (!current()) return;
-        const connection = normalizeRememberedBrainstemConnection({ endpoint: { ...endpoint, transport: endpoint.transport ?? 'tls' }, principal });
+        const connection = normalizeRememberedBrainstemConnection({
+          endpoint: { ...endpoint, transport: endpoint.transport ?? 'tls' },
+          principal,
+          ...(meta?.deviceId?.trim() ? { deviceId: meta.deviceId.trim() } : {}),
+          ...(meta?.hotspotSsid?.trim() ? { hotspotSsid: meta.hotspotSsid.trim() } : {}),
+        });
         if (!connection) return;
         const revision = ++captured.revision;
         setSelection({ owner: captured, connection });
@@ -58,6 +63,10 @@ export function useRememberedBrainstemConnection(ownerKey: string | null, ready:
   }, [captured]);
 
   const loaded = !!ownerKey && ready && selection?.owner === captured;
+  const connection = loaded ? selection.connection : null;
   const error = ready && failure?.owner === captured && failure.revision === captured.revision ? failure.message : null;
-  return { connection: loaded ? selection.connection : null, loaded, error, ...callbacks };
+  return useMemo(
+    () => ({ connection, loaded, error, ...callbacks }),
+    [callbacks, connection, error, loaded],
+  );
 }

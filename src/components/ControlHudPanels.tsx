@@ -281,12 +281,18 @@ export function FaultListPanel({
   onOpenJointStatus,
   onStop,
   stopDisabled,
+  onClearFault,
+  clearFaultDisabled = false,
+  clearFaultConfirming = false,
 }: {
   faults: readonly HudFaultItem[];
   onClose: () => void;
   onOpenJointStatus?: () => void;
   onStop: () => void;
   stopDisabled: boolean;
+  onClearFault?: () => void;
+  clearFaultDisabled?: boolean;
+  clearFaultConfirming?: boolean;
 }) {
   return (
     <View style={[styles.panelCard, styles.faultPanel]} testID="control-hud-fault-panel">
@@ -320,6 +326,23 @@ export function FaultListPanel({
       </ScrollView>
 
       <View style={styles.faultActionsRow}>
+        {onClearFault && !clearFaultDisabled ? (
+          <Pressable
+            accessibilityLabel={clearFaultConfirming ? '确认清除故障' : '清除故障'}
+            accessibilityRole="button"
+            onPress={onClearFault}
+            style={({ pressed }) => [
+              styles.faultActionBtn,
+              clearFaultConfirming && styles.faultStopBtn,
+              pressed && styles.pressed,
+            ]}
+            testID="control-hud-fault-clear"
+          >
+            <Text numberOfLines={1} style={clearFaultConfirming ? styles.faultStopText : styles.faultActionText}>
+              {clearFaultConfirming ? '确认清除' : '清除故障'}
+            </Text>
+          </Pressable>
+        ) : null}
         {onOpenJointStatus ? (
           <Pressable
             accessibilityLabel="查看机器人状态详情"
@@ -723,6 +746,7 @@ export function BodyHeightPanel({
   faulted,
   leased,
   remoteControlled = false,
+  remoteAvoidControlled = false,
   otherDeviceControlled = false,
   moving,
   busy = false,
@@ -741,6 +765,7 @@ export function BodyHeightPanel({
   faulted: boolean;
   leased: boolean;
   remoteControlled?: boolean;
+  remoteAvoidControlled?: boolean;
   otherDeviceControlled?: boolean;
   moving: boolean;
   busy?: boolean;
@@ -760,6 +785,7 @@ export function BodyHeightPanel({
     faulted,
     leased,
     remoteControlled,
+    remoteAvoidControlled,
     otherDeviceControlled,
     moving,
     busy,

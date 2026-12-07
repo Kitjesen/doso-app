@@ -1,5 +1,5 @@
 import { Ionicons } from '@expo/vector-icons';
-import { type ReactNode, useState } from 'react';
+import { type ReactNode, memo, useMemo, useState } from 'react';
 import { Image, type ImageSourcePropType, Modal, Pressable, ScrollView, StyleSheet, View } from 'react-native';
 
 import { Text } from './AppText';
@@ -57,7 +57,7 @@ export type StatusBentoBody = Readonly<{
   motorState?: 'unknown' | 'enabled' | 'disabled';
   controlAuthority?: 'unknown' | 'not-held' | 'held';
   faultStatus?: 'unknown' | 'clear' | 'active';
-  controlOwner?: 'none' | 'grpc' | 'yunzhuo' | 'this-device' | 'remote' | 'robot-remote' | 'unknown';
+  controlOwner?: 'none' | 'grpc' | 'yunzhuo' | 'yunzhuo_avoid' | 'this-device' | 'remote' | 'robot-remote' | 'robot-remote-avoid' | 'unknown';
   voltageV?: number | null;
   leaseActive?: boolean | null;
 }>;
@@ -92,10 +92,10 @@ export type StatusBentoCardProps = Readonly<{
 
 // Brainstem numbers the twelve leg joints before the four wheel motors.
 export const STATUS_LEGS = [
-  { id: 'front-left', label: '左前腿', shortLabel: '左前', joints: [['3', '髋关节', '髋'], ['4', '大腿', '大'], ['5', '小腿', '小'], ['13', '足轮', '轮']] },
-  { id: 'front-right', label: '右前腿', shortLabel: '右前', joints: [['0', '髋关节', '髋'], ['1', '大腿', '大'], ['2', '小腿', '小'], ['12', '足轮', '轮']] },
-  { id: 'rear-left', label: '左后腿', shortLabel: '左后', joints: [['9', '髋关节', '髋'], ['10', '大腿', '大'], ['11', '小腿', '小'], ['15', '足轮', '轮']] },
-  { id: 'rear-right', label: '右后腿', shortLabel: '右后', joints: [['6', '髋关节', '髋'], ['7', '大腿', '大'], ['8', '小腿', '小'], ['14', '足轮', '轮']] },
+  { id: 'front-left', label: '左前腿', shortLabel: '左前', joints: [['3', '髋关节', '髋'], ['4', '大腿', '大腿'], ['5', '小腿', '小腿'], ['13', '足轮', '足轮']] },
+  { id: 'front-right', label: '右前腿', shortLabel: '右前', joints: [['0', '髋关节', '髋'], ['1', '大腿', '大腿'], ['2', '小腿', '小腿'], ['12', '足轮', '足轮']] },
+  { id: 'rear-left', label: '左后腿', shortLabel: '左后', joints: [['9', '髋关节', '髋'], ['10', '大腿', '大腿'], ['11', '小腿', '小腿'], ['15', '足轮', '足轮']] },
+  { id: 'rear-right', label: '右后腿', shortLabel: '右后', joints: [['6', '髋关节', '髋'], ['7', '大腿', '大腿'], ['8', '小腿', '小腿'], ['14', '足轮', '足轮']] },
 ] as const;
 
 const KNOWN_IDS: readonly string[] = STATUS_LEGS.flatMap(leg => leg.joints.map(([id]) => id));
@@ -110,7 +110,7 @@ export function motorHealthLabel(joint: ControlJointState) {
   if ((joint.errors?.length ?? 0) > 0 || joint.fault === 'active') return '故障';
   if (joint.online !== true) return '未知';
   if (joint.statusCode === 0) return '复位';
-  if (joint.statusCode === 1) return '标定';
+  if (joint.statusCode === 1) return '待机';
   if (joint.statusCode === 2) return '运行';
   return '未知';
 }
@@ -141,14 +141,25 @@ function deriveEulerDeg(q: ControlImuReading['quaternion'] | null | undefined) {
   };
 }
 
+export const JOINT_TEMP_WARN_C = 65;
+export const JOINT_TEMP_CRITICAL_C = 75;
+
+export type JointTempSeverity = 'critical' | 'warn' | 'normal' | 'unknown';
+
+export function classifyJointTempSeverity(tempC: number | null | undefined): JointTempSeverity {
+  if (typeof tempC !== 'number' || !Number.isFinite(tempC)) return 'unknown';
+  if (tempC >= JOINT_TEMP_CRITICAL_C) return 'critical';
+  if (tempC >= JOINT_TEMP_WARN_C) return 'warn';
+  return 'normal';
+}
+
 function thermalDotColor(tempC: number | null | undefined, hasFault: boolean, isOffline: boolean, isRunning: boolean, isDark: boolean) {
   if (hasFault) return STATUS_NEUTRAL.red;
   if (isOffline) return isDark ? STATUS_NEUTRAL.offlineInk : '#666666';
-  if (typeof tempC === 'number' && Number.isFinite(tempC)) {
-    if (tempC >= 80) return STATUS_NEUTRAL.red;
-    if (tempC >= 65) return STATUS_NEUTRAL.amber;
-    return STATUS_NEUTRAL.emerald;
-  }
+  const severity = classifyJointTempSeverity(tempC);
+  if (severity === 'critical') return STATUS_NEUTRAL.red;
+  if (severity === 'warn') return STATUS_NEUTRAL.amber;
+  if (severity === 'normal') return STATUS_NEUTRAL.emerald;
   if (isRunning) return STATUS_NEUTRAL.emerald;
   return 'rgba(255, 255, 255, 0.22)';
 }
@@ -173,7 +184,13 @@ function hardwareToneTextColor(
   return isDark ? STATUS_NEUTRAL.subtle : mutedCol;
 }
 
-export function StatusBentoCard({
+const KNOWN_ID_SET = new Set<string>(KNOWN_IDS);
+
+function safeMemoHook<T>(factory: () => T, deps: readonly unknown[]): T {
+  return typeof useMemo === 'function' ? useMemo(factory, deps) : factory();
+}
+
+function StatusBentoCardImpl({
   floating = false,
   isWorkspace = false,
   connectionLabel,
@@ -224,26 +241,87 @@ export function StatusBentoCard({
   const faultColor = isDark ? STATUS_NEUTRAL.redInk : '#B42318';
   const offlineColor = isDark ? STATUS_NEUTRAL.offlineInk : '#566878';
 
-  const validJoints = joints.filter(
-    joint => typeof joint?.id === 'string' && joint.id.length > 0 && typeof joint.label === 'string' && joint.label.length > 0,
-  );
-  const hasDeviceSnapshot = validJoints.some(joint => joint.source === 'device');
-  const knownJoints = KNOWN_IDS.map(id => validJoints.find(joint => joint.id === id)).filter(
-    (joint): joint is ControlJointState => joint !== undefined,
-  );
-  const otherJoints = validJoints.filter(joint => !KNOWN_IDS.includes(joint.id));
-  const reportedJoints = knownJoints.filter(joint => joint.source === 'device');
-  const faultCount = reportedJoints.filter(joint => joint.fault === 'active' || (joint.errors?.length ?? 0) > 0).length;
-  const offlineCount = reportedJoints.filter(joint => joint.online === false).length;
-  const onlineCount = reportedJoints.filter(joint => joint.online === true).length;
-  const driverTempReported = reportedJoints.some(
-    joint => joint.online === true && typeof joint.driverTemperatureC === 'number' && Number.isFinite(joint.driverTemperatureC),
-  );
+  const jointIndex = safeMemoHook(() => {
+    const validJoints: ControlJointState[] = [];
+    const byId = new Map<string, ControlJointState>();
+    let hasDeviceSnapshot = false;
+    for (let i = 0; i < joints.length; i++) {
+      const joint = joints[i];
+      if (typeof joint?.id !== 'string' || joint.id.length === 0 || typeof joint.label !== 'string' || joint.label.length === 0) {
+        continue;
+      }
+      validJoints.push(joint);
+      if (!byId.has(joint.id)) byId.set(joint.id, joint);
+      if (joint.source === 'device') hasDeviceSnapshot = true;
+    }
+    const knownJoints: ControlJointState[] = [];
+    const knownById = new Map<string, ControlJointState>();
+    for (let i = 0; i < KNOWN_IDS.length; i++) {
+      const id = KNOWN_IDS[i];
+      const match = byId.get(id);
+      if (match) {
+        knownJoints.push(match);
+        knownById.set(id, match);
+      }
+    }
+    const otherJoints: ControlJointState[] = [];
+    for (let i = 0; i < validJoints.length; i++) {
+      const joint = validJoints[i];
+      if (!KNOWN_ID_SET.has(joint.id)) otherJoints.push(joint);
+    }
+    let faultCount = 0;
+    let offlineCount = 0;
+    let onlineCount = 0;
+    let driverTempReported = false;
+    const reportedJoints: ControlJointState[] = [];
+    for (let i = 0; i < knownJoints.length; i++) {
+      const joint = knownJoints[i];
+      if (joint.source !== 'device') continue;
+      reportedJoints.push(joint);
+      if (joint.fault === 'active' || (joint.errors?.length ?? 0) > 0) faultCount += 1;
+      if (joint.online === false) offlineCount += 1;
+      if (joint.online === true) {
+        onlineCount += 1;
+        if (typeof joint.driverTemperatureC === 'number' && Number.isFinite(joint.driverTemperatureC)) {
+          driverTempReported = true;
+        }
+      }
+    }
+    return {
+      validJoints,
+      byId,
+      knownJoints,
+      knownById,
+      otherJoints,
+      reportedJoints,
+      hasDeviceSnapshot,
+      faultCount,
+      offlineCount,
+      onlineCount,
+      driverTempReported,
+    };
+  }, [joints]);
+  const {
+    validJoints,
+    byId: jointById,
+    knownJoints,
+    knownById: knownJointById,
+    otherJoints,
+    reportedJoints,
+    hasDeviceSnapshot,
+    faultCount,
+    offlineCount,
+    onlineCount,
+    driverTempReported,
+  } = jointIndex;
   const effectiveModule: 'motor' | 'driver' = driverTempReported ? tempModule : 'motor';
-  const updatedTime = observedAt && Number.isFinite(Date.parse(observedAt))
-    ? new Date(observedAt).toLocaleTimeString('zh-CN', { hour12: false })
-    : null;
-  const selectedJoint = selectedMotor ? validJoints.find(joint => joint.id === selectedMotor.id) : undefined;
+  const updatedTime = safeMemoHook(
+    () => (observedAt && Number.isFinite(Date.parse(observedAt))
+      ? new Date(observedAt).toLocaleTimeString('zh-CN', { hour12: false })
+      : null),
+    [observedAt],
+  );
+  const selectedJoint = selectedMotor ? jointById.get(selectedMotor.id) : undefined;
 
   const voltageLive = typeof body?.voltageV === 'number' && Number.isFinite(body.voltageV) && body.voltageV > 0;
   const voltageRatio = voltageLive ? Math.min(1, Math.max(0.10, ((body?.voltageV ?? 0) - 42) / 16.8)) : 0;
@@ -306,7 +384,7 @@ export function StatusBentoCard({
     let anyOffline = false;
     let anyRunning = false;
     for (const [id] of leg.joints) {
-      const joint = knownJoints.find(item => item.id === id);
+      const joint = knownJointById.get(id);
       if (joint?.source !== 'device') continue;
       if (joint.fault === 'active' || (joint.errors?.length ?? 0) > 0) hasFault = true;
       if (joint.online === false) anyOffline = true;
@@ -321,13 +399,18 @@ export function StatusBentoCard({
     return { maxTemp, hasFault, dotColor };
   };
 
-  const reportedTemps = reportedJoints
-    .filter(joint => joint.online === true)
-    .map(joint => (effectiveModule === 'driver' ? joint.driverTemperatureC : joint.temperatureC))
-    .filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
-  const maxJointTemp = reportedTemps.length > 0 ? Math.max(...reportedTemps) : null;
+  const maxJointTemp = safeMemoHook(() => {
+    let maxVal = -Infinity;
+    for (let i = 0; i < reportedJoints.length; i++) {
+      const joint = reportedJoints[i];
+      if (joint.online !== true) continue;
+      const raw = effectiveModule === 'driver' ? joint.driverTemperatureC : joint.temperatureC;
+      if (typeof raw === 'number' && Number.isFinite(raw) && raw > maxVal) maxVal = raw;
+    }
+    return maxVal === -Infinity ? null : maxVal;
+  }, [effectiveModule, reportedJoints]);
 
-  const hardwareSummary = buildHardwareModulesSummary({
+  const hardwareSummary = safeMemoHook(() => buildHardwareModulesSummary({
     connected: isConnected,
     hardware,
     joints: validJoints,
@@ -337,7 +420,7 @@ export function StatusBentoCard({
     hasDedicatedRearCamera,
     depthActive,
     voicePhase,
-  });
+  }), [isConnected, hardware, validJoints, imu, maxJointTemp, videoPhase, hasDedicatedRearCamera, depthActive, voicePhase]);
   const selectedHardware = selectedHardwareId
     ? hardwareSummary.modules.find(item => item.id === selectedHardwareId) ?? null
     : null;
@@ -882,24 +965,27 @@ export function StatusBentoCard({
                   <Text numberOfLines={1} style={[styles.inlineSummaryText, { color: offlineCount > 0 ? offlineColor : subtleCol }]} testID="joint-status-offline-count">
                     离线 {offlineCount}
                   </Text>
-                  {maxJointTemp !== null ? (
-                    <Text
-                      numberOfLines={1}
-                      style={[
-                        styles.inlineSummaryText,
-                        {
-                          color: maxJointTemp >= 80
-                            ? faultColor
-                            : maxJointTemp >= 65
-                              ? STATUS_NEUTRAL.amber
-                              : mutedCol,
-                        },
-                      ]}
-                      testID="joint-status-max-temp"
-                    >
-                      {`最高温 ${Math.round(maxJointTemp)}°C`}
-                    </Text>
-                  ) : null}
+                  {maxJointTemp !== null ? (() => {
+                    const maxTempSeverity = classifyJointTempSeverity(maxJointTemp);
+                    return (
+                      <Text
+                        numberOfLines={1}
+                        style={[
+                          styles.inlineSummaryText,
+                          {
+                            color: maxTempSeverity === 'critical'
+                              ? faultColor
+                              : maxTempSeverity === 'warn'
+                                ? STATUS_NEUTRAL.amber
+                                : mutedCol,
+                          },
+                        ]}
+                        testID="joint-status-max-temp"
+                      >
+                        {`最高温 ${Math.round(maxJointTemp)}°C`}
+                      </Text>
+                    );
+                  })() : null}
                   {updatedTime ? (
                     <Text numberOfLines={1} style={[styles.updatedText, { color: subtleCol }]} testID="joint-status-updated">
                       {updatedTime}
@@ -957,7 +1043,7 @@ export function StatusBentoCard({
                     </Text>
                   </Pressable>
                   {leg.joints.map(([id, fullLabel]) => {
-                    const joint = knownJoints.find(item => item.id === id);
+                    const joint = knownJointById.get(id);
                     const health = joint ? motorHealthLabel(joint) : '未上报';
                     const hasFault = joint?.source === 'device' && (joint.fault === 'active' || (joint.errors?.length ?? 0) > 0);
                     const isOffline = joint?.source === 'device' && joint.online === false;
@@ -1174,7 +1260,7 @@ export function StatusBentoCard({
                   {knownJoints.length ? STATUS_LEGS.map(leg => (
                     <View key={leg.id} style={[styles.detailsLegCard, { backgroundColor: cardBg, borderColor: hairlineSoftCol }]} testID={`joint-status-leg-${leg.id}`}>
                       <Text accessibilityRole="header" numberOfLines={1} style={[styles.detailsLegTitle, { color: inkCol }]}>{leg.label}</Text>
-                      {leg.joints.map(([id, label]) => renderJointDetailRow(id, label, knownJoints.find(joint => joint.id === id)))}
+                      {leg.joints.map(([id, label]) => renderJointDetailRow(id, label, knownJointById.get(id)))}
                     </View>
                   )) : null}
                   {otherJoints.length ? (
@@ -1245,6 +1331,8 @@ export function StatusBentoCard({
     </View>
   );
 }
+
+export const StatusBentoCard = typeof memo === 'function' ? memo(StatusBentoCardImpl) : StatusBentoCardImpl;
 
 const styles = StyleSheet.create({
   floatingShell: {

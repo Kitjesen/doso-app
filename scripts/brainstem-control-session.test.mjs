@@ -568,7 +568,7 @@ test('the live control session preserves advertised terrain slots and dispatches
     assert.equal(state.terrainMode.current, 'flat');
     assert.equal(state.terrainMode.source, 'device');
     assert.deepEqual(getControlTerrainModeOptions(state).map(option => option.id), ['flat', 'stairs']);
-    assert.deepEqual(getControlTerrainPolicies(state).map(option => option.profileId), ['w5_89999', 'cts_v39_61128', null]);
+    assert.deepEqual(getControlTerrainPolicies(state).map(option => option.profileId), ['w5_89999', 'cts_v39_61128', null, null, null, null]);
     await f.session.action('switch-profile', 'cts_v39_61128');
     assert.deepEqual(f.calls.find(call => call[0] === 'action'), ['action', 'switch-profile', 'cts_v39_61128']);
     f.advance(1500);
@@ -1493,7 +1493,7 @@ test('motion slot commands and UI selection remain unchanged after robot model r
     try {
       await f.session.connect(endpoint, 'doso-g20@robot');
       assert.equal(f.session.runtimeState.currentPolicy.id, 'flat');
-      assert.deepEqual(getControlTerrainPolicies(f.session.runtimeState).map(mode => mode.profileId), ['flat', 'stairs', null]);
+      assert.deepEqual(getControlTerrainPolicies(f.session.runtimeState).map(mode => mode.profileId), ['flat', 'stairs', null, null, null, null]);
       for (const target of ['stairs', 'flat']) {
         await f.session.action('switch-profile', target);
         assert.equal(f.session.runtimeState.currentPolicy.id, target);
@@ -1865,7 +1865,7 @@ test('bodyHeight exposes fallback/advertised bounds, switches height mode cleanl
     await f.session.connect(endpoint, 'doso-g20@robot');
     // Locomotion terrain tabs remain strictly flat/stairs (never height or recovery).
     assert.deepEqual(f.session.runtimeState.policyOptions.map(o => o.id), ['flat', 'stairs']);
-    assert.deepEqual(getControlTerrainPolicies(f.session.runtimeState).map(o => o.profileId), ['flat', 'stairs', null]);
+    assert.deepEqual(getControlTerrainPolicies(f.session.runtimeState).map(o => o.profileId), ['flat', 'stairs', null, null, null, null]);
     assert.deepEqual(f.session.bodyHeight, {
       available: true, modeId: 'height', active: false, supported: false,
       currentHeightM: null, targetHeightM: null, defaultHeightM: 0.375, minHeightM: 0.25, maxHeightM: 0.50, rateMps: 0.05,
@@ -2353,6 +2353,435 @@ test('slow emergencyStop interrupt keeps controlLink connected while awaiting co
     assert.equal(f.session.runtimeState.controlLink, 'connected', 'in-flight emergencyStop must not flip controlLink to disconnected');
     resolveStop();
     await stopping;
+  } finally {
+    f.session.dispose();
+  }
+});
+
+test('delegated RC avoidance reports robot-remote-avoid and 遥控避障中 instead of 其他设备操控中', async () => {
+  const f = fixture();
+  try {
+    await f.session.connect(endpoint, 'fixture');
+    f.set({ fsmKind: 'standing', motorOutputEnabled: true, owner: 'grpc', grpcLeaseActive: true });
+    await f.session.refresh();
+    assert.equal(f.session.runtimeState.controlOwner, 'remote');
+    assert.equal(f.session.touchBlockedReason, '其他设备操控中');
+    assert.equal(f.session.operationReadiness.switchPolicy.blockedReason, '其他设备操控中');
+
+    f.session.setDelegatedAvoid(true);
+    assert.equal(f.session.runtimeState.controlOwner, 'robot-remote-avoid');
+    assert.equal(f.session.touchBlockedReason, '遥控避障中');
+    assert.equal(f.session.operationReadiness.switchPolicy.blockedReason, '遥控避障中');
+
+    f.session.setDelegatedAvoid(false);
+    assert.equal(f.session.runtimeState.controlOwner, 'remote');
+    assert.equal(f.session.touchBlockedReason, '其他设备操控中');
+  } finally {
+    await f.session.disconnect();
+  }
+});
+
+test('emergencyStop rejecting stop_unconfirmed after background disconnect preserves stop_unconfirmed latch across foreground return', async () => {
+  const f = fixture();
+  try {
+    await f.session.connect(endpoint, 'fixture');
+    // No local lease acquired (authorityTouched === false), e.g., robot moving autonomously.
+    let rejectEmergencyStop;
+    f.transport.emergencyStop = () => new Promise((_, reject) => {
+      rejectEmergencyStop = reject;
+    });
+    const stopPromise = f.session.emergencyStop();
+    // Simulate app backgrounding before emergencyStop settles.
+    await f.session.disconnect();
+    assert.equal(f.session.canReconnectAfterFailure, false, 'in-flight emergencyStop across disconnect must latch stop_unconfirmed');
+    rejectEmergencyStop({ code: 'stop_unconfirmed' });
+    await assert.rejects(stopPromise, /停止请求未确认/);
+    assert.equal(f.session.canReconnectAfterFailure, false, 'late stop_unconfirmed after disconnect must keep automatic reconnect locked');
+    assert.equal(f.session.state.failureCode, 'stop_unconfirmed');
+  } finally {
+    f.session.dispose();
+  }
+});
+
+test('spin (handstand) and jump slots switch cleanly and scale sticks yaw only in spin mode', async () => {
+  const capabilities = ['flat', 'stairs', 'platform', 'handstand', 'jump'].map(id => ({
+    id,
+    kind: 'locomotion',
+    available: true,
+    availability: 'available',
+    label: '',
+    unavailableReason: '',
+    profileId: `${id}_model`,
+  }));
+  const makeProfile = (activeModeId = 'flat') => ({
+    current: `${activeModeId}_model`,
+    available: capabilities.map(c => c.profileId),
+    descriptions: capabilities.map(c => c.id),
+    currentDescription: activeModeId,
+    activeModeId,
+    modeCapabilities: capabilities,
+  });
+  const f = fixture(makeProfile('flat'));
+  let activeSlot = 'flat';
+  f.transport.action = async (id, action, slot) => {
+    f.calls.push(['action', action, slot]);
+    if (action === 'switch-profile' && slot) activeSlot = slot;
+    return f.reply({ profile: makeProfile(activeSlot) });
+  };
+  try {
+    await f.session.connect(endpoint, 'doso-g20@robot');
+    f.set({ fsmKind: 'standing', motorOutputEnabled: true, readyForWalk: true });
+    await f.session.refresh();
+    await f.session.acquire();
+    await f.session.sticks({ x: 0, y: 0 }, { x: -1, y: 0 });
+    assert.deepEqual(f.calls.filter(c => c[0] === 'input').at(-1), ['input', 0, 0, 1]);
+
+    await f.session.action('switch-profile', 'handstand');
+    assert.equal(f.session.runtimeState.currentPolicy?.id, 'handstand');
+    assert.equal(f.session.runtimeState.terrainMode?.current, 'spin');
+    await f.session.acquire();
+    await f.session.sticks({ x: 0, y: 0 }, { x: 1, y: 0 });
+    assert.deepEqual(f.calls.filter(c => c[0] === 'input').at(-1), ['input', 0, 0, -9.5]);
+
+    await f.session.action('switch-profile', 'jump');
+    assert.equal(f.session.runtimeState.currentPolicy?.id, 'jump');
+    assert.equal(f.session.runtimeState.terrainMode?.current, 'jump');
+    await f.session.acquire();
+    await f.session.sticks({ x: 0, y: 0 }, { x: 1, y: 0 });
+    assert.deepEqual(f.calls.filter(c => c[0] === 'input').at(-1), ['input', 0, 0, -1]);
+  } finally {
+    f.session.dispose();
+  }
+});
+
+test('dual-stance bodyHeight preserves elbow vs x stance on enter/exit and elbow_spin scales yaw to 9.5 rad/s', async () => {
+  const capabilities = [
+    { id: 'flat', kind: 'locomotion', available: true, availability: 'available', label: '', unavailableReason: '', profileId: 'flat_v1' },
+    { id: 'height', kind: 'body-height', available: true, availability: 'available', label: '', unavailableReason: '', profileId: 'height_v1' },
+    { id: 'elbow_flat', kind: 'locomotion', available: true, availability: 'available', label: '', unavailableReason: '', profileId: 'elbow_flat_v1' },
+    { id: 'elbow_spin', kind: 'locomotion', available: true, availability: 'available', label: '', unavailableReason: '', profileId: 'elbow_spin_v1' },
+    { id: 'elbow_jump', kind: 'locomotion', available: true, availability: 'available', label: '', unavailableReason: '', profileId: 'elbow_jump_v1' },
+    { id: 'elbow_height', kind: 'body-height', available: true, availability: 'available', label: '', unavailableReason: '', profileId: 'elbow_height_v1' },
+  ];
+  let activeMode = 'elbow_flat';
+  const makeProfile = () => ({
+    current: `${activeMode}_v1`,
+    available: capabilities.map(c => c.profileId),
+    descriptions: [],
+    currentDescription: '',
+    activeModeId: activeMode,
+    modeCapabilities: capabilities,
+  });
+  const f = fixture(makeProfile());
+  f.transport.action = async (_id, action, slot) => {
+    f.calls.push(['action', action, slot]);
+    if (action === 'switch-profile' && slot) activeMode = slot;
+    return f.reply({ profile: makeProfile() });
+  };
+  f.transport.getBodyHeightStatus = async () => ({
+    supported: activeMode === 'height' || activeMode === 'elbow_height',
+    currentHeightM: activeMode === 'height' || activeMode === 'elbow_height' ? 0.32 : 0.0,
+    targetHeightM: activeMode === 'height' || activeMode === 'elbow_height' ? 0.32 : 0.0,
+    minHeightM: 0.22,
+    maxHeightM: 0.46,
+    rateMps: 0.05,
+  });
+  f.transport.setBodyHeight = async (_id, heightM) => ({
+    ...f.reply({ leaseActive: false, principalVerified: true }),
+    bodyHeight: { supported: true, currentHeightM: heightM, targetHeightM: heightM, minHeightM: 0.22, maxHeightM: 0.46, rateMps: 0.05 },
+  });
+  try {
+    await f.session.connect(endpoint, 'doso-g20@robot');
+    f.set({ fsmKind: 'standing', motorOutputEnabled: true, readyForWalk: true });
+    await f.session.refresh();
+    assert.equal(f.session.runtimeState.currentPolicy?.stance, 'elbow');
+    assert.equal(f.session.bodyHeight.modeId, 'elbow_height');
+
+    await f.session.setBodyHeightMode(true);
+    assert.equal(f.calls.filter(c => c[0] === 'action').at(-1)?.[2], 'elbow_height');
+    assert.equal(f.session.bodyHeight.active, true);
+    assert.equal(f.session.bodyHeight.modeId, 'elbow_height');
+
+    await f.session.setBodyHeightMode(false);
+    assert.equal(f.calls.filter(c => c[0] === 'action').at(-1)?.[2], 'elbow_flat');
+    assert.equal(f.session.bodyHeight.active, false);
+
+    await f.session.setBodyHeightMode(true, 'x');
+    assert.equal(f.calls.filter(c => c[0] === 'action').at(-1)?.[2], 'height');
+    await f.session.setBodyHeightMode(false, 'x');
+    assert.equal(f.calls.filter(c => c[0] === 'action').at(-1)?.[2], 'flat');
+
+    await f.session.action('switch-profile', 'elbow_spin');
+    assert.equal(f.session.runtimeState.currentPolicy?.id, 'elbow_spin');
+    assert.equal(f.session.runtimeState.currentPolicy?.stance, 'elbow');
+    assert.equal(f.session.runtimeState.terrainMode?.current, 'spin');
+    await f.session.acquire();
+    await f.session.sticks({ x: 0, y: 0 }, { x: 1, y: 0 });
+    assert.deepEqual(f.calls.filter(c => c[0] === 'input').at(-1), ['input', 0, 0, -9.5]);
+  } finally {
+    f.session.dispose();
+  }
+});
+
+test('single-flight native lock: aux reads and recoveryCommand serialize cleanly with action, acquire, setSpeedMode, and refresh without busy disconnects', async () => {
+  const f = fixture({
+    current: 'flat',
+    available: ['flat'],
+    descriptions: ['flat: 平地'],
+    currentDescription: 'flat: 平地',
+    activeModeId: 'flat',
+    modeCapabilities: [
+      { id: 'flat', kind: 'locomotion', label: '平地', available: true, availability: 'available', profileId: 'flat', unavailableReason: '' },
+      { id: 'height', kind: 'body-height', label: '身高', available: true, availability: 'available', profileId: 'height', unavailableReason: '', bodyHeight: { defaultHeightM: 0.375, minHeightM: 0.2, maxHeightM: 0.45, rateMps: 0.05 } },
+    ],
+  });
+  let inFlight = null;
+  const serialized = (name, fn) => async (...args) => {
+    if (inFlight !== null) throw { code: 'busy', message: `${name} collided with ${inFlight}` };
+    inFlight = name;
+    try {
+      return await fn(...args);
+    } finally {
+      inFlight = null;
+    }
+  };
+
+  let releaseSpeedRead, releaseRecoveryRead, releaseHeightRead, releaseRecoveryCmd;
+  const origRead = f.transport.read.bind(f.transport);
+  const origAction = f.transport.action.bind(f.transport);
+  const origAcquire = f.transport.acquire.bind(f.transport);
+  f.transport.read = serialized('read', origRead);
+  f.transport.action = serialized('action', origAction);
+  f.transport.acquire = serialized('acquire', origAcquire);
+  f.transport.getSpeedMode = serialized('getSpeedMode', () => new Promise(resolve => { releaseSpeedRead = () => resolve('normal'); }));
+  f.transport.setSpeedMode = serialized('setSpeedMode', async (_id, mode) => ({ ...f.reply(), speedMode: mode }));
+  f.transport.readRecovery = serialized('readRecovery', () => new Promise(resolve => {
+    releaseRecoveryRead = () => resolve({
+      service: 'ready', phase: 'idle', modelConfigured: true, enableSequenceVerified: false,
+      sessionSelected: false, stableStand: false, locomotionAvailable: true, activeModeId: 'flat',
+      reason: '', detail: '', heartbeatFresh: false, heartbeatError: null,
+    });
+  }));
+  f.transport.getBodyHeightStatus = serialized('getBodyHeightStatus', () => new Promise(resolve => {
+    releaseHeightRead = () => resolve({ supported: false, currentHeightM: 0, targetHeightM: 0, minHeightM: 0.2, maxHeightM: 0.45, rateMps: 0.05 });
+  }));
+  f.transport.recoveryCommand = serialized('recoveryCommand', () => new Promise(resolve => {
+    releaseRecoveryCmd = () => resolve({
+      service: 'ready', phase: 'ready', modelConfigured: true, enableSequenceVerified: false,
+      sessionSelected: true, stableStand: false, locomotionAvailable: false, activeModeId: 'recovery',
+      reason: '', detail: '', heartbeatFresh: true, heartbeatError: null,
+    });
+  }));
+
+  try {
+    await f.session.connect(endpoint, 'doso-g20@robot');
+    f.set({ fsmKind: 'grounded', motorOutputEnabled: true, readyForWalk: false });
+    await f.session.refresh();
+
+    // 1. action() waits for in-flight refreshSpeedMode() instead of hitting native busy and disconnecting.
+    const speedPoll = f.session.refreshSpeedMode();
+    await tick();
+    assert.equal(inFlight, 'getSpeedMode');
+    const standTask = f.session.action('stand-up');
+    await tick();
+    releaseSpeedRead();
+    await Promise.all([speedPoll, standTask]);
+    assert.equal(f.session.state.connected, true);
+    assert.equal(f.session.state.failureCode, null);
+
+    // 2. acquire() waits for in-flight refreshRecovery() instead of hitting native busy and disconnecting.
+    f.set({ fsmKind: 'standing', motorOutputEnabled: true, readyForWalk: true });
+    await f.session.refresh();
+    const recPoll = f.session.refreshRecovery();
+    await tick();
+    assert.equal(inFlight, 'readRecovery');
+    const acquireTask = f.session.acquire();
+    await tick();
+    releaseRecoveryRead();
+    await Promise.all([recPoll, acquireTask]);
+    assert.equal(f.session.state.connected, true);
+    assert.equal(f.session.state.leaseActive, true);
+    await f.session.interrupt();
+
+    // 3. setSpeedMode() waits for in-flight refreshBodyHeight() instead of hitting native busy.
+    const heightPoll = f.session.refreshBodyHeight();
+    await tick();
+    assert.equal(inFlight, 'getBodyHeightStatus');
+    const setSpeedTask = f.session.setSpeedMode('high');
+    await tick();
+    releaseHeightRead();
+    await Promise.all([heightPoll, setSpeedTask]);
+    assert.equal(f.session.state.connected, true);
+    assert.equal(f.session.speedMode, 'high');
+
+    // 4. 500ms refresh() skips cleanly while recoveryCommand() holds the single-flight lock.
+    const cmdTask = f.session.recoveryCommand('enter');
+    await tick();
+    assert.equal(inFlight, 'recoveryCommand');
+    await f.session.refresh();
+    assert.equal(f.session.state.connected, true);
+    releaseRecoveryCmd();
+    await cmdTask;
+    assert.equal(f.session.state.connected, true);
+    assert.equal(f.session.state.failureCode, null);
+  } finally {
+    await f.session.disconnect();
+  }
+});
+
+test('recoveryCommand cancel preempts an in-flight recovery start without waiting behind auxPending', async () => {
+  const f = fixture();
+  const cmdOrder = [];
+  let releaseStart;
+  f.transport.recoveryCommand = async (_id, command) => {
+    cmdOrder.push(command);
+    if (command === 'start') {
+      return new Promise(resolve => {
+        releaseStart = () => resolve({
+          service: 'ready', phase: 'getting-up', modelConfigured: true, enableSequenceVerified: true,
+          sessionSelected: true, stableStand: false, locomotionAvailable: false, activeModeId: 'recovery',
+          reason: 'none', detail: '', heartbeatFresh: true, heartbeatError: null,
+        });
+      });
+    }
+    return {
+      service: 'ready', phase: 'absent', modelConfigured: true, enableSequenceVerified: true,
+      sessionSelected: false, stableStand: false, locomotionAvailable: true, activeModeId: 'flat',
+      reason: 'none', detail: '', heartbeatFresh: false, heartbeatError: null,
+    };
+  };
+  try {
+    await f.session.connect(endpoint, 'doso-g20@robot');
+    const startPromise = f.session.recoveryCommand('start');
+    await tick();
+    assert.deepEqual(cmdOrder, ['start']);
+
+    // Cancel MUST reach transport immediately while Start is still pending!
+    const cancelStatus = await f.session.recoveryCommand('cancel');
+    assert.deepEqual(cmdOrder, ['start', 'cancel']);
+    assert.equal(cancelStatus.sessionSelected, false);
+    assert.equal(f.session.recoveryStatus?.phase, 'absent');
+
+    releaseStart();
+    await startPromise.catch(() => undefined);
+  } finally {
+    await f.session.disconnect();
+  }
+});
+
+test('recoveryCommand cancel invalidates queued recovery enter/start waiting behind status read or busy retry', async () => {
+  const f = fixture();
+  const cmdOrder = [];
+  let releaseRead;
+  let busyOnce = true;
+  const origRead = f.transport.read.bind(f.transport);
+  f.transport.recoveryCommand = async (_id, command) => {
+    cmdOrder.push(command);
+    if (command === 'start' && busyOnce) {
+      busyOnce = false;
+      throw { code: 'busy' };
+    }
+    return {
+      service: 'ready', phase: 'absent', modelConfigured: true, enableSequenceVerified: true,
+      sessionSelected: false, stableStand: false, locomotionAvailable: true, activeModeId: 'flat',
+      reason: 'none', detail: '', heartbeatFresh: false, heartbeatError: null,
+    };
+  };
+  try {
+    await f.session.connect(endpoint, 'doso-g20@robot');
+
+    // 1. Recovery enter queued behind an in-flight read() MUST abort without dispatching after Cancel.
+    f.transport.read = () => new Promise(resolve => { releaseRead = () => resolve(f.reply()); });
+    const reading = f.session.refresh();
+    await tick();
+    const queuedEnter = f.session.recoveryCommand('enter');
+    await tick();
+    assert.deepEqual(cmdOrder, []);
+    await f.session.recoveryCommand('cancel');
+    assert.deepEqual(cmdOrder, ['cancel']);
+    releaseRead();
+    await reading;
+    await assert.rejects(() => queuedEnter, /已取消摔倒恢复/);
+    assert.deepEqual(cmdOrder, ['cancel'], 'queued enter must never dispatch after Cancel');
+
+    // 2. Recovery start waiting in busy retry backoff MUST abort without retrying after Cancel.
+    f.transport.read = origRead;
+    cmdOrder.length = 0;
+    const retryingStart = f.session.recoveryCommand('start');
+    await tick();
+    assert.deepEqual(cmdOrder, ['start']);
+    await f.session.recoveryCommand('cancel');
+    await assert.rejects(() => retryingStart, /已取消摔倒恢复/);
+    await new Promise(resolve => setTimeout(resolve, 180));
+    assert.deepEqual(cmdOrder, ['start', 'cancel'], 'busy retry must not dispatch start again after Cancel');
+  } finally {
+    await f.session.disconnect();
+  }
+});
+
+test('recoveryCommand cancel fences in-flight and concurrent status polls without tearing down the control session', async () => {
+  const f = fixture();
+  let rejectInFlightRead;
+  let releaseCancel;
+  let readCalls = 0;
+  f.transport.read = () => {
+    readCalls += 1;
+    return new Promise((_resolve, reject) => {
+      rejectInFlightRead = () => reject(Object.assign(new Error('cancelled'), { code: 'cancelled' }));
+    });
+  };
+  f.transport.recoveryCommand = async (_id, command) => {
+    assert.equal(command, 'cancel');
+    return await new Promise(resolve => {
+      releaseCancel = () => resolve({
+        service: 'ready', phase: 'absent', modelConfigured: true, enableSequenceVerified: true,
+        sessionSelected: false, stableStand: false, locomotionAvailable: true, activeModeId: 'flat',
+        reason: 'none', detail: '', heartbeatFresh: false, heartbeatError: null,
+      });
+    });
+  };
+  try {
+    await f.session.connect(endpoint, 'doso-g20@robot');
+
+    // 1. Start a status poll, then issue recovery cancel while that poll is in flight.
+    const inFlightPoll = f.session.refresh();
+    await tick();
+    assert.equal(readCalls, 1);
+
+    const cancelPromise = f.session.recoveryCommand('cancel');
+    await tick();
+
+    // 2. A new 500ms refresh tick while cancel is in flight MUST be fenced (must not invoke transport.read).
+    await f.session.refresh();
+    assert.equal(readCalls, 1, 'refresh() must not dispatch while recovery cancel is in flight');
+
+    // 3. Even if the earlier in-flight status read rejects with cancelled/busy, session MUST remain connected.
+    rejectInFlightRead();
+    await inFlightPoll;
+    assert.equal(f.session.state.connected, true, 'fenced pre-cancel status read rejection must not fail/close the session');
+    assert.notEqual(f.session.state.phase, 'error');
+
+    // 4. Finish recovery cancel -> session stays live and recovery status updates cleanly.
+    releaseCancel();
+    const status = await cancelPromise;
+    assert.equal(status.phase, 'absent');
+    assert.equal(f.session.state.connected, true);
+  } finally {
+    await f.session.disconnect();
+  }
+});
+
+test('recoveryCommand cancel propagates stop_unconfirmed to the session unconfirmed-stop latch', async () => {
+  const f = fixture();
+  f.transport.recoveryCommand = async (_id, command) => {
+    assert.equal(command, 'cancel');
+    throw Object.assign(new Error('stop_unconfirmed'), { code: 'stop_unconfirmed' });
+  };
+  try {
+    await f.session.connect(endpoint, 'doso-g20@robot');
+    await assert.rejects(() => f.session.recoveryCommand('cancel'), /stop_unconfirmed/);
+    assert.equal(f.session.state.failureCode, 'stop_unconfirmed');
+    assert.equal(f.session.canReconnectAfterFailure, false, 'stop_unconfirmed from recovery cancel must latch and block automatic reopen');
   } finally {
     f.session.dispose();
   }

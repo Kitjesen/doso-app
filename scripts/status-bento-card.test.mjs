@@ -129,7 +129,7 @@ test('STATUS_NEUTRAL keeps pure R==G==B black-gray surfaces and motorHealthLabel
   assert.equal(health({ id: '0', label: '右前髋', source: 'device', online: true, fault: 'active' }), '故障');
   assert.equal(health({ id: '0', label: '右前髋', source: 'device', online: true, errors: [12] }), '故障');
   assert.equal(health({ id: '0', label: '右前髋', source: 'device', online: true, statusCode: 0 }), '复位');
-  assert.equal(health({ id: '0', label: '右前髋', source: 'device', online: true, statusCode: 1 }), '标定');
+  assert.equal(health({ id: '0', label: '右前髋', source: 'device', online: true, statusCode: 1 }), '待机');
   assert.equal(health({ id: '0', label: '右前髋', source: 'device', online: true, statusCode: 2 }), '运行');
   assert.equal(health({ id: '0', label: '右前髋', source: 'device', online: true, statusCode: 99 }), '未知');
 });
@@ -344,4 +344,88 @@ test('2x3 hardware module grid surfaces voice, camera, depth, lidar, IMU, contro
   findByTestId(tree, 'hardware-module-detail-close').props.onPress();
   tree = host.render(props);
   assert.equal(findByTestId(tree, 'hardware-module-detail-overlay'), null);
+});
+
+test('joint-status-max-temp and joint dot share the same 65°C warn / 75°C critical thermal thresholds', () => {
+  const flattenColor = (style) => {
+    const items = Array.isArray(style) ? style : [style];
+    let color;
+    for (const item of items) {
+      if (item && typeof item === 'object' && 'color' in item) color = item.color;
+    }
+    return color;
+  };
+  const findDotBg = (cell) => {
+    const walk = (node) => {
+      if (!node || typeof node !== 'object') return null;
+      if (Array.isArray(node)) {
+        for (const child of node) {
+          const hit = walk(child);
+          if (hit) return hit;
+        }
+        return null;
+      }
+      const styles = Array.isArray(node.props?.style) ? node.props.style : [node.props?.style];
+      for (const s of styles) {
+        if (s && typeof s === 'object' && 'backgroundColor' in s && node.props?.testID === 'joint-status-running-0') {
+          return s.backgroundColor;
+        }
+      }
+      return node.props?.children ? walk(node.props.children) : null;
+    };
+    return walk(cell);
+  };
+
+  const { exports } = mountBento({ deviceName: 'THUNDER' }, { isDark: true });
+  assert.equal(exports.classifyJointTempSeverity(50), 'normal');
+  assert.equal(exports.classifyJointTempSeverity(65), 'warn');
+  assert.equal(exports.classifyJointTempSeverity(74.9), 'warn');
+  assert.equal(exports.classifyJointTempSeverity(75), 'critical');
+  assert.equal(exports.classifyJointTempSeverity(76), 'critical');
+  assert.equal(exports.classifyJointTempSeverity(82), 'critical');
+
+  // 76°C (75–79°C boundary): BOTH max-temp summary and joint dot must use critical red.
+  {
+    const host = mountBento({
+      floating: true,
+      deviceName: 'THUNDER',
+      connectionLabel: '已连接',
+      joints: [
+        { id: '0', label: '右前髋', source: 'device', online: true, statusCode: 2, temperatureC: 76.0, positionDeg: 1.0 },
+      ],
+    }, { isDark: true });
+    const tree = host.render();
+    assert.equal(flattenColor(findByTestId(tree, 'joint-status-max-temp').props.style), exports.STATUS_NEUTRAL.redInk);
+    assert.equal(findDotBg(findByTestId(tree, 'joint-status-overview-0')), exports.STATUS_NEUTRAL.red);
+  }
+
+  // 70°C (65–74°C): BOTH max-temp summary and joint dot must use amber warning.
+  {
+    const host = mountBento({
+      floating: true,
+      deviceName: 'THUNDER',
+      connectionLabel: '已连接',
+      joints: [
+        { id: '0', label: '右前髋', source: 'device', online: true, statusCode: 2, temperatureC: 70.0, positionDeg: 1.0 },
+      ],
+    }, { isDark: true });
+    const tree = host.render();
+    assert.equal(flattenColor(findByTestId(tree, 'joint-status-max-temp').props.style), exports.STATUS_NEUTRAL.amber);
+    assert.equal(findDotBg(findByTestId(tree, 'joint-status-overview-0')), exports.STATUS_NEUTRAL.amber);
+  }
+
+  // 50°C (<65°C): max-temp summary stays muted, dot stays emerald.
+  {
+    const host = mountBento({
+      floating: true,
+      deviceName: 'THUNDER',
+      connectionLabel: '已连接',
+      joints: [
+        { id: '0', label: '右前髋', source: 'device', online: true, statusCode: 2, temperatureC: 50.0, positionDeg: 1.0 },
+      ],
+    }, { isDark: true });
+    const tree = host.render();
+    assert.equal(flattenColor(findByTestId(tree, 'joint-status-max-temp').props.style), exports.STATUS_NEUTRAL.muted);
+    assert.equal(findDotBg(findByTestId(tree, 'joint-status-overview-0')), exports.STATUS_NEUTRAL.emerald);
+  }
 });

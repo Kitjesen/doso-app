@@ -9,14 +9,16 @@ import { useControllerWifiSignal } from './useControllerWifiSignal';
 export type { ControlBodyHeightState };
 
 /** Account/lifecycle ownership never restores or acquires a lease automatically. */
-export function useBrainstemControl({ ownerKey, ready, autoConnectEndpoint, autoConnectPrincipal = '', autoReconnectEnabled = true, imuNotifyEnabled = true, onConnected }: {
+export function useBrainstemControl({ ownerKey, ready, autoConnectEndpoint, autoConnectPrincipal = '', autoReconnectEnabled = true, canAutoReconnect, imuNotifyEnabled = true, onConnected }: {
   ownerKey: string | null; ready: boolean; autoConnectEndpoint?: BrainstemGrpcEndpoint | null; autoConnectPrincipal?: string;
   autoReconnectEnabled?: boolean;
+  canAutoReconnect?: (endpoint: BrainstemGrpcEndpoint) => boolean;
   imuNotifyEnabled?: boolean;
   onConnected?: (endpoint: BrainstemGrpcEndpoint, principal: string) => void;
 }) {
   const mounted = useRef(true);
   const connectedCallback = useRef(onConnected); connectedCallback.current = onConnected;
+  const canAutoReconnectRef = useRef(canAutoReconnect); canAutoReconnectRef.current = canAutoReconnect;
   const owner = useRef({ ownerKey, ready });
   if (owner.current.ownerKey !== ownerKey) owner.current = { ownerKey, ready };
   else owner.current.ready = ready;
@@ -30,12 +32,20 @@ export function useBrainstemControl({ ownerKey, ready, autoConnectEndpoint, auto
     };
   }
   const session = sessionRef.current.value;
-  const recovery = useMemo(() => new BrainstemConnectionRecovery(session, () => performance.now(),
-    (endpoint, principal) => connectedCallback.current?.(endpoint, principal)), [session]);
+  const recovery = useMemo(() => new BrainstemConnectionRecovery(
+    session,
+    () => performance.now(),
+    (endpoint, principal) => connectedCallback.current?.(endpoint, principal),
+    (endpoint) => (canAutoReconnectRef.current ? canAutoReconnectRef.current(endpoint) : true),
+  ), [session]);
   const callbacks = useMemo(() => ({
-    connect: recovery.connect.bind(recovery), action: session.action.bind(session), acquire: session.acquire.bind(session),
+    connect: recovery.connect.bind(recovery),
+    autoConnect: recovery.autoConnect.bind(recovery),
+    action: session.action.bind(session), acquire: session.acquire.bind(session),
     retryNow: () => recovery.retryNow(),
-    manualReconnect: () => recovery.manualReconnect(),
+    manualReconnect: (fallbackEndpoint?: BrainstemGrpcEndpoint | null, fallbackPrincipal?: string) =>
+      recovery.manualReconnect(fallbackEndpoint, fallbackPrincipal),
+    setDelegatedAvoid: (active: boolean) => session.setDelegatedAvoid(active),
     setImuNotifyEnabled: (enabled: boolean) => session.setImuNotifyEnabled(enabled),
     setSpeedMode: (mode: 'normal' | 'high') => session.setSpeedMode(mode),
     onSetBodyHeightMode: (enabled: boolean) => session.setBodyHeightMode(enabled),
@@ -49,6 +59,7 @@ export function useBrainstemControl({ ownerKey, ready, autoConnectEndpoint, auto
     turn: (vector: ControlVector) => session.turn(vector).catch(() => undefined),
     sticks: (drive: ControlVector, turn: ControlVector, sampledAtMonotonicMs?: number) => session.sticks(drive, turn, sampledAtMonotonicMs).catch(() => undefined),
     interrupt: () => session.interrupt().catch(() => undefined),
+    releaseControl: () => session.interrupt(false),
     disconnect: recovery.disconnect.bind(recovery), suspend: recovery.suspend.bind(recovery),
     operationCallbacks: {
       stop: () => session.emergencyStop(), stand: () => session.action('stand-up'), sit: () => session.action('sit-down'),
@@ -63,7 +74,10 @@ export function useBrainstemControl({ ownerKey, ready, autoConnectEndpoint, auto
   }), [session, recovery]);
   useEffect(() => { session.setImuNotifyEnabled(imuNotifyEnabled); }, [session, imuNotifyEnabled]);
   useEffect(() => { recovery.setAvailable(ready); }, [recovery, ready]);
-  useEffect(() => { recovery.setAutomaticEnabled(autoReconnectEnabled); }, [recovery, autoReconnectEnabled]);
+  useEffect(() => {
+    recovery.setAutomaticEnabled(autoReconnectEnabled);
+    if (autoReconnectEnabled) void recovery.tick();
+  }, [recovery, autoReconnectEnabled]);
   const autoTargetKey = JSON.stringify([autoConnectEndpoint, autoConnectPrincipal]);
   useEffect(() => {
     if (autoConnectEndpoint && ownerKey && ready) {
@@ -83,8 +97,11 @@ export function useBrainstemControl({ ownerKey, ready, autoConnectEndpoint, auto
     void session.refreshRecovery();
     let recoveryPollTick = 0;
     let speedModePollTick = 0;
+    let pollTickInFlight = false;
     const timer = setInterval(() => {
       void recovery.tick();
+      if (pollTickInFlight) return;
+      pollTickInFlight = true;
       void session.refresh().then(async () => {
         if (session.state.connected && session.speedMode !== 'unsupported'
           && (session.speedMode === null || (!session.state.leaseActive && (++speedModePollTick % 10 === 0)))) {
@@ -104,6 +121,8 @@ export function useBrainstemControl({ ownerKey, ready, autoConnectEndpoint, auto
             await session.refreshRecovery();
           }
         }
+      }).finally(() => {
+        pollTickInFlight = false;
       });
     }, 500);
     return () => { mounted.current = false; unsubscribe(); lifecycle.remove(); clearInterval(timer); void recovery.suspend(); };
@@ -112,6 +131,7 @@ export function useBrainstemControl({ ownerKey, ready, autoConnectEndpoint, auto
   return { state: session.state, runtimeState: { ...session.runtimeState, signal }, latencyMs: session.latencyMs, speedMode: session.speedMode, bodyHeight: session.bodyHeight, recoveryStatus: session.recoveryStatus, operationReadiness: session.operationReadiness,
     canAcquire: session.canAcquire, canUseManualControl: session.canUseManualControl,
     canBeginManualControl: session.canBeginManualControl, canBeginTouchControl: session.canBeginTouchControl,
+    canReconnectAfterFailure: session.canReconnectAfterFailure,
     touchBlockedReason: session.touchBlockedReason, manualPrepared: session.state.manualPrepared,
     reconnecting: recovery.reconnecting, ...callbacks
   };

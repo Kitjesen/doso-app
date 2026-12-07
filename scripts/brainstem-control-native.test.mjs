@@ -103,6 +103,14 @@ test('control channel requires explicit endpoint-approved KeyChain identity, sco
   assert.match(module, /if \(!isLocalControlBuild\(\)/);
   assert.match(module, /packageName == "com\.doso\.robot\.dev"[\s\S]*?ApplicationInfo\.FLAG_DEBUGGABLE/);
   assert.match(module, /OnActivityEntersBackground[\s\S]*?retireControl\("background"\)/);
+  assert.doesNotMatch(module, /\.keepAliveTime\(/, 'client HTTP/2 PING keepalive triggers server GOAWAY(too_many_pings)');
+  assert.match(module, /if \(command == "cancel"\)[\s\S]*?selected\?\.haltRecoveryOnly\(\)[\s\S]*?runControl\(sessionId, promise, allowBusy = true, enforceEpoch = true\)[\s\S]*?session\.cancelRecovery\(epoch\)/, 'recovery cancel must preempt only recovery RPCs while still obeying global emergency-stop epoch preemption');
+  assert.match(module, /if \(enforceEpoch\) selected\.requireEpoch\(expectedEpoch\)/, 'queued recovery cancel must abort before running if haltImmediately bumped the global epoch');
+  const sessionSrc = await readFile(source('ControlSession.kt'), 'utf8');
+  assert.match(sessionSrc, /if \(!releasing\.get\(\) && !emergencyStopping\.get\(\)\)/, 'haltImmediately must never cancel an in-flight emergencyStop RPC');
+  assert.match(sessionSrc, /fun haltRecoveryOnly\(\)/, 'ControlSession must expose recovery-only preemption');
+  assert.match(sessionSrc, /fun cancelRecovery\(epoch: Long\? = null\)[\s\S]*?if \(epoch != null\) requireEpoch\(epoch\)/, 'cancelRecovery must honor global cancellationEpoch when preempted by emergencyStop');
+  assert.match(sessionSrc, /val interruptError = runCatching \{ interrupt\(\) \}\.exceptionOrNull\(\)\s*if \(interruptError is Failure && interruptError\.code == "stop_unconfirmed"\) \{\s*throw interruptError\s*\}/, 'stop_unconfirmed during cancelRecovery cleanup must take precedence over recoveryError');
   assert.match(module, /registerReceiver\(receiver, IntentFilter\(action\), "android\.permission\.MANAGE_DEBUGGING"/);
   assert.match(module, /intent\.`package` != context\.packageName/);
 });
@@ -140,6 +148,7 @@ test('real Expo bridge admits only same-peer telemetry and keeps its executor se
     const result = run('java', ['-cp', classpath, 'expo.modules.brainstemgrpc.BrainstemGrpcModuleTestKt', identity, localKey]);
     t.diagnostic(result.trim());
     for (const name of ['same-peer-four-reads-and-rejections', 'slow-read-independent-control-executor',
+      'open-control-preempts-read-only-telemetry',
       'close-background-destroy-cancellation', 'failed-open-clears-peer-without-bypassing-mtls',
       'factory-permission-target-generation-and-cancellation', 'lan-private-ipv4-qa-and-transport-peer-guards',
       'new-control-and-diagnostic-functions-use-control-executor']) {

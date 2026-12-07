@@ -826,3 +826,280 @@ test('returning from background auto-rescans to discover newly joined Wi-Fi robo
   assert.ok(view.element('wifi-discovery-item-THUNDER-01'));
   view.unmount();
 });
+
+test('QR scan button joins DOSO hotspot in 1 step and surfaces camera permission settings on denial', async () => {
+  const joined = [];
+  let scanOutcome = { status: 'scanned', payload: 'WIFI:T:WPA;S:DOSO-QR01;P:CustomQr88;;' };
+  const view = mount({
+    adapter: {
+      platform: 'android-scan',
+      canJoinKnownHotspot: true,
+      canDiscoverLan: true,
+      canScanQr: true,
+      async scan() { return { ssids: [], throttled: false }; },
+      async currentSsid() { return null; },
+      async joinedHotspotSsid() { return null; },
+      async discoverLanRobots() { return { robots: [], timedOut: false }; },
+      async stopLanDiscovery() {},
+      async scanRobotQrCode() { return scanOutcome; },
+      async joinKnownHotspot(ssid, passphrase) {
+        joined.push({ ssid, passphrase });
+        return 'joined';
+      },
+      async releaseJoinedNetwork() {},
+    },
+  });
+
+  await view.settle();
+  const qrBtn = view.element('wifi-discovery-scan-qr');
+  assert.ok(qrBtn, 'QR scan button rendered when adapter supports scanning');
+  await qrBtn.props.onPress();
+  await view.settle(600);
+  assert.deepEqual(joined, [{ ssid: 'DOSO-QR01', passphrase: 'CustomQr88' }]);
+  assert.equal(view.quickConnects[0][0], '192.168.50.1');
+  assert.equal(view.quickConnects[0][2].hotspotSsid, 'DOSO-QR01');
+
+  // Blocked camera permission surfaces concise copy and opens Settings CTA
+  scanOutcome = { status: 'permission_blocked' };
+  await view.element('wifi-discovery-scan-qr').props.onPress();
+  await view.settle();
+  assert.match(view.copy, /无相机权限/);
+  assert.ok(view.element('wifi-discovery-settings'));
+  view.unmount();
+});
+
+test('QR scan returns false when hotspot join is cancelled or fails, Kotlin rules match JS corpus, and iOS adapter checks native module', async () => {
+  // 1. Cancelled or failed hotspot join after valid QR scan must NOT connect host or claim success.
+  let joinOutcome = 'cancelled';
+  const view = mount({
+    adapter: {
+      platform: 'android-scan',
+      canJoinKnownHotspot: true,
+      canDiscoverLan: true,
+      canScanQr: true,
+      async scan() { return { ssids: [], throttled: false }; },
+      async currentSsid() { return null; },
+      async joinedHotspotSsid() { return null; },
+      async discoverLanRobots() { return { robots: [], timedOut: false }; },
+      async stopLanDiscovery() {},
+      async scanRobotQrCode() { return { status: 'scanned', payload: 'WIFI:T:WPA;S:DOSO-QR02;P:CustomQr88;;' }; },
+      async joinKnownHotspot() {
+        if (joinOutcome === 'throw') throw new Error('join_failed');
+        return joinOutcome;
+      },
+      async releaseJoinedNetwork() {},
+    },
+  });
+  await view.settle();
+  await view.element('wifi-discovery-scan-qr').props.onPress();
+  await view.settle();
+  assert.equal(view.quickConnects.length, 0, 'cancelled hotspot join must not invoke quickConnect');
+  assert.match(view.copy, /连接失败|已取消/, 'cancelled hotspot join must surface honest failure/cancel status');
+
+  joinOutcome = 'throw';
+  await view.element('wifi-discovery-scan-qr').props.onPress();
+  await view.settle();
+  assert.equal(view.quickConnects.length, 0, 'failed hotspot join must not invoke quickConnect');
+  assert.match(view.copy, /连接失败/, 'failed hotspot join must surface honest failure status');
+  view.unmount();
+
+  // 2. Kotlin QrScannerActivity SSID/buffer rules align with robotHotspotRules.ts.
+  const qrKt = readFileSync(new URL('../modules/robot-wifi/android/src/main/java/expo/modules/robotwifi/QrScannerActivity.kt', import.meta.url), 'utf8');
+  assert.match(qrKt, /HOTSPOT_PREFIX_REGEX = Regex\("\^DOSO\[-_\]\[A-Za-z0-9_-\]\{2,24\}\$", RegexOption\.IGNORE_CASE\)/);
+  assert.match(qrKt, /private var reusableYBuffer = ByteArray\(0\)/);
+  assert.match(qrKt, /isStrictPrivateIpv4/);
+
+  // 3. iOS adapter reports canJoinKnownHotspot honestly based on native module availability and podspec exists.
+  const iosSrc = readFileSync(new URL('../src/features/robot-lifecycle/wifiDiscoveryAdapter.ios.ts', import.meta.url), 'utf8');
+  assert.match(iosSrc, /const hasJoinHotspot = typeof module\?\.joinKnownSsid === 'function'/);
+  assert.match(iosSrc, /canJoinKnownHotspot: hasJoinHotspot/);
+  const podspec = readFileSync(new URL('../modules/robot-wifi/ios/DosoRobotWifi.podspec', import.meta.url), 'utf8');
+  assert.match(podspec, /s\.name\s*=\s*'DosoRobotWifi'/);
+});
+
+test('distinct LAN robots sharing legacy DOSOrobotics SSID stay visible and manual input accepts WIFI:, doso://, and http:// links', async () => {
+  const lanLegacyA = {
+    host: '192.168.66.64',
+    port: 13145,
+    serviceName: 'DOSO-A',
+    robotId: 'THUNDER-A',
+    displayName: 'THUNDER-A',
+    model: 'THUNDER 01',
+    hotspotSsid: 'DOSOrobotics',
+    brainstemReachable: true,
+    otaReachable: true,
+  };
+  const lanLegacyB = {
+    host: '192.168.66.65',
+    port: 13145,
+    serviceName: 'DOSO-B',
+    robotId: 'THUNDER-B',
+    displayName: 'THUNDER-B',
+    model: 'THUNDER 01',
+    hotspotSsid: 'DOSOrobotics',
+    brainstemReachable: true,
+    otaReachable: true,
+  };
+
+  const joined = [];
+  const view = mount({
+    connectedRobot: {
+      id: 'THUNDER-A',
+      name: 'THUNDER-A',
+      model: 'THUNDER 01',
+      host: '192.168.66.64',
+      port: 13145,
+      channel: 'wifi',
+      hotspotSsid: 'DOSOrobotics',
+    },
+    adapter: {
+      platform: 'android-scan',
+      canJoinKnownHotspot: true,
+      canDiscoverLan: true,
+      async scan() { return { ssids: [], throttled: false }; },
+      async currentSsid() { return 'LabWiFi'; },
+      async joinedHotspotSsid() { return null; },
+      async discoverLanRobots() { return { robots: [lanLegacyA, lanLegacyB], timedOut: false }; },
+      async stopLanDiscovery() {},
+      async joinKnownHotspot(ssid, passphrase) { joined.push([ssid, passphrase]); return 'joined'; },
+      async releaseJoinedNetwork() {},
+    },
+  });
+
+  await view.settle();
+  assert.equal(view.element('wifi-discovery-item-THUNDER-A'), undefined, 'connected robot A stays folded into banner');
+  assert.ok(view.element('wifi-discovery-item-THUNDER-B'), 'distinct LAN robot B sharing legacy DOSOrobotics SSID must stay visible');
+
+  // Expand manual input and test doso://connect, private http://, and WIFI: payloads.
+  view.element('wifi-discovery-manual-toggle').props.onPress();
+  view.render();
+
+  view.element('wifi-discovery-manual-input').props.onChangeText('doso://connect?host=192.168.66.77&port=13145');
+  view.render();
+  await view.element('wifi-discovery-manual-connect').props.onPress();
+  await view.settle();
+  assert.equal(view.quickConnects.length, 1);
+  assert.equal(view.quickConnects[0][0], '192.168.66.77');
+  assert.equal(view.quickConnects[0][1], 13145);
+
+  view.element('wifi-discovery-manual-input').props.onChangeText('http://192.168.66.78:13145/');
+  view.render();
+  await view.element('wifi-discovery-manual-connect').props.onPress();
+  await view.settle();
+  assert.equal(view.quickConnects.length, 2);
+  assert.equal(view.quickConnects[1][0], '192.168.66.78');
+
+  view.element('wifi-discovery-manual-input').props.onChangeText('WIFI:T:WPA;S:DOSO-QR88;P:FactoryPass88;;');
+  view.render();
+  await view.element('wifi-discovery-manual-connect').props.onPress();
+  await view.settle(600);
+  assert.deepEqual(joined, [['DOSO-QR88', 'FactoryPass88']]);
+  assert.equal(view.quickConnects.length, 3);
+  assert.equal(view.quickConnects[2][0], '192.168.50.1');
+  view.unmount();
+});
+
+test('legacy DOSOrobotics hotspot strips unverified recent robot ID and probes live 192.168.50.1 after joining', async () => {
+  // Case 1: Recent list has THUNDER-A on DOSOrobotics; live post-join probe identifies THUNDER-B.
+  {
+    const lanProbeCalls = [];
+    const view = mount({
+      initialRecent: [{
+        id: 'THUNDER-A',
+        name: 'THUNDER-A',
+        model: 'THUNDER 01',
+        host: '192.168.50.1',
+        port: 13145,
+        channel: 'hotspot',
+        hotspotSsid: 'DOSOrobotics',
+        lastConnectedAt: 1_700_000_000_000,
+      }],
+      adapter: {
+        platform: 'android-scan',
+        canJoinKnownHotspot: true,
+        canDiscoverLan: true,
+        async scan() { return { ssids: ['DOSOrobotics'], throttled: false }; },
+        async currentSsid() { return 'OfficeWiFi'; },
+        async joinedHotspotSsid() { return null; },
+        async discoverLanRobots(timeoutMs, hintHosts) {
+          lanProbeCalls.push([timeoutMs, hintHosts ?? []]);
+          if (hintHosts?.includes('192.168.50.1') && timeoutMs === 2000) {
+            return {
+              robots: [{
+                host: '192.168.50.1',
+                port: 13145,
+                robotId: 'THUNDER-B',
+                displayName: 'THUNDER-B',
+                model: 'THUNDER 01',
+                hotspotSsid: 'DOSOrobotics',
+                brainstemReachable: true,
+                otaReachable: true,
+              }],
+              timedOut: false,
+            };
+          }
+          return { robots: [], timedOut: false };
+        },
+        async stopLanDiscovery() {},
+        async joinKnownHotspot() { return 'joined'; },
+        async releaseJoinedNetwork() {},
+      },
+    });
+
+    await view.settle();
+    const connectBtn = view.elementsByPrefix('wifi-discovery-connect-')[0];
+    assert.ok(connectBtn, 'expected DOSOrobotics hotspot connect button');
+    await connectBtn.props.onPress();
+    await view.settle(600);
+    assert.equal(view.quickConnects.length, 1);
+    const [host, port, meta] = view.quickConnects[0];
+    assert.equal(host, '192.168.50.1');
+    assert.equal(port, 13145);
+    assert.equal(meta.id, 'THUNDER-B', 'must replace stale recent robot A ID with live probed robot B ID');
+    assert.equal(meta.idVerified, true, 'live post-join probe marks idVerified=true');
+    assert.ok(
+      lanProbeCalls.some(([ms, hosts]) => ms === 2000 && hosts.includes('192.168.50.1')),
+      'must probe 192.168.50.1 after joining unverified hotspot',
+    );
+    view.unmount();
+  }
+
+  // Case 2: Post-join probe yields no robotId -> must strip stale recent THUNDER-A ID and pass idVerified=false.
+  {
+    const view = mount({
+      initialRecent: [{
+        id: 'THUNDER-A',
+        name: 'THUNDER-A',
+        model: 'THUNDER 01',
+        host: '192.168.50.1',
+        port: 13145,
+        channel: 'hotspot',
+        hotspotSsid: 'DOSOrobotics',
+        lastConnectedAt: 1_700_000_000_000,
+      }],
+      adapter: {
+        platform: 'android-scan',
+        canJoinKnownHotspot: true,
+        canDiscoverLan: true,
+        async scan() { return { ssids: ['DOSOrobotics'], throttled: false }; },
+        async currentSsid() { return 'OfficeWiFi'; },
+        async joinedHotspotSsid() { return null; },
+        async discoverLanRobots() { return { robots: [], timedOut: false }; },
+        async stopLanDiscovery() {},
+        async joinKnownHotspot() { return 'joined'; },
+        async releaseJoinedNetwork() {},
+      },
+    });
+
+    await view.settle();
+    const connectBtn = view.elementsByPrefix('wifi-discovery-connect-')[0];
+    assert.ok(connectBtn, 'expected DOSOrobotics hotspot connect button');
+    await connectBtn.props.onPress();
+    await view.settle(600);
+    assert.equal(view.quickConnects.length, 1);
+    const [, , meta] = view.quickConnects[0];
+    assert.equal(meta.id, undefined, 'unverified cached recent robot A ID must be stripped when live probe yields nothing');
+    assert.equal(meta.idVerified, false, 'unverified hotspot connect must mark idVerified=false');
+    view.unmount();
+  }
+});

@@ -12,7 +12,7 @@ import java.util.Map;
 /** Small bounded codec for cms.proto control messages. Lease credentials never cross the bridge. */
 public final class ControlWire {
   public static final double MAX_LINEAR_MPS = 3.0;
-  public static final double MAX_YAW_RPS = 3.0;
+  public static final double MAX_YAW_RPS = 12.0;
   public static final double MIN_BODY_HEIGHT_M = 0.05;
   public static final double MAX_BODY_HEIGHT_M = 1.50;
   private ControlWire() {}

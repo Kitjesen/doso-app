@@ -93,15 +93,6 @@ export function DepthSnapshotView({ host, active, size = 124, defaultExpanded = 
   const dragStart = useRef<number | null>(null);
   const endpoint = snapshotUrl(host);
 
-  if (fillContainer) {
-    return (
-      <View style={[StyleSheet.absoluteFill, styles.fillContainer]} testID="control-hud-depth">
-        {active && endpoint ? <DepthPreview key={endpoint} endpoint={endpoint} />
-          : <Text style={[styles.status, styles.fillStatus]}>{active ? '深度图未就绪' : '已暂停'}</Text>}
-      </View>
-    );
-  }
-
   const resizePanResponder = useMemo(() => PanResponder.create({
     onStartShouldSetPanResponder: () => resize.current.allowed,
     onPanResponderGrant: () => { dragStart.current = resize.current.frameSize; },
@@ -114,6 +105,15 @@ export function DepthSnapshotView({ host, active, size = 124, defaultExpanded = 
     onPanResponderRelease: () => { dragStart.current = null; },
     onPanResponderTerminate: () => { dragStart.current = null; },
   }), []);
+
+  if (fillContainer) {
+    return (
+      <View style={[StyleSheet.absoluteFill, styles.fillContainer]} testID="control-hud-depth">
+        {active && endpoint ? <DepthPreview key={endpoint} endpoint={endpoint} />
+          : <Text style={[styles.status, styles.fillStatus]}>{active ? '深度图未就绪' : '已暂停'}</Text>}
+      </View>
+    );
+  }
 
   const close = () => {
     dragStart.current = null;

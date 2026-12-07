@@ -1,11 +1,12 @@
-import { type ComponentType, type ReactNode, useEffect, useRef, useState } from 'react';
-import { Animated, Platform, Pressable, ScrollView, StyleSheet, View, type LayoutChangeEvent, type ViewStyle } from 'react-native';
+import { type ComponentType, type ReactNode, memo, useEffect, useMemo, useRef } from 'react';
+import { Animated, Image, Platform, Pressable, ScrollView, StyleSheet, View, type LayoutChangeEvent, type ViewStyle } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 
 import { Text } from './AppText';
 import type {
   ControlJointState,
   ControlRuntimeState,
+  ControlStanceId,
 } from '../features/control/controlOperations';
 import type { ControlAccentTone, StandbySceneId } from '../features/control/controlPreferences';
 import { BodyHeightPanel, FaultListPanel, GestureDeckPanel } from './ControlHudPanels';
@@ -46,6 +47,37 @@ function getLinearGradient(): LinearGradientComponent | null {
   }
   return cachedLinearGradient;
 }
+
+type BlurViewComponent = ComponentType<{
+  blurMethod?: string;
+  intensity?: number;
+  pointerEvents?: 'none' | 'auto' | 'box-none' | 'box-only';
+  style?: unknown;
+  tint?: 'light' | 'dark' | 'default';
+}>;
+
+let cachedBlurView: BlurViewComponent | null | undefined;
+function getBlurView(): BlurViewComponent | null {
+  if (cachedBlurView !== undefined) return cachedBlurView;
+  if (Platform?.OS === 'web') {
+    cachedBlurView = null;
+    return null;
+  }
+  try {
+    const mod = require('expo-blur') as { BlurView?: BlurViewComponent };
+    cachedBlurView = mod.BlurView ?? null;
+  } catch {
+    cachedBlurView = null;
+  }
+  return cachedBlurView;
+}
+
+const WEB_GLASS_PILL = Platform?.OS === 'web'
+  ? ({
+    backdropFilter: 'blur(18px) saturate(150%)',
+    WebkitBackdropFilter: 'blur(18px) saturate(150%)',
+  } as object)
+  : null;
 
 const FSD_BLUE = '#3E6AE1';
 const FSD_BLUE_BG = 'rgba(62, 106, 225, 0.28)';
@@ -104,6 +136,8 @@ export type ControlLandscapeHudProps = Readonly<{
   inputSource?: 'touch' | 'physical';
   onClearFault?: () => void;
   clearFaultReady?: boolean;
+  clearFaultConfirming?: boolean;
+  onFaultPanelClear?: () => void;
   showLocalControl: boolean;
   showUnlocked: boolean;
   runtimeState?: ControlRuntimeState;
@@ -111,6 +145,15 @@ export type ControlLandscapeHudProps = Readonly<{
   recoveryError?: string | null;
   policies: readonly LandscapePolicyOption[];
   onSelectPolicy: (id: string) => void;
+  activeStance?: ControlStanceId;
+  availableStances?: readonly ControlStanceId[];
+  onSelectStance?: (stance: ControlStanceId) => void;
+  stanceDisabled?: boolean;
+  showBodyHeightCapsule?: boolean;
+  hudStanceExpanded?: boolean;
+  onToggleHudStanceExpanded?: () => void;
+  hudModesExpanded?: boolean;
+  onToggleHudModesExpanded?: () => void;
   motorEnabled: boolean | null;
   motorBusy?: boolean;
   motorDisabled?: boolean;
@@ -147,6 +190,10 @@ export type ControlLandscapeHudProps = Readonly<{
   stopHint?: string;
   docksExpanded: boolean;
   onToggleDocks: () => void;
+  primaryDockExpanded?: boolean;
+  onTogglePrimaryDock?: () => void;
+  cameraDockExpanded?: boolean;
+  onToggleCameraDock?: () => void;
   onOpenSettings: () => void;
   settingsOpen?: boolean;
   onCloseSettings?: () => void;
@@ -162,12 +209,16 @@ export type ControlLandscapeHudProps = Readonly<{
   recordingDurationLabel?: string | null;
   onToggleRecord: () => void;
   onCapturePhoto: () => void;
+  mediaGalleryOpen?: boolean;
+  mediaGalleryThumbUri?: string | null;
+  onToggleMediaGallery?: () => void;
+  mediaGalleryOverlay?: ReactNode;
   depthActive?: boolean;
   onToggleDepth?: () => void;
   depthPreview?: ReactNode;
   forwardDirection: HudForwardDirection;
   onReverseDirection: () => void;
-  onChargePress: () => void;
+  onChargePress?: () => void;
   jointTempOpen: boolean;
   onToggleJointTemp: () => void;
   tempModuleKind: HudJointModuleKind;
@@ -200,6 +251,17 @@ export type ControlLandscapeHudProps = Readonly<{
   lingtuPanelOpen?: boolean;
   onToggleLingtuPanel?: () => void;
   lingtuPanel?: ReactNode;
+  lingtuAvoidAvailable?: boolean;
+  lingtuAvoidActive?: boolean;
+  lingtuBusy?: boolean;
+  onToggleLingtuAvoid?: () => void;
+  lingtuControlBadge?: Readonly<{ label: string; tone: 'ok' | 'warn' | 'error' | 'idle' }> | null;
+  lingtuControlCue?: Readonly<{ label: string; tone: 'ok' | 'warn' | 'error' | 'idle' }> | null;
+  lingtuLocalizationLabel?: string | null;
+  lingtuLocalizationTone?: 'ok' | 'warn' | 'error' | 'idle';
+  lingtuMapPickerOpen?: boolean;
+  onCloseLingtuMapPicker?: () => void;
+  lingtuMapPickerOverlay?: ReactNode;
   showVirtualDiscControls?: boolean;
   onToggleVirtualDiscControls?: () => void;
   bodyHeightPanelOpen?: boolean;
@@ -234,6 +296,7 @@ export type ControlLandscapeHudProps = Readonly<{
   safeInsets?: LandscapeSafeInsets;
   previewSafeAreaGuides?: boolean;
   standbyScene?: StandbySceneId;
+  standbyPrefsReady?: boolean;
   standbyDriveInput?: StandbyDriveInput | null;
   standbyPaused?: boolean;
   accentTone?: ControlAccentTone;
@@ -260,21 +323,55 @@ const voiceOrbHoldGesture = {
   startY: null as number | null,
 };
 
-function LivingBotOrbFace({
+function clearVoiceOrbHoldGesture(onFinishHoldVoice?: (cancelled: boolean) => void) {
+  if (voiceOrbHoldGesture.timer) {
+    clearTimeout(voiceOrbHoldGesture.timer);
+    voiceOrbHoldGesture.timer = null;
+  }
+  if (voiceOrbHoldGesture.suppressResetTimer) {
+    clearTimeout(voiceOrbHoldGesture.suppressResetTimer);
+    voiceOrbHoldGesture.suppressResetTimer = null;
+  }
+  const wasHolding = voiceOrbHoldGesture.holding;
+  voiceOrbHoldGesture.holding = false;
+  voiceOrbHoldGesture.cancelled = false;
+  voiceOrbHoldGesture.suppressNextTap = false;
+  voiceOrbHoldGesture.startY = null;
+  if (wasHolding) {
+    onFinishHoldVoice?.(true);
+  }
+}
+
+function LivingBotOrbFaceImpl({
   mode,
   offline,
+  paused = false,
   scale = 1,
+  onCancelStuckHold,
 }: {
   mode: 'idle' | 'listening' | 'thinking' | 'speaking' | 'moving';
   offline: boolean;
+  paused?: boolean;
   scale?: number;
+  onCancelStuckHold?: (cancelled: boolean) => void;
 }) {
   const breathe = useRef(new Animated.Value(0)).current;
   const blink = useRef(new Animated.Value(1)).current;
   const ripple = useRef(new Animated.Value(0)).current;
+  const onCancelHoldRef = useRef(onCancelStuckHold);
+  onCancelHoldRef.current = onCancelStuckHold;
 
   useEffect(() => {
-    if (offline || typeof Animated.loop !== 'function' || typeof Animated.sequence !== 'function' || typeof Animated.timing !== 'function') {
+    if (paused) {
+      clearVoiceOrbHoldGesture(onCancelHoldRef.current);
+    }
+    return () => {
+      clearVoiceOrbHoldGesture(onCancelHoldRef.current);
+    };
+  }, [paused]);
+
+  useEffect(() => {
+    if (paused || offline || typeof Animated.loop !== 'function' || typeof Animated.sequence !== 'function' || typeof Animated.timing !== 'function') {
       return;
     }
     const breatheAnim = Animated.loop(
@@ -298,10 +395,10 @@ function LivingBotOrbFace({
       breatheAnim.stop();
       blinkAnim?.stop();
     };
-  }, [blink, breathe, offline]);
+  }, [blink, breathe, offline, paused]);
 
   useEffect(() => {
-    if ((mode !== 'listening' && mode !== 'speaking' && mode !== 'moving') || typeof Animated.loop !== 'function' || typeof Animated.timing !== 'function') {
+    if (paused || (mode !== 'listening' && mode !== 'speaking' && mode !== 'moving') || typeof Animated.loop !== 'function' || typeof Animated.timing !== 'function') {
       ripple.setValue(0);
       return;
     }
@@ -311,14 +408,18 @@ function LivingBotOrbFace({
     );
     wave.start();
     return () => wave.stop();
-  }, [mode, ripple]);
+  }, [mode, paused, ripple]);
 
-  const rippleScale = typeof ripple.interpolate === 'function'
-    ? ripple.interpolate({ inputRange: [0, 1], outputRange: [1, 1.56] })
-    : 1;
-  const rippleOpacity = typeof ripple.interpolate === 'function'
-    ? ripple.interpolate({ inputRange: [0, 0.3, 1], outputRange: [0.42, 0.24, 0] })
-    : 0;
+  const computeRippleScale = () =>
+    typeof ripple.interpolate === 'function'
+      ? ripple.interpolate({ inputRange: [0, 1], outputRange: [1, 1.56] })
+      : 1;
+  const computeRippleOpacity = () =>
+    typeof ripple.interpolate === 'function'
+      ? ripple.interpolate({ inputRange: [0, 0.3, 1], outputRange: [0.42, 0.24, 0] })
+      : 0;
+  const rippleScale = typeof useMemo === 'function' ? useMemo(computeRippleScale, [ripple]) : computeRippleScale();
+  const rippleOpacity = typeof useMemo === 'function' ? useMemo(computeRippleOpacity, [ripple]) : computeRippleOpacity();
 
   const isListening = mode === 'listening';
   const isSpeaking = mode === 'speaking';
@@ -376,6 +477,8 @@ function LivingBotOrbFace({
     </View>
   );
 }
+
+const LivingBotOrbFace = typeof memo === 'function' ? memo(LivingBotOrbFaceImpl) : LivingBotOrbFaceImpl;
 
 const POSTURE_RAIL_ITEMS = [
   { id: 'P', label: '停' },
@@ -513,6 +616,8 @@ export function controlLandscapeHud({
   inputSource = 'touch',
   onClearFault,
   clearFaultReady = false,
+  clearFaultConfirming = false,
+  onFaultPanelClear,
   showLocalControl,
   showUnlocked,
   runtimeState,
@@ -520,6 +625,15 @@ export function controlLandscapeHud({
   recoveryError,
   policies,
   onSelectPolicy,
+  activeStance = 'x',
+  availableStances = [],
+  onSelectStance,
+  stanceDisabled = false,
+  showBodyHeightCapsule = true,
+  hudStanceExpanded = false,
+  onToggleHudStanceExpanded,
+  hudModesExpanded = false,
+  onToggleHudModesExpanded,
   motorEnabled,
   motorBusy = false,
   motorDisabled = true,
@@ -556,6 +670,10 @@ export function controlLandscapeHud({
   stopHint,
   docksExpanded,
   onToggleDocks,
+  primaryDockExpanded = true,
+  onTogglePrimaryDock,
+  cameraDockExpanded = true,
+  onToggleCameraDock,
   onOpenSettings,
   settingsOpen = false,
   onCloseSettings,
@@ -570,6 +688,10 @@ export function controlLandscapeHud({
   recordingDurationLabel,
   onToggleRecord,
   onCapturePhoto,
+  mediaGalleryOpen = false,
+  mediaGalleryThumbUri = null,
+  onToggleMediaGallery,
+  mediaGalleryOverlay,
   depthActive = false,
   onToggleDepth,
   depthPreview,
@@ -607,6 +729,17 @@ export function controlLandscapeHud({
   lingtuPanelOpen = false,
   onToggleLingtuPanel,
   lingtuPanel,
+  lingtuAvoidAvailable = false,
+  lingtuAvoidActive = false,
+  lingtuBusy = false,
+  onToggleLingtuAvoid,
+  lingtuControlBadge = null,
+  lingtuControlCue = null,
+  lingtuLocalizationLabel = null,
+  lingtuLocalizationTone = 'idle',
+  lingtuMapPickerOpen = false,
+  onCloseLingtuMapPicker,
+  lingtuMapPickerOverlay,
   bodyHeightPanelOpen = false,
   onToggleBodyHeightPanel,
   bodyHeight = null,
@@ -637,7 +770,8 @@ export function controlLandscapeHud({
   recovery,
   safeInsets,
   previewSafeAreaGuides,
-  standbyScene = 'forest',
+  standbyScene = 'gallery',
+  standbyPrefsReady = true,
   standbyDriveInput = null,
   standbyPaused = false,
   accentTone = 'graphite',
@@ -674,6 +808,8 @@ export function controlLandscapeHud({
   const fBodyLine = Math.max(14, sp(17));
   const fMeta = Math.max(9.5, sp(11));
   const fMetaLine = Math.max(13, sp(15));
+  const fMode = Math.max(13, sp(15));
+  const fModeLine = Math.max(18, sp(20));
   const compactStage = effectiveStageW < 900 || effectiveStageH < 460;
   const narrowStage = effectiveStageW < 760;
   const ultraNarrowStage = effectiveStageW < 640;
@@ -722,8 +858,8 @@ export function controlLandscapeHud({
   );
   const voiceWingCompactTelemetry = Boolean(voiceChatOpen && voiceChatPanel) && (shortStage || compactStage);
   const voiceWingTop = voiceWingCompactTelemetry
-    ? Math.max(92, edgeTop + sp(104))
-    : Math.max(138, edgeTop + sp(142));
+    ? Math.max(92, edgeTop + sp(112))
+    : Math.max(138, edgeTop + sp(150));
   const voiceWingBottom = bottomBarClearance;
   const voiceWingWidth = Math.min(
     340,
@@ -745,24 +881,52 @@ export function controlLandscapeHud({
   const recoverOption = postures.find(item => item.id === 'recover');
   const recoveryModeSelected = runtimeState?.recoveryMode?.selected === true;
   const speedLimitClamped = Math.min(100, Math.max(10, Math.round(speedLimitPercent)));
-  const visiblePolicies = policies.length > 0
+  const syncedPolicyCatalog = connection === 'connected' && runtimeState?.policyCatalogStatus === 'synced';
+  const visiblePolicies = policies.length > 0 || syncedPolicyCatalog
     ? policies
     : [
       { id: 'flat', label: '平地', disabled: true, selected: false, hint: '暂无可用模式' },
       { id: 'stairs', label: '楼梯', disabled: true, selected: false, hint: '暂无可用模式' },
       { id: 'platform', label: '高台', disabled: true, selected: false, hint: '暂无可用模式' },
+      { id: 'spin', label: '陀螺', disabled: true, selected: false, hint: '暂无可用模式' },
+      { id: 'jump', label: '跳跃', disabled: true, selected: false, hint: '暂无可用模式' },
+      { id: 'runjump', label: '助跑跳', disabled: true, selected: false, hint: '暂无可用模式' },
     ];
+  const visibleStances: readonly ControlStanceId[] = availableStances.length > 0 || syncedPolicyCatalog
+    ? availableStances
+    : ['x', 'elbow'];
+  const canSwitchStance = Boolean(visibleStances.length > 1 && onSelectStance);
+  const showStancePicker = canSwitchStance && !recoveryModeSelected;
+  const showHeightChip = Boolean(onToggleBodyHeightPanel && showBodyHeightCapsule);
+  type HudRow3ModeItem =
+    | Readonly<{ kind: 'policy'; option: LandscapePolicyOption }>
+    | Readonly<{ kind: 'height' }>;
+  const modeItems: readonly HudRow3ModeItem[] = [
+    ...visiblePolicies.map(option => ({ kind: 'policy' as const, option })),
+    ...(showHeightChip ? [{ kind: 'height' as const }] : []),
+  ];
+  const isTwoRowModes = ultraNarrowStage && modeItems.length > 4;
+  const modeRows: readonly (readonly HudRow3ModeItem[])[] = isTwoRowModes
+    ? [
+      modeItems.slice(0, Math.ceil(modeItems.length / 2)),
+      modeItems.slice(Math.ceil(modeItems.length / 2)),
+    ]
+    : (modeItems.length > 0 ? [modeItems] : []);
   const hasVoiceOverlay = Boolean(voiceChatOpen && voiceChatPanel);
   const hasLingtuOverlay = Boolean(lingtuPanelOpen && lingtuPanel);
+  const hasLingtuLeftRail = Boolean(lingtuPanel);
+  const hasLingtuMapPickerOverlay = Boolean(lingtuMapPickerOpen && lingtuMapPickerOverlay);
+  const hasMediaGalleryOverlay = Boolean(mediaGalleryOpen && mediaGalleryOverlay);
   const anyCenterFloatingPanel = (faultPanelOpen && faults.length > 0) || Boolean(recovery);
   const anyFloatingPanel = anyCenterFloatingPanel || bodyHeightPanelOpen;
-  const centerModalOpen = Boolean(settingsMenu || statusCardOpen || hasLingtuOverlay || leftCategory === 'action' || anyFloatingPanel);
-  const leftTelemetryVisible = !settingsMenu && !statusCardOpen && leftCategory !== 'action' && !(narrowStage && anyCenterFloatingPanel);
-  const pipVisible = dualCameraEnabled && !settingsMenu && !statusCardOpen && leftCategory !== 'action' && !(narrowStage && anyCenterFloatingPanel);
+  const centerModalOpen = Boolean(settingsMenu || statusCardOpen || hasMediaGalleryOverlay || hasLingtuMapPickerOverlay || leftCategory === 'action' || anyFloatingPanel);
+  const leftTelemetryVisible = !settingsMenu && !statusCardOpen && !hasMediaGalleryOverlay && !hasLingtuMapPickerOverlay && leftCategory !== 'action' && !(narrowStage && anyCenterFloatingPanel);
+  const pipVisible = dualCameraEnabled && !settingsMenu && !statusCardOpen && !hasMediaGalleryOverlay && !hasLingtuMapPickerOverlay && leftCategory !== 'action' && !(narrowStage && anyCenterFloatingPanel);
   const hideSticksForOverlay = Boolean(
     settingsMenu
     || statusCardOpen
-    || hasLingtuOverlay
+    || hasMediaGalleryOverlay
+    || hasLingtuMapPickerOverlay
     || leftCategory === 'action'
     || anyCenterFloatingPanel
     || (bodyHeightPanelOpen && effectiveStageH < 560)
@@ -770,11 +934,12 @@ export function controlLandscapeHud({
     || !joystick,
   );
   const heightRailW = shortStage ? 156 : 168;
+  const lingtuHeightClearance = hasLingtuOverlay ? sp(52) : 0;
   const heightRailTop = Math.min(
-    Math.max(edgeTop + (shortStage ? 114 : compactStage ? 126 : sp(134)), edgeTop + 108),
+    Math.max(edgeTop + lingtuHeightClearance + (shortStage ? 122 : compactStage ? 134 : sp(142)), edgeTop + 108),
     Math.max(edgeTop + 108, effectiveStageH - bottomBarClearance - (shortStage ? 196 : 234)),
   );
-  const suppressEmptyVideo = anyFloatingPanel || hasVoiceOverlay || hasLingtuOverlay || leftCategory !== 'policy' || Boolean(settingsMenu) || statusCardOpen;
+  const suppressEmptyVideo = anyFloatingPanel || hasVoiceOverlay || hasMediaGalleryOverlay || hasLingtuMapPickerOverlay || leftCategory !== 'policy' || Boolean(settingsMenu) || statusCardOpen;
   const showAlertBanner = Boolean(alertsEnabled && alertBanner && !centerModalOpen && !confirmation && leftCategory === 'policy');
   const duplicateFaultFeedback = Boolean(
     showAlertBanner
@@ -803,9 +968,11 @@ export function controlLandscapeHud({
   const feedbackMaxW = Math.min(320, Math.max(160, Math.min(noticeLaneAvailW, Math.round(effectiveStageW * 0.42))));
   const alertBannerMaxW = Math.min(268, Math.max(160, noticeLaneAvailW));
   const leftRow1Reserve = leftTelemetryVisible ? (ultraNarrowStage ? 142 : narrowStage ? 156 : 172) : 0;
+  const extraModeDrawerH = hudModesExpanded && isTwoRowModes ? sp(28) : 0;
+  const extraLingtuRailH = hasLingtuLeftRail ? sp(44) : 0;
   const speedBarTop = Math.min(
     effectiveStageH - bottomBarClearance - sp(40),
-    edgeTop + (shortStage ? 126 : compactStage ? 136 : sp(150)),
+    edgeTop + extraModeDrawerH + extraLingtuRailH + (shortStage ? 150 : compactStage ? 158 : sp(170)),
   );
 
   const activeHeightBadgeText = bodyHeight?.active && bodyHeight.supported
@@ -813,6 +980,7 @@ export function controlLandscapeHud({
     ? `${bodyHeight.currentHeightM.toFixed(2)}m`
     : null;
   const remoteControlled = runtimeState?.controlOwner === 'robot-remote';
+  const remoteAvoidControlled = runtimeState?.controlOwner === 'robot-remote-avoid';
   const otherDeviceControlled = runtimeState?.controlOwner === 'remote';
   const battery = resolveBatterySummary(batteryPercent, voltageV);
   const inlineTempText = tempSummary.maxTempC !== null ? `${Math.round(tempSummary.maxTempC)}°C` : null;
@@ -844,7 +1012,25 @@ export function controlLandscapeHud({
     ? `升降${activeHeightBadgeText ? ` ${activeHeightBadgeText}` : ''}`
     : recoveryModeSelected
       ? '恢复'
-      : '常规';
+      : canSwitchStance
+        ? (activeStance === 'elbow' ? '全肘' : 'X式')
+        : activeStance === 'elbow'
+          ? '全肘'
+          : '常规';
+  const selectedPolicyOption = visiblePolicies.find(opt => opt.selected) ?? visiblePolicies[0] ?? null;
+  const stanceTriggerLabel = activeStance === 'elbow' ? '全肘' : 'X式';
+  const modeTriggerLabel = bodyHeight?.active
+    ? (activeHeightBadgeText ? `升降 ${activeHeightBadgeText}` : '升降')
+    : (selectedPolicyOption?.label ?? '模式');
+  const collapsedPostureLabel = standOption?.selected
+    ? '站立'
+    : sitOption?.selected
+      ? '坐下'
+      : proneOption?.selected
+        ? '趴下'
+        : (recoverOption?.selected || recoveryModeSelected)
+          ? '恢复'
+          : '控制';
 
   const cycleLeftCategory = () => {
     const order: readonly HudLeftCategory[] = ['policy', 'action'];
@@ -866,6 +1052,7 @@ export function controlLandscapeHud({
     && !settingsMenu
     && !statusCardOpen
     && !hasLingtuOverlay
+    && !hasLingtuMapPickerOverlay
     && !confirmation
     && !voiceChatOpen
     && !faultPanelOpen
@@ -890,6 +1077,7 @@ export function controlLandscapeHud({
             driveInput={standbyDriveInput}
             interactive={standby3dInteractive}
             paused={standby3dPaused}
+            prefsReady={standbyPrefsReady}
             scene={standbyScene}
           />
         </View>
@@ -949,7 +1137,7 @@ export function controlLandscapeHud({
         ) : null}
 
         {/* Optional Upper-Right Dual Camera / Depth PiP Window */}
-        {dualCameraEnabled && !settingsMenu && !statusCardOpen && leftCategory !== 'action' && !(narrowStage && anyFloatingPanel) ? (
+        {pipVisible ? (
           <Pressable
             accessibilityLabel={`切换${depthActive ? '深度图' : showMainFront ? '后视角' : '前视角'}画面`}
             accessibilityRole="button"
@@ -1074,34 +1262,33 @@ export function controlLandscapeHud({
                         }, 260);
                       }
                     }}
-                    onPressOut={event => {
-                      if (voiceOrbHoldGesture.timer) {
-                        clearTimeout(voiceOrbHoldGesture.timer);
-                        voiceOrbHoldGesture.timer = null;
-                      }
-                      if (voiceOrbHoldGesture.holding) {
-                        const endY = event?.nativeEvent?.pageY;
-                        const slidUp =
-                          voiceOrbHoldGesture.startY !== null
-                          && typeof endY === 'number'
-                          && Number.isFinite(endY)
-                          && (voiceOrbHoldGesture.startY - endY) > 44;
-                        const wasCancelled = voiceOrbHoldGesture.cancelled || slidUp;
-                        voiceOrbHoldGesture.holding = false;
-                        voiceOrbHoldGesture.cancelled = false;
-                        voiceOrbHoldGesture.startY = null;
-                        // Clear suppressNextTap shortly after release so a cancelled hold never swallows the next tap.
-                        if (voiceOrbHoldGesture.suppressResetTimer) clearTimeout(voiceOrbHoldGesture.suppressResetTimer);
-                        voiceOrbHoldGesture.suppressResetTimer = setTimeout(() => {
-                          voiceOrbHoldGesture.suppressResetTimer = null;
-                          voiceOrbHoldGesture.suppressNextTap = false;
-                        }, 120);
-                        onFinishHoldVoice?.(wasCancelled);
-                      } else {
-                        voiceOrbHoldGesture.startY = null;
-                        voiceOrbHoldGesture.suppressNextTap = false;
-                      }
-                    }}
+      onPressOut={event => {
+        if (voiceOrbHoldGesture.timer) {
+          clearTimeout(voiceOrbHoldGesture.timer);
+          voiceOrbHoldGesture.timer = null;
+        }
+        if (voiceOrbHoldGesture.holding) {
+          const endY = event?.nativeEvent?.pageY;
+          const slidUp =
+            voiceOrbHoldGesture.startY !== null
+            && typeof endY === 'number'
+            && Number.isFinite(endY)
+            && (voiceOrbHoldGesture.startY - endY) > 44;
+          const wasCancelled = voiceOrbHoldGesture.cancelled || slidUp;
+          voiceOrbHoldGesture.holding = false;
+          voiceOrbHoldGesture.cancelled = false;
+          voiceOrbHoldGesture.startY = null;
+          if (voiceOrbHoldGesture.suppressResetTimer) clearTimeout(voiceOrbHoldGesture.suppressResetTimer);
+          voiceOrbHoldGesture.suppressResetTimer = setTimeout(() => {
+            voiceOrbHoldGesture.suppressResetTimer = null;
+            voiceOrbHoldGesture.suppressNextTap = false;
+          }, 120);
+          onFinishHoldVoice?.(wasCancelled);
+        } else {
+          voiceOrbHoldGesture.startY = null;
+          voiceOrbHoldGesture.suppressNextTap = false;
+        }
+      }}
                     pressRetentionOffset={{ top: 120, left: 60, right: 60, bottom: 40 }}
                     style={({ pressed }) => [
                       styles.botOrbBtn,
@@ -1113,7 +1300,13 @@ export function controlLandscapeHud({
                     ]}
                     testID="control-hud-voice-toggle"
                   >
-                    <LivingBotOrbFace mode={orbMode} offline={!voiceChatConnected && !voiceBusyState} scale={orbFaceScale} />
+                    <LivingBotOrbFace
+                      mode={orbMode}
+                      offline={!voiceChatConnected && !voiceBusyState}
+                      onCancelStuckHold={onFinishHoldVoice}
+                      paused={Boolean(standbyPaused)}
+                      scale={orbFaceScale}
+                    />
                     <View
                       style={[
                         styles.botPresenceDot,
@@ -1179,258 +1372,374 @@ export function controlLandscapeHud({
               })()}
             </View>
 
-            {/* Center Dock: 使能 | 站立 坐下 摔倒恢复 | 姿态 动作 ▾ */}
+            {/* Center Dock: Collapsible (使能 | 站立 坐下 趴下 摔倒恢复 | 动作 ▾ | ‹) */}
             <View
               style={[
                 styles.dockCard,
                 styles.dockCardShrinkable,
                 {
-                  gap: ultraNarrowStage ? 2 : narrowStage ? 3 : compactStage ? 4 : sp(6),
+                  gap: primaryDockExpanded ? (ultraNarrowStage ? 2 : narrowStage ? 3 : compactStage ? 4 : sp(6)) : sp(4),
                   minHeight: shortStage ? 34 : sp(38),
-                  paddingHorizontal: ultraNarrowStage ? 4 : narrowStage ? 5 : compactStage ? 7 : sp(9),
+                  paddingHorizontal: primaryDockExpanded ? (ultraNarrowStage ? 4 : narrowStage ? 5 : compactStage ? 7 : sp(9)) : sp(8),
                   paddingVertical: shortStage ? 2 : sp(3),
                 },
               ]}
               testID="control-hud-primary-card"
             >
-              <Pressable
-                accessibilityHint={motorHint}
-                accessibilityLabel={motorEnabled ? '失能电机' : '使能电机'}
-                accessibilityRole="switch"
-                accessibilityState={{ checked: motorEnabled === true, disabled: motorDisabled || motorBusy, busy: motorBusy }}
-                disabled={motorDisabled || motorBusy}
-                onPress={onToggleMotor}
-                style={({ pressed }) => [
-                  styles.dockMotorBtn,
-                  { gap: narrowStage ? 3 : sp(5), minHeight: shortStage ? 26 : sp(30), paddingHorizontal: narrowStage ? 3 : sp(4) },
-                  (motorDisabled || motorBusy) && styles.disabled,
-                  pressed && styles.pressed,
-                ]}
-                testID="control-hud-motor-power"
-              >
-                <View style={[styles.motorDot, { borderRadius: sp(4), height: sp(7), width: sp(7) }, motorEnabled ? styles.motorDotArmed : styles.motorDotOff]} />
-                <Text numberOfLines={1} style={[styles.dockMotorText, { fontSize: dockFont, lineHeight: dockLine }, motorEnabled && styles.dockMotorTextArmed]}>
-                  {motorEnabled ? '失能' : '使能'}
-                </Text>
-              </Pressable>
-
-              <View style={[styles.dockDivider, { height: sp(15) }]} />
-
-              <View style={[styles.dockPostureGroup, { gap: narrowStage ? 1 : sp(2) }]} testID="control-hud-quick-posture">
-                <Pressable
-                  accessibilityHint={standOption?.hint}
-                  accessibilityLabel="起立"
-                  accessibilityRole="button"
-                  accessibilityState={{ disabled: standOption?.disabled ?? true, selected: standOption?.selected ?? false }}
-                  disabled={standOption?.disabled ?? true}
-                  onPress={() => standOption?.onPress()}
-                  style={({ pressed }) => [
-                    styles.cardItemBtn,
-                    { minHeight: shortStage ? 26 : sp(30), paddingHorizontal: dockPadX },
-                    standOption?.selected && styles.dockItemBtnActive,
-                    (standOption?.disabled ?? true) && styles.disabled,
-                    pressed && styles.pressed,
-                  ]}
-                  testID="control-hud-quick-stand"
-                >
-                  <Text numberOfLines={1} style={[styles.cardItemText, { fontSize: dockFont, lineHeight: dockLine }, standOption?.selected && styles.cardItemTextActive]}>站立</Text>
-                </Pressable>
-
-                <Pressable
-                  accessibilityHint={sitOption?.hint}
-                  accessibilityLabel="坐下"
-                  accessibilityRole="button"
-                  accessibilityState={{ disabled: sitOption?.disabled ?? true, selected: sitOption?.selected ?? false }}
-                  disabled={sitOption?.disabled ?? true}
-                  onPress={() => sitOption?.onPress()}
-                  style={({ pressed }) => [
-                    styles.cardItemBtn,
-                    { minHeight: shortStage ? 26 : sp(30), paddingHorizontal: dockPadX },
-                    sitOption?.selected && styles.dockItemBtnActive,
-                    (sitOption?.disabled ?? true) && styles.disabled,
-                    pressed && styles.pressed,
-                  ]}
-                  testID="control-hud-quick-sit"
-                >
-                  <Text numberOfLines={1} style={[styles.cardItemText, { fontSize: dockFont, lineHeight: dockLine }, sitOption?.selected && styles.cardItemTextActive]}>坐下</Text>
-                </Pressable>
-
-                {proneOption ? (
+              {primaryDockExpanded ? (
+                <>
                   <Pressable
-                    accessibilityHint={proneOption.hint}
-                    accessibilityLabel={proneOption.label}
-                    accessibilityRole="button"
-                    accessibilityState={{ disabled: proneOption.disabled || proneOption.selected, selected: proneOption.selected }}
-                    disabled={proneOption.disabled || proneOption.selected}
-                    onPress={() => {
-                      if (!proneOption.disabled && !proneOption.selected) proneOption.onPress();
-                    }}
+                    accessibilityHint={motorHint}
+                    accessibilityLabel={motorEnabled ? '失能电机' : '使能电机'}
+                    accessibilityRole="switch"
+                    accessibilityState={{ checked: motorEnabled === true, disabled: motorDisabled || motorBusy, busy: motorBusy }}
+                    disabled={motorDisabled || motorBusy}
+                    onPress={onToggleMotor}
                     style={({ pressed }) => [
-                      styles.cardItemBtn,
-                      { minHeight: shortStage ? 26 : sp(30), paddingHorizontal: dockPadX },
-                      proneOption.selected && styles.dockItemBtnActive,
-                      proneOption.disabled && !proneOption.selected && styles.disabled,
+                      styles.dockMotorBtn,
+                      { gap: narrowStage ? 3 : sp(5), minHeight: shortStage ? 26 : sp(30), paddingHorizontal: narrowStage ? 3 : sp(4) },
+                      (motorDisabled || motorBusy) && styles.disabled,
                       pressed && styles.pressed,
                     ]}
-                    testID={(proneOption.selected ? 'control-hud-posture-selected-' : 'control-hud-posture-') + 'prone'}
+                    testID="control-hud-motor-power"
                   >
-                    <Text numberOfLines={1} style={[styles.cardItemText, { fontSize: dockFont, lineHeight: dockLine }, proneOption.selected && styles.cardItemTextActive]}>
-                      {proneOption.label}
+                    <View style={[styles.motorDot, { borderRadius: sp(4), height: sp(7), width: sp(7) }, motorEnabled ? styles.motorDotArmed : styles.motorDotOff]} />
+                    <Text numberOfLines={1} style={[styles.dockMotorText, { fontSize: dockFont, lineHeight: dockLine }, motorEnabled && styles.dockMotorTextArmed]}>
+                      {motorEnabled ? '失能' : '使能'}
                     </Text>
                   </Pressable>
-                ) : null}
 
-                {recoverOption ? (
-                  <Pressable
-                    accessibilityHint={recoverOption.hint}
-                    accessibilityLabel={recoverOption.label}
-                    accessibilityRole="button"
-                    accessibilityState={{ disabled: recoverOption.disabled || recoverOption.selected, selected: recoverOption.selected }}
-                    disabled={recoverOption.disabled || recoverOption.selected}
-                    onPress={() => {
-                      if (!recoverOption.disabled && !recoverOption.selected) recoverOption.onPress();
-                    }}
-                    style={({ pressed }) => [
-                      styles.cardItemBtn,
-                      { minHeight: shortStage ? 26 : sp(30), paddingHorizontal: dockPadX },
-                      (recoverOption.selected || recoveryModeSelected) && { backgroundColor: activeItemBg },
-                      recoverOption.disabled && !recoverOption.selected && styles.disabled,
-                      pressed && styles.pressed,
-                    ]}
-                    testID={(recoverOption.selected ? 'control-hud-posture-selected-' : 'control-hud-posture-') + 'recover'}
-                  >
-                    <Text numberOfLines={1} style={[styles.cardItemText, { fontSize: dockFont, lineHeight: dockLine }, (recoverOption.selected || recoveryModeSelected) && styles.cardItemTextActive]}>
-                      {recoverOption.label}
-                    </Text>
-                  </Pressable>
-                ) : null}
-              </View>
+                  <View style={[styles.dockDivider, { height: sp(15) }]} />
 
-              <View style={[styles.dockDivider, { height: sp(15) }]} />
+                  <View style={[styles.dockPostureGroup, { gap: narrowStage ? 1 : sp(2) }]} testID="control-hud-quick-posture">
+                    <Pressable
+                      accessibilityHint={standOption?.hint}
+                      accessibilityLabel="起立"
+                      accessibilityRole="button"
+                      accessibilityState={{ disabled: standOption?.disabled ?? true, selected: standOption?.selected ?? false }}
+                      disabled={standOption?.disabled ?? true}
+                      onPress={() => standOption?.onPress()}
+                      style={({ pressed }) => [
+                        styles.cardItemBtn,
+                        { minHeight: shortStage ? 26 : sp(30), paddingHorizontal: dockPadX },
+                        standOption?.selected && styles.dockItemBtnActive,
+                        (standOption?.disabled ?? true) && styles.disabled,
+                        pressed && styles.pressed,
+                      ]}
+                      testID="control-hud-quick-stand"
+                    >
+                      <Text numberOfLines={1} style={[styles.cardItemText, { fontSize: dockFont, lineHeight: dockLine }, standOption?.selected && styles.cardItemTextActive]}>站立</Text>
+                    </Pressable>
 
-              <View style={[styles.dockCategories, { gap: narrowStage ? 1 : sp(2) }]} testID="control-hud-left-category-tabs">
+                    <Pressable
+                      accessibilityHint={sitOption?.hint}
+                      accessibilityLabel="坐下"
+                      accessibilityRole="button"
+                      accessibilityState={{ disabled: sitOption?.disabled ?? true, selected: sitOption?.selected ?? false }}
+                      disabled={sitOption?.disabled ?? true}
+                      onPress={() => sitOption?.onPress()}
+                      style={({ pressed }) => [
+                        styles.cardItemBtn,
+                        { minHeight: shortStage ? 26 : sp(30), paddingHorizontal: dockPadX },
+                        sitOption?.selected && styles.dockItemBtnActive,
+                        (sitOption?.disabled ?? true) && styles.disabled,
+                        pressed && styles.pressed,
+                      ]}
+                      testID="control-hud-quick-sit"
+                    >
+                      <Text numberOfLines={1} style={[styles.cardItemText, { fontSize: dockFont, lineHeight: dockLine }, sitOption?.selected && styles.cardItemTextActive]}>坐下</Text>
+                    </Pressable>
+
+                    {proneOption ? (
+                      <Pressable
+                        accessibilityHint={proneOption.hint}
+                        accessibilityLabel={proneOption.label}
+                        accessibilityRole="button"
+                        accessibilityState={{ disabled: proneOption.disabled || proneOption.selected, selected: proneOption.selected }}
+                        disabled={proneOption.disabled || proneOption.selected}
+                        onPress={() => {
+                          if (!proneOption.disabled && !proneOption.selected) proneOption.onPress();
+                        }}
+                        style={({ pressed }) => [
+                          styles.cardItemBtn,
+                          { minHeight: shortStage ? 26 : sp(30), paddingHorizontal: dockPadX },
+                          proneOption.selected && styles.dockItemBtnActive,
+                          proneOption.disabled && !proneOption.selected && styles.disabled,
+                          pressed && styles.pressed,
+                        ]}
+                        testID={(proneOption.selected ? 'control-hud-posture-selected-' : 'control-hud-posture-') + 'prone'}
+                      >
+                        <Text numberOfLines={1} style={[styles.cardItemText, { fontSize: dockFont, lineHeight: dockLine }, proneOption.selected && styles.cardItemTextActive]}>
+                          {proneOption.label}
+                        </Text>
+                      </Pressable>
+                    ) : null}
+
+                    {recoverOption ? (
+                      <Pressable
+                        accessibilityHint={recoverOption.hint}
+                        accessibilityLabel={recoverOption.label}
+                        accessibilityRole="button"
+                        accessibilityState={{ disabled: recoverOption.disabled || recoverOption.selected, selected: recoverOption.selected }}
+                        disabled={recoverOption.disabled || recoverOption.selected}
+                        onPress={() => {
+                          if (!recoverOption.disabled && !recoverOption.selected) recoverOption.onPress();
+                        }}
+                        style={({ pressed }) => [
+                          styles.cardItemBtn,
+                          { minHeight: shortStage ? 26 : sp(30), paddingHorizontal: dockPadX },
+                          (recoverOption.selected || recoveryModeSelected) && { backgroundColor: activeItemBg },
+                          recoverOption.disabled && !recoverOption.selected && styles.disabled,
+                          pressed && styles.pressed,
+                        ]}
+                        testID={(recoverOption.selected ? 'control-hud-posture-selected-' : 'control-hud-posture-') + 'recover'}
+                      >
+                        <Text numberOfLines={1} style={[styles.cardItemText, { fontSize: dockFont, lineHeight: dockLine }, (recoverOption.selected || recoveryModeSelected) && styles.cardItemTextActive]}>
+                          {recoverOption.label}
+                        </Text>
+                      </Pressable>
+                    ) : null}
+                  </View>
+
+                  <View style={[styles.dockDivider, { height: sp(15) }]} />
+
+                  <View style={[styles.dockCategories, { gap: narrowStage ? 1 : sp(2) }]} testID="control-hud-left-category-tabs">
+                    <Pressable
+                      accessibilityLabel="动作"
+                      accessibilityRole="tab"
+                      accessibilityState={{ selected: leftCategory === 'action' }}
+                      onPress={() => onLeftCategoryChange(leftCategory === 'action' ? 'policy' : 'action')}
+                      style={({ pressed }) => [
+                        styles.cardItemBtn,
+                        { minHeight: shortStage ? 26 : sp(30), paddingHorizontal: dockPadX },
+                        leftCategory === 'action' && { backgroundColor: activeSolidBg },
+                        pressed && styles.pressed,
+                      ]}
+                      testID="control-hud-category-action"
+                    >
+                      <Text numberOfLines={1} style={[styles.cardItemText, { fontSize: dockFont, lineHeight: dockLine }, leftCategory === 'action' && styles.cardItemTextActive]}>
+                        动作 ▾
+                      </Text>
+                    </Pressable>
+                  </View>
+
+                  {onTogglePrimaryDock ? (
+                    <>
+                      <View style={[styles.dockDivider, { height: sp(15) }]} />
+                      <Pressable
+                        accessibilityLabel="收起控制栏"
+                        accessibilityRole="button"
+                        accessibilityState={{ expanded: true }}
+                        onPress={onTogglePrimaryDock}
+                        style={({ pressed }) => [
+                          styles.dockFoldBtn,
+                          { height: shortStage ? 26 : sp(28), width: shortStage ? 22 : sp(24) },
+                          pressed && styles.pressed,
+                        ]}
+                        testID="control-hud-primary-dock-toggle"
+                      >
+                        <Ionicons color="#B8B8B8" name="chevron-back" size={narrowStage ? 13 : sp(14)} />
+                      </Pressable>
+                    </>
+                  ) : null}
+                </>
+              ) : (
                 <Pressable
-                  accessibilityLabel="动作"
-                  accessibilityRole="tab"
-                  accessibilityState={{ selected: leftCategory === 'action' }}
-                  onPress={() => onLeftCategoryChange(leftCategory === 'action' ? 'policy' : 'action')}
+                  accessibilityLabel="展开控制栏"
+                  accessibilityRole="button"
+                  accessibilityState={{ expanded: false }}
+                  onPress={onTogglePrimaryDock}
                   style={({ pressed }) => [
-                    styles.cardItemBtn,
-                    { minHeight: shortStage ? 26 : sp(30), paddingHorizontal: dockPadX },
-                    leftCategory === 'action' && { backgroundColor: activeSolidBg },
+                    styles.dockMotorBtn,
+                    { gap: sp(5), minHeight: shortStage ? 26 : sp(30), paddingHorizontal: sp(3) },
                     pressed && styles.pressed,
                   ]}
-                  testID="control-hud-category-action"
+                  testID="control-hud-primary-dock-toggle"
                 >
-                  <Text numberOfLines={1} style={[styles.cardItemText, { fontSize: dockFont, lineHeight: dockLine }, leftCategory === 'action' && styles.cardItemTextActive]}>
-                    动作 ▾
+                  <View style={[styles.motorDot, { borderRadius: sp(4), height: sp(7), width: sp(7) }, motorEnabled ? styles.motorDotArmed : styles.motorDotOff]} />
+                  <Text numberOfLines={1} style={[styles.cardItemText, { fontSize: dockFont, lineHeight: dockLine }, motorEnabled && styles.dockMotorTextArmed]}>
+                    {collapsedPostureLabel}
                   </Text>
+                  <Ionicons color="#B8B8B8" name="chevron-forward" size={narrowStage ? 13 : sp(14)} />
                 </Pressable>
-              </View>
+              )}
             </View>
 
-            {/* Right Dock: 抓拍 | 录屏 | 深度 | 双摄 | 切镜 | ^ */}
+            {/* Right Dock: Collapsible (抓拍 | 录屏 | 深度 | 双摄 | 切镜 | ›) */}
             <View
               style={[
                 styles.dockCard,
                 styles.dockCardShrinkable,
                 {
-                  gap: narrowStage ? 1 : sp(2),
+                  gap: cameraDockExpanded ? (narrowStage ? 1 : sp(2)) : sp(2),
                   minHeight: shortStage ? 34 : sp(38),
-                  paddingHorizontal: narrowStage ? 3 : sp(5),
+                  paddingHorizontal: cameraDockExpanded ? (narrowStage ? 3 : sp(5)) : sp(6),
                   paddingVertical: shortStage ? 2 : sp(3),
                 },
               ]}
               testID="control-hud-camera-rail"
             >
-              <Pressable
-                accessibilityLabel="拍照保存画面"
-                accessibilityRole="button"
-                onPress={onCapturePhoto}
-                style={({ pressed }) => [styles.cardItemBtn, { gap: sp(3), minHeight: shortStage ? 26 : sp(30), paddingHorizontal: camPadX }, pressed && styles.pressed]}
-                testID="control-hud-photo-capture"
-              >
-                <Ionicons color={INK} name="camera-outline" size={narrowStage ? 13 : sp(14)} />
-                {showCameraLabels ? <Text numberOfLines={1} style={[styles.cardItemText, { fontSize: dockFont, lineHeight: dockLine }]}>抓拍</Text> : null}
-              </Pressable>
+              {cameraDockExpanded ? (
+                <>
+                  <Pressable
+                    accessibilityLabel="拍照保存画面"
+                    accessibilityRole="button"
+                    onPress={onCapturePhoto}
+                    style={({ pressed }) => [styles.cardItemBtn, { gap: sp(3), minHeight: shortStage ? 26 : sp(30), paddingHorizontal: camPadX }, pressed && styles.pressed]}
+                    testID="control-hud-photo-capture"
+                  >
+                    <Ionicons color={INK} name="camera-outline" size={narrowStage ? 13 : sp(14)} />
+                    {showCameraLabels ? <Text numberOfLines={1} style={[styles.cardItemText, { fontSize: dockFont, lineHeight: dockLine }]}>抓拍</Text> : null}
+                  </Pressable>
 
-              <Pressable
-                accessibilityLabel={recordingActive ? '结束录屏' : '开始录屏'}
-                accessibilityRole="button"
-                accessibilityState={{ selected: recordingActive }}
-                onPress={onToggleRecord}
-                style={({ pressed }) => [
-                  styles.cardItemBtn,
-                  { gap: sp(3), minHeight: shortStage ? 26 : sp(30), paddingHorizontal: camPadX },
-                  recordingActive && styles.cardItemBtnDanger,
-                  pressed && styles.pressed,
-                ]}
-                testID="control-hud-record-toggle"
-              >
-                <Ionicons color={recordingActive ? '#FCA5A5' : INK} name={recordingActive ? 'stop-circle-outline' : 'videocam-outline'} size={narrowStage ? 13 : sp(14)} />
-                {showCameraLabels ? <Text numberOfLines={1} style={[styles.cardItemText, { fontSize: dockFont, lineHeight: dockLine }, recordingActive && styles.cardItemTextActive]}>录屏</Text> : null}
-              </Pressable>
+                  <Pressable
+                    accessibilityLabel={recordingActive ? '结束录屏' : '开始录屏'}
+                    accessibilityRole="button"
+                    accessibilityState={{ selected: recordingActive }}
+                    onPress={onToggleRecord}
+                    style={({ pressed }) => [
+                      styles.cardItemBtn,
+                      { gap: sp(3), minHeight: shortStage ? 26 : sp(30), paddingHorizontal: camPadX },
+                      recordingActive && styles.cardItemBtnDanger,
+                      pressed && styles.pressed,
+                    ]}
+                    testID="control-hud-record-toggle"
+                  >
+                    <Ionicons color={recordingActive ? '#FCA5A5' : INK} name={recordingActive ? 'stop-circle-outline' : 'videocam-outline'} size={narrowStage ? 13 : sp(14)} />
+                    {showCameraLabels ? <Text numberOfLines={1} style={[styles.cardItemText, { fontSize: dockFont, lineHeight: dockLine }, recordingActive && styles.cardItemTextActive]}>录屏</Text> : null}
+                  </Pressable>
 
-              <Pressable
-                accessibilityLabel={depthActive ? '关闭深度图叠层' : '开启深度图预览'}
-                accessibilityRole="button"
-                accessibilityState={{ selected: depthActive }}
-                onPress={onToggleDepth}
-                style={({ pressed }) => [
-                  styles.cardItemBtn,
-                  { gap: sp(3), minHeight: shortStage ? 26 : sp(30), paddingHorizontal: camPadX },
-                  depthActive && { backgroundColor: activeItemBg },
-                  pressed && styles.pressed,
-                ]}
-                testID="control-hud-depth-toggle"
-              >
-                <Ionicons color={depthActive ? activeIconTint : INK} name="radio-button-on-outline" size={narrowStage ? 13 : sp(14)} />
-                {showCameraLabels ? <Text numberOfLines={1} style={[styles.cardItemText, { fontSize: dockFont, lineHeight: dockLine }, depthActive && styles.cardItemTextActive]}>深度</Text> : null}
-              </Pressable>
+                  {onToggleMediaGallery ? (
+                    <Pressable
+                      accessibilityLabel={mediaGalleryOpen ? '关闭相册' : '打开相册'}
+                      accessibilityRole="button"
+                      accessibilityState={{ expanded: mediaGalleryOpen, selected: mediaGalleryOpen }}
+                      onPress={onToggleMediaGallery}
+                      style={({ pressed }) => [
+                        styles.cardItemBtn,
+                        { gap: sp(3), minHeight: shortStage ? 26 : sp(30), paddingHorizontal: camPadX },
+                        mediaGalleryOpen && { backgroundColor: activeItemBg },
+                        pressed && styles.pressed,
+                      ]}
+                      testID="control-hud-media-gallery"
+                    >
+                      {mediaGalleryThumbUri ? (
+                        <Image
+                          resizeMode="cover"
+                          source={{ uri: mediaGalleryThumbUri }}
+                          style={{ borderRadius: 3, height: narrowStage ? 14 : sp(15), width: narrowStage ? 14 : sp(15) }}
+                        />
+                      ) : (
+                        <Ionicons color={mediaGalleryOpen ? activeIconTint : INK} name="images-outline" size={narrowStage ? 13 : sp(14)} />
+                      )}
+                      {showCameraLabels ? (
+                        <Text numberOfLines={1} style={[styles.cardItemText, { fontSize: dockFont, lineHeight: dockLine }, mediaGalleryOpen && styles.cardItemTextActive]}>相册</Text>
+                      ) : null}
+                    </Pressable>
+                  ) : null}
 
-              <Pressable
-                accessibilityLabel={dualCameraEnabled ? '关闭双广角，切为单广角' : '开启双广角'}
-                accessibilityRole="button"
-                accessibilityState={{ selected: dualCameraEnabled }}
-                onPress={onToggleDualCamera}
-                style={({ pressed }) => [
-                  styles.cardItemBtn,
-                  { gap: sp(3), minHeight: shortStage ? 26 : sp(30), paddingHorizontal: camPadX },
-                  dualCameraEnabled && { backgroundColor: activeItemBg },
-                  pressed && styles.pressed,
-                ]}
-                testID="control-hud-camera-count-toggle"
-              >
-                <Ionicons color={dualCameraEnabled ? activeIconTint : INK} name={dualCameraEnabled ? 'albums-outline' : 'square-outline'} size={narrowStage ? 13 : sp(14)} />
-                {showCameraLabels ? <Text numberOfLines={1} style={[styles.cardItemText, { fontSize: dockFont, lineHeight: dockLine }, dualCameraEnabled && styles.cardItemTextActive]}>双摄</Text> : null}
-              </Pressable>
+                  <Pressable
+                    accessibilityLabel={depthActive ? '关闭深度图叠层' : '开启深度图预览'}
+                    accessibilityRole="button"
+                    accessibilityState={{ selected: depthActive }}
+                    onPress={onToggleDepth}
+                    style={({ pressed }) => [
+                      styles.cardItemBtn,
+                      { gap: sp(3), minHeight: shortStage ? 26 : sp(30), paddingHorizontal: camPadX },
+                      depthActive && { backgroundColor: activeItemBg },
+                      pressed && styles.pressed,
+                    ]}
+                    testID="control-hud-depth-toggle"
+                  >
+                    <Ionicons color={depthActive ? activeIconTint : INK} name="radio-button-on-outline" size={narrowStage ? 13 : sp(14)} />
+                    {showCameraLabels ? <Text numberOfLines={1} style={[styles.cardItemText, { fontSize: dockFont, lineHeight: dockLine }, depthActive && styles.cardItemTextActive]}>深度</Text> : null}
+                  </Pressable>
 
-              <Pressable
-                accessibilityLabel={`切换相机视角，当前${showMainFront ? '前视角' : '后视角'}`}
-                accessibilityRole="button"
-                accessibilityState={{ selected: !showMainFront }}
-                onPress={onSwapCamera}
-                style={({ pressed }) => [
-                  styles.cardIconOnlyBtn,
-                  { height: shortStage ? 26 : sp(28), width: shortStage ? 26 : sp(28) },
-                  !showMainFront && { backgroundColor: activeItemBg },
-                  pressed && styles.pressed,
-                ]}
-                testID="control-hud-camera-swap"
-              >
-                <Ionicons color={!showMainFront ? activeIconTint : '#D4D4D4'} name="camera-reverse-outline" size={narrowStage ? 13 : sp(14)} />
-              </Pressable>
+                  <Pressable
+                    accessibilityLabel={dualCameraEnabled ? '关闭双广角，切为单广角' : '开启双广角'}
+                    accessibilityRole="button"
+                    accessibilityState={{ selected: dualCameraEnabled }}
+                    onPress={onToggleDualCamera}
+                    style={({ pressed }) => [
+                      styles.cardItemBtn,
+                      { gap: sp(3), minHeight: shortStage ? 26 : sp(30), paddingHorizontal: camPadX },
+                      dualCameraEnabled && { backgroundColor: activeItemBg },
+                      pressed && styles.pressed,
+                    ]}
+                    testID="control-hud-camera-count-toggle"
+                  >
+                    <Ionicons color={dualCameraEnabled ? activeIconTint : INK} name={dualCameraEnabled ? 'albums-outline' : 'square-outline'} size={narrowStage ? 13 : sp(14)} />
+                    {showCameraLabels ? <Text numberOfLines={1} style={[styles.cardItemText, { fontSize: dockFont, lineHeight: dockLine }, dualCameraEnabled && styles.cardItemTextActive]}>双摄</Text> : null}
+                  </Pressable>
+
+                  <Pressable
+                    accessibilityLabel={`切换相机视角，当前${showMainFront ? '前视角' : '后视角'}`}
+                    accessibilityRole="button"
+                    accessibilityState={{ selected: !showMainFront }}
+                    onPress={onSwapCamera}
+                    style={({ pressed }) => [
+                      styles.cardIconOnlyBtn,
+                      { height: shortStage ? 26 : sp(28), width: shortStage ? 26 : sp(28) },
+                      !showMainFront && { backgroundColor: activeItemBg },
+                      pressed && styles.pressed,
+                    ]}
+                    testID="control-hud-camera-swap"
+                  >
+                    <Ionicons color={!showMainFront ? activeIconTint : '#D4D4D4'} name="camera-reverse-outline" size={narrowStage ? 13 : sp(14)} />
+                  </Pressable>
+
+                  {onToggleCameraDock ? (
+                    <Pressable
+                      accessibilityLabel="收起相机栏"
+                      accessibilityRole="button"
+                      accessibilityState={{ expanded: true }}
+                      onPress={onToggleCameraDock}
+                      style={({ pressed }) => [
+                        styles.dockFoldBtn,
+                        { height: shortStage ? 26 : sp(28), width: shortStage ? 22 : sp(24) },
+                        pressed && styles.pressed,
+                      ]}
+                      testID="control-hud-camera-dock-toggle"
+                    >
+                      <Ionicons color="#B8B8B8" name="chevron-forward" size={narrowStage ? 13 : sp(14)} />
+                    </Pressable>
+                  ) : null}
+                </>
+              ) : (
+                <Pressable
+                  accessibilityLabel="展开相机栏"
+                  accessibilityRole="button"
+                  accessibilityState={{ expanded: false }}
+                  onPress={onToggleCameraDock}
+                  style={({ pressed }) => [
+                    styles.cardItemBtn,
+                    { gap: sp(4), minHeight: shortStage ? 26 : sp(30), paddingHorizontal: sp(5) },
+                    recordingActive && styles.cardItemBtnDanger,
+                    pressed && styles.pressed,
+                  ]}
+                  testID="control-hud-camera-dock-toggle"
+                >
+                  <Ionicons color="#B8B8B8" name="chevron-back" size={narrowStage ? 13 : sp(14)} />
+                  {recordingActive ? <View style={styles.recordingDot} /> : null}
+                  <Ionicons color={recordingActive ? '#FCA5A5' : INK} name="camera-outline" size={narrowStage ? 13 : sp(14)} />
+                  {recordingActive && recordingDurationLabel ? (
+                    <Text numberOfLines={1} style={[styles.cardItemText, { fontSize: dockFont, lineHeight: dockLine }, styles.cardItemTextActive]}>
+                      {recordingDurationLabel}
+                    </Text>
+                  ) : null}
+                </Pressable>
+              )}
             </View>
           </View>
         ) : null}
 
         {/* Top-Left Vertical Spatial Telemetry Column (Own HUD layer at zIndex 7 / elevation 7 so modals & voice wing NEVER sit underneath it) */}
-        {!settingsMenu && !statusCardOpen && leftCategory !== 'action' && !(narrowStage && anyFloatingPanel) ? (
+        {leftTelemetryVisible ? (
           <View
             pointerEvents="box-none"
             style={[
               styles.leftTelemetryCol,
-              { left: edgeX, top: edgeTop, gap: voiceWingCompactTelemetry ? sp(2) : sp(4), maxWidth: Math.round(effectiveStageW * 0.46) },
+              { left: edgeX, top: edgeTop, gap: voiceWingCompactTelemetry ? sp(2) : sp(4), maxWidth: Math.round(effectiveStageW * 0.56) },
             ]}
             testID="control-hud-left-telemetry"
           >
@@ -1475,109 +1784,305 @@ export function controlLandscapeHud({
               </View>
             </View>
 
-            {/* Row 2: Hero Tabular Speed Readout */}
-            <View pointerEvents="none" style={styles.heroSpeedBlock} testID="control-hud-hero-speed">
-              <Text
-                style={[
-                  styles.heroSpeedNum,
-                  {
-                    fontSize: voiceWingCompactTelemetry ? 22 : shortStage ? 28 : compactStage ? 32 : sp(38),
-                    lineHeight: voiceWingCompactTelemetry ? 25 : shortStage ? 31 : compactStage ? 36 : sp(42),
-                  },
-                ]}
-              >
-                {heroSpeedText}
-              </Text>
-              <Text style={[styles.heroSpeedUnit, { fontSize: Math.max(10, sp(11.5)), lineHeight: sp(15) }]}>m/s</Text>
+            {/* Row 2: Hero Speed */}
+            <View style={[styles.heroSpeedRow, { gap: sp(8) }]}>
+              <View pointerEvents="none" style={styles.heroSpeedBlock} testID="control-hud-hero-speed">
+                <Text
+                  style={[
+                    styles.heroSpeedNum,
+                    {
+                      fontSize: voiceWingCompactTelemetry ? 22 : shortStage ? 28 : compactStage ? 32 : sp(38),
+                      lineHeight: voiceWingCompactTelemetry ? 25 : shortStage ? 31 : compactStage ? 36 : sp(42),
+                    },
+                  ]}
+                >
+                  {heroSpeedText}
+                </Text>
+                <Text style={[styles.heroSpeedUnit, { fontSize: Math.max(10, sp(11.5)), lineHeight: sp(15) }]}>m/s</Text>
+              </View>
             </View>
 
-            {/* Row 3: FSD-Style Active Mode Pill + Peer Motion Modes (平地 / 楼梯 / 高台 / 升降) */}
-            <View style={[styles.modeTerrainRow, { gap: sp(6) }]}>
-              <Pressable
-                accessibilityLabel={recoveryModeSelected ? '恢复模式' : `当前模式 ${activeModeLabel}`}
-                accessibilityRole="button"
-                onPress={bodyHeight?.active && onToggleBodyHeightPanel ? onToggleBodyHeightPanel : cycleLeftCategory}
-                style={({ pressed }) => [
-                  styles.fsdModeBadge,
-                  { paddingHorizontal: sp(7), paddingVertical: sp(2) },
-                  (connection === 'connected' || bodyHeight?.active || recoveryModeSelected) && {
-                    backgroundColor: activeItemBg,
-                    borderColor: activeBadgeBorder,
-                  },
-                  pressed && styles.pressed,
-                ]}
-                testID="control-hud-mode-header"
-              >
-                <Text numberOfLines={1} style={[styles.fsdModeText, { fontSize: Math.max(10, sp(11)), lineHeight: sp(15) }]}>
-                  {activeModeLabel}
-                </Text>
-              </Pressable>
-
-              <View style={[styles.terrainInlineRow, { gap: sp(2) }]}>
-                {visiblePolicies.map(option => (
+            {/* Row 3: Unified Inline Horizontal Accordion Pill ([ X式 ▸ | 平地 ▸ ]) */}
+            <View style={[styles.modeTerrainRow, { alignItems: 'flex-start', flexDirection: 'row' }]}>
+              <View style={[styles.hudAccordionPill, { gap: sp(4) }]}>
+                {showStancePicker ? (
+                  hudStanceExpanded ? (
+                    <View style={[styles.stanceInlineRow, { gap: sp(3) }]} testID="control-hud-mode-header">
+                      <View style={[styles.stanceInlineRow, { gap: sp(3) }]} testID="control-hud-stance-menu">
+                        {visibleStances.map(stanceId => {
+                          const selected = activeStance === stanceId;
+                          const stanceLabel = stanceId === 'elbow' ? '全肘' : 'X式';
+                          const disabled = stanceDisabled && !selected;
+                          return (
+                            <Pressable
+                              key={stanceId}
+                              accessibilityLabel={`切换形态${stanceLabel}`}
+                              accessibilityRole="button"
+                              accessibilityState={{ disabled, selected }}
+                              disabled={disabled}
+                              hitSlop={4}
+                              onPress={() => {
+                                if (selected) {
+                                  onToggleHudStanceExpanded?.();
+                                } else if (!stanceDisabled) {
+                                  if (bodyHeightPanelOpen && onToggleBodyHeightPanel) onToggleBodyHeightPanel();
+                                  onSelectStance?.(stanceId);
+                                }
+                              }}
+                              style={({ pressed }) => [
+                                styles.terrainGhostBtn,
+                                { paddingHorizontal: narrowStage ? 6 : sp(8), paddingVertical: sp(3) },
+                                selected && styles.terrainGhostBtnSelected,
+                                stanceDisabled && !selected && styles.disabled,
+                                pressed && styles.pressed,
+                              ]}
+                              testID={`control-hud-stance-${stanceId}`}
+                            >
+                              <Text
+                                numberOfLines={1}
+                                style={[
+                                  styles.terrainGhostText,
+                                  { fontSize: fMode, lineHeight: fModeLine },
+                                  selected && styles.terrainGhostTextSelected,
+                                ]}
+                              >
+                                {stanceLabel}
+                              </Text>
+                            </Pressable>
+                          );
+                        })}
+                        <Pressable
+                          accessibilityLabel="收起形态选择"
+                          accessibilityRole="button"
+                          hitSlop={4}
+                          onPress={onToggleHudStanceExpanded}
+                          style={({ pressed }) => [
+                            styles.terrainGhostBtn,
+                            { paddingHorizontal: sp(5), paddingVertical: sp(3) },
+                            pressed && styles.pressed,
+                          ]}
+                          testID="control-hud-stance-collapse"
+                        >
+                          <Text style={[styles.modeToggleText, { fontSize: fMode, lineHeight: fModeLine }]}>‹</Text>
+                        </Pressable>
+                      </View>
+                    </View>
+                  ) : (
+                    <Pressable
+                      accessibilityLabel={`切换形态，当前 ${stanceTriggerLabel}`}
+                      accessibilityRole="button"
+                      accessibilityState={{ expanded: false }}
+                      hitSlop={4}
+                      onPress={onToggleHudStanceExpanded}
+                      style={({ pressed }) => [
+                        styles.terrainGhostBtn,
+                        { paddingHorizontal: narrowStage ? 6 : sp(8), paddingVertical: sp(3) },
+                        pressed && styles.pressed,
+                      ]}
+                      testID="control-hud-mode-header"
+                    >
+                      <Text numberOfLines={1} style={[styles.fsdModeText, { fontSize: fMode, lineHeight: fModeLine }]}>
+                        {`${stanceTriggerLabel} ▸`}
+                      </Text>
+                    </Pressable>
+                  )
+                ) : (
                   <Pressable
-                    key={option.id}
-                    accessibilityHint={option.hint}
-                    accessibilityLabel={`运动模式${option.label}`}
+                    accessibilityLabel={recoveryModeSelected ? '恢复模式' : `当前模式 ${activeModeLabel}`}
                     accessibilityRole="button"
-                    accessibilityState={{ disabled: option.disabled || option.selected, selected: option.selected }}
-                    disabled={option.disabled || option.selected}
+                    hitSlop={4}
                     onPress={() => {
-                      if (!option.disabled && !option.selected) onSelectPolicy(option.id);
+                      if (bodyHeight?.active && onToggleBodyHeightPanel) {
+                        onToggleBodyHeightPanel();
+                      } else if (onToggleHudModesExpanded) {
+                        onToggleHudModesExpanded();
+                      } else {
+                        cycleLeftCategory();
+                      }
                     }}
                     style={({ pressed }) => [
                       styles.terrainGhostBtn,
-                      { paddingHorizontal: sp(6), paddingVertical: sp(2) },
-                      option.selected && styles.terrainGhostBtnSelected,
-                      option.disabled && !option.selected && styles.disabled,
+                      { paddingHorizontal: narrowStage ? 6 : sp(8), paddingVertical: sp(3) },
                       pressed && styles.pressed,
                     ]}
-                    testID={`control-hud-terrain-capsule-${option.id}`}
+                    testID="control-hud-mode-header"
                   >
-                    <Text
-                      numberOfLines={1}
-                      style={[
-                        styles.terrainGhostText,
-                        { fontSize: fMeta, lineHeight: fMetaLine },
-                        option.selected && styles.terrainGhostTextSelected,
-                      ]}
-                    >
-                      {option.label}
+                    <Text numberOfLines={1} style={[styles.fsdModeText, { fontSize: fMode, lineHeight: fModeLine }]}>
+                      {activeModeLabel}
                     </Text>
                   </Pressable>
-                ))}
-                {onToggleBodyHeightPanel ? (
-                  <Pressable
-                    accessibilityLabel={bodyHeight?.active ? '运动模式升降，已开启' : '运动模式升降'}
-                    accessibilityRole="button"
-                    accessibilityState={{ expanded: bodyHeightPanelOpen, selected: Boolean(bodyHeight?.active) || bodyHeightPanelOpen }}
-                    onPress={onToggleBodyHeightPanel}
-                    style={({ pressed }) => [
-                      styles.terrainGhostBtn,
-                      { paddingHorizontal: sp(6), paddingVertical: sp(2) },
-                      (Boolean(bodyHeight?.active) || bodyHeightPanelOpen) && styles.terrainGhostBtnSelected,
-                      pressed && styles.pressed,
-                    ]}
-                    testID="control-hud-terrain-capsule-height"
-                  >
-                    <Text
-                      numberOfLines={1}
-                      style={[
-                        styles.terrainGhostText,
-                        { fontSize: fMeta, lineHeight: fMetaLine },
-                        (Boolean(bodyHeight?.active) || bodyHeightPanelOpen) && styles.terrainGhostTextSelected,
-                      ]}
-                    >
-                      升降
-                    </Text>
-                  </Pressable>
+                )}
+
+                {modeItems.length > 0 ? (
+                  <>
+                    <View style={[styles.modeGroupDivider, { height: sp(14), marginHorizontal: sp(2) }]} />
+                    {hudModesExpanded && modeRows.length > 0 ? (
+                      <View style={[styles.stanceInlineRow, { gap: sp(3) }]}>
+                        <View style={[styles.terrainRowsCol, { gap: sp(3) }]}>
+                          {modeRows.map((row, rowIdx) => (
+                            <View
+                              key={rowIdx}
+                              style={[styles.terrainInlineRow, { gap: sp(3) }]}
+                              testID={`control-hud-terrain-row-${rowIdx}`}
+                            >
+                              {row.map(item => item.kind === 'policy' ? (
+                                <Pressable
+                                  key={item.option.id}
+                                  accessibilityHint={item.option.hint}
+                                  accessibilityLabel={`运动模式${item.option.label}`}
+                                  accessibilityRole="button"
+                                  accessibilityState={{ disabled: item.option.disabled || item.option.selected, selected: item.option.selected }}
+                                  disabled={item.option.disabled || item.option.selected}
+                                  hitSlop={4}
+                                  onPress={() => {
+                                    if (!item.option.disabled && !item.option.selected) onSelectPolicy(item.option.id);
+                                  }}
+                                  style={({ pressed }) => [
+                                    styles.terrainGhostBtn,
+                                    { paddingHorizontal: narrowStage ? 6 : sp(8), paddingVertical: sp(3) },
+                                    item.option.selected && styles.terrainGhostBtnSelected,
+                                    item.option.disabled && !item.option.selected && styles.disabled,
+                                    pressed && styles.pressed,
+                                  ]}
+                                  testID={`control-hud-terrain-capsule-${item.option.id}`}
+                                >
+                                  <Text
+                                    numberOfLines={1}
+                                    style={[
+                                      styles.terrainGhostText,
+                                      { fontSize: fMode, lineHeight: fModeLine },
+                                      item.option.selected && styles.terrainGhostTextSelected,
+                                    ]}
+                                  >
+                                    {item.option.label}
+                                  </Text>
+                                </Pressable>
+                              ) : (
+                                <Pressable
+                                  key="height"
+                                  accessibilityLabel={bodyHeight?.active ? '运动模式升降，已开启' : '运动模式升降'}
+                                  accessibilityRole="button"
+                                  accessibilityState={{ expanded: bodyHeightPanelOpen, selected: Boolean(bodyHeight?.active) || bodyHeightPanelOpen }}
+                                  hitSlop={4}
+                                  onPress={onToggleBodyHeightPanel}
+                                  style={({ pressed }) => [
+                                    styles.terrainGhostBtn,
+                                    { paddingHorizontal: narrowStage ? 6 : sp(8), paddingVertical: sp(3) },
+                                    (Boolean(bodyHeight?.active) || bodyHeightPanelOpen) && styles.terrainGhostBtnSelected,
+                                    pressed && styles.pressed,
+                                  ]}
+                                  testID="control-hud-terrain-capsule-height"
+                                >
+                                  <Text
+                                    numberOfLines={1}
+                                    style={[
+                                      styles.terrainGhostText,
+                                      { fontSize: fMode, lineHeight: fModeLine },
+                                      (Boolean(bodyHeight?.active) || bodyHeightPanelOpen) && styles.terrainGhostTextSelected,
+                                    ]}
+                                  >
+                                    升降
+                                  </Text>
+                                </Pressable>
+                              ))}
+                            </View>
+                          ))}
+                        </View>
+                        <Pressable
+                          accessibilityLabel="收起运动模式"
+                          accessibilityRole="button"
+                          accessibilityState={{ expanded: true }}
+                          hitSlop={4}
+                          onPress={onToggleHudModesExpanded}
+                          style={({ pressed }) => [
+                            styles.terrainGhostBtn,
+                            { paddingHorizontal: sp(5), paddingVertical: sp(3) },
+                            pressed && styles.pressed,
+                          ]}
+                          testID="control-hud-mode-drawer-toggle"
+                        >
+                          <Text style={[styles.modeToggleText, { fontSize: fMode, lineHeight: fModeLine }]}>‹</Text>
+                        </Pressable>
+                      </View>
+                    ) : (
+                      <Pressable
+                        accessibilityLabel="展开运动模式"
+                        accessibilityRole="button"
+                        accessibilityState={{ expanded: false }}
+                        hitSlop={4}
+                        onPress={onToggleHudModesExpanded}
+                        style={({ pressed }) => [
+                          styles.terrainGhostBtn,
+                          { paddingHorizontal: narrowStage ? 6 : sp(8), paddingVertical: sp(3) },
+                          pressed && styles.pressed,
+                        ]}
+                        testID="control-hud-mode-drawer-toggle"
+                      >
+                        <Text numberOfLines={1} style={[styles.fsdModeText, { fontSize: fMode, lineHeight: fModeLine }]}>
+                          {`${modeTriggerLabel} ▸`}
+                        </Text>
+                      </Pressable>
+                    )}
+                  </>
                 ) : null}
               </View>
             </View>
 
-            {/* Row 4: Iconic White-Framed Speed Limit Sign + Minimal Status Glyphs (auto-folds while flush-left voice wing is open on compact/short phones) */}
+            {!voiceWingCompactTelemetry && (lingtuControlBadge || lingtuControlCue) ? (
+              <View style={[styles.microStatusRow, { gap: sp(6), marginTop: sp(4) }]} testID="control-hud-lingtu-state">
+                {lingtuControlBadge ? (
+                  <View
+                    style={[
+                      styles.microTag,
+                      lingtuControlBadge.tone === 'error' && styles.microTagDanger,
+                      lingtuControlBadge.tone === 'warn' && styles.microTagWarn,
+                    ]}
+                    testID="control-hud-lingtu-owner"
+                  >
+                    <View
+                      style={[
+                        styles.microDot,
+                        lingtuControlBadge.tone === 'error'
+                          ? styles.microDotError
+                          : lingtuControlBadge.tone === 'warn'
+                            ? styles.microDotWarn
+                            : lingtuControlBadge.tone === 'ok'
+                              ? styles.microDotArmed
+                              : styles.microDotOff,
+                      ]}
+                    />
+                    <Text
+                      numberOfLines={1}
+                      style={[
+                        styles.microTagText,
+                        { fontSize: Math.max(9.5, sp(10.5)), lineHeight: sp(13) },
+                        lingtuControlBadge.tone === 'error' && { color: '#FCA5A5' },
+                        lingtuControlBadge.tone === 'warn' && { color: '#FDE68A' },
+                      ]}
+                    >
+                      {lingtuControlBadge.label}
+                    </Text>
+                  </View>
+                ) : null}
+                {lingtuControlCue ? (
+                  <View style={[styles.microTag, styles.microTagWarn]} testID="control-hud-lingtu-cue">
+                    <Text numberOfLines={1} style={[styles.microTagText, { color: '#FDE68A', fontSize: Math.max(9.5, sp(10.5)), lineHeight: sp(13) }]}>
+                      {lingtuControlCue.label}
+                    </Text>
+                  </View>
+                ) : null}
+              </View>
+            ) : null}
+
+            {!voiceWingCompactTelemetry && hasLingtuLeftRail && !hasVoiceOverlay && !anyFloatingPanel && !confirmation ? (
+              <View pointerEvents="box-none" style={{ marginTop: sp(6) }} testID="control-lingtu-overlay">
+                {lingtuPanel}
+              </View>
+            ) : null}
+
+            {/* Row 5: Speed Limit Sign Below Lingtu Strip */}
             {!voiceWingCompactTelemetry ? (
-              <View style={[styles.speedSignRow, { gap: sp(8), marginTop: sp(2) }]}>
+              <View style={[styles.speedSignRow, { gap: sp(7), marginTop: sp(4) }]}>
                 <Pressable
                   accessibilityLabel={`调节速度限制，当前 ${speedMode === 'high' ? '高速 ' : ''}${speedLimitClamped}%`}
                   accessibilityRole="button"
@@ -1585,7 +2090,7 @@ export function controlLandscapeHud({
                   onPress={onToggleSpeedLimitExpanded}
                   style={({ pressed }) => [
                     styles.speedSignOuter,
-                    { minWidth: sp(40), paddingHorizontal: sp(5), paddingVertical: sp(2.5) },
+                    { minWidth: sp(36), paddingHorizontal: sp(4.5), paddingVertical: sp(2) },
                     speedMode === 'high' && styles.speedSignHigh,
                     speedLimitExpanded && { borderColor: isBlueAccent ? FSD_BLUE : '#F2F2F2' },
                     pressed && styles.pressed,
@@ -1600,42 +2105,19 @@ export function controlLandscapeHud({
                   </Text>
                 </Pressable>
 
-                <View style={[styles.microStatusCol, { gap: sp(2) }]}>
-                  <View style={[styles.microStatusRow, { gap: sp(5) }]}>
-                    <View style={[styles.microDot, motorEnabled ? styles.microDotArmed : styles.microDotOff]} />
-                    <Text numberOfLines={1} style={[styles.microStatusText, { fontSize: fMeta, lineHeight: fMetaLine }]}>
-                      {motorEnabled === true ? '电机已使能' : motorEnabled === false ? '电机未使能' : '待连接'}
-                    </Text>
+                {inputSource === 'physical' ? (
+                  <View style={styles.microTag} testID="control-hud-physical-mode">
+                    <Ionicons color={INK} name="game-controller-outline" size={sp(10)} />
+                    <Text numberOfLines={1} style={[styles.microTagText, { fontSize: Math.max(9.5, sp(10.5)), lineHeight: sp(13) }]}>实体摇杆</Text>
                   </View>
-                  {showLocalControl || showUnlocked || inputSource === 'physical' ? (
-                    <View style={[styles.microStatusRow, { gap: sp(6) }]}>
-                      {showLocalControl ? (
-                        <View style={styles.microTag} testID="control-hud-local-control">
-                          <Text numberOfLines={1} style={[styles.microTagText, { fontSize: Math.max(9.5, sp(10.5)), lineHeight: sp(13) }]}>本设备控制</Text>
-                        </View>
-                      ) : null}
-                      {showUnlocked ? (
-                        <View style={styles.microTag} testID="control-hud-unlocked">
-                          <Ionicons color={EMERALD_INK} name="lock-open-outline" size={sp(10)} />
-                          <Text numberOfLines={1} style={[styles.microTagText, { fontSize: Math.max(9.5, sp(10.5)), lineHeight: sp(13) }]}>设备已解锁</Text>
-                        </View>
-                      ) : null}
-                      {inputSource === 'physical' ? (
-                        <View style={styles.microTag} testID="control-hud-physical-mode">
-                          <Ionicons color={INK} name="game-controller-outline" size={sp(10)} />
-                          <Text numberOfLines={1} style={[styles.microTagText, { fontSize: Math.max(9.5, sp(10.5)), lineHeight: sp(13) }]}>实体摇杆</Text>
-                        </View>
-                      ) : null}
-                    </View>
-                  ) : null}
-                </View>
+                ) : null}
               </View>
             ) : null}
           </View>
         ) : null}
 
         {/* Floating Speed Limit Adjuster Popover (zIndex 9 / elevation 9, bounded strictly below Row 4 speed sign) */}
-        {speedLimitExpanded && !settingsMenu && !statusCardOpen && !hasVoiceOverlay && !anyFloatingPanel && leftCategory === 'policy' ? (
+        {speedLimitExpanded && !settingsMenu && !statusCardOpen && !hasVoiceOverlay && !hasLingtuOverlay && !anyFloatingPanel && leftCategory === 'policy' ? (
           <View
             style={[
               styles.speedBarFloating,
@@ -1740,6 +2222,7 @@ export function controlLandscapeHud({
               faulted: runtimeState?.faultStatus === 'active',
               leased: bodyHeightLeased,
               remoteControlled,
+              remoteAvoidControlled,
               otherDeviceControlled,
               moving: bodyHeightMoving,
               busy: bodyHeightBusy,
@@ -1769,13 +2252,16 @@ export function controlLandscapeHud({
                 onOpenJointStatus,
                 onStop,
                 stopDisabled,
+                onClearFault: onFaultPanelClear ?? onClearFault,
+                clearFaultDisabled: !clearFaultReady,
+                clearFaultConfirming,
               }) : null}
             </ScrollView>
           </View>
         ) : null}
 
         {/* Flush-Left Airy Liquid-Glass Voice Wing (Stationary Background, Strictly Below Top Telemetry & Above Bottom Dock) */}
-        {hasVoiceOverlay && !settingsMenu && !statusCardOpen ? (
+        {hasVoiceOverlay && !settingsMenu && !statusCardOpen && !hasMediaGalleryOverlay && !hasLingtuMapPickerOverlay ? (
           <View
             pointerEvents="box-none"
             style={[
@@ -1884,25 +2370,42 @@ export function controlLandscapeHud({
           </>
         ) : null}
 
-        {hasLingtuOverlay && !settingsMenu && !statusCardOpen ? (
+        {hasMediaGalleryOverlay && !settingsMenu && !statusCardOpen ? (
           <>
             <Pressable
-              accessibilityLabel="关闭导航模式背景"
+              accessibilityLabel="关闭相册背景"
               accessibilityRole="button"
               onPress={event => {
-                if (!event || event.target === event.currentTarget) onToggleLingtuPanel?.();
+                if (!event || event.target === event.currentTarget) onToggleMediaGallery?.();
               }}
               style={styles.statusBackdrop}
-              testID="control-lingtu-backdrop"
+              testID="control-media-gallery-backdrop"
             />
             <View
               pointerEvents="box-none"
-              style={[styles.lingtuPanelOverlay, { right: edgeX, top: topBarClearance + sp(4) }]}
-              testID="control-lingtu-overlay"
+              style={[styles.statusCardOverlay, { bottom: statusOverlayBottom, top: statusOverlayTop }]}
+              testID="control-media-gallery-overlay"
             >
-              {lingtuPanel}
+              {mediaGalleryOverlay}
             </View>
           </>
+        ) : null}
+
+        {hasLingtuMapPickerOverlay && !settingsMenu && !statusCardOpen && !hasMediaGalleryOverlay ? (
+          <View
+            style={[
+              styles.mapPickerFullScreenOverlay,
+              {
+                top: -insets.top,
+                right: -insets.right,
+                bottom: -insets.bottom,
+                left: -insets.left,
+              },
+            ]}
+            testID="control-lingtu-map-picker-overlay"
+          >
+            {lingtuMapPickerOverlay}
+          </View>
         ) : null}
 
         {settingsMenu ? (
@@ -2093,6 +2596,8 @@ export function controlLandscapeHud({
             ]}
             testID="control-telemetry"
           >
+            {!hasLingtuMapPickerOverlay ? (
+              <>
             <Pressable
               accessibilityLabel={connection === 'connected' ? `${cleanRobotName} 已连接` : isConnecting ? '正在连接机器狗' : '连接机器狗'}
               accessibilityRole="button"
@@ -2103,7 +2608,7 @@ export function controlLandscapeHud({
                 styles.bareTopItem,
                 connection !== 'connected' && [
                   styles.connectCtaPill,
-                  { borderRadius: sp(14), minHeight: sp(28), paddingHorizontal: ultraNarrowStage ? sp(8) : sp(10), paddingVertical: sp(3) },
+                  { borderRadius: sp(10), paddingHorizontal: sp(2), paddingVertical: sp(2) },
                 ],
                 { gap: sp(4) },
                 pressed && styles.pressed,
@@ -2129,7 +2634,7 @@ export function controlLandscapeHud({
               ) : null}
             </Pressable>
 
-            {connection === 'disconnected' && onReconnect ? (
+            {connection === 'disconnected' && !isConnecting && onReconnect ? (
               <Pressable
                 accessibilityLabel="立即重连"
                 accessibilityRole="button"
@@ -2188,58 +2693,7 @@ export function controlLandscapeHud({
               </View>
             ) : null}
 
-            {onToggleLingtuPanel ? (
-              <Pressable
-                accessibilityLabel={`导航模式 ${lingtuModeLabel ?? '避障遥控'}`}
-                accessibilityRole="button"
-                accessibilityState={{ expanded: lingtuPanelOpen }}
-                onPress={onToggleLingtuPanel}
-                style={({ pressed }) => [
-                  styles.statusEntryPill,
-                  {
-                    borderRadius: sp(14),
-                    gap: sp(4),
-                    minHeight: sp(28),
-                    paddingHorizontal: ultraNarrowStage ? sp(7) : sp(9),
-                    paddingVertical: sp(3),
-                  },
-                  lingtuModeTone === 'estop' && styles.lingtuPillEstop,
-                  (lingtuPanelOpen || lingtuModeTone === 'active') && lingtuModeTone !== 'estop' && {
-                    backgroundColor: activeItemBg,
-                    borderColor: activeBadgeBorder,
-                  },
-                  pressed && styles.pressed,
-                ]}
-                testID="control-hud-lingtu-mode"
-              >
-                <View
-                  style={[
-                    styles.statusEntryDot,
-                    {
-                      backgroundColor: lingtuModeTone === 'estop'
-                        ? RED_ESTOP
-                        : lingtuModeTone === 'active'
-                          ? (isBlueAccent ? FSD_BLUE : EMERALD_DOT)
-                          : EMERALD_DOT,
-                    },
-                  ]}
-                />
-                <Text
-                  numberOfLines={1}
-                  style={[
-                    styles.statusEntryLabel,
-                    { fontSize: fMeta, lineHeight: fMetaLine },
-                    lingtuModeTone === 'estop' && { color: '#FCA5A5' },
-                    lingtuPanelOpen && lingtuModeTone !== 'estop' && { color: activeIconTint },
-                  ]}
-                >
-                  {lingtuModeLabel ?? '避障遥控'}
-                </Text>
-                <Ionicons color={lingtuPanelOpen ? activeIconTint : MUTED} name={lingtuPanelOpen ? 'chevron-up' : 'chevron-down'} size={sp(12)} />
-              </Pressable>
-            ) : null}
-
-            {/* Prominent Frosted Status Card Trigger (状态 · 55.4V · 36°C ▾) — toggles floating Status Bento Card */}
+            {/* Bare Floating Status Trigger (状态 · 55.4V · 36°C ▾) — toggles floating Status Bento Card */}
             <Pressable
               accessibilityLabel={`设备状态 ${statusMetricText}`}
               accessibilityRole="button"
@@ -2248,13 +2702,13 @@ export function controlLandscapeHud({
               style={({ pressed }) => [
                 styles.statusEntryPill,
                 {
-                  borderRadius: sp(14),
+                  borderRadius: sp(10),
                   gap: sp(4),
                   minHeight: sp(28),
-                  paddingHorizontal: ultraNarrowStage ? sp(7) : sp(9),
+                  paddingHorizontal: ultraNarrowStage ? sp(3) : sp(4),
                   paddingVertical: sp(3),
                 },
-                statusCardOpen && { backgroundColor: activeItemBg, borderColor: activeBadgeBorder },
+                statusCardOpen && { backgroundColor: activeItemBg },
                 pressed && styles.pressed,
               ]}
               testID="control-hud-open-status"
@@ -2290,6 +2744,8 @@ export function controlLandscapeHud({
               ) : null}
               <Ionicons color={statusCardOpen ? activeIconTint : MUTED} name={statusCardOpen ? 'chevron-up' : 'chevron-down'} size={sp(12)} />
             </Pressable>
+              </>
+            ) : null}
 
             {/* Isolated High-Contrast Unobstructed Red E-Stop Safety Pill (NEVER occluded, separated from Status/Settings!) */}
             <Pressable
@@ -2371,22 +2827,30 @@ const styles = StyleSheet.create({
   batteryInlineText: { color: '#F2F2F2', fontVariant: ['tabular-nums'], fontWeight: '600', ...TEXT_SHADOW },
   batteryMutedText: { color: 'rgba(255, 255, 255, 0.58)' },
 
+  heroSpeedRow: { alignItems: 'center', flexDirection: 'row' },
   heroSpeedBlock: { alignItems: 'baseline', flexDirection: 'row', gap: 4, marginTop: 1 },
   heroSpeedNum: { color: '#FFFFFF', fontVariant: ['tabular-nums'], fontWeight: '300', letterSpacing: -1, ...TEXT_SHADOW },
   heroSpeedUnit: { color: 'rgba(255, 255, 255, 0.66)', fontWeight: '600', letterSpacing: 0.5, ...TEXT_SHADOW },
 
-  modeTerrainRow: { alignItems: 'center', flexDirection: 'row', gap: 6, marginTop: 2 },
+  modeTerrainRow: { alignItems: 'flex-start', flexDirection: 'row', marginTop: 2 },
+  hudAccordionPill: {
+    alignItems: 'center',
+    flexDirection: 'row',
+    flexWrap: 'nowrap',
+  },
+  modeHeaderRow: { alignItems: 'center', flexDirection: 'row' },
+  modeToggleText: { color: 'rgba(255, 255, 255, 0.78)', fontWeight: '600', ...TEXT_SHADOW },
+  stanceInlineRow: { alignItems: 'center', flexDirection: 'row' },
+  modeGroupDivider: { backgroundColor: 'rgba(255, 255, 255, 0.22)', width: 1 },
   fsdModeBadge: {
     alignItems: 'center',
-    backgroundColor: 'rgba(255, 255, 255, 0.10)',
-    borderColor: 'rgba(255, 255, 255, 0.18)',
     borderRadius: 6,
-    borderWidth: 1,
     justifyContent: 'center',
   },
-  fsdModeText: { color: '#F2F2F2', fontWeight: '700', ...TEXT_SHADOW },
-  terrainInlineRow: { alignItems: 'center', flexDirection: 'row', gap: 2 },
-  terrainGhostBtn: { alignItems: 'center', borderRadius: 6, justifyContent: 'center' },
+  fsdModeText: { color: '#F2F2F2', fontWeight: '600', ...TEXT_SHADOW },
+  terrainRowsCol: { alignItems: 'flex-start', flexShrink: 1 },
+  terrainInlineRow: { alignItems: 'center', flexDirection: 'row', flexWrap: 'nowrap', gap: 2 },
+  terrainGhostBtn: { alignItems: 'center', borderRadius: 7, justifyContent: 'center' },
   terrainGhostBtnSelected: { backgroundColor: 'rgba(255, 255, 255, 0.18)' },
   terrainGhostText: { color: 'rgba(255, 255, 255, 0.64)', fontWeight: '500', ...TEXT_SHADOW },
   terrainGhostTextSelected: { color: '#FFFFFF', fontWeight: '700' },
@@ -2411,6 +2875,8 @@ const styles = StyleSheet.create({
   microStatusRow: { alignItems: 'center', flexDirection: 'row', gap: 5 },
   microDot: { borderRadius: 3.5, height: 7, width: 7 },
   microDotArmed: { backgroundColor: EMERALD_DOT },
+  microDotWarn: { backgroundColor: '#F59E0B' },
+  microDotError: { backgroundColor: RED_ESTOP },
   microDotOff: { backgroundColor: 'rgba(255, 255, 255, 0.36)' },
   microStatusText: { color: 'rgba(255, 255, 255, 0.86)', fontWeight: '500', ...TEXT_SHADOW },
   microTag: {
@@ -2424,6 +2890,14 @@ const styles = StyleSheet.create({
     paddingHorizontal: 5,
     paddingVertical: 1,
   },
+  microTagWarn: {
+    backgroundColor: 'rgba(180, 83, 9, 0.34)',
+    borderColor: 'rgba(245, 158, 11, 0.45)',
+  },
+  microTagDanger: {
+    backgroundColor: 'rgba(185, 28, 28, 0.34)',
+    borderColor: 'rgba(239, 68, 68, 0.50)',
+  },
   microTagText: { color: '#EAEAEA', fontWeight: '500' },
 
   /* Top-Right Bare Floating HUD (Zero dark/red pill boxes) */
@@ -2431,14 +2905,25 @@ const styles = StyleSheet.create({
   bareTopItem: { alignItems: 'center', flexDirection: 'row', gap: 5 },
   statusEntryPill: {
     alignItems: 'center',
-    backgroundColor: 'rgba(28, 28, 28, 0.78)',
-    borderColor: 'rgba(255, 255, 255, 0.22)',
-    borderRadius: 14,
-    borderWidth: 1,
+    backgroundColor: 'transparent',
+    borderRadius: 10,
     flexDirection: 'row',
     flexShrink: 0,
     gap: 4,
     justifyContent: 'center',
+  },
+  glassModePill: {
+    alignItems: 'center',
+    backgroundColor: 'rgba(15, 17, 20, 0.56)',
+    borderRadius: 14,
+    flexDirection: 'row',
+    flexShrink: 0,
+    gap: 4,
+    justifyContent: 'center',
+    overflow: 'hidden',
+  },
+  glassModePillEstop: {
+    backgroundColor: 'rgba(217, 45, 32, 0.38)',
   },
   statusEntryDot: { borderRadius: 3, height: 6, width: 6 },
   statusEntryLabel: { color: '#FFFFFF', fontWeight: '600', ...TEXT_SHADOW },
@@ -2448,9 +2933,7 @@ const styles = StyleSheet.create({
   bareFaultText: { color: '#FCA5A5', fontVariant: ['tabular-nums'], fontWeight: '700', ...TEXT_SHADOW },
   connectionDot: { backgroundColor: '#6B6B6B', borderRadius: 4, height: 7, width: 7 },
   connectCtaPill: {
-    backgroundColor: 'rgba(24, 24, 24, 0.84)',
-    borderColor: 'rgba(255, 255, 255, 0.22)',
-    borderWidth: 1,
+    backgroundColor: 'transparent',
   },
   connectedDot: { backgroundColor: EMERALD_DOT },
   readonlyDot: { backgroundColor: '#F59E0B' },
@@ -2458,10 +2941,7 @@ const styles = StyleSheet.create({
   recordingDot: { backgroundColor: RED_ESTOP, borderRadius: 3, height: 6, width: 6 },
   bareEstopBtn: {
     alignItems: 'center',
-    backgroundColor: 'rgba(185, 28, 28, 0.24)',
-    borderColor: 'rgba(239, 68, 68, 0.60)',
-    borderRadius: 15,
-    borderWidth: 1,
+    backgroundColor: 'transparent',
     flexDirection: 'row',
     flexShrink: 0,
     gap: 5,
@@ -2469,9 +2949,8 @@ const styles = StyleSheet.create({
     minHeight: 30,
   },
   bareEstopDisabled: {
-    backgroundColor: 'rgba(127, 29, 29, 0.14)',
-    borderColor: 'rgba(239, 68, 68, 0.22)',
-    opacity: 1,
+    backgroundColor: 'transparent',
+    opacity: 0.48,
   },
   stopRing: {
     alignItems: 'center',
@@ -2542,9 +3021,9 @@ const styles = StyleSheet.create({
   dashboardOverlay: { ...StyleSheet.absoluteFill, elevation: 7, zIndex: 7 },
   hiddenBehindPopover: { opacity: 0 },
   statusBackdrop: { backgroundColor: 'rgba(12, 12, 12, 0.44)', bottom: 0, elevation: 12, left: 0, position: 'absolute', right: 0, top: 0, zIndex: 12 },
+  transparentBackdrop: { backgroundColor: 'transparent', bottom: 0, elevation: 12, left: 0, position: 'absolute', right: 0, top: 0, zIndex: 12 },
   statusCardOverlay: { alignItems: 'center', elevation: 13, justifyContent: 'center', left: 0, overflow: 'hidden', paddingHorizontal: 12, position: 'absolute', right: 0, zIndex: 13 },
-  lingtuPanelOverlay: { elevation: 13, position: 'absolute', zIndex: 13 },
-  lingtuPillEstop: { backgroundColor: 'rgba(217, 45, 32, 0.24)', borderColor: 'rgba(239, 68, 68, 0.55)' },
+  mapPickerFullScreenOverlay: { ...StyleSheet.absoluteFill, backgroundColor: '#000000', elevation: 14, zIndex: 14 },
   settingsLayer: { ...StyleSheet.absoluteFill, elevation: 15, zIndex: 15 },
   settingsBackdrop: { backgroundColor: 'rgba(12, 12, 12, 0.44)', bottom: 0, elevation: 1, left: 0, position: 'absolute', right: 0, top: 0, zIndex: 1 },
 
@@ -2646,6 +3125,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 8,
   },
   cardItemBtnDanger: { backgroundColor: 'rgba(220, 38, 38, 0.42)' },
+  dockFoldBtn: { alignItems: 'center', borderRadius: 7, justifyContent: 'center' },
   cardIconOnlyBtn: {
     alignItems: 'center',
     borderRadius: 8,

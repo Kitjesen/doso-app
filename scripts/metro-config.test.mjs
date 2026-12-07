@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import path from 'node:path';
 import test from 'node:test';
 import vm from 'node:vm';
 
@@ -15,6 +16,7 @@ test('production transforms keep deterministic cacheVersion per EXPO_PUBLIC_* en
       process: { env: { NODE_ENV: mode, ...extraEnv } },
       require(name) {
         if (name === 'node:crypto') return { createHash };
+        if (name === 'node:path') return path;
         assert.equal(name, 'expo/metro-config');
         return {
           getDefaultConfig(root) {

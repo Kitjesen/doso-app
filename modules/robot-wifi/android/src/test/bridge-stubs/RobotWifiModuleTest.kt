@@ -246,6 +246,7 @@ private fun testBackwardsCompatibilityScanAndJoin() {
   )
   val alreadyPromise = invokeJoin(module, "DOSOrobotics", "dosorobotics")
   assertEq(alreadyPromise.value, "already", "join already over 5G+wifi")
+  assertEq(ctx.connectivity.boundNetwork, null, "already-joined OS Wi-Fi does not hijack process binding")
 
   // Invalid short WPA2 passphrase rejected cleanly
   val shortPassPromise = invokeJoin(module, "DOSO-NEW01", "12345")
@@ -271,6 +272,45 @@ private fun testBackwardsCompatibilityScanAndJoin() {
   assertEq(ctx.connectivity.boundNetwork, null, "process unbound on release")
   assertEq(invokeJoinedHotspotSsid(module), null, "joinedHotspotSsid cleared on release")
   assertEq(ctx.connectivity.unregisteredCallbacks, 1, "callback unregistered on release")
+
+  // Transient outdoor RF fade: onLost unbinds without immediately unregistering the NetworkCallback,
+  // and onAvailable within the grace window cancels release and re-binds the new network.
+  Looper.main.reset()
+  val outdoorPromise = invokeJoin(module, "DOSO-OUTDOOR", "dosorobotics")
+  val outdoorCallback = ctx.connectivity.lastCallback!!
+  val net1 = Network("outdoor-net-1")
+  val net2 = Network("outdoor-net-2")
+  val staleNet = Network("outdoor-stale")
+  outdoorCallback.onAvailable(net1)
+  assertEq(outdoorPromise.value, "joined", "outdoor join succeeded")
+  assertEq(ctx.connectivity.boundNetwork, net1, "bound to net1")
+  val unregisteredBeforeFade = ctx.connectivity.unregisteredCallbacks
+  outdoorCallback.onLost(staleNet)
+  assertEq(ctx.connectivity.boundNetwork, net1, "stale network loss ignored")
+  outdoorCallback.onLost(net1)
+  assertEq(ctx.connectivity.boundNetwork, null, "process unbound during RF fade")
+  assertEq(invokeJoinedHotspotSsid(module), null, "joinedHotspotSsid cleared while unbound")
+  assertEq(ctx.connectivity.unregisteredCallbacks, unregisteredBeforeFade, "callback kept alive during grace window")
+  assertEq(Looper.main.delayedTasks.size, 1, "grace release scheduled")
+  assertEq(Looper.main.delayedTasks.single().delayMs, 20_000L, "20s grace window scheduled")
+  // Duplicate onLost does not stack extra timers
+  outdoorCallback.onLost(net1)
+  assertEq(Looper.main.delayedTasks.size, 1, "duplicate onLost keeps single grace timer")
+  // Re-association within grace window cancels timer and re-binds to net2
+  outdoorCallback.onAvailable(net2)
+  assertEq(Looper.main.delayedTasks.size, 0, "onAvailable cancels pending grace release")
+  assertEq(ctx.connectivity.boundNetwork, net2, "process re-bound to net2")
+  assertEq(invokeJoinedHotspotSsid(module), "DOSO-OUTDOOR", "joinedHotspotSsid restored on recovery")
+  assertEq(ctx.connectivity.unregisteredCallbacks, unregisteredBeforeFade, "callback still registered after recovery")
+  // Stale onLost for net1 after net2 took over must be ignored
+  outdoorCallback.onLost(net1)
+  assertEq(ctx.connectivity.boundNetwork, net2, "stale net1 loss ignored after net2 re-bind")
+  // Sustained loss past grace window releases callback cleanly
+  outdoorCallback.onLost(net2)
+  assertEq(Looper.main.delayedTasks.size, 1, "sustained loss schedules grace release")
+  assertTrue(Looper.main.runNextDelayed(), "grace timer fired")
+  assertEq(ctx.connectivity.unregisteredCallbacks, unregisteredBeforeFade + 1, "callback unregistered after grace expires")
+  assertEq(invokeJoinedHotspotSsid(module), null, "joinedHotspotSsid null after grace expiry")
 
   // Open hotspot (null passphrase) omits WPA2 passphrase on WifiNetworkSpecifier
   val joinOpenPromise = invokeJoin(module, "DOSO-OPEN", null)

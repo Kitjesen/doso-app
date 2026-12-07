@@ -1,0 +1,1509 @@
+import { useCallback, useEffect, useMemo, useRef, useState, type ComponentType } from 'react';
+import { Image, Pressable, ScrollView, StyleSheet, View } from 'react-native';
+
+import { Text } from './AppText';
+import {
+  PointCloudMapView,
+  renderPointCloudThumbnailDataUri,
+  type PickedPointCloudTarget,
+} from './PointCloudMapView';
+import type { ControlAccentTone } from '../features/control/controlPreferences';
+import type { LingtuControlController } from '../features/control/useLingtuControl';
+import {
+  compressLingtuPointCloud,
+  type LingtuMapMinimap,
+  type LingtuMapPointCloud,
+  type LingtuSavedMapSummary,
+} from '../services/lingtuControl';
+
+type IoniconsComponent = ComponentType<{
+  color?: string;
+  name: string;
+  size?: number;
+}>;
+
+let cachedIonicons: IoniconsComponent | null | undefined;
+function getIonicons(): IoniconsComponent | null {
+  if (cachedIonicons !== undefined) return cachedIonicons;
+  try {
+    const mod = require('@expo/vector-icons') as { Ionicons?: IoniconsComponent };
+    cachedIonicons = mod.Ionicons ?? null;
+  } catch {
+    cachedIonicons = null;
+  }
+  return cachedIonicons;
+}
+
+// Aligned to LingTu 2026-12-04 dark MapGallery, adapted for pure-black zero-blue G20 OLED
+const PAGE_BG = '#000000';
+const DRAWER_BG = 'rgba(16, 16, 16, 0.94)';
+const ROW_SELECTED_BG = '#1F1F1F';
+const THUMB_BG = '#090909';
+const FLOAT_BG = 'rgba(18, 18, 18, 0.86)';
+const FLOAT_ACTIVE_BG = '#2E2E2E';
+const ICON_BG = '#1E1E1E';
+const HAIRLINE = 'rgba(255, 255, 255, 0.08)';
+const INK = '#FFFFFF';
+const INK_BODY = '#E5E5E5';
+const INK_SOFT = '#BDBDBD';
+const MUTED = '#8A8A8A';
+const CAPTION = '#666666';
+const GREEN = '#10B981';
+const GREEN_SOFT = '#34D399';
+const GOLD = '#F5B838';
+const AMBER = '#F59E0B';
+
+const MAX_PRELOAD_THUMBNAILS = 8;
+const MAX_THUMB_CACHE = 24;
+const MAX_CACHED_CLOUDS = 8;
+
+type CachedMapRowMeta = Readonly<{
+  thumbUri: string | null;
+  spanXM: number;
+  spanYM: number;
+  builtAtMs: number | null;
+}>;
+
+const moduleMapMetaCache = new Map<string, CachedMapRowMeta>();
+
+function readCachedRowMeta(key: string): CachedMapRowMeta | null {
+  const hit = moduleMapMetaCache.get(key);
+  if (!hit) return null;
+  // Refresh LRU order
+  moduleMapMetaCache.delete(key);
+  moduleMapMetaCache.set(key, hit);
+  return hit;
+}
+
+function writeCachedRowMeta(key: string, meta: CachedMapRowMeta): void {
+  if (moduleMapMetaCache.has(key)) moduleMapMetaCache.delete(key);
+  moduleMapMetaCache.set(key, meta);
+  if (moduleMapMetaCache.size > MAX_THUMB_CACHE) {
+    const oldest = moduleMapMetaCache.keys().next().value;
+    if (oldest !== undefined) moduleMapMetaCache.delete(oldest);
+  }
+}
+
+export type LingtuMapPickerModalProps = Readonly<{
+  controller: LingtuControlController;
+  accentTone?: ControlAccentTone;
+  fullScreen?: boolean;
+  safeInsets?: Readonly<{ top: number; right: number; bottom: number; left: number }>;
+  maxWidth: number;
+  maxHeight: number;
+  onClose: () => void;
+}>;
+
+type PreviewStatus = 'idle' | 'loading' | 'ready' | 'unavailable';
+
+function formatBuiltTime(ms: number | null | undefined): string {
+  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms <= 0) return '—';
+  const d = new Date(ms);
+  if (Number.isNaN(d.getTime())) return '—';
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function formatMapSize(sizeMb: number | null | undefined): string {
+  if (typeof sizeMb !== 'number' || !Number.isFinite(sizeMb) || sizeMb <= 0) return '—';
+  return `${sizeMb.toFixed(1)} MB`;
+}
+
+function formatAreaSqM(cloud: Pick<LingtuMapPointCloud, 'spanXM' | 'spanYM'> | null): string {
+  if (!cloud || cloud.spanXM <= 0 || cloud.spanYM <= 0) return '—';
+  const area = cloud.spanXM * cloud.spanYM;
+  if (area >= 10_000) return `${(area / 10_000).toFixed(2)} 公顷`;
+  return `${Math.round(area)} m²`;
+}
+
+function formatFootprint(cloud: LingtuMapPointCloud | null): string {
+  if (!cloud || cloud.spanXM <= 0 || cloud.spanYM <= 0) return '—';
+  return `${cloud.spanXM.toFixed(1)} × ${cloud.spanYM.toFixed(1)} m`;
+}
+
+function computeGridStepM(cloud: LingtuMapPointCloud | null): number {
+  if (!cloud) return 2;
+  const halfExtent = Math.max(3, Math.ceil(Math.max(cloud.spanXM, cloud.spanYM) * 0.6));
+  return halfExtent > 40 ? 5 : halfExtent > 16 ? 2 : 1;
+}
+
+function formatPickedLabel(picked: PickedPointCloudTarget): string {
+  if (picked.distanceFromRobotM != null) {
+    return `距本机 ${picked.distanceFromRobotM.toFixed(1)} m`;
+  }
+  return `(${picked.x.toFixed(1)}, ${picked.y.toFixed(1)} m)`;
+}
+
+function mapVersionKey(
+  origin: string | null | undefined,
+  name: string,
+  contentEpoch?: number | null,
+): string {
+  return `${origin ?? ''}|${name}|${contentEpoch ?? ''}`;
+}
+
+function buildFallbackCatalog(
+  mapCatalog: readonly LingtuSavedMapSummary[] | undefined,
+  maps: readonly string[],
+  activeMap: string | null | undefined,
+): readonly LingtuSavedMapSummary[] {
+  if (mapCatalog && mapCatalog.length > 0) return mapCatalog;
+  return maps.map(name => ({
+    name,
+    contentEpoch: null,
+    isActive: activeMap === name,
+    canActivate: true,
+    activationBlockers: [],
+    hasPcd: true,
+    hasOccupancy: true,
+    hasOctomap: true,
+    sizeMb: null,
+    patchCount: null,
+    state: null,
+  }));
+}
+
+export function LingtuMapPickerModal({
+  controller,
+  fullScreen = false,
+  safeInsets,
+  maxWidth,
+  maxHeight,
+  onClose,
+}: LingtuMapPickerModalProps) {
+  const Ionicons = getIonicons();
+  const {
+    origin,
+    loadMapPointCloud,
+    loadMapMinimap,
+    refreshMaps,
+    switchMode,
+    mapsLoading,
+    busy,
+  } = controller;
+  const entries = useMemo(
+    () => buildFallbackCatalog(controller.mapCatalog, controller.maps, controller.state?.activeMap),
+    [controller.mapCatalog, controller.maps, controller.state?.activeMap],
+  );
+  const activeMapName = controller.state?.activeMap ?? entries.find(e => e.isActive)?.name ?? null;
+  const currentMode = controller.state?.mode ?? 'teleop';
+  const navAvailable = Boolean(controller.state?.availableModes.includes('nav'));
+
+  const [selectedName, setSelectedName] = useState<string | null>(() => (
+    activeMapName ?? entries.find(e => e.canActivate)?.name ?? entries[0]?.name ?? null
+  ));
+  const [drawerOpen, setDrawerOpen] = useState(true);
+  const [detailsOpen, setDetailsOpen] = useState(false);
+  const [cloudsByKey, setCloudsByKey] = useState<Record<string, LingtuMapPointCloud>>({});
+  const [rowMetaByKey, setRowMetaByKey] = useState<Record<string, CachedMapRowMeta>>(() => {
+    const seeded: Record<string, CachedMapRowMeta> = {};
+    for (const entry of entries) {
+      const k = mapVersionKey(origin, entry.name, entry.contentEpoch);
+      const cached = readCachedRowMeta(k);
+      if (cached) seeded[k] = cached;
+    }
+    return seeded;
+  });
+  const [minimapsByKey, setMinimapsByKey] = useState<Record<string, LingtuMapMinimap>>({});
+  const [render3dFailedByKey, setRender3dFailedByKey] = useState<Record<string, boolean>>({});
+  const [fatalWebViewFailed, setFatalWebViewFailed] = useState(false);
+  const [minimapFailedByKey, setMinimapFailedByKey] = useState<Record<string, boolean>>({});
+  const [heroStatus, setHeroStatus] = useState<PreviewStatus>('idle');
+  const [cameraPreset, setCameraPreset] = useState<'iso' | 'top'>('iso');
+  const [zoomLevel, setZoomLevel] = useState(1.0);
+  const [resetToken, setResetToken] = useState(0);
+  const [retryCounter, setRetryCounter] = useState(0);
+  const [activating, setActivating] = useState(false);
+  const [activateError, setActivateError] = useState<string | null>(null);
+  const [pickedPoint, setPickedPoint] = useState<PickedPointCloudTarget | null>(null);
+  const loadGenRef = useRef(0);
+  const refreshEpochRef = useRef(0);
+  const cloudsRef = useRef<Record<string, LingtuMapPointCloud>>({});
+  const rowMetaRef = useRef<Record<string, CachedMapRowMeta>>({});
+  const minimapsRef = useRef<Record<string, LingtuMapMinimap>>({});
+  const entriesRef = useRef(entries);
+  const lastRenderedCloudRef = useRef<LingtuMapPointCloud | null>(null);
+  const inFlightRef = useRef<Record<string, Promise<LingtuMapPointCloud | null> | undefined>>({});
+  const mountedRef = useRef(true);
+  cloudsRef.current = cloudsByKey;
+  rowMetaRef.current = rowMetaByKey;
+  minimapsRef.current = minimapsByKey;
+  entriesRef.current = entries;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
+
+  useEffect(() => {
+    if (entries.length === 0) {
+      setSelectedName(null);
+      return;
+    }
+    setSelectedName(prev => {
+      if (prev && entries.some(entry => entry.name === prev)) return prev;
+      return activeMapName ?? entries.find(entry => entry.canActivate)?.name ?? entries[0].name;
+    });
+  }, [activeMapName, entries]);
+
+  const selectedEntry = useMemo(
+    () => entries.find(entry => entry.name === selectedName) ?? null,
+    [entries, selectedName],
+  );
+  const selectedKey = selectedEntry
+    ? mapVersionKey(origin, selectedEntry.name, selectedEntry.contentEpoch)
+    : null;
+  const is3dDisabledForSelected = Boolean(
+    fatalWebViewFailed || (selectedKey && render3dFailedByKey[selectedKey]),
+  );
+  const heroCloud = selectedKey && !is3dDisabledForSelected
+    ? (cloudsByKey[selectedKey] ?? null)
+    : null;
+  if (heroCloud) {
+    lastRenderedCloudRef.current = heroCloud;
+  }
+  const keepWebViewMountedCloud = !is3dDisabledForSelected && heroStatus === 'loading'
+    ? (heroCloud ?? lastRenderedCloudRef.current)
+    : heroCloud;
+  const heroMinimap = selectedKey && !minimapFailedByKey[selectedKey]
+    ? (minimapsByKey[selectedKey] ?? null)
+    : null;
+
+  const storeLoadedCloud = useCallback((cacheKey: string, cloud: LingtuMapPointCloud, refreshEpoch: number, keepCloudInMemory = true) => {
+    if (!mountedRef.current || refreshEpochRef.current !== refreshEpoch) return;
+    const compact = cloud.points.length > 8_500 ? compressLingtuPointCloud(cloud, 8_500) : cloud;
+    if (keepCloudInMemory) {
+      setCloudsByKey(prev => {
+        if (prev[cacheKey] === compact) return prev;
+        const next: Record<string, LingtuMapPointCloud> = {};
+        const keys = Object.keys(prev).filter(k => k !== cacheKey);
+        const keepFrom = Math.max(0, keys.length - (MAX_CACHED_CLOUDS - 1));
+        for (let i = keepFrom; i < keys.length; i += 1) {
+          next[keys[i]] = prev[keys[i]];
+        }
+        next[cacheKey] = compact;
+        return next;
+      });
+    }
+    let thumbUri = readCachedRowMeta(cacheKey)?.thumbUri ?? null;
+    if (!thumbUri && typeof renderPointCloudThumbnailDataUri === 'function') {
+      try {
+        thumbUri = renderPointCloudThumbnailDataUri(compact, { width: 128, height: 128 });
+      } catch {
+        thumbUri = null;
+      }
+    }
+    const meta: CachedMapRowMeta = {
+      thumbUri,
+      spanXM: compact.spanXM,
+      spanYM: compact.spanYM,
+      builtAtMs: compact.builtAtMs ?? null,
+    };
+    writeCachedRowMeta(cacheKey, meta);
+    setRowMetaByKey(prev => {
+      const existing = prev[cacheKey];
+      if (existing && existing.thumbUri === meta.thumbUri && existing.spanXM === meta.spanXM && existing.spanYM === meta.spanYM && existing.builtAtMs === meta.builtAtMs) {
+        return prev;
+      }
+      return { ...prev, [cacheKey]: meta };
+    });
+  }, []);
+
+  const loadFallbackMinimap = useCallback((cacheKey: string, name: string, contentEpoch?: number | null) => {
+    if (!loadMapMinimap || minimapsRef.current[cacheKey]) return;
+    const epoch = refreshEpochRef.current;
+    void loadMapMinimap(name, contentEpoch).then(minimap => {
+      if (!mountedRef.current || refreshEpochRef.current !== epoch || !minimap) return;
+      setMinimapsByKey(prev => (prev[cacheKey] === minimap ? prev : { ...prev, [cacheKey]: minimap }));
+    }).catch(() => undefined);
+  }, [loadMapMinimap]);
+
+  // Reset camera, picked measurement & error when switching maps or versions
+  useEffect(() => {
+    setPickedPoint(null);
+    setActivateError(null);
+    setZoomLevel(1.0);
+    setCameraPreset('iso');
+    setResetToken(t => t + 1);
+  }, [selectedKey]);
+
+  // Priority 1: Load selected map 3D point cloud immediately (deduped by origin|name|epoch)
+  const selectedEntryName = selectedEntry?.name ?? null;
+  const selectedEntryEpoch = selectedEntry?.contentEpoch ?? null;
+  useEffect(() => {
+    if (!selectedEntryName || !selectedKey) {
+      setHeroStatus('idle');
+      return;
+    }
+    if (cloudsRef.current[selectedKey] && !is3dDisabledForSelected) {
+      setHeroStatus('ready');
+      return;
+    }
+    if (!loadMapPointCloud || is3dDisabledForSelected) {
+      setHeroStatus('unavailable');
+      loadFallbackMinimap(selectedKey, selectedEntryName, selectedEntryEpoch);
+      return;
+    }
+    const gen = ++loadGenRef.current;
+    const epoch = refreshEpochRef.current;
+    let active = true;
+    setHeroStatus('loading');
+
+    let requestPromise = inFlightRef.current[selectedKey];
+    if (!requestPromise) {
+      const created = loadMapPointCloud(selectedEntryName, selectedEntryEpoch).then(
+        cloud => {
+          if (inFlightRef.current[selectedKey] === created) delete inFlightRef.current[selectedKey];
+          if (mountedRef.current && cloud) storeLoadedCloud(selectedKey, cloud, epoch, true);
+          return cloud;
+        },
+        () => {
+          if (inFlightRef.current[selectedKey] === created) delete inFlightRef.current[selectedKey];
+          return null;
+        },
+      );
+      inFlightRef.current[selectedKey] = created;
+      requestPromise = created;
+    }
+
+    void requestPromise.then(cloud => {
+      if (!active || loadGenRef.current !== gen || refreshEpochRef.current !== epoch) return;
+      if (cloud) {
+        // Ensure hero cloud is promoted into bounded LRU even if preloaded earlier for thumbnail only.
+        if (!cloudsRef.current[selectedKey]) {
+          storeLoadedCloud(selectedKey, cloud, epoch, true);
+        }
+        setHeroStatus('ready');
+      } else {
+        setHeroStatus('unavailable');
+        loadFallbackMinimap(selectedKey, selectedEntryName, selectedEntryEpoch);
+      }
+    });
+
+    return () => {
+      active = false;
+    };
+  }, [
+    is3dDisabledForSelected,
+    loadFallbackMinimap,
+    loadMapPointCloud,
+    retryCounter,
+    selectedEntryEpoch,
+    selectedEntryName,
+    selectedKey,
+    storeLoadedCloud,
+  ]);
+
+  // Priority 2: Preload remaining map thumbnails cleanly in the background (stabilized by entriesSignature)
+  const entriesSignature = useMemo(
+    () => entries.slice(0, MAX_PRELOAD_THUMBNAILS).map(e => `${e.name}:${e.contentEpoch ?? ''}`).join('|'),
+    [entries],
+  );
+  useEffect(() => {
+    if (heroStatus !== 'ready' && heroStatus !== 'unavailable') return;
+    if (!loadMapPointCloud) return;
+    const epoch = refreshEpochRef.current;
+    const pending = entriesRef.current
+      .slice(0, MAX_PRELOAD_THUMBNAILS)
+      .filter(entry => {
+        const key = mapVersionKey(origin, entry.name, entry.contentEpoch);
+        return (
+          key !== selectedKey
+          && !rowMetaRef.current[key]?.thumbUri
+          && !readCachedRowMeta(key)?.thumbUri
+          && !inFlightRef.current[key]
+        );
+      });
+    if (pending.length === 0) return;
+
+    let cancelled = false;
+    void (async () => {
+      for (const entry of pending) {
+        const key = mapVersionKey(origin, entry.name, entry.contentEpoch);
+        if (cancelled || refreshEpochRef.current !== epoch || rowMetaRef.current[key]?.thumbUri || inFlightRef.current[key]) continue;
+        const p = loadMapPointCloud(entry.name, entry.contentEpoch).then(
+          cloud => {
+            if (inFlightRef.current[key] === p) delete inFlightRef.current[key];
+            if (mountedRef.current && cloud) storeLoadedCloud(key, cloud, epoch, true);
+            return cloud;
+          },
+          () => {
+            if (inFlightRef.current[key] === p) delete inFlightRef.current[key];
+            return null;
+          },
+        );
+        inFlightRef.current[key] = p;
+        await p;
+        if (cancelled || refreshEpochRef.current !== epoch) return;
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [entriesSignature, heroStatus, loadMapPointCloud, origin, selectedKey, storeLoadedCloud]);
+
+  const handleRefresh = useCallback(() => {
+    loadGenRef.current += 1;
+    refreshEpochRef.current += 1;
+    inFlightRef.current = {};
+    lastRenderedCloudRef.current = null;
+    moduleMapMetaCache.clear();
+    setCloudsByKey({});
+    setRowMetaByKey({});
+    setMinimapsByKey({});
+    setRender3dFailedByKey({});
+    setFatalWebViewFailed(false);
+    setMinimapFailedByKey({});
+    setPickedPoint(null);
+    setActivateError(null);
+    const epoch = refreshEpochRef.current;
+    void Promise.resolve(refreshMaps()).finally(() => {
+      if (mountedRef.current && refreshEpochRef.current === epoch) {
+        setRetryCounter(c => c + 1);
+      }
+    });
+  }, [refreshMaps]);
+
+  const handleRetryPreview = useCallback(() => {
+    if (!selectedKey) return;
+    setFatalWebViewFailed(false);
+    setRender3dFailedByKey(prev => {
+      if (!prev[selectedKey]) return prev;
+      const next = { ...prev };
+      delete next[selectedKey];
+      return next;
+    });
+    setMinimapFailedByKey(prev => {
+      if (!prev[selectedKey]) return prev;
+      const next = { ...prev };
+      delete next[selectedKey];
+      return next;
+    });
+    // Evict cached broken minimap so retry actually refetches instead of short-circuiting.
+    setMinimapsByKey(prev => {
+      if (!prev[selectedKey]) return prev;
+      const next = { ...prev };
+      delete next[selectedKey];
+      return next;
+    });
+    setRetryCounter(c => c + 1);
+  }, [selectedKey]);
+
+  const handleRender3dFailed = useCallback((reason: string) => {
+    const isFatal = reason === 'webview_unavailable' || reason === 'webview_terminated' || reason === 'webview_process_gone';
+    if (isFatal) {
+      setFatalWebViewFailed(true);
+    } else if (selectedKey) {
+      setRender3dFailedByKey(prev => (prev[selectedKey] ? prev : { ...prev, [selectedKey]: true }));
+    }
+    if (selectedKey && selectedEntryName) {
+      setHeroStatus('unavailable');
+      loadFallbackMinimap(selectedKey, selectedEntryName, selectedEntryEpoch);
+    }
+  }, [loadFallbackMinimap, selectedEntryEpoch, selectedEntryName, selectedKey]);
+
+  const handleConfirm = useCallback(async () => {
+    if (!navAvailable || !selectedEntry || !selectedEntry.canActivate || busy || activating) return;
+    setActivating(true);
+    setActivateError(null);
+    try {
+      const result = await switchMode('nav', selectedEntry.name);
+      if (!mountedRef.current) return;
+      if (result === true) {
+        onClose();
+      } else {
+        setActivateError('启用未确认，请重试');
+      }
+    } catch {
+      if (mountedRef.current) {
+        setActivateError('启用失败，请重试');
+      }
+    } finally {
+      if (mountedRef.current) setActivating(false);
+    }
+  }, [activating, busy, navAvailable, onClose, selectedEntry, switchMode]);
+
+  const handleZoomOut = useCallback(() => {
+    setZoomLevel(prev => Number(Math.min(3.2, prev * 1.24).toFixed(3)));
+  }, []);
+
+  const handleZoomIn = useCallback(() => {
+    setZoomLevel(prev => Number(Math.max(0.32, prev * 0.80).toFixed(3)));
+  }, []);
+
+  const handleResetView = useCallback(() => {
+    setZoomLevel(1.0);
+    setPickedPoint(null);
+    setResetToken(t => t + 1);
+  }, []);
+
+  const robotPose = useMemo(() => {
+    const loc = controller.localization;
+    if (!selectedEntry || selectedEntry.name !== activeMapName) return null;
+    // Never show robot position or "距本机" when pose is explicitly stale/expired.
+    if (!loc || !loc.hasOdometry || loc.poseFresh === false || loc.x == null || loc.y == null) return null;
+    return { x: loc.x, y: loc.y, z: loc.z, yaw: loc.yaw };
+  }, [activeMapName, controller.localization, selectedEntry]);
+
+  const alreadyActiveInNav = Boolean(selectedEntry && selectedEntry.isActive && currentMode === 'nav');
+  const confirmDisabled = !navAvailable || !selectedEntry || !selectedEntry.canActivate || busy || activating || alreadyActiveInNav;
+  const confirmLabel = !navAvailable
+    ? '启用此图'
+    : !selectedEntry
+      ? '选择地图'
+      : !selectedEntry.canActivate
+        ? '地图未就绪'
+        : alreadyActiveInNav
+          ? '当前地图'
+          : activating || busy
+            ? '启用中…'
+            : '启用此图';
+
+  const padTop = fullScreen ? Math.max(10, (safeInsets?.top ?? 0) + 5) : 10;
+  const padBottom = fullScreen ? Math.max(10, (safeInsets?.bottom ?? 0) + 4) : 10;
+  const padLeft = fullScreen ? Math.max(12, safeInsets?.left ?? 12) : 12;
+  const padRight = fullScreen ? Math.max(12, safeInsets?.right ?? 12) : 12;
+  const drawerWidth = Math.max(226, Math.min(256, Math.round(maxWidth * 0.325)));
+  const gridStepM = computeGridStepM(heroCloud);
+  const openLeftInset = drawerOpen ? drawerWidth : 0;
+
+  return (
+    <View
+      style={[
+        styles.root,
+        fullScreen
+          ? styles.rootFullScreen
+          : { maxWidth, maxHeight, width: maxWidth, height: maxHeight, borderRadius: 20 },
+      ]}
+      testID="lingtu-map-picker-modal"
+    >
+      {/* Full-Bleed Open Pure-Black 3D Canvas (persistent WebView across map switches -> 0ms cold boot) */}
+      <View style={StyleSheet.absoluteFill} testID="lingtu-map-preview-stage">
+        {keepWebViewMountedCloud ? (
+          <>
+            <PointCloudMapView
+              backgroundColor={PAGE_BG}
+              cameraPreset={cameraPreset}
+              onPickPoint={setPickedPoint}
+              onRenderFailed={handleRender3dFailed}
+              pointCloud={keepWebViewMountedCloud}
+              resetToken={resetToken}
+              robotPose={heroCloud ? robotPose : null}
+              viewportInsetLeft={openLeftInset}
+              zoomLevel={zoomLevel}
+            />
+            {!heroCloud && heroStatus === 'loading' ? (
+              <View
+                pointerEvents="none"
+                style={[StyleSheet.absoluteFill, styles.stagePlaceholder, { backgroundColor: 'rgba(0,0,0,0.62)', paddingLeft: openLeftInset }]}
+              >
+                <Text style={styles.stagePlaceholderText}>正在加载三维地图…</Text>
+              </View>
+            ) : null}
+          </>
+        ) : heroMinimap ? (
+          <View
+            style={[styles.stagePlaceholder, { paddingLeft: openLeftInset }]}
+            testID="lingtu-map-minimap-fallback"
+          >
+            <Image
+              onError={() => {
+                if (selectedKey) {
+                  setMinimapFailedByKey(prev => (prev[selectedKey] ? prev : { ...prev, [selectedKey]: true }));
+                  setMinimapsByKey(prev => {
+                    if (!prev[selectedKey]) return prev;
+                    const next = { ...prev };
+                    delete next[selectedKey];
+                    return next;
+                  });
+                  setHeroStatus('unavailable');
+                }
+              }}
+              resizeMode="contain"
+              source={{ uri: heroMinimap.dataUri }}
+              style={styles.minimapFallbackImg}
+            />
+          </View>
+        ) : (
+          <View style={[styles.stagePlaceholder, { paddingLeft: openLeftInset }]}>
+            {Ionicons ? (
+              <Ionicons color="rgba(255,255,255,0.20)" name="cube-outline" size={28} />
+            ) : null}
+            <Text style={styles.stagePlaceholderText}>
+              {heroStatus === 'loading'
+                ? '正在加载三维地图…'
+                : entries.length === 0
+                  ? '请先在建图模式保存地图'
+                  : '预览加载失败'}
+            </Text>
+            {heroStatus === 'unavailable' && entries.length > 0 ? (
+              <Pressable
+                accessibilityRole="button"
+                onPress={handleRetryPreview}
+                style={({ pressed }) => [styles.retryBtn, pressed && styles.pressed]}
+                testID="lingtu-map-preview-retry"
+              >
+                <Text style={styles.retryBtnText}>重试</Text>
+              </Pressable>
+            ) : null}
+          </View>
+        )}
+      </View>
+
+      {/* Top-Right Unified Borderless LingTu Tool Capsule (clears live top-right E-STOP) */}
+      {heroCloud ? (
+        <View
+          style={[
+            styles.topToolCapsule,
+            { top: padTop, right: fullScreen ? padRight + 78 : padRight },
+          ]}
+        >
+          <Pressable
+            accessibilityRole="button"
+            onPress={() => setCameraPreset('iso')}
+            style={[styles.capsuleSegBtn, cameraPreset === 'iso' && styles.capsuleSegBtnActive]}
+            testID="lingtu-map-preset-iso"
+          >
+            <Text style={[styles.capsuleSegText, cameraPreset === 'iso' && styles.capsuleSegTextActive]}>
+              斜视
+            </Text>
+          </Pressable>
+          <Pressable
+            accessibilityRole="button"
+            onPress={() => setCameraPreset('top')}
+            style={[styles.capsuleSegBtn, cameraPreset === 'top' && styles.capsuleSegBtnActive]}
+            testID="lingtu-map-preset-top"
+          >
+            <Text style={[styles.capsuleSegText, cameraPreset === 'top' && styles.capsuleSegTextActive]}>
+              俯视
+            </Text>
+          </Pressable>
+
+          <View style={styles.capsuleHairline} />
+
+          <Pressable
+            accessibilityLabel="缩小"
+            accessibilityRole="button"
+            hitSlop={4}
+            onPress={handleZoomOut}
+            style={({ pressed }) => [styles.capsuleIconBtn, pressed && styles.pressed]}
+            testID="lingtu-map-zoom-out"
+          >
+            {Ionicons ? (
+              <Ionicons color="#D4D4D4" name="remove" size={13} />
+            ) : (
+              <Text style={styles.iconFallback}>−</Text>
+            )}
+          </Pressable>
+          <Pressable
+            accessibilityLabel="放大"
+            accessibilityRole="button"
+            hitSlop={4}
+            onPress={handleZoomIn}
+            style={({ pressed }) => [styles.capsuleIconBtn, pressed && styles.pressed]}
+            testID="lingtu-map-zoom-in"
+          >
+            {Ionicons ? (
+              <Ionicons color="#D4D4D4" name="add" size={13} />
+            ) : (
+              <Text style={styles.iconFallback}>+</Text>
+            )}
+          </Pressable>
+          <Pressable
+            accessibilityLabel="复位视角"
+            accessibilityRole="button"
+            hitSlop={4}
+            onPress={handleResetView}
+            style={({ pressed }) => [styles.capsuleIconBtn, pressed && styles.pressed]}
+            testID="lingtu-map-reset"
+          >
+            {Ionicons ? (
+              <Ionicons color="#D4D4D4" name="locate-outline" size={13} />
+            ) : (
+              <Text style={styles.iconFallback}>⌖</Text>
+            )}
+          </Pressable>
+        </View>
+      ) : null}
+
+      {/* Open 3D Canvas Bottom-Left: Quiet Picked Distance or Gesture Cue */}
+      {heroCloud ? (
+        <View
+          pointerEvents="none"
+          style={[styles.canvasBottomLeft, { left: openLeftInset + 14, bottom: padBottom + 2 }]}
+        >
+          {pickedPoint ? (
+            <View style={styles.pickedInline} testID="lingtu-map-picked-coord">
+              <View style={styles.pickedDot} />
+              <Text numberOfLines={1} style={styles.pickedText}>
+                {formatPickedLabel(pickedPoint)}
+              </Text>
+            </View>
+          ) : (
+            <Text style={styles.gestureWhisper}>拖动旋转 · 点选测距</Text>
+          )}
+        </View>
+      ) : null}
+
+      {/* Open 3D Canvas Bottom-Right: LingTu Signature Minimal Grid Scale Bracket */}
+      {heroCloud ? (
+        <View pointerEvents="none" style={[styles.scaleBadge, { right: padRight + 2, bottom: padBottom }]}>
+          <View style={styles.scaleBracket} />
+          <Text style={styles.scaleText}>{`小格 ${gridStepM} m`}</Text>
+        </View>
+      ) : null}
+
+      {/* Left Collapsible Full-Height LingTu MapGallery Drawer (zero borders) */}
+      {drawerOpen ? (
+        <View
+          style={[
+            styles.drawer,
+            {
+              width: drawerWidth,
+              paddingTop: padTop,
+              paddingBottom: padBottom,
+              paddingLeft: Math.max(10, padLeft - 2),
+              paddingRight: 10,
+            },
+          ]}
+          testID="lingtu-map-library-drawer"
+        >
+          {/* Drawer Header: Pure Icon Back + 地图库 Count + Fullscreen Collapse & Refresh */}
+          <View style={styles.drawerHeader}>
+            <View style={styles.drawerHeaderLeft}>
+              <Pressable
+                accessibilityLabel="返回"
+                accessibilityRole="button"
+                hitSlop={8}
+                onPress={onClose}
+                style={({ pressed }) => [styles.iconBtn, pressed && styles.pressed]}
+                testID="lingtu-map-picker-close"
+              >
+                {Ionicons ? (
+                  <Ionicons color={INK_BODY} name="chevron-back" size={16} />
+                ) : (
+                  <Text style={styles.iconFallback}>‹</Text>
+                )}
+              </Pressable>
+              <Text style={styles.drawerTitle}>地图库</Text>
+              {entries.length > 0 ? (
+                <Text style={styles.drawerCount}>{`${entries.length}`}</Text>
+              ) : null}
+            </View>
+
+            <View style={styles.drawerHeaderActions}>
+              <Pressable
+                accessibilityLabel="收起地图库"
+                accessibilityRole="button"
+                hitSlop={6}
+                onPress={() => setDrawerOpen(false)}
+                style={({ pressed }) => [styles.quietIconBtn, pressed && styles.pressed]}
+                testID="lingtu-map-drawer-toggle"
+              >
+                {Ionicons ? (
+                  <Ionicons color={MUTED} name="expand-outline" size={14} />
+                ) : (
+                  <Text style={styles.iconFallback}>⤢</Text>
+                )}
+              </Pressable>
+              <Pressable
+                accessibilityLabel="刷新地图列表"
+                accessibilityRole="button"
+                disabled={controller.mapsLoading}
+                hitSlop={6}
+                onPress={handleRefresh}
+                style={({ pressed }) => [styles.quietIconBtn, pressed && styles.pressed]}
+                testID="lingtu-map-picker-refresh"
+              >
+                {Ionicons ? (
+                  <Ionicons color={controller.mapsLoading ? CAPTION : MUTED} name="refresh" size={14} />
+                ) : (
+                  <Text style={styles.iconFallback}>↻</Text>
+                )}
+              </Pressable>
+            </View>
+          </View>
+
+          {/* Clean Borderless LingTu Map Rows (50x50 3D Square Thumb + Left 3px Green Accent) */}
+          <View style={styles.listWrap}>
+            {controller.mapsLoading && entries.length === 0 ? (
+              <View style={styles.emptyBox}>
+                <Text style={styles.emptyText}>正在加载…</Text>
+              </View>
+            ) : controller.mapsError && entries.length === 0 ? (
+              <View style={styles.emptyBox} testID="lingtu-map-catalog-error">
+                <Text style={styles.emptyText}>{controller.mapsError}</Text>
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={handleRefresh}
+                  style={({ pressed }) => [styles.retryBtn, pressed && styles.pressed]}
+                  testID="lingtu-map-catalog-retry"
+                >
+                  <Text style={styles.retryBtnText}>重试</Text>
+                </Pressable>
+              </View>
+            ) : entries.length === 0 ? (
+              <View style={styles.emptyBox}>
+                <Text style={styles.emptyText}>暂无已保存地图</Text>
+              </View>
+            ) : (
+              <ScrollView
+                contentContainerStyle={styles.listContent}
+                nestedScrollEnabled
+                showsVerticalScrollIndicator={false}
+              >
+                {entries.map(entry => {
+                  const isSelected = entry.name === selectedEntry?.name;
+                  const entryKey = mapVersionKey(origin, entry.name, entry.contentEpoch);
+                  const cardMeta = rowMetaByKey[entryKey] ?? readCachedRowMeta(entryKey);
+                  const cardCloud = cloudsByKey[entryKey] ?? null;
+                  const thumbUri = cardMeta?.thumbUri ?? null;
+                  const sizeLabel = formatMapSize(entry.sizeMb);
+                  const areaLabel = cardMeta ? formatAreaSqM(cardMeta) : (cardCloud ? formatAreaSqM(cardCloud) : null);
+                  const metaLine = [sizeLabel !== '—' ? sizeLabel : null, areaLabel !== '—' ? areaLabel : null]
+                    .filter(Boolean)
+                    .join(' · ');
+                  const timeLine = cardMeta ? formatBuiltTime(cardMeta.builtAtMs) : (cardCloud ? formatBuiltTime(cardCloud.builtAtMs) : null);
+                  const isActiveNav = entry.isActive && currentMode === 'nav';
+
+                  return (
+                    <Pressable
+                      key={entry.name}
+                      accessibilityRole="button"
+                      accessibilityState={{ selected: isSelected }}
+                      onPress={() => setSelectedName(entry.name)}
+                      style={({ pressed }) => [
+                        styles.mapRow,
+                        isSelected && styles.mapRowSelected,
+                        pressed && styles.pressed,
+                      ]}
+                      testID={`lingtu-map-item-${entry.name}`}
+                    >
+                      {/* LingTu Signature Left 3px Emerald Accent Bar */}
+                      {isSelected ? <View style={styles.rowActiveBar} /> : null}
+
+                      {/* Square 50x50 3D Isometric Thumbnail */}
+                      <View style={styles.thumbSquare}>
+                        {thumbUri ? (
+                          <Image
+                            resizeMode="contain"
+                            source={{ uri: thumbUri }}
+                            style={[styles.thumbImg, !isSelected && styles.thumbImgIdle]}
+                          />
+                        ) : Ionicons ? (
+                          <Ionicons color="rgba(255,255,255,0.16)" name="cube-outline" size={18} />
+                        ) : null}
+                      </View>
+
+                      {/* Name + Size/Area + Update Time */}
+                      <View style={styles.rowText}>
+                        <Text
+                          numberOfLines={1}
+                          style={[styles.rowTitle, isSelected && styles.rowTitleSelected]}
+                        >
+                          {entry.name}
+                        </Text>
+                        {metaLine ? (
+                          <Text numberOfLines={1} style={styles.rowMeta}>
+                            {metaLine}
+                          </Text>
+                        ) : null}
+                        {timeLine && timeLine !== '—' ? (
+                          <Text numberOfLines={1} style={styles.rowTime}>
+                            {`更新 ${timeLine}`}
+                          </Text>
+                        ) : null}
+                      </View>
+
+                      {/* Right Semantic Status Icon */}
+                      <View style={styles.rowStatus}>
+                        {isActiveNav ? (
+                          <Text style={styles.activeBadgeText}>当前</Text>
+                        ) : entry.canActivate ? (
+                          Ionicons ? (
+                            <Ionicons color={GREEN_SOFT} name="checkmark-circle-outline" size={15} />
+                          ) : (
+                            <Text style={styles.activeBadgeText}>✓</Text>
+                          )
+                        ) : Ionicons ? (
+                          <Ionicons color={AMBER} name="alert-circle-outline" size={15} />
+                        ) : (
+                          <Text style={[styles.activeBadgeText, { color: AMBER }]}>!</Text>
+                        )}
+                      </View>
+                    </Pressable>
+                  );
+                })}
+              </ScrollView>
+            )}
+          </View>
+
+          {/* Drawer Footer: Compact Summary + Expandable Details + Primary Start Navigation CTA */}
+          <View style={styles.drawerFooter}>
+            {selectedEntry ? (
+              <View style={styles.summaryBlock} testID="lingtu-map-metadata-row">
+                <View style={styles.summaryTopRow}>
+                  <Text numberOfLines={1} style={styles.summaryInlineText}>
+                    {heroCloud
+                      ? `尺寸 ${formatFootprint(heroCloud)} · ${formatAreaSqM(heroCloud)}`
+                      : `大小 ${formatMapSize(selectedEntry.sizeMb)}`}
+                  </Text>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityState={{ expanded: detailsOpen }}
+                    hitSlop={6}
+                    onPress={() => setDetailsOpen(v => !v)}
+                    style={({ pressed }) => [styles.detailsBtn, pressed && styles.pressed]}
+                    testID="lingtu-map-details-toggle"
+                  >
+                    <Text style={styles.detailsBtnText}>{detailsOpen ? '收起' : '详情'}</Text>
+                    {Ionicons ? (
+                      <Ionicons
+                        color={MUTED}
+                        name={detailsOpen ? 'chevron-up' : 'chevron-down'}
+                        size={11}
+                      />
+                    ) : null}
+                  </Pressable>
+                </View>
+
+                {detailsOpen ? (
+                  <View style={styles.detailsBody}>
+                    <View style={styles.detailRow}>
+                      <Text style={styles.detailKey}>大小</Text>
+                      <Text style={styles.detailVal}>{formatMapSize(selectedEntry.sizeMb)}</Text>
+                    </View>
+                    <View style={styles.detailRow}>
+                      <Text style={styles.detailKey}>更新时间</Text>
+                      <Text style={styles.detailVal}>{formatBuiltTime(heroCloud?.builtAtMs)}</Text>
+                    </View>
+                  </View>
+                ) : null}
+              </View>
+            ) : null}
+
+            {activateError ? (
+              <Text style={styles.activateErrorText} testID="lingtu-map-activate-error">
+                {activateError}
+              </Text>
+            ) : null}
+
+            <Pressable
+              accessibilityRole="button"
+              accessibilityState={{ disabled: confirmDisabled }}
+              disabled={confirmDisabled}
+              onPress={() => { void handleConfirm(); }}
+              style={({ pressed }) => [
+                styles.confirmBtn,
+                confirmDisabled ? styles.confirmBtnMuted : styles.confirmBtnPrimary,
+                pressed && !confirmDisabled && styles.pressed,
+              ]}
+              testID="lingtu-map-picker-confirm"
+            >
+              {!confirmDisabled && Ionicons ? (
+                <Ionicons color={PAGE_BG} name="navigate" size={13} />
+              ) : alreadyActiveInNav ? (
+                <View style={styles.activeCtaDot} />
+              ) : null}
+              <Text
+                style={[
+                  styles.confirmText,
+                  confirmDisabled
+                    ? alreadyActiveInNav
+                      ? styles.confirmTextActive
+                      : styles.confirmTextMuted
+                    : styles.confirmTextPrimary,
+                ]}
+              >
+                {confirmLabel}
+              </Text>
+            </Pressable>
+          </View>
+        </View>
+      ) : (
+        <>
+          {/* Collapsed Full-Screen 3D Mode: Compact Top-Left Back + Reopen Capsule */}
+          <View style={[styles.collapsedTopCapsule, { top: padTop, left: padLeft }]}>
+            <Pressable
+              accessibilityLabel="返回"
+              accessibilityRole="button"
+              hitSlop={6}
+              onPress={onClose}
+              style={({ pressed }) => [styles.capsuleIconBtn, pressed && styles.pressed]}
+              testID="lingtu-map-picker-close"
+            >
+              {Ionicons ? (
+                <Ionicons color={INK_BODY} name="chevron-back" size={15} />
+              ) : (
+                <Text style={styles.iconFallback}>‹</Text>
+              )}
+            </Pressable>
+            <View style={styles.capsuleHairline} />
+            <Pressable
+              accessibilityLabel="展开地图库"
+              accessibilityRole="button"
+              onPress={() => setDrawerOpen(true)}
+              style={({ pressed }) => [styles.collapsedMapTrigger, pressed && styles.pressed]}
+              testID="lingtu-map-drawer-toggle"
+            >
+              {Ionicons ? (
+                <Ionicons color={GREEN_SOFT} name="map-outline" size={13} />
+              ) : null}
+              <Text numberOfLines={1} style={styles.collapsedMapName}>
+                {selectedEntry?.name ?? '地图库'}
+              </Text>
+            </Pressable>
+          </View>
+
+          {/* LingTu Signature Vertical Left Edge Ear Tab */}
+          <Pressable
+            accessibilityLabel="展开左侧地图库"
+            accessibilityRole="button"
+            onPress={() => setDrawerOpen(true)}
+            style={({ pressed }) => [styles.edgeEarTab, pressed && styles.pressed]}
+            testID="lingtu-map-edge-tab"
+          >
+            {Ionicons ? <Ionicons color={INK_BODY} name="map-outline" size={13} /> : null}
+            <Text style={styles.edgeEarText}>地</Text>
+            <Text style={styles.edgeEarText}>图</Text>
+            <Text style={styles.edgeEarText}>库</Text>
+          </Pressable>
+        </>
+      )}
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  root: {
+    backgroundColor: PAGE_BG,
+    overflow: 'hidden',
+    position: 'relative',
+  },
+  rootFullScreen: {
+    flex: 1,
+    width: '100%',
+    height: '100%',
+  },
+  stagePlaceholder: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+  },
+  stagePlaceholderText: {
+    color: CAPTION,
+    fontSize: 11.5,
+  },
+  topToolCapsule: {
+    position: 'absolute',
+    height: 30,
+    paddingHorizontal: 4,
+    borderRadius: 15,
+    backgroundColor: FLOAT_BG,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 2,
+    zIndex: 12,
+  },
+  capsuleSegBtn: {
+    height: 24,
+    paddingHorizontal: 9,
+    borderRadius: 12,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  capsuleSegBtnActive: {
+    backgroundColor: FLOAT_ACTIVE_BG,
+  },
+  capsuleSegText: {
+    color: MUTED,
+    fontSize: 10.5,
+    fontWeight: '600',
+  },
+  capsuleSegTextActive: {
+    color: INK,
+    fontWeight: '700',
+  },
+  capsuleHairline: {
+    width: 1,
+    height: 14,
+    backgroundColor: HAIRLINE,
+    marginHorizontal: 3,
+  },
+  capsuleIconBtn: {
+    width: 24,
+    height: 24,
+    borderRadius: 12,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  canvasBottomLeft: {
+    position: 'absolute',
+    zIndex: 8,
+  },
+  pickedInline: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  pickedDot: {
+    width: 6,
+    height: 6,
+    borderRadius: 3,
+    backgroundColor: GOLD,
+  },
+  pickedText: {
+    color: '#F5E8CE',
+    fontSize: 11,
+    fontWeight: '600',
+    fontVariant: ['tabular-nums'],
+    textShadowColor: 'rgba(0, 0, 0, 0.92)',
+    textShadowOffset: { width: 0, height: 1 },
+    textShadowRadius: 4,
+  },
+  gestureWhisper: {
+    color: 'rgba(255, 255, 255, 0.34)',
+    fontSize: 10,
+    fontWeight: '500',
+  },
+  scaleBadge: {
+    position: 'absolute',
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    zIndex: 8,
+  },
+  scaleBracket: {
+    width: 18,
+    height: 5,
+    borderLeftWidth: 1,
+    borderRightWidth: 1,
+    borderBottomWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.34)',
+  },
+  scaleText: {
+    color: 'rgba(255, 255, 255, 0.44)',
+    fontSize: 9.5,
+    fontWeight: '500',
+    fontVariant: ['tabular-nums'],
+  },
+  drawer: {
+    position: 'absolute',
+    left: 0,
+    top: 0,
+    bottom: 0,
+    backgroundColor: DRAWER_BG,
+    zIndex: 14,
+    shadowColor: '#000000',
+    shadowOpacity: 0.55,
+    shadowRadius: 18,
+    shadowOffset: { width: 6, height: 0 },
+    elevation: 12,
+  },
+  drawerHeader: {
+    height: 32,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 8,
+    paddingHorizontal: 2,
+  },
+  drawerHeaderLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  iconBtn: {
+    width: 28,
+    height: 28,
+    borderRadius: 14,
+    backgroundColor: ICON_BG,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  quietIconBtn: {
+    width: 28,
+    height: 28,
+    borderRadius: 8,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  iconFallback: {
+    color: INK_BODY,
+    fontSize: 14,
+    fontWeight: '600',
+    lineHeight: 15,
+  },
+  drawerTitle: {
+    color: INK,
+    fontSize: 14.5,
+    fontWeight: '700',
+    letterSpacing: 0.2,
+  },
+  drawerCount: {
+    color: CAPTION,
+    fontSize: 11.5,
+    fontWeight: '600',
+    fontVariant: ['tabular-nums'],
+  },
+  drawerHeaderActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 2,
+  },
+  listWrap: {
+    flex: 1,
+    minHeight: 0,
+  },
+  listContent: {
+    gap: 4,
+    paddingVertical: 2,
+  },
+  mapRow: {
+    position: 'relative',
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    minHeight: 68,
+    paddingVertical: 8,
+    paddingLeft: 10,
+    paddingRight: 8,
+    borderRadius: 12,
+  },
+  mapRowSelected: {
+    backgroundColor: ROW_SELECTED_BG,
+  },
+  rowActiveBar: {
+    position: 'absolute',
+    left: 0,
+    top: 14,
+    bottom: 14,
+    width: 3,
+    borderRadius: 2,
+    backgroundColor: GREEN,
+  },
+  thumbSquare: {
+    width: 50,
+    height: 50,
+    borderRadius: 9,
+    backgroundColor: THUMB_BG,
+    alignItems: 'center',
+    justifyContent: 'center',
+    overflow: 'hidden',
+    flexShrink: 0,
+  },
+  thumbImg: {
+    width: 48,
+    height: 48,
+  },
+  thumbImgIdle: {
+    opacity: 0.78,
+  },
+  rowText: {
+    flex: 1,
+    minWidth: 0,
+    gap: 2,
+  },
+  rowTitle: {
+    color: '#D2D2D2',
+    fontSize: 12.5,
+    fontWeight: '600',
+  },
+  rowTitleSelected: {
+    color: INK,
+    fontWeight: '700',
+  },
+  rowMeta: {
+    color: MUTED,
+    fontSize: 10.5,
+    fontVariant: ['tabular-nums'],
+  },
+  rowTime: {
+    color: CAPTION,
+    fontSize: 9.5,
+    fontVariant: ['tabular-nums'],
+  },
+  rowStatus: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    flexShrink: 0,
+    paddingLeft: 2,
+  },
+  activeBadgeText: {
+    color: GREEN_SOFT,
+    fontSize: 9.5,
+    fontWeight: '700',
+  },
+  drawerFooter: {
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: HAIRLINE,
+    paddingTop: 10,
+    paddingHorizontal: 2,
+    gap: 9,
+  },
+  summaryBlock: {
+    gap: 6,
+  },
+  summaryTopRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 6,
+  },
+  summaryInlineText: {
+    flex: 1,
+    minWidth: 0,
+    color: MUTED,
+    fontSize: 10.5,
+    fontVariant: ['tabular-nums'],
+  },
+  detailsBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 2,
+    flexShrink: 0,
+  },
+  detailsBtnText: {
+    color: INK_SOFT,
+    fontSize: 10.5,
+    fontWeight: '600',
+  },
+  detailsBody: {
+    gap: 4,
+    paddingTop: 2,
+  },
+  detailRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  detailKey: {
+    color: CAPTION,
+    fontSize: 10,
+  },
+  detailVal: {
+    color: INK_SOFT,
+    fontSize: 10.5,
+    fontWeight: '600',
+    fontVariant: ['tabular-nums'],
+  },
+  confirmBtn: {
+    height: 35,
+    borderRadius: 10,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+  },
+  confirmBtnPrimary: {
+    backgroundColor: INK,
+  },
+  confirmBtnMuted: {
+    backgroundColor: '#1E1E1E',
+  },
+  activeCtaDot: {
+    width: 6,
+    height: 6,
+    borderRadius: 3,
+    backgroundColor: GREEN_SOFT,
+  },
+  confirmText: {
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  confirmTextPrimary: {
+    color: PAGE_BG,
+  },
+  confirmTextActive: {
+    color: GREEN_SOFT,
+  },
+  confirmTextMuted: {
+    color: MUTED,
+  },
+  collapsedTopCapsule: {
+    position: 'absolute',
+    height: 30,
+    paddingHorizontal: 5,
+    borderRadius: 15,
+    backgroundColor: FLOAT_BG,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 2,
+    zIndex: 14,
+  },
+  collapsedMapTrigger: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 7,
+    height: 24,
+    maxWidth: 168,
+  },
+  collapsedMapName: {
+    color: INK,
+    fontSize: 11.5,
+    fontWeight: '600',
+  },
+  edgeEarTab: {
+    position: 'absolute',
+    left: 0,
+    top: '50%',
+    marginTop: -38,
+    width: 28,
+    paddingVertical: 12,
+    borderTopRightRadius: 12,
+    borderBottomRightRadius: 12,
+    backgroundColor: FLOAT_BG,
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 3,
+    zIndex: 13,
+  },
+  edgeEarText: {
+    color: INK_BODY,
+    fontSize: 10.5,
+    fontWeight: '600',
+    lineHeight: 13,
+  },
+  emptyBox: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 12,
+  },
+  emptyText: {
+    color: CAPTION,
+    fontSize: 11.5,
+    textAlign: 'center',
+  },
+  minimapFallbackImg: {
+    width: '86%',
+    height: '86%',
+    maxWidth: 480,
+    maxHeight: 360,
+  },
+  retryBtn: {
+    marginTop: 8,
+    paddingHorizontal: 14,
+    paddingVertical: 6,
+    borderRadius: 999,
+    backgroundColor: ICON_BG,
+  },
+  retryBtnText: {
+    color: INK,
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  activateErrorText: {
+    color: AMBER,
+    fontSize: 11,
+    fontWeight: '600',
+    marginBottom: 4,
+    textAlign: 'center',
+  },
+  pressed: {
+    opacity: 0.74,
+  },
+});

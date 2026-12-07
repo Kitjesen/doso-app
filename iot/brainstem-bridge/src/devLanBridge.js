@@ -426,11 +426,14 @@ export async function createDevLanBridge({
 
   function haltSessionImmediately(session) {
     session.epoch += 1;
+    session.recoveryEpoch += 1;
     session.armed = false;
     session.leaseOwnerMatched = false;
     session.motionIntent = false;
     session.stopping = true;
     session.activeCallAbort?.abort();
+    session.activeRecoveryAbort?.abort();
+    session.activeRecoveryAbort = null;
   }
 
   function enqueueSessionWork(session, fn) {
@@ -652,6 +655,8 @@ export async function createDevLanBridge({
       queue: Promise.resolve(),
       rpcBusy: false,
       closed: false,
+      recoveryEpoch: 0,
+      activeRecoveryAbort: null,
       armed: false,
       stopping: false,
       stopUnconfirmed: false,
@@ -955,10 +960,15 @@ export async function createDevLanBridge({
           deadlineMs: actionDeadlineMs,
           principal: session.principal,
         }));
-        if (action !== 'disable') {
+        if (action === 'clear-motor-fault') {
+          if (before.status.owner === 'yunzhuo') {
+            throw new BridgeFailure('precondition', 409);
+          }
+        } else if (action !== 'disable') {
           const isGesture = before.status.fsmKind === 'transitioning' && before.status.transition === 'gesture';
           const allowDuringGesture = isGesture && (action === 'stand-up' || action === 'sit-down');
-          if (before.status.owner === 'yunzhuo' || (before.status.criticalMotorFault && action !== 'clear-motor-fault')
+          if (before.status.owner === 'yunzhuo' || before.status.criticalMotorFault
+            || before.status.fsmKind === 'damping'
             || (before.status.fsmKind === 'transitioning' && !allowDuringGesture)) {
             throw new BridgeFailure('precondition', 409);
           }
@@ -968,7 +978,12 @@ export async function createDevLanBridge({
           if (action === 'stand-up' && before.status.fsmKind === 'walking' && before.status.grpcLeaseActive) {
             throw new BridgeFailure('precondition', 409);
           }
-          if (action === 'set-zero' && (before.status.fsmKind !== 'grounded' || before.status.grpcLeaseActive)) {
+          if (action === 'sit-down' && before.status.grpcLeaseActive) {
+            throw new BridgeFailure('precondition', 409);
+          }
+          if (action === 'set-zero' && (before.status.fsmKind !== 'grounded'
+            || before.status.motorOutputEnabled
+            || before.status.grpcLeaseActive)) {
             throw new BridgeFailure('precondition', 409);
           }
           if (action === 'play-gesture' && (before.status.fsmKind !== 'standing' || !before.status.motorOutputEnabled || before.status.grpcLeaseActive)) {
@@ -1044,16 +1059,60 @@ export async function createDevLanBridge({
     };
     const methodName = rpcByCommand[command];
     if (!methodName) throw new BridgeFailure('config', 400);
-    return enqueueSessionWork(session, async () => {
+    if (command === 'cancel') {
+      // Preempt any queued or in-flight recovery start/enter/enable/exit immediately
+      // without waiting behind session.queue, matching Android ControlSession.cancelRecovery().
       if (session.closed) throw new BridgeFailure('cancelled', 404);
+      session.recoveryEpoch += 1;
+      session.activeRecoveryAbort?.abort();
+      session.activeRecoveryAbort = null;
+      let cancelResult = null;
+      let cancelError = null;
       try {
-        const raw = await callGrpcUnary(session.recoveryClient, methodName, {}, {
+        const raw = await callGrpcUnary(session.recoveryClient, 'Cancel', {}, {
           deadlineMs: actionDeadlineMs,
           principal: session.principal,
         });
+        cancelResult = projectRecovery(raw, session.heartbeatState);
+      } catch (error) {
+        cancelError = new BridgeFailure(mapGrpcErrorToCode(error), 502);
+      }
+      const needsControlRelease = session.armed || Boolean(session.token) || (session.stopping && !session.stopUnconfirmed);
+      if (needsControlRelease) {
+        try {
+          await interruptSessionSerialized(session);
+        } catch (interruptErr) {
+          if (interruptErr instanceof BridgeFailure && interruptErr.code === 'stop_unconfirmed') {
+            throw interruptErr;
+          }
+          if (!cancelError) throw interruptErr;
+        }
+      }
+      if (cancelError) throw cancelError;
+      return cancelResult;
+    }
+    const capturedRecoveryEpoch = session.recoveryEpoch;
+    return enqueueSessionWork(session, async () => {
+      if (session.closed) throw new BridgeFailure('cancelled', 404);
+      if (session.recoveryEpoch !== capturedRecoveryEpoch) throw new BridgeFailure('cancelled', 409);
+      const abortController = new AbortController();
+      session.activeRecoveryAbort = abortController;
+      try {
+        const raw = await callGrpcUnary(session.recoveryClient, methodName, {}, {
+          deadlineMs: command === 'status' ? 1_200 : actionDeadlineMs,
+          principal: session.principal,
+          signal: abortController.signal,
+        });
+        if (session.closed) throw new BridgeFailure('cancelled', 404);
+        if (session.recoveryEpoch !== capturedRecoveryEpoch) throw new BridgeFailure('cancelled', 409);
         return projectRecovery(raw, session.heartbeatState);
       } catch (error) {
+        if (error instanceof BridgeFailure) throw error;
         throw new BridgeFailure(mapGrpcErrorToCode(error), 502);
+      } finally {
+        if (session.activeRecoveryAbort === abortController) {
+          session.activeRecoveryAbort = null;
+        }
       }
     });
   }

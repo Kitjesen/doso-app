@@ -185,12 +185,12 @@ test('joint page displays operating state semantics instead of calling nonzero s
     id: String(id), label: `关节 ${id}`, source: 'device', online: true, statusCode, errors: [], fault: statusCode <= 2 ? 'clear' : 'unknown',
   })));
   assert.equal(screen.nodeCopy('joint-status-overview-0'), '复位');
-  assert.equal(screen.nodeCopy('joint-status-overview-1'), '标定');
+  assert.equal(screen.nodeCopy('joint-status-overview-1'), '待机');
   assert.ok(screen.node('joint-status-running-2'));
   assert.equal(screen.nodeCopy('joint-status-overview-3'), '未知');
   assert.equal(screen.node('joint-status-running-3'), undefined);
   screen.toggleDetails();
-  for (const [id, label] of [[0, '复位'], [1, '标定'], [2, '运行'], [3, '未知'], [4, '未知']]) {
+  for (const [id, label] of [[0, '复位'], [1, '待机'], [2, '运行'], [3, '未知'], [4, '未知']]) {
     assert.match(screen.rowCopy(id), new RegExp(label));
     assert.doesNotMatch(screen.rowCopy(id), /正常|故障/);
   }

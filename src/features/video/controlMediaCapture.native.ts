@@ -55,7 +55,7 @@ type DosoMediaCaptureNative = {
 };
 
 const nativeModule = requireOptionalNativeModule<DosoMediaCaptureNative>('DosoMediaCapture');
-const NATIVE_STORAGE_LABEL = '系统相册 Pictures/Movies/DOSO';
+const NATIVE_STORAGE_LABEL = '系统相册';
 
 function resolveNativeTrackDescriptor(stream: unknown): {
   pcId: number;
@@ -94,11 +94,11 @@ function resolveNativeTrackDescriptor(stream: unknown): {
 
 export const defaultControlMediaCaptureAdapter: ControlMediaCaptureAdapter = {
   supported: Boolean(nativeModule),
-  storageTargetLabel: nativeModule ? NATIVE_STORAGE_LABEL : '当前安装包未集成原生相册写入模块',
+  storageTargetLabel: nativeModule ? NATIVE_STORAGE_LABEL : '相册不可用',
 
   async capturePhoto(input: CaptureMediaInput): Promise<SnapshotSaveResult> {
     if (!nativeModule) {
-      throw new Error('当前客户端未包含 DosoMediaCapture 原生模块，请重新构建原生包');
+      throw new Error('抓拍不可用');
     }
     const descriptor = resolveNativeTrackDescriptor(input.stream);
     const fileName = buildSnapshotFileName(input.camera, input.now);
@@ -116,13 +116,13 @@ export const defaultControlMediaCaptureAdapter: ControlMediaCaptureAdapter = {
       height: result.height,
       bytes: Number.isFinite(result.bytes) ? result.bytes : null,
       uri: result.uri,
-      locationLabel: result.locationLabel || '系统相册 Pictures/DOSO',
+      locationLabel: result.locationLabel || '系统相册',
     };
   },
 
   async startRecording(input: CaptureMediaInput): Promise<ActiveRecordingSession> {
     if (!nativeModule) {
-      throw new Error('当前客户端未包含 DosoMediaCapture 原生模块，请重新构建原生包');
+      throw new Error('录屏不可用');
     }
     const descriptor = resolveNativeTrackDescriptor(input.stream);
     const fileName = buildRecordingFileName(input.camera, 'mp4', input.now);

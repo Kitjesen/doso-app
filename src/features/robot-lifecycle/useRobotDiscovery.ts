@@ -7,9 +7,10 @@ import {
   LEGACY_ROBOT_HOTSPOT_SSID,
   matchRobotHotspot,
   normalizeSsid,
-  parseRobotHotspotQrPayload,
+  parseRobotQrPayload,
   ROBOT_HOTSPOT_HOST,
   ROBOT_HOTSPOT_PORT,
+  type ParsedRobotHotspotQr,
   type RobotHotspotRule,
 } from './robotHotspotRules';
 import {
@@ -24,6 +25,7 @@ import {
 } from './recentRobotsStore';
 import { wifiDiscoveryAdapter } from './wifiDiscoveryAdapter';
 import {
+  ROBOT_DISCOVERY_COPY,
   robotDiscoveryStatusText,
   wifiDiscoveryHint,
   wifiSettingsAction,
@@ -49,6 +51,7 @@ export type RobotDiscoveryOnlineState = boolean | 'checking';
 
 export type RobotDiscoveryCandidate = Readonly<{
   id: string;
+  idVerified?: boolean;
   name: string;
   model?: string;
   host: string;
@@ -80,6 +83,7 @@ export type MergeDiscoveryCandidatesInput = Readonly<{
 
 export type ConnectRobotMeta = Readonly<{
   id?: string;
+  idVerified?: boolean;
   name?: string;
   model?: string;
   channel: RobotDiscoveryChannel;
@@ -102,13 +106,43 @@ export type UseRobotDiscoveryOptions = Readonly<{
   autoScan?: boolean;
   connectedHost?: string | null;
   connectedPort?: number | null;
-  onConnectHost: (host: string, port: number, meta: ConnectRobotMeta) => void | Promise<void>;
+  onConnectHost: (host: string, port: number, meta: ConnectRobotMeta) => void | boolean | Promise<void | boolean>;
   recentStore?: Pick<RecentRobotsStore, 'load' | 'save' | 'remove' | 'clear'> & Partial<Pick<RecentRobotsStore, 'getCached' | 'subscribe'>>;
   passwordStore?: HotspotPasswordStore;
   hotspotSettleMs?: number;
   lanTimeoutMs?: number;
   disabled?: boolean;
 }>;
+
+export type ParsedManualRobotInput =
+  | Readonly<{ kind: 'hotspot'; qr: ParsedRobotHotspotQr }>
+  | Readonly<{ kind: 'endpoint'; host: string; port: number; channel: RobotDiscoveryChannel }>;
+
+/**
+ * Unified parser for the manual connection field and QR handoff:
+ * accepts factory `WIFI:` payloads, `doso://connect` links, private HTTP URLs, and raw `host[:port]`.
+ */
+export function parseManualRobotInput(rawAddress: string | null | undefined): ParsedManualRobotInput | null {
+  if (typeof rawAddress !== 'string') return null;
+  const qr = parseRobotQrPayload(rawAddress);
+  if (qr?.kind === 'hotspot') {
+    return Object.freeze({ kind: 'hotspot', qr: qr.qr });
+  }
+  const normalized = qr?.kind === 'endpoint'
+    ? {
+        host: qr.host,
+        port: qr.port,
+        channel: (qr.host === ROBOT_HOTSPOT_HOST ? 'hotspot' : 'wifi') as RobotDiscoveryChannel,
+      }
+    : normalizeManualAddress(rawAddress);
+  if (!normalized) return null;
+  return Object.freeze({
+    kind: 'endpoint',
+    host: normalized.host,
+    port: normalized.port,
+    channel: normalized.channel,
+  });
+}
 
 export type UseRobotDiscoveryResult = Readonly<{
   candidates: readonly RobotDiscoveryCandidate[];
@@ -125,6 +159,8 @@ export type UseRobotDiscoveryResult = Readonly<{
   needsLocationPermission: boolean;
   canOpenSettings: boolean;
   canOpenWifiSettings: boolean;
+  canScanQr: boolean;
+  scanningQr: boolean;
   error: WifiDiscoveryErrorCode | null;
   statusText: string | null;
   platformHint: string | null;
@@ -134,10 +170,11 @@ export type UseRobotDiscoveryResult = Readonly<{
   startScan: (opts?: { requestPermission?: boolean }) => Promise<void>;
   stopScan: () => void;
   requestHotspotScan: () => Promise<void>;
-  connectCandidate: (candidate: RobotDiscoveryCandidate, opts?: { passphrase?: string }) => Promise<void>;
+  connectCandidate: (candidate: RobotDiscoveryCandidate, opts?: { passphrase?: string }) => Promise<boolean>;
   connectHotspotWithPassword: (candidate: RobotDiscoveryCandidate, passphrase: string) => Promise<void>;
   dismissPasswordPrompt: () => void;
   openWifiSettings: () => Promise<boolean>;
+  scanQrAndConnect: () => Promise<{ ok: boolean; message?: string; openSettings?: boolean }>;
   connectManualAddress: (rawAddress: string) => Promise<boolean>;
   connectDefaultHotspot: (ssid?: string) => Promise<void>;
   releaseHotspot: () => Promise<void>;
@@ -153,6 +190,11 @@ function compareAscii(a: string, b: string): number {
   return 0;
 }
 
+function isUuidLike(text: string | null | undefined): boolean {
+  if (typeof text !== 'string') return false;
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(text.trim());
+}
+
 function isGenericName(name: string | null | undefined, host: string): boolean {
   if (!name) return true;
   const trimmed = name.trim();
@@ -160,14 +202,15 @@ function isGenericName(name: string | null | undefined, host: string): boolean {
 }
 
 function pickWifiCandidateName(lan: DiscoveredLanRobot, recent: RecentRobotRecord | null): string {
-  if (lan.displayName && lan.displayName !== lan.host) return lan.displayName;
-  if (lan.robotId) return lan.robotId;
-  if (recent && !isGenericName(recent.name, recent.host)) return recent.name;
+  if (lan.displayName && lan.displayName !== lan.host && !isUuidLike(lan.displayName)) return lan.displayName;
+  if (lan.robotId && !isUuidLike(lan.robotId)) return lan.robotId;
+  if (recent && !isGenericName(recent.name, recent.host) && !isUuidLike(recent.name)) return recent.name;
   if (lan.model) return lan.model;
   const hotspot = lan.hotspotSsid ?? lan.apSsid;
   if (hotspot) {
     return matchRobotHotspot(hotspot)?.label ?? hotspot;
   }
+  if (lan.robotId) return lan.robotId;
   return '机器狗';
 }
 
@@ -176,9 +219,9 @@ function pickHotspotCandidateName(
   apLan: DiscoveredLanRobot | null,
   recent: RecentRobotRecord | null,
 ): string {
-  if (apLan && apLan.displayName && apLan.displayName !== apLan.host) return apLan.displayName;
-  if (apLan?.robotId) return apLan.robotId;
-  if (recent && !isGenericName(recent.name, recent.host)) return recent.name;
+  if (apLan && apLan.displayName && apLan.displayName !== apLan.host && !isUuidLike(apLan.displayName)) return apLan.displayName;
+  if (apLan?.robotId && !isUuidLike(apLan.robotId)) return apLan.robotId;
+  if (recent && !isGenericName(recent.name, recent.host) && !isUuidLike(recent.name)) return recent.name;
   if (apLan?.model) return apLan.model;
   return rule.label;
 }
@@ -371,6 +414,7 @@ export function mergeDiscoveryCandidates(
 
     candidates.push(Object.freeze({
       id,
+      idVerified: Boolean(lan.robotId),
       name: pickWifiCandidateName(lan, matchedRecent),
       ...(model ? { model } : {}),
       host: lan.host,
@@ -407,6 +451,7 @@ export function mergeDiscoveryCandidates(
 
     candidates.push(Object.freeze({
       id,
+      idVerified: Boolean(apLan?.robotId),
       name: pickHotspotCandidateName(rule, apLan, matchedRecent),
       ...(model ? { model } : {}),
       host: rule.host,
@@ -444,6 +489,7 @@ export function mergeDiscoveryCandidates(
 
     candidates.push(Object.freeze({
       id: orphanApLan.robotId ?? matchedRecent?.id ?? `${orphanApLan.host}:${orphanApLan.port}`,
+      idVerified: Boolean(orphanApLan.robotId),
       name: pickHotspotCandidateName(fallbackRule, orphanApLan, matchedRecent),
       ...(model ? { model } : {}),
       host: orphanApLan.host,
@@ -472,6 +518,7 @@ export function mergeDiscoveryCandidates(
 
     candidates.push(Object.freeze({
       id: recent.id,
+      idVerified: false,
       name: recent.name,
       ...(recent.model ? { model: recent.model } : {}),
       host: recent.host,
@@ -516,6 +563,34 @@ function mergeHotspotRules(
   return [...bySsid.values()];
 }
 
+const VALID_ROBOT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+
+function sanitizeRobotIdentityId(raw: string | null | undefined): string | undefined {
+  const clean = raw?.trim() ?? '';
+  return clean && VALID_ROBOT_ID_PATTERN.test(clean) ? clean : undefined;
+}
+
+function waitForForegroundActive(timeoutMs = 2000): Promise<void> {
+  if (!AppState || AppState.currentState === 'active') return Promise.resolve();
+  return new Promise(resolve => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      sub?.remove?.();
+      resolve();
+    };
+    const timer = setTimeout(finish, timeoutMs);
+    const sub = typeof AppState.addEventListener === 'function'
+      ? AppState.addEventListener('change', state => {
+          if (state === 'active') finish();
+        })
+      : null;
+    if (AppState.currentState === 'active') finish();
+  });
+}
+
 export function useRobotDiscovery(options: UseRobotDiscoveryOptions): UseRobotDiscoveryResult {
   const {
     adapter = wifiDiscoveryAdapter,
@@ -532,8 +607,12 @@ export function useRobotDiscovery(options: UseRobotDiscoveryOptions): UseRobotDi
 
   const canDiscoverLan = adapter.canDiscoverLan !== false && typeof adapter.discoverLanRobots === 'function';
   const canOpenWifiSettings = typeof adapter.openWifiSettings === 'function';
+  const canScanQr = adapter.canScanQr !== false && typeof adapter.scanRobotQrCode === 'function';
   const initialScanning = autoScan && !disabled && adapter.platform !== 'unsupported'
     && (canDiscoverLan || adapter.platform === 'android-scan');
+
+  const [scanningQr, setScanningQr] = useState(false);
+  const scanningQrRef = useRef(false);
 
   const [recentRobots, setRecentRobots] = useState<readonly RecentRobotRecord[]>(
     () => recentStore.getCached?.() ?? [],
@@ -560,6 +639,7 @@ export function useRobotDiscovery(options: UseRobotDiscoveryOptions): UseRobotDi
   const lanSubscriptionRef = useRef<LanRobotFoundSubscription | null>(null);
   const settleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const recentRobotsRef = useRef(recentRobots);
+  const lanRobotsRef = useRef(lanRobots);
   const currentSsidRef = useRef(currentSsid);
   const holdingHotspotRef = useRef(holdingHotspot);
   const joinedHotspotSsidRef = useRef(joinedHotspotSsid);
@@ -573,6 +653,7 @@ export function useRobotDiscovery(options: UseRobotDiscoveryOptions): UseRobotDi
   const onConnectHostRef = useRef(onConnectHost);
 
   recentRobotsRef.current = recentRobots;
+  lanRobotsRef.current = lanRobots;
   currentSsidRef.current = currentSsid;
   holdingHotspotRef.current = holdingHotspot;
   joinedHotspotSsidRef.current = joinedHotspotSsid;
@@ -850,8 +931,8 @@ export function useRobotDiscovery(options: UseRobotDiscoveryOptions): UseRobotDi
   const connectCandidate = useCallback(async (
     candidate: RobotDiscoveryCandidate,
     connectOpts?: { passphrase?: string },
-  ) => {
-    if (disabled || connectingRef.current) return;
+  ): Promise<boolean> => {
+    if (disabled || connectingRef.current) return false;
     connectingRef.current = true;
     const sessionId = ++connectSessionRef.current;
     const isCurrent = () => mountedRef.current && connectSessionRef.current === sessionId;
@@ -867,8 +948,11 @@ export function useRobotDiscovery(options: UseRobotDiscoveryOptions): UseRobotDi
       setConnectingCandidateId(candidate.id);
     }
 
+    const sanitizedCandidateId = sanitizeRobotIdentityId(candidate.id);
+    const candidateIdVerified = candidate.idVerified === true;
     const baseMeta: ConnectRobotMeta = {
-      id: candidate.id,
+      ...(sanitizedCandidateId ? { id: sanitizedCandidateId } : {}),
+      idVerified: candidateIdVerified,
       name: candidate.name,
       ...(candidate.model ? { model: candidate.model } : {}),
       channel: candidate.channel,
@@ -884,7 +968,7 @@ export function useRobotDiscovery(options: UseRobotDiscoveryOptions): UseRobotDi
         const liveJoined = typeof adapter.joinedHotspotSsid === 'function'
           ? normalizeSsid(await adapter.joinedHotspotSsid().catch(() => null))
           : joinedHotspotSsidRef.current;
-        if (!isCurrent()) return;
+        if (!isCurrent()) return false;
 
         if (typeof adapter.joinedHotspotSsid === 'function') {
           joinedHotspotSsidRef.current = liveJoined;
@@ -907,7 +991,7 @@ export function useRobotDiscovery(options: UseRobotDiscoveryOptions): UseRobotDi
                 setError('invalid_passphrase');
                 setPasswordPromptSsid(targetSsid);
               }
-              return;
+              return false;
             }
             effectivePassphrase = trimmed.length > 0 ? trimmed : undefined;
           } else {
@@ -930,16 +1014,16 @@ export function useRobotDiscovery(options: UseRobotDiscoveryOptions): UseRobotDi
               setError(wifiErrorFromUnknown(err, 'join_failed').code);
               setPasswordPromptSsid(targetSsid);
             }
-            return;
+            return false;
           }
-          if (!isCurrent()) return;
+          if (!isCurrent()) return false;
           switchingHotspotRef.current = false;
           setSwitchingHotspot(false);
 
           if (joinResult === 'cancelled') {
             setCancelled(true);
             setPasswordPromptSsid(targetSsid);
-            return;
+            return false;
           }
           if (hasExplicitPass && effectivePassphrase) {
             void passwordStore?.save?.(targetSsid, effectivePassphrase);
@@ -954,22 +1038,45 @@ export function useRobotDiscovery(options: UseRobotDiscoveryOptions): UseRobotDi
             setCurrentSsid(targetSsid);
           }
           await waitSettle(hotspotSettleMs);
-          if (!isCurrent()) return;
+          if (!isCurrent()) return false;
         }
 
-        await onConnectHostRef.current(ROBOT_HOTSPOT_HOST, ROBOT_HOTSPOT_PORT, {
-          ...baseMeta,
+        // Never treat a cached recent-list ID for a hotspot (especially shared DOSOrobotics)
+        // as live identity evidence; only carry id when observed on this joined gateway, and
+        // otherwise probe 192.168.50.1 after joining to obtain the real robotId.
+        const { id: _cachedHintId, ...baseWithoutHint } = baseMeta;
+        let hotspotMeta: ConnectRobotMeta = {
+          ...baseWithoutHint,
+          ...(candidateIdVerified && sanitizedCandidateId
+            ? { id: sanitizedCandidateId, idVerified: true }
+            : { idVerified: false }),
           channel: 'hotspot',
           hotspotSsid: targetSsid,
-        });
-        return;
+        };
+        if (!hotspotMeta.idVerified && typeof adapter.discoverLanRobots === 'function') {
+          const probed = await adapter.discoverLanRobots(2000, [ROBOT_HOTSPOT_HOST]).catch(() => null);
+          if (!isCurrent()) return false;
+          const matched = probed?.robots?.find(r => r.host === ROBOT_HOTSPOT_HOST);
+          const probedId = sanitizeRobotIdentityId(matched?.robotId);
+          if (matched) {
+            hotspotMeta = {
+              ...hotspotMeta,
+              ...(probedId ? { id: probedId, idVerified: true } : { idVerified: false }),
+              ...(matched.displayName ? { name: matched.displayName } : {}),
+              ...(matched.model ? { model: matched.model } : {}),
+              ...(matched.firmwareVersion ? { firmwareVersion: matched.firmwareVersion } : {}),
+            };
+          }
+        }
+        const connected = await onConnectHostRef.current(ROBOT_HOTSPOT_HOST, ROBOT_HOTSPOT_PORT, hotspotMeta);
+        return connected !== false;
       }
 
       // Same-Wi-Fi robot: release any app-held temporary hotspot binding before connecting.
       const liveJoined = typeof adapter.joinedHotspotSsid === 'function'
         ? normalizeSsid(await adapter.joinedHotspotSsid().catch(() => null))
         : null;
-      if (!isCurrent()) return;
+      if (!isCurrent()) return false;
       if (holdingHotspotRef.current || Boolean(liveJoined)) {
         await adapter.releaseJoinedNetwork();
         holdingHotspotRef.current = false;
@@ -980,7 +1087,8 @@ export function useRobotDiscovery(options: UseRobotDiscoveryOptions): UseRobotDi
         }
       }
 
-      await onConnectHostRef.current(candidate.host, candidate.port, baseMeta);
+      const connected = await onConnectHostRef.current(candidate.host, candidate.port, baseMeta);
+      return connected !== false;
     } finally {
       switchingHotspotRef.current = false;
       connectingRef.current = false;
@@ -1018,26 +1126,26 @@ export function useRobotDiscovery(options: UseRobotDiscoveryOptions): UseRobotDi
   }, [connectCandidate]);
 
   const connectManualAddress = useCallback(async (rawAddress: string): Promise<boolean> => {
-    const qr = parseRobotHotspotQrPayload(rawAddress);
-    if (qr) {
-      await connectCandidate(
+    const parsed = parseManualRobotInput(rawAddress);
+    if (!parsed) return false;
+    if (parsed.kind === 'hotspot') {
+      const h = parsed.qr;
+      return connectCandidate(
         {
-          id: `hotspot:${qr.ssid}`,
-          name: qr.rule.label,
-          host: qr.rule.host,
-          port: qr.rule.port,
+          id: `hotspot:${h.ssid}`,
+          name: h.rule.label,
+          host: h.rule.host,
+          port: h.rule.port,
           channel: 'hotspot',
-          hotspotSsid: qr.ssid,
-          hotspotSecured: qr.secured,
+          hotspotSsid: h.ssid,
+          hotspotSecured: h.secured,
           online: true,
           isRecent: false,
         },
-        { passphrase: qr.passphrase ?? '' },
+        { passphrase: h.passphrase ?? '' },
       );
-      return true;
     }
-    const normalized = normalizeManualAddress(rawAddress);
-    if (!normalized) return false;
+    const normalized = parsed;
     if (disabled || connectingRef.current) return false;
     connectingRef.current = true;
     const sessionId = ++connectSessionRef.current;
@@ -1069,18 +1177,101 @@ export function useRobotDiscovery(options: UseRobotDiscoveryOptions): UseRobotDi
       const activeSsid = normalized.channel === 'hotspot'
         ? (joinedHotspotSsidRef.current ?? matchRobotHotspot(currentSsidRef.current)?.ssid)
         : undefined;
-      await onConnectHostRef.current(normalized.host, normalized.port, {
-        id: candidateId,
-        name: normalized.channel === 'hotspot' ? '机器狗热点' : '机器狗',
+      let resolvedRobotId: string | undefined;
+      let resolvedName: string | undefined;
+      let resolvedModel: string | undefined;
+      let resolvedFirmware: string | undefined;
+      const existingLan = lanRobotsRef.current.find(r => r.host === normalized.host);
+      if (existingLan) {
+        resolvedRobotId = sanitizeRobotIdentityId(existingLan.robotId);
+        resolvedName = existingLan.displayName || undefined;
+        resolvedModel = existingLan.model || undefined;
+        resolvedFirmware = existingLan.firmwareVersion || undefined;
+      }
+      if (!resolvedRobotId) {
+        const existingRecent = recentRobotsRef.current.find(r => r.host === normalized.host);
+        if (existingRecent) {
+          resolvedRobotId = sanitizeRobotIdentityId(existingRecent.id);
+          resolvedName = resolvedName || existingRecent.name || undefined;
+          resolvedModel = resolvedModel || existingRecent.model || undefined;
+          resolvedFirmware = resolvedFirmware || existingRecent.firmwareVersion || undefined;
+        }
+      }
+      if (!resolvedRobotId && typeof adapter.discoverLanRobots === 'function') {
+        const probed = await adapter.discoverLanRobots(2000, [normalized.host]).catch(() => null);
+        if (!isCurrent()) return false;
+        const matched = probed?.robots?.find(r => r.host === normalized.host);
+        if (matched) {
+          resolvedRobotId = sanitizeRobotIdentityId(matched.robotId);
+          resolvedName = resolvedName || matched.displayName || undefined;
+          resolvedModel = resolvedModel || matched.model || undefined;
+          resolvedFirmware = resolvedFirmware || matched.firmwareVersion || undefined;
+        }
+      }
+      const connected = await onConnectHostRef.current(normalized.host, normalized.port, {
+        ...(resolvedRobotId ? { id: resolvedRobotId } : {}),
+        name: resolvedName ?? (normalized.channel === 'hotspot' ? '机器狗热点' : '机器狗'),
+        ...(resolvedModel ? { model: resolvedModel } : {}),
         channel: normalized.channel,
         ...(activeSsid ? { hotspotSsid: activeSsid } : {}),
+        ...(resolvedFirmware ? { firmwareVersion: resolvedFirmware } : {}),
       });
-      return true;
+      return connected !== false;
     } finally {
       connectingRef.current = false;
       if (mountedRef.current) setConnectingCandidateId(null);
     }
   }, [adapter, connectCandidate, disabled, stopScan]);
+
+  const scanQrAndConnect = useCallback(async (): Promise<{ ok: boolean; message?: string; openSettings?: boolean }> => {
+    if (!canScanQr || typeof adapter.scanRobotQrCode !== 'function') {
+      return { ok: false, message: ROBOT_DISCOVERY_COPY.scanUnavailable };
+    }
+    if (disabled || connectingRef.current || scanningQrRef.current) {
+      return { ok: false };
+    }
+    stopScan();
+    scanningQrRef.current = true;
+    if (mountedRef.current) {
+      setScanningQr(true);
+      setError(null);
+      setCancelled(false);
+    }
+    try {
+      const result = await adapter.scanRobotQrCode();
+      if (!mountedRef.current) return { ok: false };
+      if (result.status === 'cancelled') {
+        return { ok: false };
+      }
+      if (result.status === 'permission_blocked') {
+        return { ok: false, message: ROBOT_DISCOVERY_COPY.cameraDenied, openSettings: true };
+      }
+      if (result.status === 'permission_denied') {
+        return { ok: false, message: ROBOT_DISCOVERY_COPY.cameraDenied };
+      }
+      if (result.status === 'unavailable') {
+        return { ok: false, message: ROBOT_DISCOVERY_COPY.scanUnavailable };
+      }
+      if (result.status !== 'scanned') {
+        return { ok: false };
+      }
+      const parsed = parseRobotQrPayload(result.payload);
+      if (!parsed) {
+        return { ok: false, message: ROBOT_DISCOVERY_COPY.invalidQr };
+      }
+      // Clear scanningQrRef before connectManualAddress starts so connect isn't blocked,
+      // and wait briefly for MainActivity foreground resume after QrScannerActivity finishes.
+      scanningQrRef.current = false;
+      setScanningQr(false);
+      await waitForForegroundActive(2000);
+      if (!mountedRef.current) return { ok: false };
+      const ok = await connectManualAddress(result.payload);
+      return ok ? { ok: true } : { ok: false, message: ROBOT_DISCOVERY_COPY.connectFailed };
+    } finally {
+      scanningQrRef.current = false;
+      if (mountedRef.current) setScanningQr(false);
+    }
+  }, [adapter, canScanQr, connectManualAddress, disabled, stopScan]);
 
   const removeRecent = useCallback(async (idOrHost: string) => {
     const updated = await recentStore.remove(idOrHost);
@@ -1130,8 +1321,8 @@ export function useRobotDiscovery(options: UseRobotDiscoveryOptions): UseRobotDi
           }
           return;
         }
-        // Android system hotspot confirmation sheet backgrounds the app briefly; keep join alive.
-        if (switchingHotspotRef.current) return;
+        // Android system hotspot confirmation sheet or QR scanner backgrounds the app briefly; keep flow alive.
+        if (switchingHotspotRef.current || scanningQrRef.current) return;
         if (shouldInterruptWifiDiscoveryForAppState(next)) {
           wasBackgroundedRef.current = true;
           if (lanScanningRef.current || hotspotScanningRef.current) {
@@ -1225,6 +1416,8 @@ export function useRobotDiscovery(options: UseRobotDiscoveryOptions): UseRobotDi
     needsLocationPermission,
     canOpenSettings: wifiSettingsAction(error),
     canOpenWifiSettings,
+    canScanQr,
+    scanningQr,
     error,
     statusText,
     platformHint,
@@ -1238,6 +1431,7 @@ export function useRobotDiscovery(options: UseRobotDiscoveryOptions): UseRobotDi
     connectHotspotWithPassword,
     dismissPasswordPrompt,
     openWifiSettings,
+    scanQrAndConnect,
     connectManualAddress,
     connectDefaultHotspot,
     releaseHotspot,

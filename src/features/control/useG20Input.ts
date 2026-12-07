@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AppState } from 'react-native';
 import { g20Input } from '../../services/g20Input';
-import { beginG20Calibration, G20_INPUT_MAX_AGE_MS, isG20Calibrated, learnG20Axis, learnG20Button,
+import { beginG20Calibration, G20_INPUT_MAX_AGE_MS, isG20Calibrated, isG20StopButtonPressed, learnG20Axis, learnG20Button,
   parseG20Sample, projectG20Input, type G20Axis, type G20ButtonAction, type G20Calibration, type G20Frame, type G20Sample } from './g20InputModel';
 
 export type G20InputEvent = Readonly<{ sample: G20Sample | null; frame: G20Frame | null }>;
@@ -32,15 +32,76 @@ function inputFailureMessage(reason: unknown): string {
   }
 }
 
+const G20_CALIBRATION_STORAGE_KEY = 'doso.g20.calibration.v1';
+
+type PersistedG20Calibration = Pick<G20Calibration, 'configuration' | 'baseline' | 'axes' | 'buttons'>;
+
+function sampleSignature(sample: G20Sample): string {
+  return JSON.stringify([sample.controlMode, [...(sample.channelSettings ?? [])].sort((a, b) => a.channelIndex - b.channelIndex)]);
+}
+
+function normalizePersistedCalibration(raw: unknown): PersistedG20Calibration | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.configuration !== 'string' || !Array.isArray(obj.baseline) || obj.baseline.length !== 16) return null;
+  if (!obj.axes || typeof obj.axes !== 'object' || Array.isArray(obj.axes)) return null;
+  if (!obj.buttons || typeof obj.buttons !== 'object' || Array.isArray(obj.buttons)) return null;
+  const candidate: G20Calibration = {
+    generation: 1,
+    requestId: 'persisted',
+    configuration: obj.configuration,
+    baseline: obj.baseline as number[],
+    axes: obj.axes as G20Calibration['axes'],
+    buttons: obj.buttons as G20Calibration['buttons'],
+  };
+  return isG20Calibrated(candidate)
+    ? { configuration: candidate.configuration, baseline: candidate.baseline, axes: candidate.axes, buttons: candidate.buttons }
+    : null;
+}
+
+async function loadPersistedG20Calibration(): Promise<PersistedG20Calibration | null> {
+  try {
+    const store = await import('expo-secure-store');
+    const raw = await store.getItemAsync(G20_CALIBRATION_STORAGE_KEY);
+    return raw ? normalizePersistedCalibration(JSON.parse(raw)) : null;
+  } catch {
+    return null;
+  }
+}
+
+async function savePersistedG20Calibration(calibration: PersistedG20Calibration | null): Promise<void> {
+  try {
+    const store = await import('expo-secure-store');
+    if (!calibration) {
+      await store.deleteItemAsync(G20_CALIBRATION_STORAGE_KEY);
+    } else {
+      await store.setItemAsync(G20_CALIBRATION_STORAGE_KEY, JSON.stringify(calibration));
+    }
+  } catch {
+    /* Non-fatal in headless tests or unsupported runtimes. */
+  }
+}
+
 /** Local input observation never acquires control or writes remote-controller settings. */
 export function useG20Input(active: boolean) {
   const [snapshot, setSnapshot] = useState<Snapshot>(initial);
   const state = useRef(snapshot);
+  const savedCalibrationRef = useRef<PersistedG20Calibration | null>(null);
+  const [hasSavedCalibration, setHasSavedCalibration] = useState(false);
   const lastUiAt = useRef(-Infinity);
   const live = useRef(active);
   live.current = active;
   const owner = useRef<{ requestId: string; generation: number | null; sequence: number; observedAt: number; observation: boolean; beginCalibration: boolean } | null>(null);
   const listeners = useRef(new Set<(event: G20InputEvent) => void>());
+  useEffect(() => {
+    let mounted = true;
+    void loadPersistedG20Calibration().then(saved => {
+      if (!mounted || !saved) return;
+      savedCalibrationRef.current = saved;
+      setHasSavedCalibration(true);
+    });
+    return () => { mounted = false; };
+  }, []);
   const timing = useRef<{ count: number; first: number; last: number; maxGap: number } | null>(null);
   const reportTiming = useCallback(() => {
     const measured = timing.current; timing.current = null;
@@ -124,10 +185,46 @@ export function useG20Input(active: boolean) {
         request.beginCalibration = false;
         try { calibration = beginG20Calibration(sample); beginCalibration = true; }
         catch { fail('无法验证通道配置，请重新校验'); return; }
+      } else if (!request.observation && !calibration && !state.current.calibrating && sample.configurationReady && savedCalibrationRef.current) {
+        const saved = savedCalibrationRef.current;
+        if (saved.configuration === sampleSignature(sample)) {
+          const rebound: G20Calibration = {
+            generation: sample.generation,
+            requestId: sample.requestId,
+            configuration: saved.configuration,
+            baseline: saved.baseline,
+            axes: saved.axes,
+            buttons: saved.buttons,
+          };
+          try {
+            const checkFrame = projectG20Input(rebound, sample);
+            if (checkFrame.neutral) {
+              calibration = rebound;
+              frame = checkFrame;
+            }
+          } catch { /* Hardware configuration or rest state changed; keep awaiting manual calibration. */ }
+        }
       }
       if (calibration && isG20Calibrated(calibration)) {
-        try { frame = projectG20Input(calibration, sample); }
-        catch { calibration = null; message = '输入配置已变化，请重新校验'; }
+        try {
+          frame = projectG20Input(calibration, sample);
+        } catch (error) {
+          if (error && typeof error === 'object' && 'ambiguousButton' in error) {
+            // Do not destroy a valid calibration during a transient non-stop button transition,
+            // and keep the mapped stop button independently reachable with zero motion.
+            message = '按键状态不明确，请松开按键';
+            if (isG20StopButtonPressed(calibration, sample)) {
+              frame = {
+                vector: { leftX: 0, leftY: 0, rightX: 0, rightY: 0 },
+                pressed: ['stop'],
+                neutral: false,
+              };
+            }
+          } else {
+            calibration = null;
+            message = '输入配置已变化，请重新校验';
+          }
+        }
       }
       const calibrating = calibration ? beginCalibration || state.current.calibrating : false;
       // Control subscribers receive every sample; channel labels do not need a 50 Hz React render.
@@ -191,9 +288,23 @@ export function useG20Input(active: boolean) {
   }), [changeCalibration]);
   const finishCalibration = useCallback(() => changeCalibration((sample, calibration) => {
     if (!calibration || !projectG20Input(calibration, sample).neutral) throw Error('请松开摇杆和已设置的按键');
+    if (isG20Calibrated(calibration)) {
+      const saved: PersistedG20Calibration = {
+        configuration: calibration.configuration,
+        baseline: calibration.baseline,
+        axes: calibration.axes,
+        buttons: calibration.buttons,
+      };
+      savedCalibrationRef.current = saved;
+      setHasSavedCalibration(true);
+      void savePersistedG20Calibration(saved);
+    }
     return calibration;
   }, false), [changeCalibration]);
   const clearCalibration = useCallback(() => {
+    savedCalibrationRef.current = null;
+    setHasSavedCalibration(false);
+    void savePersistedG20Calibration(null);
     emit(null, null); publish({ ...state.current, calibration: null, calibrating: false, message: null });
   }, [emit, publish]);
   const subscribe = useCallback((listener: (event: G20InputEvent) => void) => {
@@ -205,7 +316,7 @@ export function useG20Input(active: boolean) {
     try { const projected = projectG20Input(snapshot.calibration, snapshot.sample); vector = projected.vector; pressed = projected.pressed; } catch { /* Unverified mapping. */ }
   }
   return { state: { ...snapshot, axes: snapshot.calibration?.axes ?? {}, buttons: snapshot.calibration?.buttons ?? {},
-    calibrated: isG20Calibrated(snapshot.calibration), vector, pressed },
+    calibrated: isG20Calibrated(snapshot.calibration), hasSavedCalibration, vector, pressed },
     start, observe, stop, beginCalibration, learnAxis, learnButton, finishCalibration, clearCalibration, subscribe,
     isFresh: g20Input.isFresh.bind(g20Input), captureFence: g20Input.captureFence.bind(g20Input) };
 }
