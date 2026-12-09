@@ -615,7 +615,11 @@ private fun controlWifiLockLifecycle() {
     val heldOnOpen = connectedOpen.module.appContext.reactContext.wifi.lastLock!!
     check(heldOnOpen.isHeld) { "successful openControl must acquire low-latency WifiLock" }
     connectedOpen.definition.background()
-    (connectedOpen.field("worker").get(connectedOpen.module) as java.util.concurrent.ExecutorService).submit {}.get(2, TimeUnit.SECONDS)
+    val closeExec = connectedOpen.field("closeWorker").get(connectedOpen.module) as java.util.concurrent.ExecutorService
+    closeExec.submit {}.get(2, TimeUnit.SECONDS)
+    // Wait briefly in case the other pool thread is still finishing releaseControlWifiLock.
+    val deadline1 = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+    while (heldOnOpen.isHeld && System.nanoTime() < deadline1) Thread.sleep(5)
     check(!heldOnOpen.isHeld)
   } finally { connectedOpen.destroy() }
 
@@ -628,9 +632,42 @@ private fun controlWifiLockLifecycle() {
     acquire.invoke(bridge.module)
     check(bridge.module.appContext.reactContext.wifi.lastLock === held)
     bridge.definition.background()
-    (bridge.field("worker").get(bridge.module) as java.util.concurrent.ExecutorService).submit {}.get(2, TimeUnit.SECONDS)
+    val deadline2 = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+    while (held.isHeld && System.nanoTime() < deadline2) Thread.sleep(5)
     check(!held.isHeld)
   } finally { bridge.destroy() }
+}
+
+private fun retiredCloseDoesNotBlockOpenAndDscpOnlyHotspot() {
+  val bridge = Bridge()
+  val releaseEntered = CountDownLatch(1)
+  val releaseResume = CountDownLatch(1)
+  bridge.session.javaClass.getDeclaredField("token").apply { isAccessible = true }.set(bridge.session, "held-lease-token")
+  bridge.controlChannel.beforeReply = { method ->
+    if (method == "ReleaseControl") {
+      releaseEntered.countDown()
+      releaseResume.await(3, TimeUnit.SECONDS)
+    }
+  }
+  try {
+    bridge.close()
+    check(releaseEntered.await(1, TimeUnit.SECONDS)) { "retiring close did not enter ReleaseControl" }
+    // Next openControl on worker MUST succeed immediately without waiting behind slow ReleaseControl close!
+    val reopened = bridge.open()
+    check(reopened.done.await(500, TimeUnit.MILLISECONDS)) { "slow retiring close blocked worker openControl" }
+    reopened.success()
+
+    // DSCP EF is enabled ONLY for direct robot hotspot (192.168.50.*), never for office/CPE LAN.
+    val factoryMethod = BrainstemGrpcModule::class.java.getDeclaredMethod("lowLatencySocketFactory", String::class.java).apply { isAccessible = true }
+    val hotspotFactory = factoryMethod.invoke(bridge.module, "192.168.50.1")
+    val lanFactory = factoryMethod.invoke(bridge.module, "192.168.1.94")
+    val tosField = hotspotFactory.javaClass.getDeclaredField("trafficClassTos").apply { isAccessible = true }
+    check((tosField.getInt(hotspotFactory)) == 0xB8) { "hotspot target must use DSCP EF (0xB8)" }
+    check((tosField.getInt(lanFactory)) == 0) { "office/CPE LAN target must use default TOS (0)" }
+  } finally {
+    releaseResume.countDown()
+    bridge.destroy()
+  }
 }
 
 private fun newControlAndDiagnosticFunctionsUseControlExecutor() {
@@ -678,7 +715,8 @@ fun main(args: Array<String>) {
     "close-background-destroy-cancellation" to ::lifecycleCancelsReadAndPeer,
     "failed-open-clears-peer-without-bypassing-mtls" to ::failedOpenDoesNotLeavePeer,
     "factory-permission-target-generation-and-cancellation" to ::factoryPermissionAndLifecycle,
-    "new-control-and-diagnostic-functions-use-control-executor" to ::newControlAndDiagnosticFunctionsUseControlExecutor)
+    "new-control-and-diagnostic-functions-use-control-executor" to ::newControlAndDiagnosticFunctionsUseControlExecutor,
+    "retired-close-nonblocking-and-dscp-hotspot-only" to ::retiredCloseDoesNotBlockOpenAndDscpOnlyHotspot)
   var failures = 0
   for ((name, run) in cases) try { run(); println("PASS: $name") }
     catch (error: Throwable) { failures++; System.err.println("FAIL: $name: ${error.message}") }

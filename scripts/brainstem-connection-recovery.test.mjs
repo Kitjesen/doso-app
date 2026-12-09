@@ -520,3 +520,22 @@ test('canAutomaticConnect gate revokes hotspot retries across resume/in-flight o
   assert.equal(connected.at(-1)?.[0], lanEndpoint.host);
   await recovery.disconnect();
 });
+
+test('background and cancelled lifecycle interruptions never permanently block automatic recovery', async t => {
+  t.mock.method(console, 'info', () => {});
+  for (const code of ['background', 'cancelled']) {
+    const f = fixture();
+    await f.recovery.connect(endpoint, '');
+    await dispatchOnce(f);
+    // Simulate a lifecycle interruption (e.g. backgrounding or cancelled read) after authority was touched.
+    f.transport.read = async () => { throw { code }; };
+    await f.session.refresh();
+    assert.equal(f.session.state.failureCode, code);
+    // Returning foreground must recover instead of staying permanently poisoned by this.blocked.
+    f.transport.read = async () => f.reply();
+    f.active(false); await tick(); f.active(true);
+    await f.advance(0);
+    assert.equal(f.session.state.connected, true, `${code} must not permanently poison automatic recovery`);
+    await f.recovery.disconnect();
+  }
+});

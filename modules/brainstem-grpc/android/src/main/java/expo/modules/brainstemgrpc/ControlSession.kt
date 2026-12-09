@@ -79,7 +79,7 @@ internal class ControlSession(
   fun status(refreshProfile: Boolean = false, epoch: Long = captureEpoch()): Map<String, Any> {
     checkOpen()
     requireEpoch(epoch)
-    val bytes = readControlStatus(allowTransientRetry = !refreshProfile && !armed.get(), epoch = epoch)
+    val bytes = readControlStatus(allowTransientRetry = !armed.get(), epoch = epoch)
     val value = ControlStatusParser.parse(bytes)
     if (armed.get() && (!value.boolean("grpcLeaseActive") || value["owner"] != "grpc"
         || value.boolean("criticalMotorFault") || !value.boolean("motorOutputEnabled")
@@ -954,7 +954,9 @@ internal class ControlSession(
     stopImu()
     stopHistory()
     haltImmediately()
-    runCatching { interrupt() }
+    if (armed.get() || token.isNotEmpty() || (stopping.get() && !stopUnconfirmed)) {
+      runCatching { interrupt() }
+    }
     closed.set(true)
     watchdog.shutdownNow()
     backgroundScheduler.shutdownNow()

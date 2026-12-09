@@ -513,10 +513,17 @@ class RobotWifiModule : Module() {
             joinLostGrace?.let { main.removeCallbacks(it) }
             joinLostGrace = null
             availableNetwork = network
-            connectivity.bindProcessToNetwork(network)
-            bound = true
-            joinedSsid = clean
-            joinedNetwork = network
+            val props = try {
+              connectivity.getLinkProperties(network)
+            } catch (_: RuntimeException) {
+              null
+            }
+            if (props != null && hasUsableIpv4(props)) {
+              connectivity.bindProcessToNetwork(network)
+              bound = true
+              joinedSsid = clean
+              joinedNetwork = network
+            }
             return@post
           }
           if (destroyed || generation != joinGeneration) {
@@ -524,21 +531,31 @@ class RobotWifiModule : Module() {
             return@post
           }
           availableNetwork = network
-          connectivity.bindProcessToNetwork(network)
-          bound = true
-          joinedSsid = clean
-          joinedNetwork = network
           val props = try {
             connectivity.getLinkProperties(network)
           } catch (_: RuntimeException) {
             null
           }
-          if (props == null || hasUsableIpv4(props)) {
+          if (props != null && hasUsableIpv4(props)) {
             finishJoinAvailableOnMain(network)
             return@post
           }
           val dhcpFallback = Runnable {
-            finishJoinAvailableOnMain(network)
+            if (settled.get() || destroyed || generation != joinGeneration) return@Runnable
+            val latestProps = try {
+              connectivity.getLinkProperties(network)
+            } catch (_: RuntimeException) {
+              null
+            }
+            if (latestProps != null && hasUsableIpv4(latestProps)) {
+              finishJoinAvailableOnMain(network)
+              return@Runnable
+            }
+            if (!settled.compareAndSet(false, true)) return@Runnable
+            if (pendingJoinPromise === promise) pendingJoinPromise = null
+            joinDhcpTimeout = null
+            if (generation == joinGeneration) release()
+            promise.reject("join_failed", "join_failed", null)
           }
           if (settled.get() || destroyed || generation != joinGeneration) return@post
           joinDhcpTimeout?.let { main.removeCallbacks(it) }
@@ -549,8 +566,18 @@ class RobotWifiModule : Module() {
 
       override fun onLinkPropertiesChanged(network: Network, linkProperties: android.net.LinkProperties) {
         main.post {
+          if (destroyed || generation != joinGeneration) return@post
           if (availableNetwork == network && hasUsableIpv4(linkProperties)) {
-            finishJoinAvailableOnMain(network)
+            if (!settled.get()) {
+              finishJoinAvailableOnMain(network)
+            } else if (!bound) {
+              joinLostGrace?.let { main.removeCallbacks(it) }
+              joinLostGrace = null
+              connectivity.bindProcessToNetwork(network)
+              bound = true
+              joinedSsid = clean
+              joinedNetwork = network
+            }
           }
         }
       }
@@ -1742,6 +1769,10 @@ class RobotWifiModule : Module() {
           body.contains("\"boot_id\"")
         if (isBrainstemHealth) {
           healthConfirmed = true
+          if (robotId == null) {
+            robotId = extractJsonString(body, "robot_id")
+              ?: extractJsonString(body, "device_id")
+          }
           if (firmwareVersion == null) {
             firmwareVersion = normalizeVersion(
               extractJsonString(body, "version")

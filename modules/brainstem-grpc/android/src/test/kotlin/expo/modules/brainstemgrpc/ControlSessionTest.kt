@@ -629,8 +629,13 @@ private fun verifyIdleStatusTransientGlitchRetry() {
   val channel = FakeChannel().apply { kind = 2; enabled = true }
   val session = ControlSession(channel, PRINCIPAL) { it() }
   try {
-    // Prime initial profile read.
-    session.initialStatus()
+    // Initial handshake status also absorbs a single transient UNAVAILABLE after Wi-Fi/DHCP bring-up.
+    channel.failStatusCount = 1
+    val initialRecovered = session.initialStatus()
+    check((initialRecovered["status"] as Map<*, *>)["fsmKind"] == "standing")
+    check(channel.requests.count { it.first == "GetControlStatus" } == 2) {
+      "initialStatus must retry once on transient unavailable"
+    }
     // Single transient UNAVAILABLE while idle retries once and keeps the channel alive.
     channel.failStatusCount = 1
     val beforeSingle = channel.requests.count { it.first == "GetControlStatus" }
