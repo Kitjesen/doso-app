@@ -179,6 +179,16 @@ export type ControlLandscapeHudProps = Readonly<{
   onToggleSpeedLimitExpanded: () => void;
   onChangeSpeedLimit: (nextPercent: number) => void;
   speedMode?: 'normal' | 'high' | 'unsupported' | null;
+  speedLimit?: Readonly<{
+    mode: 'normal' | 'high';
+    scale: number;
+    serverScaleSupported: boolean;
+    normalVxMax: number;
+    highVxMax: number;
+    effectiveVxMax: number;
+    effectiveVyMax: number;
+    effectiveYawMax: number;
+  }> | null;
   onSelectSpeedMode?: (mode: 'normal' | 'high') => void;
   onReconnect?: () => void;
   hasDedicatedRearCamera?: boolean;
@@ -659,6 +669,7 @@ export function controlLandscapeHud({
   onToggleSpeedLimitExpanded,
   onChangeSpeedLimit,
   speedMode = null,
+  speedLimit = null,
   onSelectSpeedMode,
   onReconnect,
   hasDedicatedRearCamera,
@@ -1005,9 +1016,16 @@ export function controlLandscapeHud({
         ? (speedMag > 0.04 ? 'D' : 'N')
         : 'P';
 
-  const speedSignValue = speedMode === 'high'
-    ? (speedLimitClamped < 100 ? `${speedLimitClamped}%` : '2.5')
-    : (speedLimitClamped < 100 ? `${speedLimitClamped}%` : '1.0');
+  const normalSpeedMax = speedLimit && speedLimit.normalVxMax > 0 ? speedLimit.normalVxMax : 1.0;
+  const highSpeedMax = speedLimit && speedLimit.highVxMax > 0 ? speedLimit.highVxMax : 2.5;
+  const formatSpeedMps = (v: number) => (v >= 10 ? v.toFixed(0) : v.toFixed(1));
+  const activeBaseSpeedMax = speedMode === 'high' ? highSpeedMax : normalSpeedMax;
+  const effectiveSpeedMax = activeBaseSpeedMax * (speedLimitClamped / 100);
+  const speedSignValue = speedLimit?.serverScaleSupported
+    ? formatSpeedMps(effectiveSpeedMax)
+    : speedMode === 'high'
+      ? (speedLimitClamped < 100 ? `${speedLimitClamped}%` : formatSpeedMps(highSpeedMax))
+      : (speedLimitClamped < 100 ? `${speedLimitClamped}%` : formatSpeedMps(normalSpeedMax));
   const activeModeLabel = bodyHeight?.active
     ? `升降${activeHeightBadgeText ? ` ${activeHeightBadgeText}` : ''}`
     : recoveryModeSelected
@@ -2138,7 +2156,7 @@ export function controlLandscapeHud({
             {showHighSpeedOption ? (
               <View style={[styles.speedModeSegment, { borderRadius: sp(8), gap: sp(2), padding: 2 }]} testID="control-hud-speed-mode-group">
                 <Pressable
-                  accessibilityLabel="标准速度档位 1.0 m/s"
+                  accessibilityLabel={`标准速度档位 ${formatSpeedMps(normalSpeedMax)} m/s`}
                   accessibilityRole="button"
                   accessibilityState={{ disabled: connection !== 'connected', selected: speedMode !== 'high' }}
                   disabled={connection !== 'connected'}
@@ -2152,11 +2170,11 @@ export function controlLandscapeHud({
                   ]}
                   testID="control-hud-speed-mode-normal"
                 >
-                  <Text numberOfLines={1} style={[styles.speedModeChipText, { fontSize: fMeta, lineHeight: fMetaLine }, speedMode !== 'high' && styles.speedModeChipTextActive]}>标准 1.0</Text>
+                  <Text numberOfLines={1} style={[styles.speedModeChipText, { fontSize: fMeta, lineHeight: fMetaLine }, speedMode !== 'high' && styles.speedModeChipTextActive]}>{`标准 ${formatSpeedMps(normalSpeedMax)}`}</Text>
                 </Pressable>
                 <Pressable
-                  accessibilityHint="最高 2.5 m/s"
-                  accessibilityLabel="高速速度档位 2.5 m/s"
+                  accessibilityHint={`最高 ${formatSpeedMps(highSpeedMax)} m/s`}
+                  accessibilityLabel={`高速速度档位 ${formatSpeedMps(highSpeedMax)} m/s`}
                   accessibilityRole="button"
                   accessibilityState={{ disabled: connection !== 'connected', selected: speedMode === 'high' }}
                   disabled={connection !== 'connected'}
@@ -2170,7 +2188,7 @@ export function controlLandscapeHud({
                   ]}
                   testID="control-hud-speed-mode-high"
                 >
-                  <Text numberOfLines={1} style={[styles.speedModeChipText, { fontSize: fMeta, lineHeight: fMetaLine }, speedMode === 'high' && styles.speedModeChipTextHigh]}>高速 2.5</Text>
+                  <Text numberOfLines={1} style={[styles.speedModeChipText, { fontSize: fMeta, lineHeight: fMetaLine }, speedMode === 'high' && styles.speedModeChipTextHigh]}>{`高速 ${formatSpeedMps(highSpeedMax)}`}</Text>
                 </Pressable>
               </View>
             ) : null}

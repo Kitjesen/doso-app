@@ -2,11 +2,11 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { AppState } from 'react-native';
 import { brainstemControlTransport } from '../../services/brainstemControl';
 import type { BrainstemGrpcEndpoint } from '../../services/brainstemGrpc';
-import { BrainstemControlSession, type ControlBodyHeightState, type ControlVector } from './brainstemControlSession';
+import { BrainstemControlSession, type ControlBodyHeightState, type ControlSpeedLimitState, type ControlVector } from './brainstemControlSession';
 import { BrainstemConnectionRecovery } from './brainstemConnectionRecovery';
 import { useControllerWifiSignal } from './useControllerWifiSignal';
 
-export type { ControlBodyHeightState };
+export type { ControlBodyHeightState, ControlSpeedLimitState };
 
 /** Account/lifecycle ownership never restores or acquires a lease automatically. */
 export function useBrainstemControl({ ownerKey, ready, autoConnectEndpoint, autoConnectPrincipal = '', autoReconnectEnabled = true, canAutoReconnect, imuNotifyEnabled = true, onConnected }: {
@@ -47,7 +47,8 @@ export function useBrainstemControl({ ownerKey, ready, autoConnectEndpoint, auto
       recovery.manualReconnect(fallbackEndpoint, fallbackPrincipal),
     setDelegatedAvoid: (active: boolean) => session.setDelegatedAvoid(active),
     setImuNotifyEnabled: (enabled: boolean) => session.setImuNotifyEnabled(enabled),
-    setSpeedMode: (mode: 'normal' | 'high') => session.setSpeedMode(mode),
+    setSpeedMode: (mode: 'normal' | 'high', speedScale?: number) => session.setSpeedMode(mode, speedScale),
+    setSpeedLimitScale: (scale: number) => session.setSpeedLimitScale(scale),
     onSetBodyHeightMode: (enabled: boolean) => session.setBodyHeightMode(enabled),
     onSetBodyHeight: (heightM: number) => session.setBodyHeight(heightM),
     onRefreshBodyHeight: () => session.refreshBodyHeight({ retryOnBusy: true }),
@@ -136,7 +137,7 @@ export function useBrainstemControl({ ownerKey, ready, autoConnectEndpoint, auto
     return () => { mounted.current = false; unsubscribe(); lifecycle.remove(); clearInterval(timer); void recovery.suspend(); };
   }, [session, recovery]);
   const signal = useControllerWifiSignal(ready && session.state.connected);
-  return { state: session.state, runtimeState: { ...session.runtimeState, signal }, latencyMs: session.latencyMs, speedMode: session.speedMode, bodyHeight: session.bodyHeight, recoveryStatus: session.recoveryStatus, operationReadiness: session.operationReadiness,
+  return { state: session.state, runtimeState: { ...session.runtimeState, signal }, latencyMs: session.latencyMs, speedMode: session.speedMode, speedLimit: session.speedLimit, bodyHeight: session.bodyHeight, recoveryStatus: session.recoveryStatus, operationReadiness: session.operationReadiness,
     canAcquire: session.canAcquire, canUseManualControl: session.canUseManualControl,
     canBeginManualControl: session.canBeginManualControl, canBeginTouchControl: session.canBeginTouchControl,
     canReconnectAfterFailure: session.canReconnectAfterFailure,

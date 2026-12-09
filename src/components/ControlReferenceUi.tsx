@@ -301,6 +301,16 @@ type SettingsProps = {
   speedLimitPercent?: number;
   onChangeSpeedLimit?: (next: number) => void;
   speedMode?: 'normal' | 'high' | 'unsupported' | null;
+  speedLimit?: Readonly<{
+    mode: 'normal' | 'high';
+    scale: number;
+    serverScaleSupported: boolean;
+    normalVxMax: number;
+    highVxMax: number;
+    effectiveVxMax: number;
+    effectiveVyMax: number;
+    effectiveYawMax: number;
+  }> | null;
   onSelectSpeedMode?: (mode: 'normal' | 'high') => void;
   physicalInputReady?: boolean;
   physicalInputStatusLabel?: string;
@@ -743,7 +753,14 @@ export function renderControlSettings(p: SettingsProps) {
   const postureLink = () => link('control-open-gestures', '姿态控制', p.onPostures, postureLabel);
   const overlayRow = () => row('画面叠加信息', toggle('control-setting-overlay', p.overlay, p.onOverlay));
 
+  const normalSpeedMax = p.speedLimit && p.speedLimit.normalVxMax > 0 ? p.speedLimit.normalVxMax : 1.0;
+  const highSpeedMax = p.speedLimit && p.speedLimit.highVxMax > 0 ? p.speedLimit.highVxMax : 2.5;
+  const fmtSpeed = (v: number) => (v >= 10 ? v.toFixed(0) : v.toFixed(1));
+  const activeSpeedBase = p.speedMode === 'high' ? highSpeedMax : normalSpeedMax;
   const hudSpeedVal = typeof p.speedLimitPercent === 'number' ? Math.min(100, Math.max(10, Math.round(p.speedLimitPercent))) : null;
+  const hudSpeedReadout = hudSpeedVal !== null
+    ? (p.speedLimit?.serverScaleSupported ? `${hudSpeedVal}% · ${fmtSpeed(activeSpeedBase * (hudSpeedVal / 100))} m/s` : `${hudSpeedVal}%`)
+    : null;
   const speedLimitControl = hudSpeedVal !== null && p.onChangeSpeedLimit ? (
     <View style={st.stepperWrap} testID="control-setting-speed-limit">
       <View style={st.stepperHeader}>
@@ -759,7 +776,7 @@ export function renderControlSettings(p: SettingsProps) {
           >
             <Ionicons color={c.ink} name="remove" size={14} />
           </Pressable>
-          <Text style={st.speedReadout} testID="control-setting-speed-value">{`${hudSpeedVal}%`}</Text>
+          <Text style={st.speedReadout} testID="control-setting-speed-value">{hudSpeedReadout}</Text>
           <Pressable
             accessibilityLabel="提高速度限制"
             accessibilityRole="button"
@@ -1032,8 +1049,8 @@ export function renderControlSettings(p: SettingsProps) {
                     '速度档位',
                     inlineSeg(
                       [
-                        { value: 'normal', label: '标准 1.0', disabled: !observed, testID: 'control-setting-speed-mode-normal', accessibilityLabel: '标准档位 1.0 m/s' },
-                        { value: 'high', label: '高速 2.5', disabled: !observed, testID: 'control-setting-speed-mode-high', accessibilityLabel: '高速档位 2.5 m/s' },
+                        { value: 'normal', label: `标准 ${fmtSpeed(normalSpeedMax)}`, disabled: !observed, testID: 'control-setting-speed-mode-normal', accessibilityLabel: `标准档位 ${fmtSpeed(normalSpeedMax)} m/s` },
+                        { value: 'high', label: `高速 ${fmtSpeed(highSpeedMax)}`, disabled: !observed, testID: 'control-setting-speed-mode-high', accessibilityLabel: `高速档位 ${fmtSpeed(highSpeedMax)} m/s` },
                       ],
                       p.speedMode === 'high' ? 'high' : 'normal',
                       next => p.onSelectSpeedMode?.(next),

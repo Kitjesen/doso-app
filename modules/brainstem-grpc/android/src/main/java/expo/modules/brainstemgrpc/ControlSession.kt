@@ -695,24 +695,59 @@ internal class ControlSession(
 
   fun getSpeedMode(): Map<String, Any> {
     checkOpen()
-    val bytes = rpc("GetSpeedMode", EMPTY)
+    val (bytes, headers) = rpcWithHeaders("GetSpeedMode", EMPTY)
     val mode = try { ControlWire.parseSpeedMode(bytes) } catch (_: Exception) { throw Failure("invalid_response") }
-    return mapOf("speedMode" to mode)
+    return mapOf("speedMode" to mode) + parseSpeedLimitHeaders(headers)
   }
 
-  fun setSpeedMode(mode: String, epoch: Long = captureEpoch()): Map<String, Any> {
+  fun setSpeedMode(mode: String, epoch: Long = captureEpoch()): Map<String, Any> =
+    setSpeedLimit(mode, null, epoch)
+
+  fun setSpeedLimit(mode: String, speedScale: Double? = null, epoch: Long = captureEpoch()): Map<String, Any> {
     checkOpen()
     requireEpoch(epoch)
     if (stopping.get()) throw Failure("busy")
     val normalized = mode.trim().lowercase()
     val payload = try { ControlWire.speedModeRequest(normalized) } catch (_: IllegalArgumentException) { throw Failure("config") }
-    interrupt()
+    val validatedScale = speedScale?.let {
+      if (!it.isFinite() || it < 0.099 || it > 1.001) throw Failure("config")
+      it.coerceIn(0.10, 1.00)
+    }
+    val heldOwnLease = armed.get() || token.isNotEmpty() || (stopping.get() && !stopUnconfirmed)
+    if (heldOwnLease && validatedScale == null) {
+      interrupt()
+    }
     val before = ControlStatusParser.parse(rpc("GetControlStatus", EMPTY, epoch = epoch))
-    if (before["owner"] == "yunzhuo" || before.boolean("criticalMotorFault")
-        || before["fsmKind"] == "transitioning" || before["fsmKind"] == "damping") throw Failure("precondition")
-    rpc("SetSpeedMode", payload, epoch = epoch)
+    if (normalized == "high" && (before.boolean("criticalMotorFault") || before["fsmKind"] == "damping")) {
+      throw Failure("precondition")
+    }
+    val extraHeaders = validatedScale?.let {
+      mapOf(SPEED_SCALE_HEADER to String.format(java.util.Locale.US, "%.4f", it))
+    }
+    val (_, headers) = rpcWithHeaders("SetSpeedMode", payload, epoch = epoch, extraHeaders = extraHeaders)
     principalVerified = !lanDev
-    return status(epoch = epoch) + mapOf("speedMode" to normalized)
+    return status(epoch = epoch) + mapOf("speedMode" to normalized) + parseSpeedLimitHeaders(headers)
+  }
+
+  private fun parseSpeedLimitHeaders(headers: Metadata?): Map<String, Any> {
+    if (headers == null) return emptyMap()
+    val out = linkedMapOf<String, Any>()
+    fun readDouble(key: Metadata.Key<String>, min: Double, max: Double): Double? {
+      val raw = headers.get(key)?.trim() ?: return null
+      val v = raw.toDoubleOrNull() ?: return null
+      return if (v.isFinite() && v >= min && v <= max) v else null
+    }
+    val scale = readDouble(SPEED_SCALE_HEADER, 0.099, 1.001)?.coerceIn(0.10, 1.00)
+    if (scale != null) {
+      out["speedScale"] = scale
+      out["serverScaleSupported"] = true
+    }
+    readDouble(NORMAL_VX_MAX_HEADER, 0.05, 10.0)?.let { out["normalVxMax"] = it }
+    readDouble(HIGH_VX_MAX_HEADER, 0.05, 10.0)?.let { out["highVxMax"] = it }
+    readDouble(EFFECTIVE_VX_MAX_HEADER, 0.01, 10.0)?.let { out["effectiveVxMax"] = it }
+    readDouble(EFFECTIVE_VY_MAX_HEADER, 0.01, 10.0)?.let { out["effectiveVyMax"] = it }
+    readDouble(EFFECTIVE_YAW_MAX_HEADER, 0.01, 20.0)?.let { out["effectiveYawMax"] = it }
+    return out
   }
 
   fun getBodyHeightStatus(): Map<String, Any> {
@@ -1059,12 +1094,23 @@ internal class ControlSession(
     if (remaining > 0) Thread.sleep(remaining)
   }
 
-  private fun rpc(name: String, request: ByteArray, deadline: Long = 3000, epoch: Long? = null, sampledAt: Long? = null): ByteArray {
+  private fun rpc(name: String, request: ByteArray, deadline: Long = 3000, epoch: Long? = null, sampledAt: Long? = null): ByteArray =
+    rpcWithHeaders(name, request, deadline, epoch, sampledAt, null).first
+
+  private fun rpcWithHeaders(
+    name: String,
+    request: ByteArray,
+    deadline: Long = 3000,
+    epoch: Long? = null,
+    sampledAt: Long? = null,
+    extraHeaders: Map<Metadata.Key<String>, String>? = null,
+  ): Pair<ByteArray, Metadata?> {
     checkOpen()
     val startedAt = SystemClock.elapsedRealtime()
     val latch = CountDownLatch(1)
     val callClosed = AtomicBoolean(false)
     var body: ByteArray? = null
+    var responseHeaders: Metadata? = null
     var result = Status.UNKNOWN
     var duplicate = false
     val headersAt = AtomicLong(-1)
@@ -1077,13 +1123,19 @@ internal class ControlSession(
         if (sampledAt != null && !inputFresh(sampledAt)) throw Failure("stale_input")
         call = next
         next.start(object : ClientCall.Listener<ByteArray>() {
-          override fun onHeaders(headers: Metadata) { headersAt.compareAndSet(-1, SystemClock.elapsedRealtime()) }
+          override fun onHeaders(headers: Metadata) {
+            headersAt.compareAndSet(-1, SystemClock.elapsedRealtime())
+            responseHeaders = headers
+          }
           override fun onMessage(message: ByteArray) {
             messageAt.compareAndSet(-1, SystemClock.elapsedRealtime())
             if (body != null) duplicate = true else body = message
           }
           override fun onClose(status: Status, trailers: Metadata) { result = status; callClosed.set(true); latch.countDown() }
-        }, Metadata().apply { if (lanDev) put(DEV_CLIENT, principal) })
+        }, Metadata().apply {
+          if (lanDev) put(DEV_CLIENT, principal)
+          extraHeaders?.forEach { (k, v) -> put(k, v) }
+        })
         next.request(2)
         next.sendMessage(request)
         next.halfClose()
@@ -1104,7 +1156,7 @@ internal class ControlSession(
       })
       if (duplicate) throw Failure("invalid_response")
       if (epoch != null && epoch != cancellationEpoch.get()) throw Failure("cancelled")
-      return body ?: throw Failure("invalid_response")
+      return (body ?: throw Failure("invalid_response")) to responseHeaders
     } finally {
       synchronized(dispatchLock) { if (call === next) call = null }
       if (!callClosed.get()) next.cancel("Control RPC finished", null)
@@ -1135,6 +1187,12 @@ internal class ControlSession(
     private const val STAND_RECOVERY_POLL_MS = 100L
     private const val STAND_RECOVERY_TIMEOUT_MS = 4_000L
     private val DEV_CLIENT = Metadata.Key.of("x-doso-dev-client", Metadata.ASCII_STRING_MARSHALLER)
+    private val SPEED_SCALE_HEADER = Metadata.Key.of("x-doso-speed-scale", Metadata.ASCII_STRING_MARSHALLER)
+    private val NORMAL_VX_MAX_HEADER = Metadata.Key.of("x-doso-normal-vx-max", Metadata.ASCII_STRING_MARSHALLER)
+    private val HIGH_VX_MAX_HEADER = Metadata.Key.of("x-doso-high-vx-max", Metadata.ASCII_STRING_MARSHALLER)
+    private val EFFECTIVE_VX_MAX_HEADER = Metadata.Key.of("x-doso-effective-vx-max", Metadata.ASCII_STRING_MARSHALLER)
+    private val EFFECTIVE_VY_MAX_HEADER = Metadata.Key.of("x-doso-effective-vy-max", Metadata.ASCII_STRING_MARSHALLER)
+    private val EFFECTIVE_YAW_MAX_HEADER = Metadata.Key.of("x-doso-effective-yaw-max", Metadata.ASCII_STRING_MARSHALLER)
     private val EMPTY = byteArrayOf()
     private val RAW_REQUEST_MARSHALLER = object : MethodDescriptor.Marshaller<ByteArray> {
       override fun stream(value: ByteArray): InputStream = ByteArrayInputStream(value)

@@ -5,6 +5,16 @@ import { projectRobotRecoveryStatus, type RobotRecoveryCommand, type RobotRecove
 
 export type BrainstemControlAction = 'enable' | 'disable' | 'stand-up' | 'sit-down' | 'switch-profile' | 'set-zero' | 'clear-motor-fault' | 'play-gesture';
 export type BrainstemSpeedMode = 'normal' | 'high';
+export type BrainstemSpeedLimitSnapshot = Readonly<{
+  speedMode: BrainstemSpeedMode;
+  speedScale?: number;
+  serverScaleSupported?: boolean;
+  normalVxMax?: number;
+  highVxMax?: number;
+  effectiveVxMax?: number;
+  effectiveVyMax?: number;
+  effectiveYawMax?: number;
+}>;
 export type BrainstemGesture = Readonly<{ name: string; description: string; durationMs: number }>;
 export type BrainstemBodyHeightStatus = Readonly<{
   supported: boolean;
@@ -42,8 +52,8 @@ export interface BrainstemControlTransport {
   recoveryCommand?(sessionId: string, command: RobotRecoveryCommand): Promise<RobotRecoveryStatus>;
   setRecoveryHeartbeat?(sessionId: string, enabled: boolean): void;
   listGestures?(sessionId: string): Promise<readonly BrainstemGesture[]>;
-  getSpeedMode?(sessionId: string): Promise<BrainstemSpeedMode>;
-  setSpeedMode?(sessionId: string, mode: BrainstemSpeedMode): Promise<BrainstemControlReply & Readonly<{ speedMode: BrainstemSpeedMode }>>;
+  getSpeedMode?(sessionId: string): Promise<BrainstemSpeedMode | BrainstemSpeedLimitSnapshot>;
+  setSpeedMode?(sessionId: string, mode: BrainstemSpeedMode, speedScale?: number): Promise<BrainstemControlReply & BrainstemSpeedLimitSnapshot>;
   getBodyHeightStatus?(sessionId: string): Promise<BrainstemBodyHeightStatus>;
   setBodyHeight?(sessionId: string, heightM: number): Promise<BrainstemControlReply & Readonly<{ bodyHeight: BrainstemBodyHeightStatus }>>;
 }
@@ -221,6 +231,7 @@ type NativeControl = {
   listGestures?(sessionId: string): Promise<unknown>;
   getSpeedMode?(sessionId: string): Promise<unknown>;
   setSpeedMode?(sessionId: string, mode: string): Promise<unknown>;
+  setSpeedLimit?(sessionId: string, mode: string, speedScale: number | null): Promise<unknown>;
   getBodyHeightStatus?(sessionId: string): Promise<unknown>;
   setBodyHeight?(sessionId: string, heightM: number): Promise<unknown>;
   addListener?(event: string, listener: (payload: unknown) => void): { remove: () => void };
@@ -372,21 +383,70 @@ export const brainstemControlTransport: BrainstemControlTransport = {
       const bridge = client();
       if (typeof bridge.getSpeedMode !== 'function') throw new BrainstemControlError('unimplemented', errorMessages.unimplemented);
       const raw = await bridge.getSpeedMode(sessionId);
-      const mode = raw && typeof raw === 'object' ? (raw as { speedMode?: unknown }).speedMode : undefined;
+      const v = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : null;
+      const mode = v?.speedMode;
       if (mode !== 'normal' && mode !== 'high') invalid();
-      return mode;
+      const num = (key: string, min: number, max: number) => {
+        const val = v?.[key];
+        return typeof val === 'number' && Number.isFinite(val) && val >= min && val <= max ? val : undefined;
+      };
+      const speedScale = num('speedScale', 0.099, 1.001);
+      const normalVxMax = num('normalVxMax', 0.05, 10);
+      const highVxMax = num('highVxMax', 0.05, 10);
+      const effectiveVxMax = num('effectiveVxMax', 0.01, 10);
+      const effectiveVyMax = num('effectiveVyMax', 0.01, 10);
+      const effectiveYawMax = num('effectiveYawMax', 0.01, 20);
+      if (speedScale === undefined && normalVxMax === undefined && highVxMax === undefined) {
+        return mode;
+      }
+      return Object.freeze({
+        speedMode: mode,
+        ...(speedScale !== undefined ? { speedScale: Math.min(1, Math.max(0.1, speedScale)), serverScaleSupported: v?.serverScaleSupported === true || speedScale !== undefined } : {}),
+        ...(normalVxMax !== undefined ? { normalVxMax } : {}),
+        ...(highVxMax !== undefined ? { highVxMax } : {}),
+        ...(effectiveVxMax !== undefined ? { effectiveVxMax } : {}),
+        ...(effectiveVyMax !== undefined ? { effectiveVyMax } : {}),
+        ...(effectiveYawMax !== undefined ? { effectiveYawMax } : {}),
+      });
     } catch (error) { throw safeBrainstemControlError(error); }
   },
-  async setSpeedMode(sessionId, mode) {
+  async setSpeedMode(sessionId, mode, speedScale) {
     try {
       if (mode !== 'normal' && mode !== 'high') throw new BrainstemControlError('config', errorMessages.config);
+      if (speedScale !== undefined && (typeof speedScale !== 'number' || !Number.isFinite(speedScale) || speedScale < 0.099 || speedScale > 1.001)) {
+        throw new BrainstemControlError('config', errorMessages.config);
+      }
       const bridge = client();
-      if (typeof bridge.setSpeedMode !== 'function') throw new BrainstemControlError('unimplemented', errorMessages.unimplemented);
-      const raw = await bridge.setSpeedMode(sessionId, mode);
+      const normalizedScale = speedScale === undefined ? undefined : Math.min(1, Math.max(0.1, speedScale));
+      const raw = normalizedScale !== undefined && typeof bridge.setSpeedLimit === 'function'
+        ? await bridge.setSpeedLimit(sessionId, mode, normalizedScale)
+        : typeof bridge.setSpeedMode === 'function'
+          ? await bridge.setSpeedMode(sessionId, mode)
+          : (() => { throw new BrainstemControlError('unimplemented', errorMessages.unimplemented); })();
       const projected = projectBrainstemControlReply(raw);
-      const confirmed = raw && typeof raw === 'object' ? (raw as { speedMode?: unknown }).speedMode : undefined;
+      const v = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : null;
+      const confirmed = v?.speedMode;
       if (confirmed !== mode) invalid();
-      return { ...projected, speedMode: mode };
+      const num = (key: string, min: number, max: number) => {
+        const val = v?.[key];
+        return typeof val === 'number' && Number.isFinite(val) && val >= min && val <= max ? val : undefined;
+      };
+      const confirmedScale = num('speedScale', 0.099, 1.001);
+      const normalVxMax = num('normalVxMax', 0.05, 10);
+      const highVxMax = num('highVxMax', 0.05, 10);
+      const effectiveVxMax = num('effectiveVxMax', 0.01, 10);
+      const effectiveVyMax = num('effectiveVyMax', 0.01, 10);
+      const effectiveYawMax = num('effectiveYawMax', 0.01, 20);
+      return {
+        ...projected,
+        speedMode: mode,
+        ...(confirmedScale !== undefined ? { speedScale: Math.min(1, Math.max(0.1, confirmedScale)), serverScaleSupported: v?.serverScaleSupported === true || confirmedScale !== undefined } : {}),
+        ...(normalVxMax !== undefined ? { normalVxMax } : {}),
+        ...(highVxMax !== undefined ? { highVxMax } : {}),
+        ...(effectiveVxMax !== undefined ? { effectiveVxMax } : {}),
+        ...(effectiveVyMax !== undefined ? { effectiveVyMax } : {}),
+        ...(effectiveYawMax !== undefined ? { effectiveYawMax } : {}),
+      };
     } catch (error) { throw safeBrainstemControlError(error); }
   },
   async getBodyHeightStatus(sessionId) {

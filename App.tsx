@@ -1703,7 +1703,9 @@ export default function App() {
                         : describeDirectRobotConnection(null).runtimeState)
                       : (directConnection.presentation?.runtimeState ?? describeDirectRobotConnection(null).runtimeState)}
                     speedMode={brainstemControl.speedMode}
+                    speedLimit={brainstemControl.speedLimit}
                     onChangeSpeedMode={brainstemControl.setSpeedMode}
+                    onChangeSpeedLimitScale={brainstemControl.setSpeedLimitScale}
                     bodyHeight={brainstemControl.bodyHeight}
                     onSetBodyHeightMode={brainstemControl.onSetBodyHeightMode}
                     onSetBodyHeight={brainstemControl.onSetBodyHeight}

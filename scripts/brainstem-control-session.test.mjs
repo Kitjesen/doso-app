@@ -2786,3 +2786,61 @@ test('recoveryCommand cancel propagates stop_unconfirmed to the session unconfir
     f.session.dispose();
   }
 });
+
+test('robot-wide speedLimit scale syncs even while YunZhuo owns control and maps policy limits without double-scaling', async () => {
+  const f = fixture();
+  let mode = 'normal';
+  let scale = 1.0;
+  const snapshot = () => {
+    const normalVxMax = 1.0;
+    const highVxMax = 3.8;
+    const baseVx = mode === 'high' ? highVxMax : normalVxMax;
+    const baseVy = mode === 'high' ? 1.0 : 0.6;
+    const baseYaw = mode === 'high' ? 1.7 : 1.0;
+    return {
+      speedMode: mode,
+      speedScale: scale,
+      serverScaleSupported: true,
+      normalVxMax,
+      highVxMax,
+      effectiveVxMax: baseVx * scale,
+      effectiveVyMax: baseVy * scale,
+      effectiveYawMax: baseYaw * scale,
+    };
+  };
+  f.transport.getSpeedMode = async () => snapshot();
+  f.transport.setSpeedMode = async (_id, nextMode, nextScale) => {
+    mode = nextMode;
+    if (typeof nextScale === 'number') scale = nextScale;
+    return { ...f.reply({ leaseActive: false, principalVerified: true }), ...snapshot() };
+  };
+  try {
+    await f.session.connect(endpoint, 'doso-g20@robot');
+    await f.session.refreshSpeedMode();
+    assert.equal(f.session.speedMode, 'normal');
+    assert.equal(f.session.speedLimit?.normalVxMax, 1.0);
+    assert.equal(f.session.speedLimit?.highVxMax, 3.8);
+    assert.equal(f.session.speedLimit?.serverScaleSupported, true);
+
+    // 1. Even while physical YunZhuo owns the robot, App can lower global speed limit to 50%.
+    f.set({ fsmKind: 'walking', motorOutputEnabled: true, owner: 'yunzhuo', grpcLeaseActive: false });
+    await f.session.refresh();
+    await f.session.setSpeedLimitScale(0.5);
+    assert.equal(f.session.speedLimit?.scale, 0.5);
+    assert.equal(f.session.speedLimit?.effectiveVxMax, 0.5);
+
+    // 2. Switching to High @ 50% reports stairs effectiveVxMax = 1.9 m/s, and pre-scaled stick (-0.5) sends 1.9 m/s (no double scaling).
+    f.set({ fsmKind: 'standing', motorOutputEnabled: true, owner: 'none', grpcLeaseActive: false });
+    await f.session.refresh();
+    await f.session.setSpeedMode('high', 0.5);
+    assert.equal(f.session.speedMode, 'high');
+    assert.equal(f.session.speedLimit?.effectiveVxMax, 1.9);
+
+    await f.session.acquire();
+    await f.session.drive({ x: 0, y: -0.5 });
+    const lastInput = f.calls.filter(c => c[0] === 'input').at(-1);
+    assert.ok(Math.abs(lastInput[1] - 1.9) < 1e-6, `expected 1.9 m/s, got ${lastInput[1]}`);
+  } finally {
+    f.session.dispose();
+  }
+});

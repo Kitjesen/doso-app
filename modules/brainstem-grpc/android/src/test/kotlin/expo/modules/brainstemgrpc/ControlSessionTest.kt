@@ -38,6 +38,10 @@ private class FakeChannel(val expectedPrincipal: String = PRINCIPAL) : ManagedCh
   var criticalFault = false
   var gesturesPayload = byteArrayOf()
   var speedMode = 0
+  var speedScale = 1.0
+  var emitSpeedLimitHeaders = false
+  var speedNormalVxMax = 1.0
+  var speedHighVxMax = 3.8
   var bodyHeightSupported = false
   var bodyHeightCurrent = 0.0
   var bodyHeightTarget = 0.0
@@ -99,8 +103,10 @@ private class FakeChannel(val expectedPrincipal: String = PRINCIPAL) : ManagedCh
     return object : ClientCall<ReqT, RespT>() {
       lateinit var listener: Listener<RespT>
       var request = byteArrayOf()
+      var reqHeaders = Metadata()
       val done = AtomicBoolean(false)
       override fun start(value: Listener<RespT>, headers: Metadata) { listener = value
+        reqHeaders = headers
         devHeaders.add(headers.get(Metadata.Key.of("x-doso-dev-client", Metadata.ASCII_STRING_MARSHALLER)) ?: "") }
       override fun request(count: Int) {}
       override fun sendMessage(value: ReqT) { request = (value as ByteArray).copyOf() }
@@ -215,6 +221,9 @@ private class FakeChannel(val expectedPrincipal: String = PRINCIPAL) : ManagedCh
           "ListGestures" -> gesturesPayload
           "SetSpeedMode" -> {
             speedMode = if (request.contentEquals(ControlWireTest.f(1, 1))) 1 else 0
+            reqHeaders.get(Metadata.Key.of("x-doso-speed-scale", Metadata.ASCII_STRING_MARSHALLER))?.toDoubleOrNull()?.let {
+              speedScale = it
+            }
             byteArrayOf()
           }
           "GetSpeedMode" -> if (speedMode == 1) ControlWireTest.f(1, 1) else byteArrayOf()
@@ -234,6 +243,18 @@ private class FakeChannel(val expectedPrincipal: String = PRINCIPAL) : ManagedCh
       fun complete(response: ByteArray) {
         if (done.compareAndSet(false, true)) {
           if (name == "WalkChecked") beforeWalkAck?.invoke()
+          if (emitSpeedLimitHeaders && (name == "SetSpeedMode" || name == "GetSpeedMode")) {
+            val baseVx = if (speedMode == 1) speedHighVxMax else speedNormalVxMax
+            val hdr = Metadata().apply {
+              put(Metadata.Key.of("x-doso-speed-scale", Metadata.ASCII_STRING_MARSHALLER), String.format(java.util.Locale.US, "%.4f", speedScale))
+              put(Metadata.Key.of("x-doso-normal-vx-max", Metadata.ASCII_STRING_MARSHALLER), String.format(java.util.Locale.US, "%.4f", speedNormalVxMax))
+              put(Metadata.Key.of("x-doso-high-vx-max", Metadata.ASCII_STRING_MARSHALLER), String.format(java.util.Locale.US, "%.4f", speedHighVxMax))
+              put(Metadata.Key.of("x-doso-effective-vx-max", Metadata.ASCII_STRING_MARSHALLER), String.format(java.util.Locale.US, "%.4f", baseVx * speedScale))
+              put(Metadata.Key.of("x-doso-effective-vy-max", Metadata.ASCII_STRING_MARSHALLER), String.format(java.util.Locale.US, "%.4f", 1.0 * speedScale))
+              put(Metadata.Key.of("x-doso-effective-yaw-max", Metadata.ASCII_STRING_MARSHALLER), String.format(java.util.Locale.US, "%.4f", 1.0 * speedScale))
+            }
+            listener.onHeaders(hdr)
+          }
           listener.onMessage(response as RespT)
           listener.onClose(Status.OK, Metadata())
         }
@@ -457,6 +478,26 @@ private fun verifyCalibrationFaultGestureAndSpeedMode() {
     check(gestureSession.setSpeedMode("high")["speedMode"] == "high")
     check(gestureSession.getSpeedMode()["speedMode"] == "high")
     expectFailure("config") { gestureSession.setSpeedMode("invalid") }
+
+    // Robot-wide speed scale header round-trip + allowed while YunZhuo owns control
+    gestureChannel.emitSpeedLimitHeaders = true
+    gestureChannel.owner = 2 // yunzhuo
+    gestureChannel.kind = 3 // walking
+    val throttled = gestureSession.setSpeedLimit("normal", 0.50)
+    check(throttled["speedMode"] == "normal")
+    check(throttled["serverScaleSupported"] == true)
+    check(kotlin.math.abs((throttled["speedScale"] as Double) - 0.50) < 1e-6)
+    check(kotlin.math.abs((throttled["normalVxMax"] as Double) - 1.0) < 1e-6)
+    check(kotlin.math.abs((throttled["highVxMax"] as Double) - 3.8) < 1e-6)
+    check(kotlin.math.abs((throttled["effectiveVxMax"] as Double) - 0.50) < 1e-6)
+    val highHalf = gestureSession.setSpeedLimit("high", 0.50)
+    check(highHalf["speedMode"] == "high")
+    check(kotlin.math.abs((highHalf["effectiveVxMax"] as Double) - 1.90) < 1e-6)
+    val readBack = gestureSession.getSpeedMode()
+    check(readBack["speedMode"] == "high" && kotlin.math.abs((readBack["speedScale"] as Double) - 0.50) < 1e-6)
+    expectFailure("config") { gestureSession.setSpeedLimit("normal", 0.05) }
+    expectFailure("config") { gestureSession.setSpeedLimit("normal", 1.50) }
+    expectFailure("config") { gestureSession.setSpeedLimit("normal", Double.NaN) }
   } finally { gestureSession.close() }
 
   println("PASS: native setZero, clearMotorFault exemption, listGestures/playGesture and speedMode")

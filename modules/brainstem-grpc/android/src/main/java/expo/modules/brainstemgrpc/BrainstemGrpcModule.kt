@@ -405,6 +405,9 @@ class BrainstemGrpcModule : Module() {
     AsyncFunction("setSpeedMode") { sessionId: String, mode: String, promise: Promise ->
       runControl(sessionId, promise) { session, epoch -> session.setSpeedMode(mode, epoch) }
     }.runOnQueue(Queues.MAIN)
+    AsyncFunction("setSpeedLimit") { sessionId: String, mode: String, speedScale: Double?, promise: Promise ->
+      runControl(sessionId, promise) { session, epoch -> session.setSpeedLimit(mode, speedScale, epoch) }
+    }.runOnQueue(Queues.MAIN)
     AsyncFunction("getBodyHeightStatus") { sessionId: String, promise: Promise ->
       runControl(sessionId, promise) { session, _ -> session.getBodyHeightStatus() }
     }.runOnQueue(Queues.MAIN)

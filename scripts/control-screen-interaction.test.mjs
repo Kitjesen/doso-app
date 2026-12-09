@@ -6750,3 +6750,57 @@ test('Android back dismisses active motor confirmation inside zeroing guide befo
   assert.doesNotMatch(screen.copy, /电机标零教程/, 'second Back exits zeroing guide');
   screen.unmount();
 });
+
+test('landscape HUD displays active stairs Normal/High speed caps and pushes global speedLimitScale to Brainstem', async () => {
+  const pushedScales = [];
+  const screen = mount({
+    dev: false,
+    ...capableProps(),
+    dimensions: { fontScale: 1, width: 960, height: 540 },
+    landscapeDocksExpanded: true,
+    connected: true,
+    speedMode: 'normal',
+    speedLimit: {
+      mode: 'normal',
+      scale: 1.0,
+      serverScaleSupported: true,
+      normalVxMax: 1.0,
+      highVxMax: 3.8,
+      effectiveVxMax: 1.0,
+      effectiveVyMax: 0.6,
+      effectiveYawMax: 1.0,
+    },
+    onChangeSpeedMode: async () => {},
+    onChangeSpeedLimitScale: async scale => {
+      pushedScales.push(scale);
+    },
+    runtimeState: {
+      controlLink: 'connected',
+      controlOwner: 'robot-remote',
+      controlAuthority: 'not-held',
+      motorState: 'enabled',
+      posture: 'standing',
+      fsmState: 'walking',
+      faultStatus: 'clear',
+      policyCatalogStatus: 'synced',
+      currentPolicy: { id: 'stairs', label: '楼梯模式' },
+    },
+  });
+  await screen.settle();
+
+  screen.find('control-hud-speed-limit-toggle').props.onPress();
+  await screen.settle();
+  assert.match(screen.copy, /标准 1\.0/, 'expected stairs Normal label 1.0');
+  assert.match(screen.copy, /高速 3\.8/, 'expected stairs High label 3.8');
+
+  // Decrease speed limit twice (100% -> 80%) and advance past 80ms debounce.
+  screen.find('control-hud-speed-limit-dec').props.onPress();
+  await screen.settle();
+  screen.find('control-hud-speed-limit-dec').props.onPress();
+  await screen.settle();
+  screen.advance(100);
+  await screen.settle();
+  assert.equal(pushedScales.at(-1), 0.8, 'expected global speed scale 0.8 pushed to Brainstem');
+  assert.match(screen.copy, /0\.8/, 'expected speed sign badge to show effective 0.8 m/s');
+  screen.unmount();
+});

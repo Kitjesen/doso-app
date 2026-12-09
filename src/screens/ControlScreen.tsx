@@ -190,7 +190,18 @@ type Props = {
   webStageMode?: 'g20-16-9' | 'fill';
   onToggleWebStageMode?: () => void;
   speedMode?: 'normal' | 'high' | 'unsupported' | null;
+  speedLimit?: Readonly<{
+    mode: 'normal' | 'high';
+    scale: number;
+    serverScaleSupported: boolean;
+    normalVxMax: number;
+    highVxMax: number;
+    effectiveVxMax: number;
+    effectiveVyMax: number;
+    effectiveYawMax: number;
+  }> | null;
   onChangeSpeedMode?: (mode: 'normal' | 'high') => Promise<void>;
+  onChangeSpeedLimitScale?: (scale: number) => Promise<void>;
   bodyHeight?: HudBodyHeightState | null;
   onSetBodyHeightMode?: (enabled: boolean) => Promise<void>;
   onSetBodyHeight?: (heightM: number) => Promise<void>;
@@ -331,7 +342,7 @@ export function ControlScreen({
   canRecall, recallBlockedReason, onRecall,
   runtimeState: rawRuntimeState, operationReadiness: rawOperationReadiness, operationCallbacks, onListGestures, operationStates, operationTargetKey, brainstemIntegration,
   inputSource, physicalInputAvailable = false, g20Controller, onInputSourceChange, onDelegatedAvoidChange, onNotifications,
-  stageDimensions, webStageMode, onToggleWebStageMode, speedMode = null, onChangeSpeedMode,
+  stageDimensions, webStageMode, onToggleWebStageMode, speedMode = null, speedLimit = null, onChangeSpeedMode, onChangeSpeedLimitScale,
   bodyHeight = null, onSetBodyHeightMode, onSetBodyHeight, onRefreshBodyHeight,
   onReconnect, reconnecting = false, hasDedicatedRearCamera, workspaceSettings,
   voiceEndpoint, voiceViewerToken, allowLocalVoiceHttp, lingtuEndpoint,
@@ -366,6 +377,78 @@ export function ControlScreen({
   const [speedLimitPercent, setSpeedLimitPercent] = useState(100);
   const speedLimitRef = useRef(100);
   speedLimitRef.current = speedLimitPercent;
+  const speedLimitSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const speedLimitSyncInFlightRef = useRef(false);
+  const pendingSpeedLimitScaleRef = useRef<number | null>(null);
+  const didSyncSpeedLimitOnConnectRef = useRef(false);
+  const onChangeSpeedLimitScaleRef = useRef(onChangeSpeedLimitScale);
+  onChangeSpeedLimitScaleRef.current = onChangeSpeedLimitScale;
+  const speedModeRef = useRef(speedMode);
+  speedModeRef.current = speedMode;
+  const flushSpeedLimitScaleSync = useCallback((targetScale: number) => {
+    const syncFn = onChangeSpeedLimitScaleRef.current;
+    if (!syncFn || !mountedRef.current || speedModeRef.current === 'unsupported') return;
+    pendingSpeedLimitScaleRef.current = targetScale;
+    if (speedLimitSyncInFlightRef.current) return;
+    speedLimitSyncInFlightRef.current = true;
+    const drain = async () => {
+      try {
+        while (mountedRef.current && pendingSpeedLimitScaleRef.current !== null) {
+          const nextScale = pendingSpeedLimitScaleRef.current;
+          pendingSpeedLimitScaleRef.current = null;
+          const fn = onChangeSpeedLimitScaleRef.current;
+          if (!fn || speedModeRef.current === 'unsupported') break;
+          try {
+            await fn(nextScale);
+          } catch {
+            // Keep UI responsive; next adjustment or reconnect will re-sync.
+          }
+        }
+      } finally {
+        speedLimitSyncInFlightRef.current = false;
+      }
+    };
+    void drain();
+  }, []);
+  const scheduleSpeedLimitScaleSync = useCallback((percent: number) => {
+    if (!controlLinkConnected || !onChangeSpeedLimitScaleRef.current || speedModeRef.current === 'unsupported') return;
+    const targetScale = clampSpeedLimitPercent(percent) / 100;
+    if (speedLimitSyncTimerRef.current) clearTimeout(speedLimitSyncTimerRef.current);
+    speedLimitSyncTimerRef.current = setTimeout(() => {
+      speedLimitSyncTimerRef.current = null;
+      flushSpeedLimitScaleSync(targetScale);
+    }, 80);
+  }, [controlLinkConnected, flushSpeedLimitScaleSync]);
+  useEffect(() => () => {
+    if (speedLimitSyncTimerRef.current) {
+      clearTimeout(speedLimitSyncTimerRef.current);
+      speedLimitSyncTimerRef.current = null;
+    }
+  }, []);
+  useEffect(() => {
+    if (!controlLinkConnected) {
+      didSyncSpeedLimitOnConnectRef.current = false;
+      pendingSpeedLimitScaleRef.current = null;
+      return;
+    }
+    if (!speedLimit?.serverScaleSupported) return;
+    const robotPct = clampSpeedLimitPercent(Math.round(speedLimit.scale * 100));
+    const localPct = speedLimitRef.current;
+    if (!didSyncSpeedLimitOnConnectRef.current) {
+      didSyncSpeedLimitOnConnectRef.current = true;
+      if (localPct < robotPct) {
+        flushSpeedLimitScaleSync(localPct / 100);
+      } else if (robotPct < localPct) {
+        setSpeedLimitPercent(robotPct);
+        updateControlPrefs({ speedLimitPercent: robotPct });
+      }
+      return;
+    }
+    if (!speedLimitSyncInFlightRef.current && speedLimitSyncTimerRef.current === null && robotPct !== localPct) {
+      setSpeedLimitPercent(robotPct);
+      updateControlPrefs({ speedLimitPercent: robotPct });
+    }
+  }, [controlLinkConnected, speedLimit?.serverScaleSupported, speedLimit?.scale, flushSpeedLimitScaleSync]);
   const [sensitivityPercent, setSensitivityPercent] = useState(100);
   const sensitivityRef = useRef(100);
   sensitivityRef.current = sensitivityPercent;
@@ -2237,7 +2320,7 @@ export function ControlScreen({
       testID="control-high-speed-confirm-dialog"
     >
       <Text style={styles.immersiveIntentTitle}>切换高速档位</Text>
-      <Text style={styles.immersiveIntentSubtitle}>最高速度 2.5 m/s，请确认场地开阔且急停可用。</Text>
+      <Text style={styles.immersiveIntentSubtitle}>{`最高速度 ${(speedLimit && speedLimit.highVxMax > 0 ? speedLimit.highVxMax : 2.5).toFixed(1)} m/s，请确认场地开阔且急停可用。`}</Text>
       <View style={styles.immersiveIntentActions}>
         <Pressable accessibilityRole="button" onPress={() => setConfirmingHighSpeed(false)} style={({ pressed }) => [styles.immersiveIntentBtn, styles.immersiveIntentCancelBtn, pressed && styles.pressed]}>
           <Text style={styles.immersiveIntentCancelText}>取消</Text>
@@ -3229,8 +3312,10 @@ export function ControlScreen({
         if (clamped !== speedLimitRef.current) triggerControlHaptic('step');
         setSpeedLimitPercent(clamped);
         updateControlPrefs({ speedLimitPercent: clamped });
+        scheduleSpeedLimitScaleSync(clamped);
       },
       speedMode,
+      speedLimit,
       onSelectSpeedMode: onChangeSpeedMode ? mode => {
         if (speedModePending || !appActive || leaving) return;
         if (mode === 'high') {
@@ -3438,8 +3523,10 @@ export function ControlScreen({
           if (clamped !== speedLimitRef.current) triggerControlHaptic('step');
           setSpeedLimitPercent(clamped);
           updateControlPrefs({ speedLimitPercent: clamped });
+          scheduleSpeedLimitScaleSync(clamped);
         },
         speedMode,
+        speedLimit,
         onSelectSpeedMode: onChangeSpeedMode ? mode => {
           closeAllHudSettings();
           if (speedModePending || !appActive || leaving) return;
