@@ -65,6 +65,23 @@ private class FakeChannel(val expectedPrincipal: String = PRINCIPAL) : ManagedCh
   val recoveryStartResume = CountDownLatch(1)
   val recoveryStartCancelled = CountDownLatch(1)
   var recoveryHeartbeatCount = 0
+  var recoveryPhase = 1
+  var recoverySelected = false
+  var recoverySessionToken = "rec-fake-tok-99"
+  var recoveryOpId = ""
+  fun recoveryStatusBytes(includeToken: Boolean = false) = ControlWireTest.join(
+    ControlWireTest.f(1, 2),
+    ControlWireTest.f(2, recoveryPhase.toLong()),
+    if (recoveryOpId.isNotEmpty()) ControlWireTest.text(3, recoveryOpId) else byteArrayOf(),
+    if (recoverySelected) ControlWireTest.f(5, 1) else byteArrayOf(),
+    if (includeToken && recoverySelected) ControlWireTest.text(6, recoverySessionToken) else byteArrayOf(),
+    if (!enabled) ControlWireTest.f(7, 1) else byteArrayOf(),
+  )
+  fun recoveryActionReplyBytes(decision: Long, phase: Long) = ControlWireTest.join(
+    ControlWireTest.text(1, recoveryOpId.ifEmpty { "op-1" }),
+    ControlWireTest.f(2, decision),
+    ControlWireTest.f(3, phase),
+  )
   fun state() = ControlWireTest.join(ControlWireTest.b(1, ControlWireTest.f(1, kind.toLong())),
     ControlWireTest.f(2, if (enabled) 1 else 0), ControlWireTest.f(3, owner.toLong()),
     ControlWireTest.f(4, if (criticalFault) 1 else 0),
@@ -130,13 +147,40 @@ private class FakeChannel(val expectedPrincipal: String = PRINCIPAL) : ManagedCh
           recoveryStartEntered.countDown()
           Thread {
             recoveryStartResume.await(3, TimeUnit.SECONDS)
-            complete(ControlWireTest.f(1, 1))
+            complete(recoveryActionReplyBytes(1, 4))
           }.apply { isDaemon = true }.start()
           return
         }
         val response = when (name) {
-          "GetStatus", "Enter", "Start", "Cancel", "Exit" -> ControlWireTest.f(1, 1)
-          "Heartbeat" -> { recoveryHeartbeatCount++; ControlWireTest.f(1, 1) }
+          "GetStatus" -> recoveryStatusBytes(false)
+          "Enter" -> {
+            recoverySelected = true
+            recoveryPhase = 2
+            recoveryOpId = "op-entered"
+            recoveryStatusBytes(true)
+          }
+          "Enable" -> {
+            enabled = true
+            recoveryPhase = 3
+            recoveryStatusBytes(false)
+          }
+          "Start" -> {
+            recoveryPhase = 4
+            recoveryActionReplyBytes(1, 4)
+          }
+          "Cancel" -> {
+            if (recoverySelected) {
+              enabled = false
+              recoveryPhase = 12
+            }
+            recoveryActionReplyBytes(1, if (recoverySelected) 12 else 1)
+          }
+          "Exit" -> {
+            recoverySelected = false
+            recoveryPhase = 1
+            recoveryStatusBytes(false)
+          }
+          "Heartbeat" -> { recoveryHeartbeatCount++; recoveryStatusBytes(false) }
           "GetControlStatus" -> state()
           "GetProfile", "SwitchProfile" -> {
             if (name == "SwitchProfile") onProfileSwitch?.invoke(request)
@@ -585,8 +629,13 @@ private fun verifyIdleStatusTransientGlitchRetry() {
   val channel = FakeChannel().apply { kind = 2; enabled = true }
   val session = ControlSession(channel, PRINCIPAL) { it() }
   try {
-    // Prime initial profile read.
-    session.initialStatus()
+    // Initial handshake status also absorbs a single transient UNAVAILABLE after Wi-Fi/DHCP bring-up.
+    channel.failStatusCount = 1
+    val initialRecovered = session.initialStatus()
+    check((initialRecovered["status"] as Map<*, *>)["fsmKind"] == "standing")
+    check(channel.requests.count { it.first == "GetControlStatus" } == 2) {
+      "initialStatus must retry once on transient unavailable"
+    }
     // Single transient UNAVAILABLE while idle retries once and keeps the channel alive.
     channel.failStatusCount = 1
     val beforeSingle = channel.requests.count { it.first == "GetControlStatus" }
@@ -1072,6 +1121,64 @@ fun main() {
     recRaceSession.setRecoveryHeartbeat(false)
     recRaceChannel.recoveryStartResume.countDown()
   } finally { recRaceSession.close() }
+
+  // End-to-end BrainStem v1 RobotRecovery lifecycle: grounded auto-disable -> Enter(op_id) -> Heartbeat(token) -> Enable(token) -> Start(op_id, token) -> Standing -> Exit(token).
+  val v1RecChannel = FakeChannel().apply { kind = 1; enabled = true }
+  val v1RecSession = ControlSession(v1RecChannel, PRINCIPAL) { it() }
+  try {
+    val entered = v1RecSession.recovery("enter")
+    check(entered["phase"] == "selected" && entered["sessionSelected"] == true) { "Enter must project Preparing -> selected: $entered" }
+    check(!entered.containsKey("sessionToken") && !entered.containsKey("session_token")) { "sessionToken must stay native-only" }
+    check(v1RecChannel.requests.any { it.first == "Disable" }) { "Enter on Grounded+enabled must safely disable motors on floor first" }
+    val enterReq = v1RecChannel.requests.first { it.first == "Enter" }.second
+    check(enterReq.isNotEmpty()) { "Enter must send non-empty operation_id payload" }
+
+    v1RecSession.setRecoveryHeartbeat(true)
+    Thread.sleep(130)
+    val hbReq = v1RecChannel.requests.last { it.first == "Heartbeat" }.second
+    check(hbReq.contentEquals(ControlWire.recoverySessionRequest("rec-fake-tok-99"))) {
+      "Heartbeat must carry native recovery session_token"
+    }
+
+    val enabledRes = v1RecSession.recovery("enable")
+    check(enabledRes["phase"] == "enabled" && enabledRes["sessionSelected"] == true) { "Enable must project Waiting -> enabled: $enabledRes" }
+    val enableReq = v1RecChannel.requests.last { it.first == "Enable" }.second
+    check(enableReq.contentEquals(ControlWire.recoverySessionRequest("rec-fake-tok-99"))) {
+      "Enable must send recovery session_token"
+    }
+
+    val startedRes = v1RecSession.recovery("start")
+    check(startedRes["phase"] == "getting-up" && startedRes["sessionSelected"] == true) { "Start must project Accepted+Recovering -> getting-up: $startedRes" }
+    val startReq = v1RecChannel.requests.last { it.first == "Start" }.second
+    check(startReq.isNotEmpty() && String(startReq).contains("rec-fake-tok-99")) {
+      "Start must send operation_id and session_token"
+    }
+
+    v1RecChannel.recoveryPhase = 9 // Standing
+    val standingRes = v1RecSession.recovery("status")
+    check(standingRes["phase"] == "stable-stand" && standingRes["stableStand"] == true && standingRes["locomotionAvailable"] == true) {
+      "Standing phase=9 must project stable-stand: $standingRes"
+    }
+
+    val exitedRes = v1RecSession.recovery("exit")
+    check(exitedRes["phase"] == "absent" && exitedRes["sessionSelected"] == false) { "Exit must return absent: $exitedRes" }
+    val exitReq = v1RecChannel.requests.last { it.first == "Exit" }.second
+    check(exitReq.contentEquals(ControlWire.recoverySessionRequest("rec-fake-tok-99"))) {
+      "Exit must send recovery session_token"
+    }
+
+    // Cancel during active recovery disables motors, transitions to Failed, and auto-Exits cleanly once disabled.
+    v1RecChannel.kind = 1
+    v1RecChannel.enabled = false
+    v1RecSession.recovery("enter")
+    v1RecSession.recovery("enable")
+    v1RecSession.recovery("start")
+    val cancelledRes = v1RecSession.cancelRecovery()
+    check(cancelledRes["phase"] == "absent" && cancelledRes["sessionSelected"] == false) {
+      "cancelRecovery on confirmed-disabled Failed session must auto-Exit to absent: $cancelledRes"
+    }
+    check(v1RecChannel.requests.last().first == "Exit") { "cancelRecovery must follow up with Exit when Failed & disabled" }
+  } finally { v1RecSession.close() }
 
   println("PASS: native lease/ACK/cancellation/stop and grounded disabled profile gate")
 }

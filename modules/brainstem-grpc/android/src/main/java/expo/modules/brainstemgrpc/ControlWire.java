@@ -90,6 +90,33 @@ public final class ControlWire {
     }
     return ByteBuffer.allocate(9).order(ByteOrder.LITTLE_ENDIAN).put((byte) 9).putDouble(heightM).array();
   }
+  /** Encodes canonical v1 RecoverySessionRequest { 1: session_token }. */
+  public static byte[] recoverySessionRequest(String sessionToken) {
+    if (sessionToken == null || sessionToken.isEmpty()) return new byte[0];
+    if (sessionToken.indexOf('\0') >= 0) throw new IllegalArgumentException("Invalid recovery session token");
+    return stringRequest(sessionToken);
+  }
+  /** Encodes canonical v1 RecoveryStartRequest / RecoveryCancelRequest { 1: operation_id, 2: session_token }. */
+  public static byte[] recoveryActionRequest(String operationId, String sessionToken) {
+    ByteArrayOutputStream out = new ByteArrayOutputStream();
+    if (operationId != null && !operationId.isEmpty()) {
+      if (operationId.length() > 80) throw new IllegalArgumentException("Invalid recovery operation id");
+      for (int i = 0; i < operationId.length(); i++) {
+        char c = operationId.charAt(i);
+        boolean ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
+        if (!ok) throw new IllegalArgumentException("Invalid recovery operation id");
+      }
+      byte[] opBytes = operationId.getBytes(StandardCharsets.UTF_8);
+      varint(out, 10); varint(out, opBytes.length); out.write(opBytes, 0, opBytes.length);
+    }
+    if (sessionToken != null && !sessionToken.isEmpty()) {
+      if (sessionToken.indexOf('\0') >= 0) throw new IllegalArgumentException("Invalid recovery session token");
+      byte[] tokBytes = sessionToken.getBytes(StandardCharsets.UTF_8);
+      if (tokBytes.length > 4096) throw new IllegalArgumentException("Invalid recovery session token");
+      varint(out, 18); varint(out, tokBytes.length); out.write(tokBytes, 0, tokBytes.length);
+    }
+    return out.toByteArray();
+  }
   public static String parseSpeedMode(byte[] bytes) throws IOException {
     Reader r = new Reader(bytes);
     int mode = 0;

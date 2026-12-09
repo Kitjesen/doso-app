@@ -139,6 +139,34 @@ test('fallen recovery allows damping and zero FSM states while blocking transiti
   assert.equal(transitioning.actions.begin.enabled, false, 'transitioning must still block recovery');
 });
 
+test('stale GetProfile requires_grounded_and_idle yields to live ready GetStatus and allows grounded auto-disable while blocking standing', () => {
+  const staleProfile = {
+    ...profile,
+    modeCapabilities: [{ id: 'recovery', kind: 'recovery-action', label: '摔倒恢复', available: false, unavailableReason: 'requires_grounded_and_idle' }],
+  };
+  const liveReady = presentRobotRecovery({
+    status: status(),
+    profile: staleProfile,
+    runtimeState: { posture: 'sitting', fsmState: 'grounded', motorState: 'disabled', speed: { linearMps: 0, lateralMps: 0, yawRps: 0, source: 'device' } },
+  });
+  assert.equal(liveReady.actions.begin.enabled, true);
+
+  const groundedEnabled = presentRobotRecovery({
+    status: status({ reason: 'precondition', detail: 'requires_grounded_and_idle' }),
+    profile: staleProfile,
+    runtimeState: { posture: 'sitting', fsmState: 'grounded', motorState: 'enabled', speed: { linearMps: 0, lateralMps: 0, yawRps: 0, source: 'device' } },
+  });
+  assert.equal(groundedEnabled.actions.begin.enabled, true);
+
+  const standingBlocked = presentRobotRecovery({
+    status: status({ reason: 'precondition', detail: 'requires_grounded_and_idle' }),
+    profile: staleProfile,
+    runtimeState: { posture: 'standing', fsmState: 'standing', motorState: 'enabled', speed: { linearMps: 0, lateralMps: 0, yawRps: 0, source: 'device' } },
+  });
+  assert.equal(standingBlocked.actions.begin.enabled, false);
+  assert.match(standingBlocked.reason, /坐下并关闭电机/);
+});
+
 test('app control wires recovery safely and the panel preserves fixed terminology', () => {
   const app = readFileSync(new URL('../App.tsx', import.meta.url), 'utf8');
   const panel = readFileSync(new URL('../src/components/RobotRecoveryControls.tsx', import.meta.url), 'utf8');

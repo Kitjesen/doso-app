@@ -258,7 +258,9 @@ private fun testBackwardsCompatibilityScanAndJoin() {
   val wpaSpec = ctx.connectivity.lastRequest?.specifier as? WifiNetworkSpecifier
   assertEq(wpaSpec?.ssid, "DOSO-NEW01", "WPA2 specifier SSID")
   assertEq(wpaSpec?.wpa2Passphrase, "dosorobotics", "WPA2 specifier passphrase set")
+  val ipv4Props = LinkProperties(linkAddresses = listOf(LinkAddress(InetAddress.getByName("192.168.50.6"), 28)))
   val joinedNet = Network("joined-ap")
+  ctx.connectivity.linkPropertiesByNetwork[joinedNet] = ipv4Props
   ctx.connectivity.lastCallback!!.onAvailable(joinedNet)
   assertEq(joinWpaPromise.value, "joined", "WPA2 join succeeded")
   assertEq(ctx.connectivity.boundNetwork, joinedNet, "process bound to joined network")
@@ -281,6 +283,8 @@ private fun testBackwardsCompatibilityScanAndJoin() {
   val net1 = Network("outdoor-net-1")
   val net2 = Network("outdoor-net-2")
   val staleNet = Network("outdoor-stale")
+  ctx.connectivity.linkPropertiesByNetwork[net1] = ipv4Props
+  ctx.connectivity.linkPropertiesByNetwork[net2] = ipv4Props
   outdoorCallback.onAvailable(net1)
   assertEq(outdoorPromise.value, "joined", "outdoor join succeeded")
   assertEq(ctx.connectivity.boundNetwork, net1, "bound to net1")
@@ -317,20 +321,46 @@ private fun testBackwardsCompatibilityScanAndJoin() {
   val openSpec = ctx.connectivity.lastRequest?.specifier as? WifiNetworkSpecifier
   assertEq(openSpec?.ssid, "DOSO-OPEN", "open specifier SSID")
   assertEq(openSpec?.wpa2Passphrase, null, "open specifier has no passphrase")
-  ctx.connectivity.lastCallback!!.onAvailable(Network("open-ap"))
+  val openNet = Network("open-ap")
+  ctx.connectivity.linkPropertiesByNetwork[openNet] = ipv4Props
+  ctx.connectivity.lastCallback!!.onAvailable(openNet)
   assertEq(joinOpenPromise.value, "joined", "open join succeeded")
   invokeRelease(module)
 
-  // DHCP race protection: if onAvailable fires before IPv4 lease arrives, wait for onLinkPropertiesChanged
+  // DHCP race protection: null LinkProperties or empty linkAddresses waits for IPv4 before resolving joined
+  Looper.main.reset()
+  val nullPropsNet = Network("dhcp-null-ap")
+  val joinNullPropsPromise = invokeJoin(module, "DOSO-DHCP-NULL", "dosorobotics")
+  ctx.connectivity.lastCallback!!.onAvailable(nullPropsNet)
+  assertEq(joinNullPropsPromise.resolved, false, "null LinkProperties waits for DHCP IPv4 before resolving joined")
+  assertEq(ctx.connectivity.boundNetwork, null, "does not bind process before DHCP IPv4 arrives")
+  ctx.connectivity.lastCallback!!.onLinkPropertiesChanged(nullPropsNet, ipv4Props)
+  assertEq(joinNullPropsPromise.value, "joined", "resolves joined once IPv4 arrives after null LinkProperties")
+  assertEq(ctx.connectivity.boundNetwork, nullPropsNet, "binds process once IPv4 arrives")
+  invokeRelease(module)
+
+  // DHCP timeout without usable IPv4 fails closed with join_failed and releases network callback
+  Looper.main.reset()
+  val noDhcpNet = Network("dhcp-timeout-ap")
+  ctx.connectivity.linkPropertiesByNetwork[noDhcpNet] = LinkProperties(linkAddresses = emptyList())
+  val unregBeforeDhcpTimeout = ctx.connectivity.unregisteredCallbacks
+  val joinTimeoutPromise = invokeJoin(module, "DOSO-DHCP-FAIL", "dosorobotics")
+  ctx.connectivity.lastCallback!!.onAvailable(noDhcpNet)
+  assertEq(joinTimeoutPromise.resolved, false, "waits before DHCP timeout")
+  assertTrue(Looper.main.runNextDelayed(), "DHCP timeout task fired")
+  assertEq(joinTimeoutPromise.rejected, true, "DHCP timeout without IPv4 rejects instead of falsely resolving joined")
+  assertEq(joinTimeoutPromise.errorCode, "join_failed", "DHCP timeout rejects with join_failed")
+  assertEq(ctx.connectivity.boundNetwork, null, "DHCP timeout leaves process unbound")
+  assertEq(ctx.connectivity.unregisteredCallbacks, unregBeforeDhcpTimeout + 1, "DHCP timeout unregisters callback")
+
+  // DHCP race protection: empty LinkProperties resolved by onLinkPropertiesChanged
+  Looper.main.reset()
   val dhcpNet = Network("dhcp-ap")
   ctx.connectivity.linkPropertiesByNetwork[dhcpNet] = LinkProperties(linkAddresses = emptyList())
   val joinDhcpPromise = invokeJoin(module, "DOSO-DHCP", "dosorobotics")
   ctx.connectivity.lastCallback!!.onAvailable(dhcpNet)
   assertEq(joinDhcpPromise.resolved, false, "waits for DHCP IPv4 before resolving joined")
-  ctx.connectivity.lastCallback!!.onLinkPropertiesChanged(
-    dhcpNet,
-    LinkProperties(linkAddresses = listOf(LinkAddress(InetAddress.getByName("192.168.50.6"), 28))),
-  )
+  ctx.connectivity.lastCallback!!.onLinkPropertiesChanged(dhcpNet, ipv4Props)
   assertEq(joinDhcpPromise.value, "joined", "resolves joined once DHCP IPv4 arrives")
   invokeRelease(module)
 

@@ -6,7 +6,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
 
-/** Standalone JVM checks for recovery status and profile mode capabilities. */
+/** Standalone JVM checks for canonical BrainStem v1 RobotRecovery and profile mode capabilities. */
 public final class RecoveryStatusParserTest {
   private static void check(boolean value) { if (!value) throw new AssertionError("fixture mismatch"); }
   private static void varint(ByteArrayOutputStream out, int value) {
@@ -25,30 +25,88 @@ public final class RecoveryStatusParserTest {
     out.write(value ? 1 : 0);
   }
   public static void main(String[] args) throws Exception {
-    ByteArrayOutputStream status = new ByteArrayOutputStream();
-    tag(status, 1, 0); outEnum(status, 5);
-    bool(status, 2, true);
-    bool(status, 3, true);
-    bool(status, 4, false);
-    bool(status, 5, true);
-    bool(status, 6, true);
-    text(status, 7, "recovery");
-    tag(status, 8, 0); outEnum(status, 3);
-    text(status, 9, "sequence");
-    Map<String, Object> parsed = RecoveryStatusParser.parse(status.toByteArray());
-    check("stable-stand".equals(parsed.get("phase")));
-    check(Boolean.TRUE.equals(parsed.get("sessionSelected")));
-    check(Boolean.FALSE.equals(parsed.get("enableSequenceVerified")));
-    check(Boolean.TRUE.equals(parsed.get("stableStand")));
-    check(Boolean.TRUE.equals(parsed.get("locomotionAvailable")));
-    check("enable-sequence-unverified".equals(parsed.get("reason")));
+    // 1. Real BrainStem v1 idle-ready status: availability=2, phase=1(Disabled), motor_disable_confirmed=true
+    byte[] idleReadyBytes = new byte[] { 0x08, 0x02, 0x10, 0x01, 0x38, 0x01 };
+    RecoveryStatusParser.ParsedStatus idleReady = RecoveryStatusParser.parseV1(idleReadyBytes);
+    check("absent".equals(idleReady.publicStatus.get("phase")));
+    check(Boolean.FALSE.equals(idleReady.publicStatus.get("sessionSelected")));
+    check(Boolean.TRUE.equals(idleReady.publicStatus.get("modelConfigured")));
+    check(Boolean.TRUE.equals(idleReady.publicStatus.get("enableSequenceVerified")));
+    check("none".equals(idleReady.publicStatus.get("reason")));
+    check(idleReady.motorDisableConfirmed);
+
+    // 2. Real BrainStem v1 Enter response (Preparing + session_token stripped from publicStatus)
+    ByteArrayOutputStream entered = new ByteArrayOutputStream();
+    tag(entered, 1, 0); outEnum(entered, 2);
+    tag(entered, 2, 0); outEnum(entered, 2); // Preparing
+    text(entered, 3, "app-rec-1");
+    bool(entered, 5, true);
+    text(entered, 6, "rec-secret-token-123");
+    bool(entered, 7, false);
+    RecoveryStatusParser.ParsedStatus parsedEntered = RecoveryStatusParser.parseV1(entered.toByteArray());
+    check("selected".equals(parsedEntered.publicStatus.get("phase")));
+    check(Boolean.TRUE.equals(parsedEntered.publicStatus.get("sessionSelected")));
+    check("rec-secret-token-123".equals(parsedEntered.sessionToken));
+    check("app-rec-1".equals(parsedEntered.operationId));
+    check(!parsedEntered.publicStatus.containsKey("sessionToken"));
+    check(!parsedEntered.publicStatus.containsKey("session_token"));
+
+    // 3. Real BrainStem v1 Standing (phase=9) -> stable-stand + locomotionAvailable
+    ByteArrayOutputStream standing = new ByteArrayOutputStream();
+    tag(standing, 1, 0); outEnum(standing, 2);
+    tag(standing, 2, 0); outEnum(standing, 9);
+    text(standing, 3, "app-rec-1");
+    bool(standing, 5, true);
+    Map<String, Object> parsedStanding = RecoveryStatusParser.parse(standing.toByteArray());
+    check("stable-stand".equals(parsedStanding.get("phase")));
+    check(Boolean.TRUE.equals(parsedStanding.get("sessionSelected")));
+    check(Boolean.TRUE.equals(parsedStanding.get("stableStand")));
+    check(Boolean.TRUE.equals(parsedStanding.get("locomotionAvailable")));
+    check("recovery".equals(parsedStanding.get("activeModeId")));
+
+    // 4. Real BrainStem v1 requires_grounded_and_idle & recovery_not_configured
+    ByteArrayOutputStream needIdle = new ByteArrayOutputStream();
+    tag(needIdle, 1, 0); outEnum(needIdle, 1);
+    tag(needIdle, 2, 0); outEnum(needIdle, 1);
+    text(needIdle, 4, "requires_grounded_and_idle");
+    Map<String, Object> parsedNeedIdle = RecoveryStatusParser.parse(needIdle.toByteArray());
+    check(Boolean.TRUE.equals(parsedNeedIdle.get("modelConfigured")));
+    check("precondition".equals(parsedNeedIdle.get("reason")));
+    check("requires_grounded_and_idle".equals(parsedNeedIdle.get("detail")));
+
+    ByteArrayOutputStream notConf = new ByteArrayOutputStream();
+    tag(notConf, 1, 0); outEnum(notConf, 1);
+    tag(notConf, 2, 0); outEnum(notConf, 1);
+    text(notConf, 4, "recovery_not_configured");
+    Map<String, Object> parsedNotConf = RecoveryStatusParser.parse(notConf.toByteArray());
+    check(Boolean.FALSE.equals(parsedNotConf.get("modelConfigured")));
+    check("model-not-configured".equals(parsedNotConf.get("reason")));
+
+    // 5. RecoveryActionReply (Start/Cancel)
+    ByteArrayOutputStream replyBytes = new ByteArrayOutputStream();
+    text(replyBytes, 1, "app-rec-1");
+    tag(replyBytes, 2, 0); outEnum(replyBytes, 1); // Accepted
+    tag(replyBytes, 3, 0); outEnum(replyBytes, 4); // Recovering
+    RecoveryStatusParser.ActionReply reply = RecoveryStatusParser.parseActionReply(replyBytes.toByteArray());
+    check(reply.decision == RecoveryStatusParser.DECISION_ACCEPTED);
+    check(reply.rawPhase == RecoveryStatusParser.PHASE_RECOVERING);
+    check("getting-up".equals(reply.toPublicStatus(true).get("phase")));
+
+    // 6. Empty defaults & malformed rejections
     Map<String, Object> defaults = RecoveryStatusParser.parse(new byte[0]);
     check("unspecified".equals(defaults.get("phase")) && Boolean.FALSE.equals(defaults.get("modelConfigured")));
-    try { RecoveryStatusParser.parse(new byte[] { 8, 9 }); throw new AssertionError("accepted unknown phase"); }
+    try { RecoveryStatusParser.parse(new byte[] { 8, 9 }); throw new AssertionError("accepted unknown availability"); }
     catch (IOException expected) { }
-    try { RecoveryStatusParser.parse(new byte[] { 0x08, 0x02, 0x10, 0x01, 0x38, 0x01 }); throw new AssertionError("accepted v1 recovery schema"); }
+    try { RecoveryStatusParser.parse(new byte[] { 0x10, 0x0d }); throw new AssertionError("accepted unknown phase"); }
+    catch (IOException expected) { }
+    // Legacy v2 wire layout (field 7 string) rejected cleanly as UnsupportedSchemaException
+    ByteArrayOutputStream oldV2 = new ByteArrayOutputStream();
+    tag(oldV2, 1, 0); outEnum(oldV2, 2);
+    text(oldV2, 7, "recovery");
+    try { RecoveryStatusParser.parse(oldV2.toByteArray()); throw new AssertionError("accepted mismatched v2 schema"); }
     catch (RecoveryStatusParser.UnsupportedSchemaException expected) { }
 
+    // 7. ProfileInfo modeCapabilities checks
     ByteArrayOutputStream capability = new ByteArrayOutputStream();
     text(capability, 1, "recovery");
     tag(capability, 2, 0); outEnum(capability, 2);

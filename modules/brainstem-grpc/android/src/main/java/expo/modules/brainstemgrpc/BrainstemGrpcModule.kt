@@ -64,6 +64,11 @@ class BrainstemGrpcModule : Module() {
   private val worker = Executors.newSingleThreadExecutor()
   // Read-only KeyChain/channel setup must not queue ahead of control input or stop work.
   private val readWorker = Executors.newSingleThreadExecutor()
+  // Retiring sessions may run ReleaseControl retries for up to ~3s on a dead Wi-Fi link;
+  // isolate teardown off worker/timer so reconnects and deadlines are never head-of-line blocked.
+  private val closeWorker = Executors.newFixedThreadPool(2) { runnable ->
+    Thread(runnable, "doso-grpc-close").apply { isDaemon = true }
+  }
   private val timer = Executors.newSingleThreadScheduledExecutor()
   private var destroyed = false
   private var paused = false
@@ -549,6 +554,7 @@ class BrainstemGrpcModule : Module() {
         voiceTts = null
         worker.shutdown()
         readWorker.shutdownNow()
+        closeWorker.shutdown()
         timer.shutdownNow()
       }
       runCatching { ttsToShutdown?.stop(); ttsToShutdown?.shutdown() }
@@ -805,15 +811,21 @@ class BrainstemGrpcModule : Module() {
         if (networkContainsIpv4(connectivity, network, targetHost)) return network
       }
     }
-    // Exclude VPN transports and prefer an unvalidated local Wi-Fi/hotspot network when present.
+    // Exclude VPN transports. Prefer unvalidated Wi-Fi only for direct robot hotspots (192.168.50.*)
+    // or wildcard Wi-Fi queries; for routed office/CPE LAN targets prefer validated/active Wi-Fi.
+    val preferUnvalidated = targetHost == null || isRobotHotspotTarget(targetHost)
     var fallbackWifi: Network? = null
     for (network in wifiCandidates) {
       val caps = connectivity.getNetworkCapabilities(network) ?: continue
-      if (isValidatedNetwork(caps) == false) return network
+      val validated = isValidatedNetwork(caps)
+      if (preferUnvalidated && validated == false) return network
+      if (!preferUnvalidated && validated == true) return network
       if (fallbackWifi == null) fallbackWifi = network
     }
     return fallbackWifi
   }
+
+  private fun isRobotHotspotTarget(host: String): Boolean = host.startsWith("192.168.50.")
 
   private fun isPrivateWifiTarget(host: String): Boolean {
     if (!host.matches(Regex("[0-9.]+"))) return false
@@ -824,11 +836,11 @@ class BrainstemGrpcModule : Module() {
 
   private class LowLatencySocketFactory(
     private val delegateProvider: () -> SocketFactory,
-    private val trafficClassTos: Int = DSCP_EF_TOS,
+    private val trafficClassTos: Int = 0,
   ) : SocketFactory() {
     private fun tune(socket: Socket): Socket {
       runCatching { socket.tcpNoDelay = true }
-      runCatching { socket.trafficClass = trafficClassTos }
+      if (trafficClassTos != 0) runCatching { socket.trafficClass = trafficClassTos }
       return socket
     }
     override fun createSocket(): Socket = tune(delegateProvider().createSocket())
@@ -842,6 +854,8 @@ class BrainstemGrpcModule : Module() {
 
   private fun lowLatencySocketFactory(host: String): SocketFactory {
     val privateTarget = isPrivateWifiTarget(host)
+    // Mark DSCP EF only for direct robot AP (192.168.50.*); enterprise/CPE APs can drop/stall EF-marked TCP.
+    val trafficClassTos = if (isRobotHotspotTarget(host)) DSCP_EF_TOS else 0
     return LowLatencySocketFactory({
       if (!privateTarget) return@LowLatencySocketFactory SocketFactory.getDefault()
       runCatching {
@@ -849,7 +863,7 @@ class BrainstemGrpcModule : Module() {
         val connectivity = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
         findWifiNetwork(connectivity, host)?.socketFactory ?: SocketFactory.getDefault()
       }.getOrDefault(SocketFactory.getDefault())
-    })
+    }, trafficClassTos)
   }
 
   private fun acquireControlWifiLock() {
@@ -878,8 +892,13 @@ class BrainstemGrpcModule : Module() {
   }
 
   private fun closeRetiredControl(session: ControlSession) {
-    // Keep the radio awake until the final stop/release attempt has completed.
-    worker.execute {
+    // Keep the radio awake until the final stop/release attempt has completed, without blocking worker/timer.
+    if (closeWorker.isShutdown) {
+      runCatching { session.close() }
+      synchronized(lock) { if (control == null && controlOpening == null) releaseControlWifiLock() }
+      return
+    }
+    closeWorker.execute {
       try { session.close() }
       finally { synchronized(lock) { if (control == null && controlOpening == null) releaseControlWifiLock() } }
     }
@@ -908,7 +927,10 @@ class BrainstemGrpcModule : Module() {
             stale
           } else null
         }
-        if (staleCandidate != null) runCatching { staleCandidate.close() }
+        if (staleCandidate != null) {
+          if (!closeWorker.isShutdown) closeWorker.execute { runCatching { staleCandidate.close() } }
+          else runCatching { staleCandidate.close() }
+        }
       }, OPEN_DEADLINE_MS, TimeUnit.MILLISECONDS)
       worker.execute {
         var candidate: ControlSession? = null

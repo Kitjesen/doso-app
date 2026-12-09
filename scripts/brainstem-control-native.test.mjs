@@ -151,7 +151,8 @@ test('real Expo bridge admits only same-peer telemetry and keeps its executor se
       'open-control-preempts-read-only-telemetry',
       'close-background-destroy-cancellation', 'failed-open-clears-peer-without-bypassing-mtls',
       'factory-permission-target-generation-and-cancellation', 'lan-private-ipv4-qa-and-transport-peer-guards',
-      'new-control-and-diagnostic-functions-use-control-executor']) {
+      'new-control-and-diagnostic-functions-use-control-executor',
+      'retired-close-nonblocking-and-dscp-hotspot-only']) {
       assert.ok(result.includes(`PASS: ${name}`), result);
     }
 
