@@ -9,6 +9,7 @@ import { AppToast, ToastNotice } from './src/components/AppToast';
 import { RobotMainNav, ROBOT_MAIN_NAV_LANDSCAPE_SPACE, type RobotMainTab } from './src/components/BottomNav';
 import { LandscapeGuard } from './src/components/LandscapeGuard';
 import { checkAndPromptAppUpdate, formatAppUpdateCheckError, resumePendingApkInstall } from './src/features/app-update/promptAppUpdate';
+import { getControlPolicyOptions, getPolicyStance } from './src/features/control/controlOperations';
 import { useBrainstemControl } from './src/features/control/useBrainstemControl';
 import { loadControlPreferences, patchControlPreferences } from './src/features/control/controlPreferences';
 import { useBrainstemTelemetry } from './src/features/control/useBrainstemTelemetry';
@@ -1244,6 +1245,56 @@ export default function App() {
       .catch(() => undefined);
     return () => { cancelled = true; };
   }, [directEndpoint?.host, directEndpoint?.port, workspaceConnected, brainstemControl.state.connected]);
+
+  // Default to X-stance stairs mode once per fresh connection when the robot is safely grounded.
+  const defaultStairsConnectEpochRef = useRef(0);
+  const wasBrainstemConnectedRef = useRef(false);
+  const defaultStairsHandledKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    const connected = brainstemControl.state.connected;
+    if (connected && !wasBrainstemConnectedRef.current) {
+      defaultStairsConnectEpochRef.current += 1;
+    } else if (!connected) {
+      defaultStairsHandledKeyRef.current = null;
+    }
+    wasBrainstemConnectedRef.current = connected;
+  }, [brainstemControl.state.connected]);
+  useEffect(() => {
+    if (!brainstemControl.state.connected || !directEndpoint?.host) return;
+    const runtime = brainstemControl.runtimeState;
+    if (runtime.policyCatalogStatus !== 'synced') return;
+    const sessionKey = `${directEndpoint.host}:${directEndpoint.port}#${defaultStairsConnectEpochRef.current}`;
+    if (defaultStairsHandledKeyRef.current === sessionKey) return;
+    if (runtime.fsmState !== 'grounded') {
+      // Never disturb a robot that is already standing, walking, or transitioning when the app connects.
+      if (runtime.fsmState && runtime.fsmState !== 'unknown') {
+        defaultStairsHandledKeyRef.current = sessionKey;
+      }
+      return;
+    }
+    if (
+      runtime.controlOwner === 'robot-remote'
+      || runtime.controlOwner === 'robot-remote-avoid'
+      || runtime.recoveryMode?.selected
+      || brainstemControl.bodyHeight?.active
+      || brainstemControl.operationReadiness.switchPolicy?.ready !== true
+    ) {
+      return;
+    }
+    const xStairs = getControlPolicyOptions(runtime).find(
+      option => getPolicyStance(option) === 'x' && (option.terrainModeId ?? option.id) === 'stairs',
+    );
+    defaultStairsHandledKeyRef.current = sessionKey;
+    if (!xStairs || runtime.currentPolicy?.id === xStairs.id) return;
+    void brainstemControlRef.current.operationCallbacks.switchPolicy(xStairs.id).catch(() => undefined);
+  }, [
+    brainstemControl.state.connected,
+    brainstemControl.runtimeState,
+    brainstemControl.bodyHeight?.active,
+    brainstemControl.operationReadiness.switchPolicy?.ready,
+    directEndpoint?.host,
+    directEndpoint?.port,
+  ]);
 
   useEffect(() => {
     let cancelled = false;

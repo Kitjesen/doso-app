@@ -1050,10 +1050,16 @@ export function useRobotDiscovery(options: UseRobotDiscoveryOptions): UseRobotDi
           channel: 'hotspot',
           hotspotSsid: targetSsid,
         };
-        if (!hotspotMeta.idVerified && typeof adapter.discoverLanRobots === 'function') {
-          const probed = await adapter.discoverLanRobots(2000, [ROBOT_HOTSPOT_HOST]).catch(() => null);
-          if (!isCurrent()) return false;
-          const matched = probed?.robots?.find(r => r.host === ROBOT_HOTSPOT_HOST);
+        if (!hotspotMeta.idVerified) {
+          let matched: DiscoveredLanRobot | null = null;
+          if (typeof adapter.probeRobotHost === 'function') {
+            matched = await adapter.probeRobotHost(ROBOT_HOTSPOT_HOST, 1000).catch(() => null);
+            if (!isCurrent()) return false;
+          } else if (typeof adapter.discoverLanRobots === 'function') {
+            const probed = await adapter.discoverLanRobots(2000, [ROBOT_HOTSPOT_HOST]).catch(() => null);
+            if (!isCurrent()) return false;
+            matched = probed?.robots?.find(r => r.host === ROBOT_HOTSPOT_HOST) ?? null;
+          }
           const probedId = sanitizeRobotIdentityId(matched?.robotId);
           if (matched) {
             hotspotMeta = {

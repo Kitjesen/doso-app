@@ -119,6 +119,14 @@ test('dual-stance (x and elbow) resolves activated stances, filters stance slots
   assert.equal(elbowPolicies[1].selected, true);
 
   assert.equal(resolveStanceSwitchTarget(dualState, 'x', 'stairs'), 'flat');
+  assert.equal(resolveStanceSwitchTarget({
+    ...dualState,
+    policyOptions: [
+      { id: 'flat', label: '平地模式', terrainModeId: 'flat' },
+      { id: 'stairs', label: '楼梯模式', terrainModeId: 'stairs' },
+      ...dualState.policyOptions.slice(1),
+    ],
+  }, 'x', null), 'stairs');
   assert.equal(resolveStanceSwitchTarget({ ...dualState, currentPolicy: { id: 'flat', label: '平地模式', terrainModeId: 'flat' } }, 'elbow', 'stairs'), 'elbow_stairs');
   assert.equal(resolveStanceSwitchTarget({ ...dualState, currentPolicy: { id: 'flat', label: '平地模式', terrainModeId: 'flat' } }, 'elbow', 'platform'), 'elbow_flat');
 

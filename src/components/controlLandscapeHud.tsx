@@ -1017,7 +1017,10 @@ export function controlLandscapeHud({
         : activeStance === 'elbow'
           ? '全肘'
           : '常规';
-  const selectedPolicyOption = visiblePolicies.find(opt => opt.selected) ?? visiblePolicies[0] ?? null;
+  const selectedPolicyOption = visiblePolicies.find(opt => opt.selected)
+    ?? visiblePolicies.find(opt => opt.id === 'stairs')
+    ?? visiblePolicies[0]
+    ?? null;
   const stanceTriggerLabel = activeStance === 'elbow' ? '全肘' : 'X式';
   const modeTriggerLabel = bodyHeight?.active
     ? (activeHeightBadgeText ? `升降 ${activeHeightBadgeText}` : '升降')

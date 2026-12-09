@@ -1152,3 +1152,50 @@ test('nearby robot hotspot remains visible and switchable with SSID subtitle eve
   assert.doesNotMatch(view.copy, FORBIDDEN_UI_JARGON);
   view.unmount();
 });
+
+test('hotspot connect prefers fast single-host probeRobotHost over full LAN subnet scan', async () => {
+  const probeCalls = [];
+  let discoverCalls = 0;
+  const view = mount({
+    adapter: {
+      platform: 'android-scan',
+      canJoinKnownHotspot: true,
+      canDiscoverLan: true,
+      async scan() { return { ssids: ['DOSO-Z4CBPA'], securedSsids: ['DOSO-Z4CBPA'], throttled: false }; },
+      async currentSsid() { return 'CPE-001678-5G'; },
+      async joinedHotspotSsid() { return null; },
+      async discoverLanRobots() {
+        discoverCalls += 1;
+        return { robots: [], timedOut: false };
+      },
+      async probeRobotHost(host, timeoutMs) {
+        probeCalls.push([host, timeoutMs]);
+        return {
+          host: '192.168.50.1',
+          port: 13145,
+          robotId: '13131313-1313-4131-8131-131313131313',
+          displayName: 'THUNDER 01-1313',
+          model: 'THUNDER 01',
+          hotspotSsid: 'DOSO-Z4CBPA',
+          brainstemReachable: true,
+          otaReachable: true,
+        };
+      },
+      async stopLanDiscovery() {},
+      async joinKnownHotspot() { return 'joined'; },
+      async releaseJoinedNetwork() {},
+    },
+  });
+
+  await view.settle();
+  const callsBeforeConnect = discoverCalls;
+  await view.element('wifi-discovery-connect-hotspot:DOSO-Z4CBPA').props.onPress();
+  await view.settle(600);
+  assert.deepEqual(probeCalls, [['192.168.50.1', 1000]]);
+  assert.equal(discoverCalls, callsBeforeConnect, 'must not trigger slow full subnet scan when probeRobotHost is available');
+  assert.equal(view.quickConnects.length, 1);
+  assert.equal(view.quickConnects[0][0], '192.168.50.1');
+  assert.equal(view.quickConnects[0][2].id, '13131313-1313-4131-8131-131313131313');
+  assert.equal(view.quickConnects[0][2].idVerified, true);
+  view.unmount();
+});

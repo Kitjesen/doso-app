@@ -1006,11 +1006,17 @@ class FirmwareCacheModule : Module() {
     val connectivity = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
       ?: return null
     val candidates = ArrayList<Network>()
+    val bound = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+      try { connectivity.boundNetworkForProcess } catch (_: Throwable) { null }
+    } else {
+      null
+    }
+    if (bound != null) candidates.add(bound)
     val active = connectivity.activeNetwork
-    if (active != null) candidates.add(active)
+    if (active != null && active != bound) candidates.add(active)
     @Suppress("DEPRECATION")
     for (network in connectivity.allNetworks) {
-      if (network != active) candidates.add(network)
+      if (network != active && network != bound) candidates.add(network)
     }
     val wifiCandidates = ArrayList<Network>()
     for (network in candidates) {

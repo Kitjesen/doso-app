@@ -208,8 +208,11 @@ export function resolveStanceSwitchTarget(
     const prefMatches = candidates.filter(opt => (opt.terrainModeId ?? opt.id) === preferredTerrain);
     if (prefMatches.length === 1) return prefMatches[0].id;
   }
-  const flatMatch = candidates.find(opt => (opt.terrainModeId ?? opt.id) === 'flat');
-  return flatMatch?.id ?? candidates[0].id;
+  const defaultMatch = targetStance === 'x'
+    ? (candidates.find(opt => (opt.terrainModeId ?? opt.id) === 'stairs')
+      ?? candidates.find(opt => (opt.terrainModeId ?? opt.id) === 'flat'))
+    : candidates.find(opt => (opt.terrainModeId ?? opt.id) === 'flat');
+  return defaultMatch?.id ?? candidates[0].id;
 }
 
 // Keep the advertised model ID on the wire; a slot name is only a UI binding.

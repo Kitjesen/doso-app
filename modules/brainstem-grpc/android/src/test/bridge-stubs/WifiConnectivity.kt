@@ -12,6 +12,7 @@ class NetworkCapabilities {
   companion object { const val TRANSPORT_WIFI = 1 }
 }
 class ConnectivityManager {
+  var boundNetworkForProcess: Network? = null
   var activeNetwork: Network? = Network()
   val allNetworks: Array<Network> get() = activeNetwork?.let { arrayOf(it) } ?: emptyArray()
   val capabilities = NetworkCapabilities()
