@@ -1,12 +1,10 @@
 // brainstem_api/recovery.proto
 //
-// RobotRecovery — 摔倒恢复 / 摔倒起立。
-// 独立于 RobotControl 的运动服务，不是 SwitchProfile，也不是趴下姿态。
+// Canonical live contract used by BrainStem (DOSO-SDK) and the DOSO App.
+// RobotRecovery — 摔倒恢复 / 摔倒起立，独立于 RobotControl，不是 SwitchProfile。
 //
-// 心跳：会话被选中后客户端每 100 ms 发送一次 Heartbeat，服务端 300 ms 未收到即失效。
+// 心跳：Enter 返回 session_token 后客户端每 100 ms 发送一次 Heartbeat(session_token)。
 // 未选中会话时客户端不得发送心跳。
-// Enable 在机器人侧可能一直被 THUNDER_NORMAL_RECOVERY_ENABLE_SEQUENCE_VERIFIED 挡住。
-// 客户端只展示这个结果，不能绕过。
 
 syntax = "proto3";
 
@@ -15,47 +13,65 @@ import "google/protobuf/empty.proto";
 package brainstem.api.v1;
 
 service RobotRecovery {
+  rpc Enter(RecoveryStartRequest) returns (RecoveryStatus);
+  rpc Enable(RecoverySessionRequest) returns (RecoveryStatus);
+  rpc Heartbeat(RecoverySessionRequest) returns (RecoveryStatus);
+  rpc Exit(RecoverySessionRequest) returns (RecoveryStatus);
   rpc GetStatus(google.protobuf.Empty) returns (RecoveryStatus);
-  rpc Enter(google.protobuf.Empty) returns (RecoveryStatus);
-  rpc Enable(google.protobuf.Empty) returns (RecoveryStatus);
-  rpc Heartbeat(google.protobuf.Empty) returns (RecoveryStatus);
-  rpc Start(google.protobuf.Empty) returns (RecoveryStatus);
-  rpc Cancel(google.protobuf.Empty) returns (RecoveryStatus);
-  rpc Exit(google.protobuf.Empty) returns (RecoveryStatus);
+  rpc Start(RecoveryStartRequest) returns (RecoveryActionReply);
+  rpc Cancel(RecoveryCancelRequest) returns (RecoveryActionReply);
 }
 
 enum RecoveryPhase {
-  RECOVERY_PHASE_UNSPECIFIED = 0;
-  RECOVERY_PHASE_ABSENT = 1;
-  RECOVERY_PHASE_SELECTED = 2;
-  RECOVERY_PHASE_ENABLED = 3;
-  RECOVERY_PHASE_GETTING_UP = 4;
-  RECOVERY_PHASE_STABLE_STAND = 5;
-  RECOVERY_PHASE_EXITING = 6;
-}
-
-enum RecoveryRejectReason {
-  RECOVERY_REJECT_NONE = 0;
-  RECOVERY_REJECT_UNAVAILABLE = 1;
-  RECOVERY_REJECT_MODEL_NOT_CONFIGURED = 2;
-  RECOVERY_REJECT_ENABLE_SEQUENCE_UNVERIFIED = 3;
-  RECOVERY_REJECT_WALKING = 4;
-  RECOVERY_REJECT_NOT_SELECTED = 5;
-  RECOVERY_REJECT_NOT_STABLE = 6;
-  RECOVERY_REJECT_HEARTBEAT_EXPIRED = 7;
-  RECOVERY_REJECT_PRECONDITION = 8;
+  RECOVERY_PHASE_UNKNOWN = 0;
+  RECOVERY_PHASE_DISABLED = 1;
+  RECOVERY_PHASE_PREPARING = 2;
+  RECOVERY_PHASE_WAITING = 3;
+  RECOVERY_PHASE_RECOVERING = 4;
+  RECOVERY_PHASE_BALANCED = 5;
+  RECOVERY_PHASE_LOWERING = 6;
+  RECOVERY_PHASE_PRONE_HOLD = 7;
+  RECOVERY_PHASE_STAND_UP = 8;
+  RECOVERY_PHASE_STANDING = 9;
+  RECOVERY_PHASE_SIT_DOWN = 10;
+  RECOVERY_PHASE_GROUNDED = 11;
+  RECOVERY_PHASE_FAILED = 12;
 }
 
 message RecoveryStatus {
-  RecoveryPhase phase = 1;
-  bool session_selected = 2;
-  bool model_configured = 3;
-  // 对应机器人 THUNDER_NORMAL_RECOVERY_ENABLE_SEQUENCE_VERIFIED。false 时不得使能。
-  bool enable_sequence_verified = 4;
-  bool stable_stand = 5;
-  // 稳定站立后，Exit 可以把控制交回运动模式。
-  bool locomotion_available = 6;
-  string active_mode_id = 7;
-  RecoveryRejectReason reason = 8;
-  string detail = 9;
+  // Matches RobotModeAvailability in cms.proto (0=UNKNOWN, 1=UNAVAILABLE, 2=AVAILABLE).
+  uint32 availability = 1;
+  RecoveryPhase phase = 2;
+  string operation_id = 3;
+  string unavailable_reason = 4;
+  bool selected = 5;
+  string session_token = 6;
+  bool motor_disable_confirmed = 7;
+}
+
+message RecoverySessionRequest {
+  string session_token = 1;
+}
+
+message RecoveryStartRequest {
+  string operation_id = 1;
+  string session_token = 2;
+}
+
+message RecoveryCancelRequest {
+  string operation_id = 1;
+  string session_token = 2;
+}
+
+enum RecoveryActionDecision {
+  RECOVERY_ACTION_DECISION_UNKNOWN = 0;
+  RECOVERY_ACTION_DECISION_ACCEPTED = 1;
+  RECOVERY_ACTION_DECISION_REJECTED = 2;
+}
+
+message RecoveryActionReply {
+  string operation_id = 1;
+  RecoveryActionDecision decision = 2;
+  RecoveryPhase phase = 3;
+  string reason = 4;
 }

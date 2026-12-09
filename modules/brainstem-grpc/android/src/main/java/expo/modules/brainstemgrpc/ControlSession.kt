@@ -49,6 +49,9 @@ internal class ControlSession(
   private val recoveryHeartbeatBusy = AtomicBoolean(false)
   @Volatile private var lastRecoveryHeartbeatAt = 0L
   @Volatile private var recoveryHeartbeatError: String? = null
+  @Volatile private var recoverySessionToken = ""
+  @Volatile private var recoveryOperationId = ""
+  private val recoveryOpCounter = AtomicLong(0)
   @Volatile private var lastInputAt = 0L
   private var lastWireAt = 0L
   private var lastWalkAckAt = 0L
@@ -744,21 +747,147 @@ internal class ControlSession(
       "exit" -> "Exit"
       else -> throw Failure("config")
     }
-    @Suppress("UNCHECKED_CAST")
     val deadlineMs = if (action == "status") 1200L else 3000L
+    if (action == "enter") {
+      if (armed.get() || token.isNotEmpty()) {
+        interrupt()
+      }
+      val existingToken = recoverySessionToken
+      if (existingToken.isNotEmpty()) {
+        val currentRec = runCatching {
+          RecoveryStatusParser.parseV1(recoveryRpc("GetStatus", EMPTY, 1200L, epoch = epoch, recoveryEpoch = recoveryEpoch))
+        }.getOrNull()
+        if (currentRec != null && currentRec.selected
+            && currentRec.rawPhase == RecoveryStatusParser.PHASE_FAILED && currentRec.motorDisableConfirmed) {
+          runCatching {
+            recoveryRpc("Exit", ControlWire.recoverySessionRequest(existingToken), 2000L, epoch = epoch, recoveryEpoch = recoveryEpoch)
+          }
+          recoverySessionToken = ""
+          recoveryOperationId = ""
+        } else if (currentRec != null && !currentRec.selected) {
+          recoverySessionToken = ""
+          recoveryOperationId = ""
+        }
+      }
+      val ctrlBefore = runCatching {
+        ControlStatusParser.parse(rpc("GetControlStatus", EMPTY, 1200L, epoch = epoch))
+      }.getOrNull()
+      if (ctrlBefore != null && ctrlBefore["fsmKind"] == "grounded"
+          && ctrlBefore.boolean("motorOutputEnabled") && ctrlBefore["owner"] != "yunzhuo") {
+        runCatching { rpc("Disable", EMPTY, 2000L, epoch = epoch) }
+      }
+      val opId = "app-rec-${SystemClock.elapsedRealtime().coerceAtLeast(0L)}-${recoveryOpCounter.incrementAndGet()}"
+      val requestBytes = try {
+        ControlWire.recoveryActionRequest(opId, "")
+      } catch (_: IllegalArgumentException) {
+        throw Failure("config")
+      }
+      val rawBytes = recoveryRpc("Enter", requestBytes, deadlineMs, epoch = epoch, recoveryEpoch = recoveryEpoch)
+      val parsed = try {
+        RecoveryStatusParser.parseV1(rawBytes)
+      } catch (_: RecoveryStatusParser.UnsupportedSchemaException) {
+        throw Failure("unimplemented")
+      } catch (_: java.io.IOException) {
+        throw Failure("invalid_response")
+      }
+      if (parsed.selected) {
+        if (parsed.sessionToken.isNotEmpty()) recoverySessionToken = parsed.sessionToken
+        recoveryOperationId = parsed.operationId.ifEmpty { opId }
+      } else {
+        recoverySessionToken = ""
+        recoveryOperationId = ""
+      }
+      return recoveryEnvelope(parsed.publicStatus)
+    }
+
+    if (action == "start") {
+      val opId = recoveryOperationId.ifEmpty { "app-rec-${SystemClock.elapsedRealtime().coerceAtLeast(0L)}-${recoveryOpCounter.incrementAndGet()}" }
+      val requestBytes = try {
+        ControlWire.recoveryActionRequest(opId, recoverySessionToken)
+      } catch (_: IllegalArgumentException) {
+        throw Failure("config")
+      }
+      val rawBytes = recoveryRpc("Start", requestBytes, deadlineMs, epoch = epoch, recoveryEpoch = recoveryEpoch)
+      val reply = try {
+        RecoveryStatusParser.parseActionReply(rawBytes)
+      } catch (_: RecoveryStatusParser.UnsupportedSchemaException) {
+        throw Failure("unimplemented")
+      } catch (_: java.io.IOException) {
+        throw Failure("invalid_response")
+      }
+      if (reply.decision == RecoveryStatusParser.DECISION_REJECTED) {
+        throw Failure("precondition")
+      }
+      return recoveryEnvelope(reply.toPublicStatus(true))
+    }
+
+    if (action == "cancel") {
+      val tok = recoverySessionToken
+      val opId = recoveryOperationId
+      val requestBytes = try {
+        ControlWire.recoveryActionRequest(opId, tok)
+      } catch (_: IllegalArgumentException) {
+        EMPTY
+      }
+      val rawBytes = recoveryRpc("Cancel", requestBytes, deadlineMs, epoch = epoch, recoveryEpoch = null)
+      val reply = try {
+        RecoveryStatusParser.parseActionReply(rawBytes)
+      } catch (_: RecoveryStatusParser.UnsupportedSchemaException) {
+        throw Failure("unimplemented")
+      } catch (_: java.io.IOException) {
+        throw Failure("invalid_response")
+      }
+      val latest = runCatching {
+        RecoveryStatusParser.parseV1(recoveryRpc("GetStatus", EMPTY, 1200L, epoch = epoch, recoveryEpoch = null))
+      }.getOrNull()
+      if (latest != null && latest.selected && latest.rawPhase == RecoveryStatusParser.PHASE_FAILED
+          && latest.motorDisableConfirmed && tok.isNotEmpty()) {
+        val exited = runCatching {
+          RecoveryStatusParser.parseV1(
+            recoveryRpc("Exit", ControlWire.recoverySessionRequest(tok), 2000L, epoch = epoch, recoveryEpoch = null)
+          )
+        }.getOrNull()
+        recoverySessionToken = ""
+        recoveryOperationId = ""
+        setRecoveryHeartbeat(false)
+        if (exited != null) return recoveryEnvelope(exited.publicStatus)
+      } else if (latest != null && !latest.selected) {
+        recoverySessionToken = ""
+        recoveryOperationId = ""
+        setRecoveryHeartbeat(false)
+      }
+      return recoveryEnvelope(latest?.publicStatus ?: reply.toPublicStatus(false))
+    }
+
+    val requestBytes = when (action) {
+      "status" -> EMPTY
+      "enable", "exit" -> try {
+        ControlWire.recoverySessionRequest(recoverySessionToken)
+      } catch (_: IllegalArgumentException) {
+        throw Failure("config")
+      }
+      else -> EMPTY
+    }
+    val rawBytes = recoveryRpc(
+      name,
+      requestBytes,
+      deadlineMs,
+      epoch = epoch,
+      recoveryEpoch = recoveryEpoch,
+    )
     val parsed = try {
-      RecoveryStatusParser.parse(
-        recoveryRpc(
-          name,
-          deadlineMs,
-          epoch = epoch,
-          recoveryEpoch = if (action == "cancel") null else recoveryEpoch,
-        )
-      ) as Map<String, Any>
+      RecoveryStatusParser.parseV1(rawBytes)
     } catch (_: RecoveryStatusParser.UnsupportedSchemaException) {
       throw Failure("unimplemented")
+    } catch (_: java.io.IOException) {
+      throw Failure("invalid_response")
     }
-    return recoveryEnvelope(parsed)
+    if (action == "exit" || !parsed.selected) {
+      recoverySessionToken = ""
+      recoveryOperationId = ""
+      if (action == "exit") setRecoveryHeartbeat(false)
+    }
+    return recoveryEnvelope(parsed.publicStatus)
   }
 
   /**
@@ -804,7 +933,7 @@ internal class ControlSession(
       recoveryHeartbeat = backgroundScheduler.scheduleAtFixedRate({
         if (closed.get() || !recoveryHeartbeatBusy.compareAndSet(false, true)) return@scheduleAtFixedRate
         try {
-          recoveryRpc("Heartbeat", 150)
+          recoveryRpc("Heartbeat", ControlWire.recoverySessionRequest(recoverySessionToken), 150)
           lastRecoveryHeartbeatAt = SystemClock.elapsedRealtime()
           recoveryHeartbeatError = null
         } catch (error: Exception) {
@@ -820,6 +949,8 @@ internal class ControlSession(
 
   fun close() {
     setRecoveryHeartbeat(false)
+    recoverySessionToken = ""
+    recoveryOperationId = ""
     stopImu()
     stopHistory()
     haltImmediately()
@@ -839,7 +970,7 @@ internal class ControlSession(
   )
 
   private fun recoveryEnvelope(parsed: Map<String, Any>): Map<String, Any> {
-    val fresh = lastRecoveryHeartbeatAt > 0L && SystemClock.elapsedRealtime() - lastRecoveryHeartbeatAt < 300L
+    val fresh = lastRecoveryHeartbeatAt > 0L && SystemClock.elapsedRealtime() - lastRecoveryHeartbeatAt < 500L
     val value = linkedMapOf<String, Any>()
     value.putAll(parsed)
     value["heartbeatFresh"] = fresh
@@ -847,7 +978,7 @@ internal class ControlSession(
     return value
   }
 
-  private fun recoveryRpc(name: String, deadline: Long, epoch: Long? = null, recoveryEpoch: Long? = null): ByteArray {
+  private fun recoveryRpc(name: String, request: ByteArray, deadline: Long, epoch: Long? = null, recoveryEpoch: Long? = null): ByteArray {
     checkOpen()
     val latch = CountDownLatch(1)
     val callClosed = AtomicBoolean(false)
@@ -866,7 +997,7 @@ internal class ControlSession(
           override fun onClose(status: Status, trailers: Metadata) { result = status; callClosed.set(true); latch.countDown() }
         }, Metadata().apply { if (lanDev) put(DEV_CLIENT, principal) })
         next.request(2)
-        next.sendMessage(EMPTY)
+        next.sendMessage(request)
         next.halfClose()
       }
       if (!latch.await(deadline + 40, TimeUnit.MILLISECONDS)) throw Failure("timeout")
@@ -1053,7 +1184,7 @@ internal class ControlSession(
         MethodDescriptor.newBuilder<ByteArray, ByteArray>()
           .setType(MethodDescriptor.MethodType.UNARY)
           .setFullMethodName("brainstem.api.v1.RobotRecovery/$name")
-          .setRequestMarshaller(EMPTY_REQUEST_MARSHALLER)
+          .setRequestMarshaller(RAW_REQUEST_MARSHALLER)
           .setResponseMarshaller(RECOVERY_RESPONSE_MARSHALLER)
           .build()
       }

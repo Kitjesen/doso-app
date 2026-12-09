@@ -87,6 +87,15 @@ public final class ControlWireTest {
     fail(() -> ControlWire.bodyHeightCommand(-0.2));
     fail(() -> ControlWire.bodyHeightCommand(Double.NaN));
     fail(() -> ControlWire.bodyHeightCommand(Double.POSITIVE_INFINITY));
+    if (ControlWire.recoverySessionRequest("").length != 0) throw new AssertionError("empty recovery session");
+    if (!Arrays.equals(ControlWire.recoverySessionRequest("rec-tok-1"), text(1, "rec-tok-1"))) {
+      throw new AssertionError("recoverySessionRequest mismatch");
+    }
+    byte[] recAct = ControlWire.recoveryActionRequest("app-rec-1", "rec-tok-1");
+    if (!Arrays.equals(recAct, join(text(1, "app-rec-1"), text(2, "rec-tok-1")))) {
+      throw new AssertionError("recoveryActionRequest mismatch");
+    }
+    fail(() -> ControlWire.recoveryActionRequest("bad op!", "rec-tok-1"));
     System.out.println("PASS: control wire, lease/ACK validation, owner/sequence, bounded malformed inputs");
   }
 }

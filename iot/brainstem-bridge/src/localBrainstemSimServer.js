@@ -225,9 +225,11 @@ export async function createLocalBrainstemSimServer({
   let zeroCalibratedAt = 0;
   let zeroCount = 0;
   let speedMode = 0; // 0 = SPEED_MODE_NORMAL (1.0 m/s), 1 = SPEED_MODE_HIGH (2.5 m/s)
-  let recoveryPhase = 1; // RECOVERY_PHASE_ABSENT
-  let recoveryReason = 0; // RECOVERY_REJECT_NONE
-  let recoveryDetail = recoveryConfigured ? 'MUJICA V89 ONNX 就绪' : '本机仿真未配置摔倒恢复模型';
+  let recoveryPhase = 1; // RECOVERY_PHASE_DISABLED
+  let recoverySelected = false;
+  let recoverySessionToken = '';
+  let recoveryOperationId = '';
+  let recoveryReason = '';
   let recoveryHeartbeatAt = 0;
   let recoveryTimer = null;
   let closed = false;
@@ -325,43 +327,39 @@ export async function createLocalBrainstemSimServer({
 
   function syncRecoveryHeartbeat() {
     if (!recoveryConfigured) return;
-    if (recoveryPhase >= 2 && recoveryPhase <= 4 && recoveryHeartbeatAt > 0
+    if (recoverySelected && recoveryPhase >= 2 && recoveryPhase <= 8 && recoveryHeartbeatAt > 0
         && elapsedMs() - recoveryHeartbeatAt > recoveryHeartbeatTimeoutMs) {
       clearRecoveryTimer();
-      recoveryPhase = 1;
-      recoveryReason = 7; // RECOVERY_REJECT_HEARTBEAT_EXPIRED
-      recoveryDetail = '恢复心跳已超时';
+      recoveryPhase = 12; // RECOVERY_PHASE_FAILED
+      recoverySelected = false;
+      recoverySessionToken = '';
+      recoveryReason = 'heartbeat_expired';
       recoveryHeartbeatAt = 0;
       activeModeId = enabledProfiles[activeProfile].modeId;
     }
   }
 
-  function buildRecoveryStatus() {
+  function buildRecoveryStatus(includeToken = false) {
     if (!recoveryConfigured) {
       return {
-        phase: 1, // RECOVERY_PHASE_ABSENT
-        sessionSelected: false,
-        modelConfigured: false,
-        enableSequenceVerified: false,
-        stableStand: fsmKind === 2,
-        locomotionAvailable: fsmKind === 2 || fsmKind === 3,
-        activeModeId,
-        reason: 2, // RECOVERY_REJECT_MODEL_NOT_CONFIGURED
-        detail: '本机仿真未配置摔倒恢复模型',
+        availability: 1,
+        phase: 1, // RECOVERY_PHASE_DISABLED
+        operationId: '',
+        unavailableReason: 'recovery_not_configured',
+        selected: false,
+        sessionToken: '',
+        motorDisableConfirmed: !motorOutputEnabled,
       };
     }
     syncRecoveryHeartbeat();
-    const sessionSelected = recoveryPhase >= 2 && recoveryPhase <= 5;
     return {
+      availability: 2,
       phase: recoveryPhase,
-      sessionSelected,
-      modelConfigured: true,
-      enableSequenceVerified: recoveryPhase >= 3 && recoveryPhase <= 5,
-      stableStand: recoveryPhase === 5 || (recoveryPhase === 1 && fsmKind === 2),
-      locomotionAvailable: recoveryPhase !== 4 && (fsmKind === 2 || fsmKind === 3),
-      activeModeId,
-      reason: recoveryReason,
-      detail: recoveryDetail,
+      operationId: recoveryOperationId,
+      unavailableReason: recoveryReason,
+      selected: recoverySelected,
+      sessionToken: includeToken ? recoverySessionToken : '',
+      motorDisableConfirmed: !motorOutputEnabled,
     };
   }
 
@@ -609,8 +607,10 @@ export async function createLocalBrainstemSimServer({
       transitionKind = 0;
       if (recoveryConfigured) {
         recoveryPhase = 1;
-        recoveryReason = 0;
-        recoveryDetail = 'MUJICA V89 ONNX 就绪';
+        recoverySelected = false;
+        recoverySessionToken = '';
+        recoveryOperationId = '';
+        recoveryReason = '';
         recoveryHeartbeatAt = 0;
         activeModeId = enabledProfiles[activeProfile].modeId;
       }
@@ -732,77 +732,71 @@ export async function createLocalBrainstemSimServer({
   }
 
   const recoveryImpl = {
-    GetStatus: unaryHandler(() => buildRecoveryStatus()),
-    Enter: unaryHandler(() => {
-      if (!recoveryConfigured) return buildRecoveryStatus();
+    GetStatus: unaryHandler(() => buildRecoveryStatus(false)),
+    Enter: unaryHandler((req) => {
+      if (!recoveryConfigured) return buildRecoveryStatus(false);
       syncRecoveryHeartbeat();
       if (fsmKind === 3) {
-        recoveryReason = 4; // RECOVERY_REJECT_WALKING
-        recoveryDetail = '行走中不可进入摔倒恢复';
-        return buildRecoveryStatus();
+        throw grpcError(grpc.status.FAILED_PRECONDITION, 'walking');
       }
       clearTransitionTimer();
       clearRecoveryTimer();
       revokeLease(REASONS.PREEMPTED);
-      recoveryPhase = 2; // RECOVERY_PHASE_SELECTED
-      recoveryReason = 0;
-      recoveryDetail = '已选中摔倒恢复会话';
+      recoverySelected = true;
+      recoveryPhase = 2; // RECOVERY_PHASE_PREPARING
+      recoveryOperationId = (req?.operationId && String(req.operationId)) || `sim-rec-${elapsedMs()}`;
+      recoverySessionToken = `rec-sim-${randomBytes(8).toString('hex')}`;
+      recoveryReason = '';
       recoveryHeartbeatAt = elapsedMs();
       activeModeId = 'recovery';
-      return buildRecoveryStatus();
+      return buildRecoveryStatus(true);
     }),
-    Enable: unaryHandler(() => {
-      if (!recoveryConfigured) return buildRecoveryStatus();
+    Enable: unaryHandler((req) => {
+      if (!recoveryConfigured) return buildRecoveryStatus(false);
       syncRecoveryHeartbeat();
-      if (recoveryPhase < 2) {
-        recoveryReason = 5; // RECOVERY_REJECT_NOT_SELECTED
-        recoveryDetail = '尚未进入摔倒恢复';
-        return buildRecoveryStatus();
+      if (!recoverySelected || (req?.sessionToken && req.sessionToken !== recoverySessionToken)) {
+        throw grpcError(grpc.status.FAILED_PRECONDITION, 'not_selected');
       }
       motorOutputEnabled = true;
-      recoveryPhase = 3; // RECOVERY_PHASE_ENABLED
-      recoveryReason = 0;
-      recoveryDetail = 'MUJICA V89 恢复策略已使能';
+      recoveryPhase = 3; // RECOVERY_PHASE_WAITING
+      recoveryReason = '';
       recoveryHeartbeatAt = elapsedMs();
-      return buildRecoveryStatus();
+      return buildRecoveryStatus(false);
     }),
-    Heartbeat: unaryHandler(() => {
-      if (!recoveryConfigured) return buildRecoveryStatus();
-      if (recoveryPhase >= 2) {
+    Heartbeat: unaryHandler((req) => {
+      if (!recoveryConfigured) return buildRecoveryStatus(false);
+      if (recoverySelected && (!req?.sessionToken || req.sessionToken === recoverySessionToken)) {
         recoveryHeartbeatAt = elapsedMs();
-        if (recoveryReason === 7) recoveryReason = 0;
+        if (recoveryReason === 'heartbeat_expired') recoveryReason = '';
       }
-      return buildRecoveryStatus();
+      return buildRecoveryStatus(false);
     }),
     Start(call, callback) {
+      const req = call.request || {};
       const execute = () => {
         if (call.cancelled || closed) return;
         try {
           if (!recoveryConfigured) {
-            callback(null, buildRecoveryStatus());
+            callback(null, { operationId: req.operationId || '', decision: 2, phase: 1, reason: 'recovery_not_configured' });
             return;
           }
           syncRecoveryHeartbeat();
-          if (recoveryPhase < 2) {
-            recoveryReason = 5; // RECOVERY_REJECT_NOT_SELECTED
-            recoveryDetail = '尚未进入摔倒恢复';
-            callback(null, buildRecoveryStatus());
+          if (!recoverySelected || (req.sessionToken && req.sessionToken !== recoverySessionToken)) {
+            callback(null, { operationId: req.operationId || '', decision: 2, phase: recoveryPhase, reason: 'not_selected' });
             return;
           }
           motorOutputEnabled = true;
           clearRecoveryTimer();
-          recoveryPhase = 4; // RECOVERY_PHASE_GETTING_UP
-          recoveryReason = 0;
-          recoveryDetail = '正在执行摔倒起立动作';
+          recoveryPhase = 4; // RECOVERY_PHASE_RECOVERING
+          recoveryReason = '';
           recoveryHeartbeatAt = elapsedMs();
           const applyStable = () => {
             recoveryTimer = null;
             if (closed) return;
-            recoveryPhase = 5; // RECOVERY_PHASE_STABLE_STAND
+            recoveryPhase = 9; // RECOVERY_PHASE_STANDING
             fsmKind = 2;
             transitionKind = 0;
             poseBlend = 1;
-            recoveryDetail = '已恢复稳定站立';
           };
           if (recoveryDurationMs <= 0) {
             applyStable();
@@ -810,7 +804,7 @@ export async function createLocalBrainstemSimServer({
             recoveryTimer = setTimeout(applyStable, recoveryDurationMs);
             recoveryTimer.unref?.();
           }
-          callback(null, buildRecoveryStatus());
+          callback(null, { operationId: req.operationId || recoveryOperationId, decision: 1, phase: recoveryPhase, reason: '' });
         } catch (error) {
           callback({ code: grpc.status.INTERNAL, message: error instanceof Error ? error.message : 'sim error' });
         }
@@ -823,36 +817,36 @@ export async function createLocalBrainstemSimServer({
         execute();
       }
     },
-    Cancel: unaryHandler(() => {
-      if (!recoveryConfigured) return buildRecoveryStatus();
+    Cancel: unaryHandler((req) => {
+      if (!recoveryConfigured) return { operationId: req?.operationId || '', decision: 2, phase: 1, reason: 'recovery_not_configured' };
       clearRecoveryTimer();
-      recoveryPhase = 1; // RECOVERY_PHASE_ABSENT
-      recoveryReason = 0;
-      recoveryDetail = '已取消摔倒恢复';
+      motorOutputEnabled = false;
+      recoveryPhase = 12; // RECOVERY_PHASE_FAILED
+      recoveryReason = '';
       recoveryHeartbeatAt = 0;
-      activeModeId = enabledProfiles[activeProfile].modeId;
-      return buildRecoveryStatus();
+      return { operationId: req?.operationId || recoveryOperationId, decision: 1, phase: 12, reason: 'cancelled' };
     }),
-    Exit: unaryHandler(() => {
-      if (!recoveryConfigured) return buildRecoveryStatus();
+    Exit: unaryHandler((req) => {
+      if (!recoveryConfigured) return buildRecoveryStatus(false);
       syncRecoveryHeartbeat();
-      if (recoveryPhase === 4) {
-        recoveryReason = 6; // RECOVERY_REJECT_NOT_STABLE
-        recoveryDetail = '尚未稳定站立，不能交回运动控制';
-        return buildRecoveryStatus();
+      if (recoverySelected && req?.sessionToken && req.sessionToken !== recoverySessionToken) {
+        throw grpcError(grpc.status.PERMISSION_DENIED, 'token_mismatch');
       }
       clearRecoveryTimer();
-      recoveryPhase = 1; // RECOVERY_PHASE_ABSENT
-      recoveryReason = 0;
-      recoveryDetail = '';
+      const wasStanding = recoveryPhase === 9;
+      recoverySelected = false;
+      recoverySessionToken = '';
+      recoveryOperationId = '';
+      recoveryPhase = 1; // RECOVERY_PHASE_DISABLED
+      recoveryReason = '';
       recoveryHeartbeatAt = 0;
       activeModeId = enabledProfiles[activeProfile].modeId;
-      if (motorOutputEnabled) {
+      if (wasStanding && motorOutputEnabled) {
         fsmKind = 2;
         transitionKind = 0;
         poseBlend = 1;
       }
-      return buildRecoveryStatus();
+      return buildRecoveryStatus(false);
     }),
   };
 

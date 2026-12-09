@@ -150,6 +150,26 @@ export function presentRobotRecovery(input: {
   const walking = controlTerrainMotionBlock(input.runtimeState)
     ?? (input.runtimeState?.fsmState === 'transitioning' ? '当前不可切换模式' : null);
   const capability = recoveryCapability(input.profile);
+  const transientCapabilityGate = Boolean(
+    capability && !capability.available && capability.unavailableReason === 'requires_grounded_and_idle',
+  );
+  const groundedAutoDisableAllowed = status.reason === 'precondition'
+    && status.detail === 'requires_grounded_and_idle'
+    && input.runtimeState?.fsmState === 'grounded'
+    && input.runtimeState?.controlOwner !== 'robot-remote'
+    && input.runtimeState?.controlOwner !== 'robot-remote-avoid';
+  const liveReadyOverridesStaleProfile = Boolean(
+    transientCapabilityGate && status.service === 'ready' && status.modelConfigured === true
+    && (status.reason === 'none' || groundedAutoDisableAllowed),
+  );
+  const capabilityReady = Boolean(capability?.available) || liveReadyOverridesStaleProfile;
+  const formatStatusReason = () => {
+    if (status.detail === 'requires_grounded_and_idle') {
+      return input.runtimeState?.fsmState === 'standing' ? '请先坐下并关闭电机' : '请先关闭电机';
+    }
+    if (status.detail === 'recovery_not_configured') return REASON_TEXT['model-not-configured'];
+    return status.detail || (status.reason !== 'none' ? REASON_TEXT[status.reason] : null);
+  };
   let reason: string | null = null;
   if (!input.status) reason = '请先连接机器人';
   else if (status.service === 'missing') reason = '机器人尚未提供摔倒恢复服务';
@@ -157,17 +177,22 @@ export function presentRobotRecovery(input: {
   else if (status.service === 'unread') reason = '正在读取摔倒恢复状态';
   else if (!input.profile?.modeCapabilities) reason = '当前连接未声明摔倒恢复能力';
   else if (!capability) reason = '当前策略没有摔倒恢复';
-  else if (!capability.available) reason = capability.unavailableReason || REASON_TEXT.unavailable;
+  else if (!capabilityReady) {
+    reason = capability.unavailableReason === 'requires_grounded_and_idle'
+      ? (input.runtimeState?.fsmState === 'standing' ? '请先坐下并关闭电机' : '请先关闭电机')
+      : (capability.unavailableReason || REASON_TEXT.unavailable);
+  }
   else if (status.modelConfigured === false || status.reason === 'model-not-configured') reason = REASON_TEXT['model-not-configured'];
   else if (walking) reason = walking;
   else if (status.sessionSelected && (status.reason === 'heartbeat-expired' || status.heartbeatError === 'timeout' || status.heartbeatError === 'unavailable')) reason = REASON_TEXT['heartbeat-expired'];
-  else if (status.reason !== 'none') reason = status.detail || REASON_TEXT[status.reason];
+  else if (status.reason !== 'none' && !groundedAutoDisableAllowed) reason = formatStatusReason();
 
   const sessionActive = status.service === 'ready' && status.sessionSelected;
   const idle = !sessionActive && (status.phase === 'absent' || status.phase === 'unspecified');
-  const serviceReady = Boolean(input.status) && status.service === 'ready' && Boolean(capability?.available) && status.modelConfigured === true;
+  const serviceReady = Boolean(input.status) && status.service === 'ready' && capabilityReady && status.modelConfigured === true;
   if (!reason && idle && serviceReady && status.enableSequenceVerified === false) reason = REASON_TEXT['enable-sequence-unverified'];
-  const canBegin = serviceReady && status.enableSequenceVerified === true && !walking && idle;
+  const blockedByPrecondition = status.reason !== 'none' && !groundedAutoDisableAllowed;
+  const canBegin = serviceReady && status.enableSequenceVerified === true && !walking && !blockedByPrecondition && idle;
   const stable = status.phase === 'stable-stand' || status.stableStand || status.locomotionAvailable;
   const canExit = sessionActive && stable;
   const canCancel = sessionActive && !stable;

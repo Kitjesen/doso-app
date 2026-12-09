@@ -97,6 +97,8 @@ export function useBrainstemControl({ ownerKey, ready, autoConnectEndpoint, auto
     void session.refreshRecovery();
     let recoveryPollTick = 0;
     let speedModePollTick = 0;
+    let lastRecoveryFsm: string | undefined;
+    let lastRecoveryMotor: string | undefined;
     let pollTickInFlight = false;
     const timer = setInterval(() => {
       void recovery.tick();
@@ -111,11 +113,17 @@ export function useBrainstemControl({ ownerKey, ready, autoConnectEndpoint, auto
           await session.refreshBodyHeight();
         }
         if (session.recoveryStatus?.service !== 'missing') {
+          const curFsm = session.runtimeState.fsmState;
+          const curMotor = session.runtimeState.motorState;
+          const stateChanged = curFsm !== lastRecoveryFsm || curMotor !== lastRecoveryMotor;
+          lastRecoveryFsm = curFsm;
+          lastRecoveryMotor = curMotor;
           const urgentRecovery = Boolean(
             session.recoveryStatus === null
             || session.recoveryStatus.sessionSelected
             || session.runtimeState.recoveryMode?.selected
-            || session.runtimeState.faultStatus === 'active',
+            || session.runtimeState.faultStatus === 'active'
+            || stateChanged,
           );
           if (urgentRecovery || (++recoveryPollTick % 10 === 0)) {
             await session.refreshRecovery();

@@ -240,29 +240,88 @@ function projectImu(raw) {
   return projected;
 }
 
-function projectRecovery(raw, heartbeatState) {
+function mapV1RecoveryPhase(rawPhase, selected) {
+  switch (rawPhase) {
+    case 0: return 'unspecified';
+    case 1: return 'absent';
+    case 2: return 'selected';
+    case 3: return 'enabled';
+    case 4:
+    case 5:
+    case 6:
+    case 7:
+    case 8: return 'getting-up';
+    case 9: return 'stable-stand';
+    case 10: return 'exiting';
+    case 11:
+    case 12: return selected ? 'exiting' : 'absent';
+    default: return null;
+  }
+}
+
+function projectRecovery(raw, heartbeatState, fallbackActiveModeId = '') {
   if (!raw || typeof raw !== 'object') throw new BridgeFailure('invalid_response', 502);
-  const phaseIdx = enumIndex(raw.phase ?? 0, RECOVERY_PHASE_NAMES, 'RECOVERY_PHASE_');
-  const reasonIdx = enumIndex(raw.reason ?? 0, RECOVERY_REASON_NAMES, 'RECOVERY_REJECT_');
-  if (phaseIdx === null || reasonIdx === null) throw new BridgeFailure('invalid_response', 502);
-  for (const key of ['sessionSelected', 'modelConfigured', 'enableSequenceVerified', 'stableStand', 'locomotionAvailable']) {
-    if (typeof raw[key] !== 'boolean') throw new BridgeFailure('invalid_response', 502);
+  const availability = Number(raw.availability ?? 0);
+  const rawPhase = Number(raw.phase ?? 0);
+  const selected = Boolean(raw.selected);
+  const unavailableReason = safeText(raw.unavailableReason ?? '', 200);
+  const phase = mapV1RecoveryPhase(rawPhase, selected);
+  if (phase === null || !Number.isInteger(availability) || availability < 0 || availability > 2) {
+    throw new BridgeFailure('invalid_response', 502);
+  }
+  const emptyDefaults = availability === 0 && rawPhase === 0 && !selected && !unavailableReason;
+  const notConfigured = unavailableReason === 'recovery_not_configured';
+  const modelConfigured = !emptyDefaults && !notConfigured
+    && (availability === 2 || selected || Boolean(unavailableReason) || rawPhase >= 1);
+  const enableSequenceVerified = modelConfigured;
+  const stableStand = rawPhase === 9;
+  const locomotionAvailable = rawPhase === 9;
+  let reason = 'none';
+  let detail = '';
+  if (notConfigured) {
+    reason = 'model-not-configured';
+  } else if (unavailableReason === 'requires_grounded_and_idle') {
+    reason = 'precondition';
+    detail = 'requires_grounded_and_idle';
+  } else if (availability === 1 && !selected) {
+    reason = 'unavailable';
+    detail = unavailableReason;
+  } else if (unavailableReason) {
+    reason = 'precondition';
+    detail = unavailableReason;
+  } else if (rawPhase === 12) {
+    reason = 'precondition';
+    detail = '摔倒恢复已中断';
   }
   return {
-    phase: RECOVERY_PHASE_NAMES[phaseIdx],
-    sessionSelected: raw.sessionSelected,
-    modelConfigured: raw.modelConfigured,
-    enableSequenceVerified: raw.enableSequenceVerified,
-    stableStand: raw.stableStand,
-    locomotionAvailable: raw.locomotionAvailable,
-    activeModeId: safeText(raw.activeModeId ?? '', 64),
-    reason: RECOVERY_REASON_NAMES[reasonIdx],
-    detail: safeText(raw.detail ?? '', 200),
+    phase,
+    sessionSelected: selected,
+    modelConfigured,
+    enableSequenceVerified,
+    stableStand,
+    locomotionAvailable,
+    activeModeId: selected ? 'recovery' : safeText(fallbackActiveModeId ?? '', 64),
+    reason,
+    detail,
     ...(heartbeatState ? {
       ...(heartbeatState.heartbeatFresh !== null ? { heartbeatFresh: heartbeatState.heartbeatFresh } : {}),
       heartbeatError: heartbeatState.heartbeatError,
     } : {}),
   };
+}
+
+function projectRecoveryActionReply(raw, selected, heartbeatState, fallbackActiveModeId = '') {
+  if (!raw || typeof raw !== 'object') throw new BridgeFailure('invalid_response', 502);
+  const decision = Number(raw.decision ?? 0);
+  const rawPhase = Number(raw.phase ?? 0);
+  const reasonText = safeText(raw.reason ?? '', 200);
+  if (decision === 2) throw new BridgeFailure('precondition', 409);
+  return projectRecovery({
+    availability: 2,
+    phase: rawPhase,
+    selected,
+    unavailableReason: decision === 2 ? reasonText : '',
+  }, heartbeatState, fallbackActiveModeId);
 }
 
 function mapGrpcErrorToCode(error, { deadlineCode = 'timeout', invalidArgCode = 'invalid_response' } = {}) {
@@ -557,7 +616,9 @@ export async function createDevLanBridge({
     session.recoveryTimer = setInterval(() => {
       if (session.closed || session.recoveryHeartbeatInFlight) return;
       session.recoveryHeartbeatInFlight = true;
-      void callGrpcUnary(session.recoveryClient, 'Heartbeat', {}, {
+      void callGrpcUnary(session.recoveryClient, 'Heartbeat', {
+        sessionToken: session.recoverySessionToken || '',
+      }, {
         deadlineMs: 200,
         principal: session.principal,
       }).then(() => {
@@ -674,6 +735,10 @@ export async function createDevLanBridge({
       deadmanTimer: null,
       recoveryTimer: null,
       recoveryHeartbeatInFlight: false,
+      recoverySessionToken: '',
+      recoveryOperationId: '',
+      recoveryOpSeq: 0,
+      lastActiveModeId: '',
       heartbeatState: null,
       activeCallAbort: null,
       imuGeneration: 0,
@@ -697,6 +762,7 @@ export async function createDevLanBridge({
           signal: requestAbortSignal,
         });
         profile = projectProfile(rawProfile);
+        session.lastActiveModeId = profile.activeModeId ?? '';
         session.profileReadAt = Date.now();
       } catch (profileError) {
         const code = mapGrpcErrorToCode(profileError);
@@ -1032,6 +1098,7 @@ export async function createDevLanBridge({
           if (motionSlotRequest ? updatedProfile.activeModeId !== profileName : updatedProfile.current !== profileName) {
             throw new BridgeFailure('invalid_response', 502);
           }
+          session.lastActiveModeId = updatedProfile.activeModeId ?? session.lastActiveModeId;
           extra = { profile: updatedProfile };
         }
         return buildSessionEnvelope(session, statusProj, {
@@ -1069,11 +1136,40 @@ export async function createDevLanBridge({
       let cancelResult = null;
       let cancelError = null;
       try {
-        const raw = await callGrpcUnary(session.recoveryClient, 'Cancel', {}, {
+        const tok = session.recoverySessionToken || '';
+        const opId = session.recoveryOperationId || '';
+        const raw = await callGrpcUnary(session.recoveryClient, 'Cancel', {
+          operationId: opId,
+          sessionToken: tok,
+        }, {
           deadlineMs: actionDeadlineMs,
           principal: session.principal,
         });
-        cancelResult = projectRecovery(raw, session.heartbeatState);
+        let latest = null;
+        try {
+          latest = await callGrpcUnary(session.recoveryClient, 'GetStatus', {}, {
+            deadlineMs: 1_200,
+            principal: session.principal,
+          });
+        } catch { /* fallback to action reply */ }
+        if (latest && latest.selected && Number(latest.phase) === 12 && latest.motorDisableConfirmed && tok) {
+          try {
+            latest = await callGrpcUnary(session.recoveryClient, 'Exit', { sessionToken: tok }, {
+              deadlineMs: 2_000,
+              principal: session.principal,
+            });
+          } catch { /* best-effort exit */ }
+          session.recoverySessionToken = '';
+          session.recoveryOperationId = '';
+          setRecoveryHeartbeat(session, false);
+        } else if (latest && !latest.selected) {
+          session.recoverySessionToken = '';
+          session.recoveryOperationId = '';
+          setRecoveryHeartbeat(session, false);
+        }
+        cancelResult = latest
+          ? projectRecovery(latest, session.heartbeatState, session.lastActiveModeId)
+          : projectRecoveryActionReply(raw, false, session.heartbeatState, session.lastActiveModeId);
       } catch (error) {
         cancelError = new BridgeFailure(mapGrpcErrorToCode(error), 502);
       }
@@ -1098,14 +1194,45 @@ export async function createDevLanBridge({
       const abortController = new AbortController();
       session.activeRecoveryAbort = abortController;
       try {
-        const raw = await callGrpcUnary(session.recoveryClient, methodName, {}, {
+        let payload = {};
+        if (command === 'enter') {
+          if (session.armed || session.token) {
+            await performInterrupt(session);
+          }
+          const opId = `web-rec-${Date.now()}-${++session.recoveryOpSeq}`;
+          session.recoveryOperationId = opId;
+          payload = { operationId: opId, sessionToken: '' };
+        } else if (command === 'enable' || command === 'exit') {
+          payload = { sessionToken: session.recoverySessionToken || '' };
+        } else if (command === 'start') {
+          const opId = session.recoveryOperationId || `web-rec-${Date.now()}-${++session.recoveryOpSeq}`;
+          session.recoveryOperationId = opId;
+          payload = { operationId: opId, sessionToken: session.recoverySessionToken || '' };
+        }
+        const raw = await callGrpcUnary(session.recoveryClient, methodName, payload, {
           deadlineMs: command === 'status' ? 1_200 : actionDeadlineMs,
           principal: session.principal,
           signal: abortController.signal,
         });
         if (session.closed) throw new BridgeFailure('cancelled', 404);
         if (session.recoveryEpoch !== capturedRecoveryEpoch) throw new BridgeFailure('cancelled', 409);
-        return projectRecovery(raw, session.heartbeatState);
+        if (command === 'start') {
+          return projectRecoveryActionReply(raw, true, session.heartbeatState, session.lastActiveModeId);
+        }
+        if (command === 'enter') {
+          if (raw.selected) {
+            if (typeof raw.sessionToken === 'string' && raw.sessionToken) session.recoverySessionToken = raw.sessionToken;
+            if (typeof raw.operationId === 'string' && raw.operationId) session.recoveryOperationId = raw.operationId;
+          } else {
+            session.recoverySessionToken = '';
+            session.recoveryOperationId = '';
+          }
+        } else if (command === 'exit' || !raw.selected) {
+          session.recoverySessionToken = '';
+          session.recoveryOperationId = '';
+          if (command === 'exit') setRecoveryHeartbeat(session, false);
+        }
+        return projectRecovery(raw, session.heartbeatState, session.lastActiveModeId);
       } catch (error) {
         if (error instanceof BridgeFailure) throw error;
         throw new BridgeFailure(mapGrpcErrorToCode(error), 502);
