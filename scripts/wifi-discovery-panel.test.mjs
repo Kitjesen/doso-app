@@ -1103,3 +1103,52 @@ test('legacy DOSOrobotics hotspot strips unverified recent robot ID and probes l
     view.unmount();
   }
 });
+
+test('nearby robot hotspot remains visible and switchable with SSID subtitle even while connected to the same robot over Wi-Fi', async () => {
+  const lanDog3 = {
+    host: '192.168.1.237',
+    port: 13145,
+    serviceName: 'DOSO-Z4CBPA',
+    robotId: '13131313-1313-4131-8131-131313131313',
+    displayName: 'THUNDER 01-1313',
+    model: 'THUNDER 01',
+    hotspotSsid: 'DOSO-Z4CBPA',
+    brainstemReachable: true,
+    otaReachable: true,
+  };
+  const view = mount({
+    connectedRobot: {
+      id: '13131313-1313-4131-8131-131313131313',
+      name: 'THUNDER 01-1313',
+      model: 'THUNDER 01',
+      host: '192.168.1.237',
+      port: 13145,
+      channel: 'wifi',
+      hotspotSsid: 'DOSO-Z4CBPA',
+    },
+    adapter: {
+      platform: 'android-scan',
+      canJoinKnownHotspot: true,
+      canDiscoverLan: true,
+      async scan() { return { ssids: ['DOSO-Z4CBPA'], securedSsids: ['DOSO-Z4CBPA'], throttled: false }; },
+      async currentSsid() { return 'CPE-001678-5G'; },
+      async joinedHotspotSsid() { return null; },
+      async discoverLanRobots() { return { robots: [lanDog3], timedOut: false }; },
+      async stopLanDiscovery() {},
+      async joinKnownHotspot() { return 'joined'; },
+      async releaseJoinedNetwork() {},
+    },
+  });
+
+  await view.settle();
+  assert.ok(view.element('wifi-discovery-connected-banner'));
+  assert.equal(view.element('wifi-discovery-item-13131313-1313-4131-8131-131313131313'), undefined, 'same-channel Wi-Fi entry stays folded in banner');
+  const hotspotRow = view.element('wifi-discovery-item-hotspot:DOSO-Z4CBPA');
+  assert.ok(hotspotRow, 'direct hotspot entry for the same robot stays visible for channel switching');
+  const hotspotMeta = view.element('wifi-discovery-meta-hotspot:DOSO-Z4CBPA');
+  assert.ok(hotspotMeta);
+  assert.match(hotspotMeta.props.children, /DOSO-Z4CBPA/);
+  assert.match(hotspotMeta.props.children, /192\.168\.50\.1/);
+  assert.doesNotMatch(view.copy, FORBIDDEN_UI_JARGON);
+  view.unmount();
+});

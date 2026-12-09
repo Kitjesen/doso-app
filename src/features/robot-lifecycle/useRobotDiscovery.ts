@@ -304,8 +304,9 @@ export function sortDiscoveryCandidates(
 
 /**
  * Pure merge of recent history, streamed/discovered LAN robots, and nearby robot hotspots.
- * Deduplicates AP 192.168.50.1 records onto their hotspot, folds a same-robot hotspot into
- * its online Wi-Fi entry when linked by hotspotSsid, and preserves checking/offline recents.
+ * Deduplicates AP 192.168.50.1 records onto their hotspot, keeps nearby hotspots visible as an
+ * explicit direct-connect option even when the same robot is also reachable over shared Wi-Fi,
+ * and preserves checking/offline recents.
  */
 export function mergeDiscoveryCandidates(
   input: MergeDiscoveryCandidatesInput,
@@ -388,7 +389,6 @@ export function mergeDiscoveryCandidates(
   }
 
   const consumedRecentIds = new Set<string>();
-  const consumedHotspotSsids = new Set<string>();
   const candidates: RobotDiscoveryCandidate[] = [];
 
   // 1. Online same-Wi-Fi robots.
@@ -402,10 +402,8 @@ export function mergeDiscoveryCandidates(
 
     if (matchedRecent) consumedRecentIds.add(matchedRecent.id);
 
-    // If the same robot's AP hotspot is also visible while reachable over same Wi-Fi, fold into one row.
-    if (lanHotspot && activeHotspotSsid !== lanHotspot && liveHotspotRules.has(lanHotspot)) {
-      consumedHotspotSsids.add(lanHotspot);
-    }
+    // Keep the robot's direct AP hotspot visible alongside its shared-Wi-Fi entry so operators
+    // can switch straight to direct hotspot when office/CPE Wi-Fi is unstable.
 
     const model = lan.model ?? matchedRecent?.model;
     const hotspotSsid = lanHotspot ?? matchedRecent?.hotspotSsid;
@@ -432,7 +430,6 @@ export function mergeDiscoveryCandidates(
 
   // 2. Nearby / active robot hotspots.
   for (const [ssid, rule] of liveHotspotRules.entries()) {
-    if (consumedHotspotSsids.has(ssid)) continue;
     const apLan = apMetadataBySsid.get(ssid) ?? null;
     const matchedRecent =
       recentRobots.find(r => !consumedRecentIds.has(r.id) && r.hotspotSsid === ssid)

@@ -765,7 +765,7 @@ test('mergeDiscoveryCandidates and sortDiscoveryCandidates unify recents, stream
     ['dog-1', 'checking'],
   ]);
 
-  // Live discovery arrives: dog-1 on Wi-Fi (linked to DOSO-01 -> folds DOSO-01 hotspot), new dog-3 on Wi-Fi,
+  // Live discovery arrives: dog-1 on Wi-Fi (with DOSO-01 hotspot also visible nearby), new dog-3 on Wi-Fi,
   // and separate nearby hotspot DOSO-99. dog-2 is still not found after scan finishes -> offline at bottom.
   const lanRobots = session.sanitizeLanDiscoveryPayload({
     robots: [
@@ -783,11 +783,12 @@ test('mergeDiscoveryCandidates and sortDiscoveryCandidates unify recents, stream
     hotspotScanning: false,
   });
 
-  // Order: online Wi-Fi recent (dog-1) -> online Wi-Fi new (dog-3) -> nearby hotspot (DOSO-99) -> offline recent (dog-2).
-  // DOSO-01 is folded into dog-1 so no duplicate row appears.
+  // Order: online Wi-Fi recent (dog-1) -> online Wi-Fi new (dog-3) -> nearby hotspots (DOSO-01, DOSO-99) -> offline recent (dog-2).
+  // DOSO-01 stays visible as an explicit direct-hotspot option alongside dog-1's shared-Wi-Fi entry.
   assert.deepEqual(plain(merged.map(c => [c.id, c.channel, c.online, c.isRecent])), [
     ['dog-1', 'wifi', true, true],
     ['dog-3', 'wifi', true, false],
+    ['hotspot:DOSO-01', 'hotspot', true, false],
     ['hotspot:DOSO-99', 'hotspot', true, false],
     ['dog-2', 'wifi', false, true],
   ]);

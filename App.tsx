@@ -1171,7 +1171,14 @@ export default function App() {
           && remembered.endpoint.port === port,
         );
         const rememberedDeviceId = sameRememberedTarget ? (remembered?.deviceId?.trim() || '') : '';
-        if (learnedDeviceId && rememberedDeviceId && rememberedDeviceId !== learnedDeviceId) {
+        const rememberedIsHotspotAlias = Boolean(
+          rememberedDeviceId
+          && (
+            (remembered?.hotspotSsid && rememberedDeviceId === remembered.hotspotSsid.trim())
+            || matchRobotHotspot(rememberedDeviceId) !== null
+          ),
+        );
+        if (learnedDeviceId && rememberedDeviceId && rememberedDeviceId !== learnedDeviceId && !rememberedIsHotspotAlias) {
           // Shared gateway or reassigned IP responded with a different robot than remembered.
           // Never overwrite the remembered identity; stop auto-connect and wait for user selection.
           setRobotOtaProfile(null);
@@ -1194,11 +1201,11 @@ export default function App() {
         const learnedVersion = profile.currentVersion?.trim() || undefined;
         const channel: 'wifi' | 'hotspot' = host === '192.168.50.1' ? 'hotspot' : 'wifi';
         const resolvedName = learnedDeviceId || profile.model?.trim() || (channel === 'hotspot' ? '机器狗热点' : 'DOSO 机器狗');
-        // Backfill missing deviceId only for an active, verified control session on the same target.
+        // Backfill missing or hotspot-alias deviceId only for an active, verified control session on the same target.
         if (
           learnedDeviceId
           && sameRememberedTarget
-          && !rememberedDeviceId
+          && (!rememberedDeviceId || rememberedIsHotspotAlias)
           && isConnectedControlTarget
         ) {
           const rememberedHotspot = remembered!.hotspotSsid ?? connectedHotspotSsidRef.current ?? undefined;

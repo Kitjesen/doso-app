@@ -312,7 +312,7 @@ sync_avahi_service() {
   local dev_id="$ssid"
   if [[ -f /etc/doso/ota.env ]]; then
     local ota_id
-    ota_id="$(grep -E '^[[:space:]]*(export[[:space:]]+)?DOSO_OTA_DEVICE_ID=' /etc/doso/ota.env 2>/dev/null | head -n 1 | cut -d= -f2- | tr -d "\"'[:space:]" || true)"
+    ota_id="$(grep -E '^[[:space:]]*(export[[:space:]]+)?(DOSO_OTA_DEVICE_ID|DOSO_DEVICE_ID)=' /etc/doso/ota.env 2>/dev/null | head -n 1 | cut -d= -f2- | tr -d "\"'[:space:]" || true)"
     [[ -n "$ota_id" ]] && dev_id="$ota_id"
   fi
   cat > "$svc" << EOF

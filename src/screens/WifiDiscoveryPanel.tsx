@@ -130,6 +130,9 @@ export function isSameConnectedCandidate(
   connectedRobot: ConnectedRobotSummary | null | undefined,
 ): boolean {
   if (!connectedRobot) return false;
+  if (connectedRobot.channel && candidate.channel !== connectedRobot.channel) {
+    return false;
+  }
   const connectedId = verifiedRobotId(connectedRobot.id);
   const candidateId = verifiedRobotId(candidate.id);
   if (connectedId && candidateId) {
@@ -413,7 +416,9 @@ export function RobotDiscoveryPanel({
           : inkColor;
 
     const hostText = candidate.host?.trim() || null;
+    const hotspotSsidText = candidate.channel === 'hotspot' ? candidate.hotspotSsid?.trim() || null : null;
     const metaParts = [
+      hotspotSsidText && hotspotSsidText !== candidate.name ? hotspotSsidText : null,
       hostText && hostText !== candidate.name ? hostText : null,
       candidate.model && candidate.model !== candidate.name ? candidate.model : null,
       robotDiscoveryChannelLabel(candidate.channel),
