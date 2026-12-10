@@ -717,9 +717,11 @@ internal class ControlSession(
     if (heldOwnLease && validatedScale == null) {
       interrupt()
     }
-    val before = ControlStatusParser.parse(rpc("GetControlStatus", EMPTY, epoch = epoch))
-    if (normalized == "high" && (before.boolean("criticalMotorFault") || before["fsmKind"] == "damping")) {
-      throw Failure("precondition")
+    if (normalized == "high" || validatedScale == null) {
+      val before = ControlStatusParser.parse(rpc("GetControlStatus", EMPTY, epoch = epoch))
+      if (normalized == "high" && (before.boolean("criticalMotorFault") || before["fsmKind"] == "damping")) {
+        throw Failure("precondition")
+      }
     }
     val extraHeaders = validatedScale?.let {
       mapOf(SPEED_SCALE_HEADER to String.format(java.util.Locale.US, "%.4f", it))
@@ -1111,6 +1113,7 @@ internal class ControlSession(
     val callClosed = AtomicBoolean(false)
     var body: ByteArray? = null
     var responseHeaders: Metadata? = null
+    var responseTrailers: Metadata? = null
     var result = Status.UNKNOWN
     var duplicate = false
     val headersAt = AtomicLong(-1)
@@ -1131,7 +1134,10 @@ internal class ControlSession(
             messageAt.compareAndSet(-1, SystemClock.elapsedRealtime())
             if (body != null) duplicate = true else body = message
           }
-          override fun onClose(status: Status, trailers: Metadata) { result = status; callClosed.set(true); latch.countDown() }
+          override fun onClose(status: Status, trailers: Metadata) {
+            responseTrailers = trailers
+            result = status; callClosed.set(true); latch.countDown()
+          }
         }, Metadata().apply {
           if (lanDev) put(DEV_CLIENT, principal)
           extraHeaders?.forEach { (k, v) -> put(k, v) }
@@ -1156,7 +1162,14 @@ internal class ControlSession(
       })
       if (duplicate) throw Failure("invalid_response")
       if (epoch != null && epoch != cancellationEpoch.get()) throw Failure("cancelled")
-      return (body ?: throw Failure("invalid_response")) to responseHeaders
+      val mergedHeaders = when {
+        responseHeaders != null && responseTrailers != null -> Metadata().apply {
+          merge(responseHeaders!!)
+          merge(responseTrailers!!)
+        }
+        else -> responseHeaders ?: responseTrailers
+      }
+      return (body ?: throw Failure("invalid_response")) to mergedHeaders
     } finally {
       synchronized(dispatchLock) { if (call === next) call = null }
       if (!callClosed.get()) next.cancel("Control RPC finished", null)

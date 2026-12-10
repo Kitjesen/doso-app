@@ -6753,6 +6753,8 @@ test('Android back dismisses active motor confirmation inside zeroing guide befo
 
 test('landscape HUD displays active stairs Normal/High speed caps and pushes global speedLimitScale to Brainstem', async () => {
   const pushedScales = [];
+  const pushedModes = [];
+  let failFirstBusy = true;
   const screen = mount({
     dev: false,
     ...capableProps(),
@@ -6770,8 +6772,14 @@ test('landscape HUD displays active stairs Normal/High speed caps and pushes glo
       effectiveVyMax: 0.6,
       effectiveYawMax: 1.0,
     },
-    onChangeSpeedMode: async () => {},
+    onChangeSpeedMode: async (mode, scale) => {
+      pushedModes.push([mode, scale]);
+    },
     onChangeSpeedLimitScale: async scale => {
+      if (failFirstBusy) {
+        failFirstBusy = false;
+        throw Object.assign(new Error('busy'), { code: 'busy' });
+      }
       pushedScales.push(scale);
     },
     runtimeState: {
@@ -6793,14 +6801,24 @@ test('landscape HUD displays active stairs Normal/High speed caps and pushes glo
   assert.match(screen.copy, /标准 1\.0/, 'expected stairs Normal label 1.0');
   assert.match(screen.copy, /高速 3\.8/, 'expected stairs High label 3.8');
 
-  // Decrease speed limit twice (100% -> 80%) and advance past 80ms debounce.
+  // Decrease speed limit twice (100% -> 80%): first attempt hits transient busy and retries after 250ms.
   screen.find('control-hud-speed-limit-dec').props.onPress();
   await screen.settle();
   screen.find('control-hud-speed-limit-dec').props.onPress();
   await screen.settle();
   screen.advance(100);
   await screen.settle();
-  assert.equal(pushedScales.at(-1), 0.8, 'expected global speed scale 0.8 pushed to Brainstem');
+  assert.equal(pushedScales.length, 0, 'first busy rejection must schedule retry');
+  screen.advance(260);
+  await screen.settle();
+  assert.equal(pushedScales.at(-1), 0.8, 'expected global speed scale 0.8 pushed to Brainstem after busy retry');
   assert.match(screen.copy, /0\.8/, 'expected speed sign badge to show effective 0.8 m/s');
+
+  // Switching to High mode passes current slider scale (0.8) atomically.
+  screen.find('control-hud-speed-mode-high').props.onPress();
+  await screen.settle();
+  screen.find('control-high-speed-confirm').props.onPress();
+  await screen.settle();
+  assert.deepEqual(pushedModes.at(-1), ['high', 0.8], 'high mode confirmation must send current slider scale atomically');
   screen.unmount();
 });

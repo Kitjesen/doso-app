@@ -200,7 +200,7 @@ type Props = {
     effectiveVyMax: number;
     effectiveYawMax: number;
   }> | null;
-  onChangeSpeedMode?: (mode: 'normal' | 'high') => Promise<void>;
+  onChangeSpeedMode?: (mode: 'normal' | 'high', speedScale?: number) => Promise<void>;
   onChangeSpeedLimitScale?: (scale: number) => Promise<void>;
   bodyHeight?: HudBodyHeightState | null;
   onSetBodyHeightMode?: (enabled: boolean) => Promise<void>;
@@ -380,11 +380,13 @@ export function ControlScreen({
   const speedLimitSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const speedLimitSyncInFlightRef = useRef(false);
   const pendingSpeedLimitScaleRef = useRef<number | null>(null);
+  const speedLimitRetryCountRef = useRef(0);
   const didSyncSpeedLimitOnConnectRef = useRef(false);
   const onChangeSpeedLimitScaleRef = useRef(onChangeSpeedLimitScale);
   onChangeSpeedLimitScaleRef.current = onChangeSpeedLimitScale;
   const speedModeRef = useRef(speedMode);
   speedModeRef.current = speedMode;
+  const [controlPrefsLoaded, setControlPrefsLoaded] = useState(false);
   const flushSpeedLimitScaleSync = useCallback((targetScale: number) => {
     const syncFn = onChangeSpeedLimitScaleRef.current;
     if (!syncFn || !mountedRef.current || speedModeRef.current === 'unsupported') return;
@@ -392,6 +394,7 @@ export function ControlScreen({
     if (speedLimitSyncInFlightRef.current) return;
     speedLimitSyncInFlightRef.current = true;
     const drain = async () => {
+      let retryScale: number | null = null;
       try {
         while (mountedRef.current && pendingSpeedLimitScaleRef.current !== null) {
           const nextScale = pendingSpeedLimitScaleRef.current;
@@ -400,12 +403,27 @@ export function ControlScreen({
           if (!fn || speedModeRef.current === 'unsupported') break;
           try {
             await fn(nextScale);
-          } catch {
-            // Keep UI responsive; next adjustment or reconnect will re-sync.
+            speedLimitRetryCountRef.current = 0;
+          } catch (caught) {
+            const code = caught && typeof caught === 'object' && 'code' in caught ? String((caught as { code: unknown }).code) : '';
+            if (code === 'busy' && speedLimitRetryCountRef.current < 4 && pendingSpeedLimitScaleRef.current === null) {
+              speedLimitRetryCountRef.current += 1;
+              retryScale = nextScale;
+              break;
+            }
+            speedLimitRetryCountRef.current = 0;
           }
         }
       } finally {
         speedLimitSyncInFlightRef.current = false;
+        if (retryScale !== null && mountedRef.current && pendingSpeedLimitScaleRef.current === null) {
+          const scaleToRetry = retryScale;
+          if (speedLimitSyncTimerRef.current) clearTimeout(speedLimitSyncTimerRef.current);
+          speedLimitSyncTimerRef.current = setTimeout(() => {
+            speedLimitSyncTimerRef.current = null;
+            flushSpeedLimitScaleSync(scaleToRetry);
+          }, 250);
+        }
       }
     };
     void drain();
@@ -413,6 +431,7 @@ export function ControlScreen({
   const scheduleSpeedLimitScaleSync = useCallback((percent: number) => {
     if (!controlLinkConnected || !onChangeSpeedLimitScaleRef.current || speedModeRef.current === 'unsupported') return;
     const targetScale = clampSpeedLimitPercent(percent) / 100;
+    speedLimitRetryCountRef.current = 0;
     if (speedLimitSyncTimerRef.current) clearTimeout(speedLimitSyncTimerRef.current);
     speedLimitSyncTimerRef.current = setTimeout(() => {
       speedLimitSyncTimerRef.current = null;
@@ -429,9 +448,10 @@ export function ControlScreen({
     if (!controlLinkConnected) {
       didSyncSpeedLimitOnConnectRef.current = false;
       pendingSpeedLimitScaleRef.current = null;
+      speedLimitRetryCountRef.current = 0;
       return;
     }
-    if (!speedLimit?.serverScaleSupported) return;
+    if (!controlPrefsLoaded || !speedLimit?.serverScaleSupported) return;
     const robotPct = clampSpeedLimitPercent(Math.round(speedLimit.scale * 100));
     const localPct = speedLimitRef.current;
     if (!didSyncSpeedLimitOnConnectRef.current) {
@@ -448,7 +468,7 @@ export function ControlScreen({
       setSpeedLimitPercent(robotPct);
       updateControlPrefs({ speedLimitPercent: robotPct });
     }
-  }, [controlLinkConnected, speedLimit?.serverScaleSupported, speedLimit?.scale, flushSpeedLimitScaleSync]);
+  }, [controlLinkConnected, controlPrefsLoaded, speedLimit?.serverScaleSupported, speedLimit?.scale, flushSpeedLimitScaleSync]);
   const [sensitivityPercent, setSensitivityPercent] = useState(100);
   const sensitivityRef = useRef(100);
   sensitivityRef.current = sensitivityPercent;
@@ -460,7 +480,6 @@ export function ControlScreen({
   const [videoQuality, setVideoQuality] = useState<VideoQualityPreset>('高清');
   const [standbyScene, setStandbyScene] = useState<StandbySceneId>(() => createDefaultControlPreferences().standbyScene);
   const [accentTone, setAccentTone] = useState<ControlAccentTone>('graphite');
-  const [controlPrefsLoaded, setControlPrefsLoaded] = useState(false);
   const [hotspotScanPulse, setHotspotScanPulse] = useState(0);
   const settingsHotspotReleaseRef = useRef<() => void>(() => {});
   const settingsHotspotRescanTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -1461,6 +1480,7 @@ export function ControlScreen({
       setMirroredSticks(saved.mirroredSticks);
       setShowVirtualDiscControls(saved.showVirtualDiscControls);
       setLowLatencyMode(saved.lowLatencyMode);
+      speedLimitRef.current = saved.speedLimitPercent;
       setSpeedLimitPercent(saved.speedLimitPercent);
       setShowTelemetry(saved.showOverlay);
       setVideoQuality(saved.videoQuality);
@@ -2335,7 +2355,13 @@ export function ControlScreen({
             if (!onChangeSpeedMode || speedModePending) return;
             setConfirmingHighSpeed(false);
             setSpeedModePending(true);
-            void onChangeSpeedMode('high')
+            if (speedLimitSyncTimerRef.current) {
+              clearTimeout(speedLimitSyncTimerRef.current);
+              speedLimitSyncTimerRef.current = null;
+            }
+            pendingSpeedLimitScaleRef.current = null;
+            const atomicScale = speedLimit?.serverScaleSupported ? speedLimitRef.current / 100 : undefined;
+            void onChangeSpeedMode('high', atomicScale)
               .then(() => { showHudNotice('已切高速档'); })
               .catch(caught => { showHudNotice(caught instanceof Error && caught.message ? caught.message : '切换失败'); })
               .finally(() => { if (mountedRef.current) setSpeedModePending(false); });
@@ -3325,7 +3351,13 @@ export function ControlScreen({
           return;
         }
         setSpeedModePending(true);
-        void onChangeSpeedMode('normal')
+        if (speedLimitSyncTimerRef.current) {
+          clearTimeout(speedLimitSyncTimerRef.current);
+          speedLimitSyncTimerRef.current = null;
+        }
+        pendingSpeedLimitScaleRef.current = null;
+        const atomicScale = speedLimit?.serverScaleSupported ? speedLimitRef.current / 100 : undefined;
+        void onChangeSpeedMode('normal', atomicScale)
           .then(() => { showHudNotice('已切标准档'); })
           .catch(caught => { showHudNotice(caught instanceof Error && caught.message ? caught.message : '切换失败'); })
           .finally(() => { if (mountedRef.current) setSpeedModePending(false); });
@@ -3536,7 +3568,13 @@ export function ControlScreen({
             return;
           }
           setSpeedModePending(true);
-          void onChangeSpeedMode('normal')
+          if (speedLimitSyncTimerRef.current) {
+            clearTimeout(speedLimitSyncTimerRef.current);
+            speedLimitSyncTimerRef.current = null;
+          }
+          pendingSpeedLimitScaleRef.current = null;
+          const atomicScale = speedLimit?.serverScaleSupported ? speedLimitRef.current / 100 : undefined;
+          void onChangeSpeedMode('normal', atomicScale)
             .then(() => { showHudNotice('已切标准档'); })
             .catch(caught => { showHudNotice(caught instanceof Error && caught.message ? caught.message : '切换失败'); })
             .finally(() => { if (mountedRef.current) setSpeedModePending(false); });

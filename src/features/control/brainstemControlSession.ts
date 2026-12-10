@@ -419,16 +419,63 @@ export class BrainstemControlSession {
     if (typeof this.transport.setSpeedMode !== 'function' || this.currentSpeedMode === 'unsupported') {
       throw Object.assign(new Error('机器人服务未开放此操作。'), { code: 'unimplemented' });
     }
-    if (this.busy || this.pendingAction) throw new Error('上一项操作尚未结束，请等待设备响应。');
+    if (this.busy || this.pendingAction) {
+      throw Object.assign(new Error('上一项操作尚未结束，请等待设备响应。'), { code: 'busy' });
+    }
+    const scaleOnly = speedScale !== undefined && (this.currentSpeedMode === mode || this.currentSpeedMode === null);
+    if (scaleOnly) {
+      // Scale-only updates run as a serialized aux call so an active walking lease keeps its
+      // 20ms watchdog healthy (`canUseManualControl` stays true) while never overlapping native RPCs.
+      let releaseGate: () => void = () => {};
+      const gate = new Promise<void>(resolve => { releaseGate = resolve; });
+      try {
+        while (this.readDone || this.inputDone || this.auxPending.size > 0) {
+          if (this.readDone) await this.readDone;
+          if (this.inputDone) await this.inputDone;
+          if (this.auxPending.size > 0) await this.waitForAuxReads();
+          if (!this.valid(epoch) || this.sessionId !== id) throw new Error('控制连接已变化，请重新操作。');
+          if (this.busy || this.pendingAction) {
+            throw Object.assign(new Error('上一项操作尚未结束，请等待设备响应。'), { code: 'busy' });
+          }
+        }
+        const s = this.fresh() ? this.state.status : null;
+        if (!s) {
+          throw Object.assign(new Error('机器人当前状态不允许此操作。'), { code: 'precondition' });
+        }
+        if (mode === 'high' && (s.criticalMotorFault || s.fsmKind === 'damping'
+          || this.currentProfile()?.activeModeId === 'recovery')) {
+          throw Object.assign(new Error('机器人当前状态不允许此操作。'), { code: 'precondition' });
+        }
+        this.auxPending.add(gate);
+        const reply = await this.transport.setSpeedMode(id, mode, speedScale);
+        if (!this.valid(epoch) || this.sessionId !== id) throw new Error('控制连接已变化，请重新操作。');
+        this.applySpeedLimitSnapshot(reply);
+        this.apply(reply);
+        this.notify();
+        return;
+      } catch (error) {
+        const code = error && typeof error === 'object' && 'code' in error ? String((error as { code: unknown }).code) : '';
+        if (code === 'busy' || code === 'precondition' || code === 'unimplemented') {
+          if (code === 'unimplemented' && this.valid(epoch) && this.sessionId === id) {
+            this.currentSpeedMode = 'unsupported';
+            this.currentSpeedLimit = null;
+            this.notify();
+          }
+          throw Object.assign(new Error(failureMessage(error)), { code });
+        }
+        await this.fail(epoch, error);
+        throw Object.assign(new Error(failureMessage(error)), { code: failureCodes.has(code) ? code : 'unknown' });
+      } finally {
+        this.auxPending.delete(gate);
+        releaseGate();
+      }
+    }
     const request = {};
     const heldOwnLease = this.state.leaseActive;
-    const scaleOnly = speedScale !== undefined && (this.currentSpeedMode === mode || this.currentSpeedMode === null);
     this.pendingAction = request;
     this.busy = true;
-    if (!scaleOnly) {
-      this.resetInput();
-      this.publish({ phase: 'operating', leaseActive: false, manualPrepared: false });
-    }
+    this.resetInput();
+    this.publish({ phase: 'operating', leaseActive: false, manualPrepared: false });
     let dispatched = false;
     try {
       while (this.readDone || this.inputDone || this.auxPending.size > 0) {
@@ -901,6 +948,18 @@ export class BrainstemControlSession {
       queueMicrotask(() => {
         if (!this.retired && this.sessionId === targetSessionId && !this.busy && !this.pendingAction && !this.state.leaseActive) {
           void this.refreshBodyHeight({ retryOnBusy: true });
+        }
+      });
+    }
+    const activePolicySwitched = Boolean(
+      prev.profile && nextState.profile
+      && (prev.profile.activeModeId !== nextState.profile.activeModeId || prev.profile.current !== nextState.profile.current),
+    );
+    if (activePolicySwitched && this.sessionId && this.transport.getSpeedMode && this.currentSpeedMode !== 'unsupported') {
+      const targetSessionId = this.sessionId;
+      queueMicrotask(() => {
+        if (!this.retired && this.sessionId === targetSessionId && !this.busy && !this.pendingAction && !this.state.leaseActive) {
+          void this.refreshSpeedMode();
         }
       });
     }

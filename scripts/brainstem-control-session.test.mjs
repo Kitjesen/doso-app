@@ -2840,6 +2840,45 @@ test('robot-wide speedLimit scale syncs even while YunZhuo owns control and maps
     await f.session.drive({ x: 0, y: -0.5 });
     const lastInput = f.calls.filter(c => c[0] === 'input').at(-1);
     assert.ok(Math.abs(lastInput[1] - 1.9) < 1e-6, `expected 1.9 m/s, got ${lastInput[1]}`);
+
+    // 3. Adjusting speed scale while actively holding lease keeps canUseManualControl true and never interrupts lease.
+    const interruptsBefore = f.calls.filter(c => c[0] === 'interrupt').length;
+    f.transport.setSpeedMode = async (_id, nextMode, nextScale) => {
+      mode = nextMode;
+      if (typeof nextScale === 'number') scale = nextScale;
+      return { ...f.reply({ leaseActive: true, principalVerified: true }), ...snapshot() };
+    };
+    const scalePromise = f.session.setSpeedLimitScale(0.3);
+    assert.equal(f.session.canUseManualControl, true, 'scale-only update must not flip busy/canUseManualControl false mid-walk');
+    await scalePromise;
+    assert.equal(f.session.state.leaseActive, true, 'scale-only update must preserve active walking lease');
+    assert.equal(f.calls.filter(c => c[0] === 'interrupt').length, interruptsBefore, 'scale-only update must not trigger interrupt');
+    assert.ok(Math.abs((f.session.speedLimit?.effectiveVxMax ?? 0) - 3.8 * 0.3) < 1e-6);
+
+    // 4. Remote/delayed policy switch observed in refresh() triggers immediate getSpeedMode() refresh for new policy limits.
+    await f.session.interrupt();
+    let getSpeedCalls = 0;
+    f.transport.getSpeedMode = async () => {
+      getSpeedCalls += 1;
+      return {
+        speedMode: mode,
+        speedScale: scale,
+        serverScaleSupported: true,
+        normalVxMax: 1.0,
+        highVxMax: 2.5,
+        effectiveVxMax: 2.5 * scale,
+        effectiveVyMax: 1.0 * scale,
+        effectiveYawMax: 1.0 * scale,
+      };
+    };
+    f.transport.read = async () => ({
+      ...f.reply({ leaseActive: false, principalVerified: true }),
+      profile: { current: 'flat', available: ['flat', 'stairs'], descriptions: ['平地', '楼梯'], currentDescription: '平地', activeModeId: 'flat' },
+    });
+    await f.session.refresh();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    assert.equal(getSpeedCalls, 1, 'profile change in refresh() must auto-refresh speed limits');
+    assert.equal(f.session.speedLimit?.highVxMax, 2.5);
   } finally {
     f.session.dispose();
   }
