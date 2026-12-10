@@ -16,6 +16,7 @@ type Props = Readonly<{
   disabled?: boolean;
   glass?: boolean;
   orientation?: 'horizontal' | 'vertical';
+  size?: 'default' | 'large';
   formatValue?: (value: number) => string;
   onValueChange?: (value: number) => void;
   onSlidingComplete: (value: number) => void;
@@ -30,6 +31,9 @@ const THUMB_SIZE = 28;
 const RADIUS = THUMB_SIZE / 2;
 const VISUAL_THUMB = 15;
 const VISUAL_RADIUS = VISUAL_THUMB / 2;
+const LARGE_VERTICAL_THUMB_W = 44;
+const LARGE_VERTICAL_THUMB_H = 26;
+const LARGE_VERTICAL_THUMB_HALF_H = LARGE_VERTICAL_THUMB_H / 2;
 
 function timestamp(event: GestureResponderEvent) {
   const value = event.nativeEvent.timestamp;
@@ -46,8 +50,9 @@ function validIdentifier(value: unknown): value is TouchIdentifier {
 
 /** Layout-only input. Preview moves are separate from the one release commit. */
 export function ControlSlider({ value, minimumValue, maximumValue, step = 0.01, label, accessibilityLabel,
-  testID, disabled = false, glass = false, orientation = 'horizontal', formatValue = String, onValueChange, onSlidingComplete }: Props) {
+  testID, disabled = false, glass = false, orientation = 'horizontal', size = 'default', formatValue = String, onValueChange, onSlidingComplete }: Props) {
   const vertical = orientation === 'vertical';
+  const largeVertical = vertical && size === 'large';
   const { isDark } = useAppTheme();
   const appearance = glass ? { ...getProductAppearance(true), ...controlSetupAppearance, canvas: '#F2F2F2' } : getProductAppearance(isDark);
   const validRange = Number.isFinite(minimumValue) && Number.isFinite(maximumValue) && maximumValue > minimumValue
@@ -216,16 +221,35 @@ export function ControlSlider({ value, minimumValue, maximumValue, step = 0.01, 
       onResponderGrant={onGrant} onResponderMove={onMove} onResponderEnd={onEnd} onResponderRelease={onEnd}
       onResponderTerminate={onCancel} onTouchCancel={onCancel} onResponderTerminationRequest={() => false}
       style={[
-        vertical ? styles.touchAreaVertical : styles.touchArea,
+        vertical ? (largeVertical ? styles.touchAreaVerticalLarge : styles.touchAreaVertical) : styles.touchArea,
         !vertical && glass && styles.touchAreaGlass,
-        { opacity: unavailable ? 0.4 : 1 },
+        { opacity: unavailable ? (largeVertical ? 0.52 : 0.4) : 1 },
       ]}>
       {vertical ? (
         <>
-          <View pointerEvents="none" style={[styles.trackVertical, { backgroundColor: glass ? 'rgba(255, 255, 255, 0.16)' : appearance.border }]} />
-          <View pointerEvents="none" style={[styles.fillVertical, { height: Math.max(0, travel), backgroundColor: glass ? '#EAEAEA' : appearance.action }]} />
-          <View pointerEvents="none" style={[styles.thumbVertical, { bottom: travel + RADIUS - VISUAL_RADIUS, borderColor: active ? '#FFFFFF' : glass ? 'rgba(18, 18, 18, 0.55)' : appearance.border,
-            backgroundColor: glass ? '#F2F2F2' : appearance.canvas }]} />
+          <View
+            pointerEvents="none"
+            style={[
+              largeVertical ? styles.trackVerticalLarge : styles.trackVertical,
+              largeVertical && glass
+                ? { backgroundColor: 'rgba(18, 20, 24, 0.56)', borderColor: 'rgba(255, 255, 255, 0.24)' }
+                : { backgroundColor: glass ? 'rgba(255, 255, 255, 0.16)' : appearance.border },
+            ]}
+          />
+          <View pointerEvents="none" style={[largeVertical ? styles.fillVerticalLarge : styles.fillVertical, { height: Math.max(0, travel), backgroundColor: glass ? '#F0F2F6' : appearance.action }]} />
+          <View
+            pointerEvents="none"
+            style={[
+              largeVertical ? styles.thumbVerticalLarge : styles.thumbVertical,
+              {
+                bottom: travel + RADIUS - (largeVertical ? LARGE_VERTICAL_THUMB_HALF_H : VISUAL_RADIUS),
+                borderColor: active ? '#FFFFFF' : glass ? 'rgba(18, 20, 24, 0.50)' : appearance.border,
+                backgroundColor: glass ? '#F5F6F8' : appearance.canvas,
+              },
+            ]}
+          >
+            {largeVertical ? <View style={styles.thumbVerticalGrip} /> : null}
+          </View>
         </>
       ) : (
         <>
@@ -249,12 +273,32 @@ const styles = StyleSheet.create({
   touchArea: { height: 44, minHeight: 44, justifyContent: 'center' },
   touchAreaGlass: { height: 34, minHeight: 34 },
   touchAreaVertical: { alignItems: 'center', flex: 1, justifyContent: 'center', minHeight: 54, width: 30, minWidth: 30 },
+  touchAreaVerticalLarge: { alignItems: 'center', flex: 1, justifyContent: 'center', minHeight: 88, width: 52, minWidth: 52 },
   track: { position: 'absolute', top: 20, left: RADIUS, right: RADIUS, height: 4, borderRadius: 2 },
   fill: { position: 'absolute', top: 20, left: RADIUS, height: 4, borderRadius: 2 },
   trackGlass: { top: 15, height: 4, borderRadius: 2 },
   trackVertical: { position: 'absolute', top: RADIUS, bottom: RADIUS, left: 13, width: 4, borderRadius: 2 },
   fillVertical: { position: 'absolute', bottom: RADIUS, left: 13, width: 4, borderRadius: 2 },
+  trackVerticalLarge: { position: 'absolute', top: RADIUS, bottom: RADIUS, alignSelf: 'center', width: 16, borderRadius: 8, borderWidth: 1 },
+  fillVerticalLarge: { position: 'absolute', bottom: RADIUS, alignSelf: 'center', width: 16, borderRadius: 8 },
   thumb: { position: 'absolute', top: 14.5, height: VISUAL_THUMB, width: VISUAL_THUMB, borderRadius: VISUAL_RADIUS, borderWidth: 1, elevation: 1 },
   thumbGlass: { top: 9.5 },
   thumbVertical: { position: 'absolute', left: 15 - VISUAL_RADIUS, height: VISUAL_THUMB, width: VISUAL_THUMB, borderRadius: VISUAL_RADIUS, borderWidth: 1, elevation: 1 },
+  thumbVerticalLarge: {
+    position: 'absolute',
+    alignSelf: 'center',
+    alignItems: 'center',
+    justifyContent: 'center',
+    height: LARGE_VERTICAL_THUMB_H,
+    width: LARGE_VERTICAL_THUMB_W,
+    borderRadius: LARGE_VERTICAL_THUMB_HALF_H,
+    borderWidth: 1.5,
+    elevation: 4,
+  },
+  thumbVerticalGrip: {
+    width: 18,
+    height: 2.5,
+    borderRadius: 1.5,
+    backgroundColor: 'rgba(20, 22, 28, 0.45)',
+  },
 });

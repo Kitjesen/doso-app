@@ -3690,26 +3690,27 @@ test('body height panel enforces safety guards, dynamic robot range, mutual excl
     onRefreshBodyHeight: async () => { refreshes += 1; },
   });
 
-  // 1. Disconnected: 升降 sits directly in Row 3 alongside 平地/楼梯/高台; bottom dock starts collapsed cleanly; expanding shows 趴下 on dock.
+  // 1. Disconnected: 升降 sits directly in Row 3 alongside 平地/楼梯/高台; bottom dock starts collapsed cleanly without redundant 趴下 shortcut.
   assert.equal(screen.find('control-hud-height-toggle'), undefined);
   assert.equal(screen.find('control-hud-category-posture'), undefined);
   assert.equal(screen.find('control-hud-posture-height'), undefined);
   assert.equal(screen.find('control-hud-primary-dock-toggle').props.accessibilityState.expanded, false);
   expandPrimaryDock(screen);
-  assert.ok(screen.find('control-hud-posture-prone'), '趴下 sits directly on bottom posture dock');
+  assert.equal(screen.find('control-hud-posture-prone'), undefined, 'redundant 趴下 shortcut is removed from bottom dock');
   expandHudModes(screen);
   assert.ok(screen.find('control-hud-terrain-capsule-height'), '升降 sits at peer level with 平地/楼梯/高台');
   screen.find('control-hud-terrain-capsule-height').props.onPress();
   screen.render();
   assert.ok(screen.find('control-hud-height-panel'));
   assert.equal(screen.find('control-hud-height-slider').props.orientation, 'vertical');
-  assert.equal(screen.find('control-hud-height-range').props.children.props.children, '0.15–0.50 m');
-  assert.equal(screen.find('control-hud-height-hint').props.children, '请先连接机器狗');
-  assert.equal(screen.find('control-hud-height-mode-toggle').props.disabled, true);
+  assert.equal(screen.find('control-hud-height-current').props.children, '--');
   assert.equal(screen.find('control-hud-height-slider').props.disabled, true);
-  assert.equal(screen.find('control-hud-height-dec').props.disabled, true);
-  assert.equal(screen.find('control-hud-height-inc').props.disabled, true);
-  assert.equal(screen.find('control-hud-height-preset-low').props.disabled, true);
+  assert.equal(screen.find('control-hud-height-range'), undefined, 'card-less minimal height HUD omits range badge');
+  assert.equal(screen.find('control-hud-height-mode-toggle'), undefined, 'card-less minimal height HUD omits duplicate mode toggle');
+  assert.equal(screen.find('control-hud-height-dec'), undefined, 'card-less minimal height HUD omits +/- buttons');
+  assert.equal(screen.find('control-hud-height-inc'), undefined, 'card-less minimal height HUD omits +/- buttons');
+  assert.equal(screen.find('control-hud-height-preset-low'), undefined, 'card-less minimal height HUD omits preset buttons');
+  assert.equal(screen.find('control-hud-height-hint'), undefined, 'card-less minimal height HUD omits bottom hint text');
   assert.doesNotMatch(screen.copy, /gRPC|SwitchProfile|SetBodyHeight|ONNX|暂未接入/);
 
   // 2. Connected while grounded (sitting): can switch directly into 升降 mode (same rule as 平地/楼梯/高台), then height adjustment requires standing first.
@@ -3756,14 +3757,11 @@ test('body height panel enforces safety guards, dynamic robot range, mutual excl
   assert.ok(screen.find('control-hud-height-panel'));
   assert.deepEqual(modeCalls, [true], '1-tap 升降 enters body-height mode immediately without a second tap');
 
-  // 3. Connected with height_v2 bounds (0.25–0.50 m) while mode still inactive (e.g. before ack): slider disabled, hint '请先开启升降模式', mode toggle enabled even when grounded.
-  assert.equal(screen.find('control-hud-height-range').props.children.props.children, '0.25–0.50 m');
+  // 3. Connected with height_v2 bounds (0.25–0.50 m) while mode still inactive (e.g. before ack): slider disabled, readout '--'.
   assert.equal(screen.find('control-hud-height-current').props.children, '--');
-  assert.equal(screen.find('control-hud-height-hint').props.children, '请先开启升降模式');
   assert.equal(screen.find('control-hud-height-slider').props.disabled, true);
-  assert.equal(screen.find('control-hud-height-mode-toggle').props.disabled, false);
 
-  // Tapping 升降 again while open closes the rail cleanly; manual toggle inside rail still works.
+  // Tapping 升降 again while open closes the floating slider cleanly; tapping again re-opens and enters mode.
   screen.find('control-hud-terrain-capsule-height').props.onPress();
   screen.render();
   assert.equal(screen.find('control-hud-height-panel'), undefined);
@@ -3772,7 +3770,7 @@ test('body height panel enforces safety guards, dynamic robot range, mutual excl
   assert.ok(screen.find('control-hud-height-panel'));
   assert.deepEqual(modeCalls, [true, true]);
 
-  // 3b. Active 升降 mode while still grounded (sitting): slider stays locked with '请先站立' until robot stands up.
+  // 3b. Active 升降 mode while still grounded (sitting): slider stays locked with accessibilityHint '请先站立' until robot stands up.
   screen.render({
     bodyHeight: {
       available: true,
@@ -3788,9 +3786,9 @@ test('body height panel enforces safety guards, dynamic robot range, mutual excl
     },
   });
   assert.equal(screen.find('control-hud-height-slider').props.disabled, true);
-  assert.equal(screen.find('control-hud-height-hint').props.children, '请先站立');
+  assert.equal(screen.find('control-hud-height-panel').props.accessibilityHint, '请先站立');
 
-  // 4. Stand up in active 升降 mode: live readouts, vertical slider drag preview + clamped commit, ±0.02 m fine steps, and 3 quick presets unlock.
+  // 4. Stand up in active 升降 mode: minimal live height readout + vertical slider drag preview & clamped commit unlock.
   screen.render({
     runtimeState: {
       controlLink: 'connected',
@@ -3816,38 +3814,29 @@ test('body height panel enforces safety guards, dynamic robot range, mutual excl
   });
   assert.equal(screen.find('control-hud-terrain-capsule-height').props.accessibilityState.selected, true);
   assert.equal(screen.find('control-hud-terrain-capsule-flat').props.accessibilityState.selected, false, '升降 mode is mutually exclusive with 平地');
-  assert.equal(screen.find('control-hud-height-current').props.children, '0.38 m');
-  assert.equal(screen.find('control-hud-height-target').props.children, '0.38 m');
-  assert.equal(screen.find('control-hud-height-hint'), undefined);
+  assert.equal(screen.find('control-hud-height-current').props.children, '0.38');
   assert.equal(screen.find('control-hud-height-slider').props.minimumValue, 0.25);
   assert.equal(screen.find('control-hud-height-slider').props.maximumValue, 0.50);
   assert.equal(screen.find('control-hud-height-slider').props.disabled, false);
 
-  // Fine -0.02m and +0.02m
-  screen.find('control-hud-height-dec').props.onPress();
-  await screen.settle();
-  assert.deepEqual(heightCalls, [0.355]);
-  screen.find('control-hud-height-inc').props.onPress();
-  await screen.settle();
-  assert.deepEqual(heightCalls, [0.355, 0.395]);
-
-  // Slider drag preview does not commit; sliding complete clamps out-of-bounds input to [0.25, 0.50].
+  // Slider drag preview updates minimal readout live without committing; sliding complete clamps out-of-bounds input to [0.25, 0.50].
   screen.find('control-hud-height-slider').props.onValueChange(0.31);
   screen.render();
-  assert.equal(screen.find('control-hud-height-target').props.children, '0.31 m');
-  assert.equal(heightCalls.length, 2);
+  assert.equal(screen.find('control-hud-height-current').props.children, '0.31');
+  assert.equal(heightCalls.length, 0);
   screen.find('control-hud-height-slider').props.onSlidingComplete(0.15);
   await screen.settle();
   assert.equal(heightCalls.at(-1), 0.25, 'height command must clamp to live robot minHeightM');
 
-  // Presets 低 / 标准 / 高
-  screen.find('control-hud-height-preset-low').props.onPress();
+  // Tapping 升降 while active exits body-height mode in 1 tap and closes the floating slider.
+  screen.find('control-hud-terrain-capsule-height').props.onPress();
   await screen.settle();
-  screen.find('control-hud-height-preset-standard').props.onPress();
-  await screen.settle();
-  screen.find('control-hud-height-preset-high').props.onPress();
-  await screen.settle();
-  assert.deepEqual(heightCalls.slice(-3), [0.25, 0.375, 0.5]);
+  assert.equal(screen.find('control-hud-height-panel'), undefined);
+  assert.equal(modeCalls.at(-1), false, '1-tap 升降 while active exits body-height mode cleanly');
+
+  // Re-open rail (still active in fixture) to verify policy switch & guards.
+  screen.find('control-hud-terrain-capsule-height').props.onPress();
+  screen.render();
 
   // 5. Own idle lease & stationary walking keep height + 平地 switch unlocked; remote controller, other device & fault still block cleanly.
   const switchedPolicies = [];
@@ -3880,7 +3869,6 @@ test('body height panel enforces safety guards, dynamic robot range, mutual excl
     },
   });
   assert.equal(screen.find('control-hud-height-slider').props.disabled, false, 'own idle lease in stationary walking does not lock height');
-  assert.equal(screen.find('control-hud-height-mode-toggle').props.disabled, false);
   assert.equal(screen.find('control-hud-terrain-capsule-flat').props.disabled, false, 'switching from 升降 to 平地 stays enabled under own idle lease');
   screen.find('control-hud-terrain-capsule-flat').props.onPress();
   await screen.settle();
@@ -3894,17 +3882,15 @@ test('body height panel enforces safety guards, dynamic robot range, mutual excl
 
   screen.render({ runtimeState: { controlLink: 'connected', controlAuthority: 'not-held', controlOwner: 'remote', posture: 'standing', motorState: 'enabled' } });
   assert.equal(screen.find('control-hud-height-slider').props.disabled, true);
-  assert.equal(screen.find('control-hud-height-mode-toggle').props.disabled, true);
-  assert.equal(screen.find('control-hud-height-hint').props.children, '其他设备操控中');
+  assert.equal(screen.find('control-hud-height-panel').props.accessibilityHint, '其他设备操控中');
 
   screen.render({ runtimeState: { controlLink: 'connected', controlAuthority: 'not-held', controlOwner: 'robot-remote', posture: 'standing', motorState: 'enabled' } });
   assert.equal(screen.find('control-hud-height-slider').props.disabled, true);
-  assert.equal(screen.find('control-hud-height-hint').props.children, '遥控器使用中');
+  assert.equal(screen.find('control-hud-height-panel').props.accessibilityHint, '遥控器使用中');
 
   screen.render({ runtimeState: { controlLink: 'connected', controlAuthority: 'not-held', posture: 'standing', motorState: 'enabled', faultStatus: 'active' } });
   assert.equal(screen.find('control-hud-height-slider').props.disabled, true);
-  assert.equal(screen.find('control-hud-height-mode-toggle').props.disabled, true);
-  assert.equal(screen.find('control-hud-height-hint').props.children, '存在本体故障');
+  assert.equal(screen.find('control-hud-height-panel').props.accessibilityHint, '存在本体故障');
 
   screen.unmount();
 });
@@ -4224,7 +4210,7 @@ test('proactive alert banner, physical auto-hide discs, unified openSettingsSign
   expandHudModes(screen);
   screen.find('control-hud-terrain-capsule-height').props.onPress();
   screen.render();
-  screen.find('control-hud-height-inc').props.onPress();
+  screen.find('control-hud-height-slider').props.onSlidingComplete(0.40);
   screen.render();
   assert.equal(committedHeights.length, 1);
   assert.equal(screen.hapticCalls.filter(k => k === 'step').length, 2);
@@ -5471,9 +5457,15 @@ test('gestures, policy switches in stationary walking, clearMotorFault, and norm
   });
   await screen.settle();
 
-  // 1. playGesture (趴下) completes cleanly on ACK — advancing past 10s never fires a false timeout banner.
-  screen.find('control-hud-posture-prone').props.onPress();
+  // 1. playGesture (趴下 via 动作库) completes cleanly on ACK — advancing past 10s never fires a false timeout banner.
+  screen.find('control-hud-category-action').props.onPress();
   await screen.settle();
+  screen.find('control-hud-gesture-lie_down').props.onPress();
+  screen.render();
+  screen.find('control-hud-gesture-execute').props.onPress();
+  await screen.settle();
+  screen.find('control-hud-gesture-close').props.onPress();
+  screen.render();
   assert.deepEqual(calls, ['gesture:lie_down']);
   screen.advance(11_000);
   assert.equal(screen.find('control-operation-feedback'), undefined, 'completed gesture must not expire after 10s');
@@ -5751,7 +5743,8 @@ test('HUD hides misleading avoid toggle, shows control_state badge/cue, and maps
   expandHudModes(screen);
   screen.find('control-hud-terrain-capsule-height').props.onPress();
   screen.render();
-  assert.equal(screen.find('control-hud-height-hint').props.children, '遥控避障中');
+  assert.equal(screen.find('control-hud-height-panel').props.accessibilityHint, '遥控避障中');
+  assert.match(screen.copy, /遥控避障中/);
   assert.doesNotMatch(screen.copy, /其他设备操控中|需自动充电桩/);
 
   screen.unmount();

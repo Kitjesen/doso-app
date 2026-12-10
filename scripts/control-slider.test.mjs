@@ -191,3 +191,27 @@ test('grant binds to the initiating changed touch rather than an unrelated held 
   assert.deepEqual(ui.commits, [.75]);
   ui.unmount();
 });
+
+test('vertical large slider maps upward drag to increasing value and exposes generous touch area', () => {
+  const ui = runtime({ orientation: 'vertical', size: 'large', minimumValue: 0.15, maximumValue: 0.50, value: 0.38, step: 0.01 });
+  ui.track().props.onLayout({ nativeEvent: { layout: { width: 56, height: 140, x: 0, y: 0 } } });
+  ui.render();
+  const trackStyle = Object.assign({}, ...ui.track().props.style.filter(Boolean));
+  assert.ok(trackStyle.minWidth >= 48 && trackStyle.minHeight >= 88);
+  const vPoint = (identifier, pageY, locationY) => ({ identifier, pageX: 28, pageY, locationX: 28, locationY });
+  ui.track().props.onResponderGrant({
+    nativeEvent: { touches: [vPoint(1, 270, 70)], changedTouches: [vPoint(1, 270, 70)], timestamp: 1000, locationY: 70 },
+  });
+  ui.render();
+  // Origin pageY = 200, extent = 140, THUMB_SIZE = 28 -> top end is pageY = 214 (ratio 1 => 0.50), bottom end is 326 (ratio 0 => 0.15).
+  ui.track().props.onResponderMove({
+    nativeEvent: { touches: [vPoint(1, 214, 14)], changedTouches: [vPoint(1, 214, 14)], timestamp: 1001, locationY: 14 },
+  });
+  ui.render();
+  assert.equal(ui.previews.at(-1), 0.50);
+  ui.track().props.onResponderRelease({
+    nativeEvent: { touches: [], changedTouches: [vPoint(1, 214, 14)], timestamp: 1002, locationY: 14 },
+  });
+  assert.deepEqual(ui.commits, [0.50]);
+  ui.unmount();
+});

@@ -7,7 +7,6 @@ import { getGesturePreviewAsset } from './gesturePreviewAssets';
 import type { ControlJointState } from '../features/control/controlOperations';
 import type { ControlAccentTone } from '../features/control/controlPreferences';
 import {
-  BODY_HEIGHT_STEP_M,
   clampBodyHeightM,
   formatBodyHeightMeters,
   HUD_GESTURE_CATEGORIES,
@@ -752,6 +751,7 @@ export function BodyHeightPanel({
   busy = false,
   error = null,
   compact = false,
+  verticalStageHeight,
   onToggleMode,
   onPreviewHeight,
   onCommitHeight,
@@ -771,6 +771,7 @@ export function BodyHeightPanel({
   busy?: boolean;
   error?: string | null;
   compact?: boolean;
+  verticalStageHeight?: number;
   onToggleMode?: (enabled: boolean) => void;
   onPreviewHeight?: (heightM: number) => void;
   onCommitHeight?: (heightM: number) => void;
@@ -793,171 +794,74 @@ export function BodyHeightPanel({
     hasSetCallback: typeof onCommitHeight === 'function',
   });
   const { state, bounds } = projected;
-  const accent = resolveAccent(accentTone);
-  const stepHeight = (deltaM: number) => {
-    if (projected.adjustDisabled || !onCommitHeight) return;
-    const nextM = clampBodyHeightM(projected.effectiveTargetM + deltaM, state);
-    onCommitHeight(nextM);
-  };
   const noticeText = error || projected.hint;
-  // Ordered High -> Standard -> Low vertically so each preset matches physical elevation on the vertical rail.
-  const verticalPresets = [bounds.presets[2], bounds.presets[1], bounds.presets[0]] as const;
+  const resolvedStageHeight = typeof verticalStageHeight === 'number' && Number.isFinite(verticalStageHeight)
+    ? Math.max(compact ? 148 : 196, Math.min(280, Math.round(verticalStageHeight)))
+    : (compact ? 176 : 232);
+  const liveHeightM = typeof draftHeightM === 'number' && Number.isFinite(draftHeightM)
+    ? clampBodyHeightM(draftHeightM, state)
+    : state.active && state.supported && typeof state.currentHeightM === 'number' && Number.isFinite(state.currentHeightM) && state.currentHeightM > 0
+      ? state.currentHeightM
+      : null;
+  const displayHeightNum = liveHeightM !== null ? liveHeightM.toFixed(2) : '--';
+  const isDrafting = typeof draftHeightM === 'number' && Number.isFinite(draftHeightM);
 
   return (
     <View
-      style={[styles.panelCard, styles.heightRailCard, compact && styles.heightRailCardCompact]}
+      accessibilityHint={noticeText ?? undefined}
+      pointerEvents="box-none"
+      style={[
+        styles.heightFloatingRoot,
+        compact && styles.heightFloatingRootCompact,
+        { height: resolvedStageHeight },
+      ]}
       testID="control-hud-height-panel"
     >
-      <View style={styles.heightRailHeader}>
-        <Text numberOfLines={1} style={styles.heightRailTitle}>升降调节</Text>
-        <View style={styles.heightRangeBadge} testID="control-hud-height-range">
-          <Text numberOfLines={1} style={styles.heightRangeText}>{bounds.rangeText}</Text>
-        </View>
-        <Pressable
-          accessibilityLabel="关闭升降调节面板"
-          accessibilityRole="button"
-          onPress={onClose}
-          style={({ pressed }) => [styles.heightRailCloseBtn, pressed && styles.pressed]}
-          testID="control-hud-height-close"
-        >
-          <Ionicons color={MUTED} name="close" size={13} />
-        </Pressable>
+      <View style={styles.heightFloatingSliderWrap}>
+        <ControlSlider
+          accessibilityLabel="机身高度"
+          disabled={projected.adjustDisabled}
+          formatValue={value => formatBodyHeightMeters(value)}
+          glass
+          maximumValue={bounds.maxM}
+          minimumValue={bounds.minM}
+          orientation="vertical"
+          size="large"
+          onSlidingComplete={value => {
+            if (!projected.adjustDisabled) onCommitHeight?.(clampBodyHeightM(value, state));
+          }}
+          onValueChange={value => {
+            if (!projected.adjustDisabled) onPreviewHeight?.(clampBodyHeightM(value, state));
+          }}
+          step={0.01}
+          testID="control-hud-height-slider"
+          value={projected.effectiveTargetM}
+        />
       </View>
 
-      <Pressable
-        accessibilityLabel="升降模式"
-        accessibilityRole="switch"
-        accessibilityState={{ checked: state.active, disabled: projected.modeToggleDisabled, busy }}
-        disabled={projected.modeToggleDisabled}
-        onPress={() => {
-          if (!projected.modeToggleDisabled) onToggleMode?.(!state.active);
-        }}
-        style={({ pressed }) => [
-          styles.heightModeBtn,
-          styles.heightModeBtnRail,
-          state.active && { backgroundColor: accent.pillBg, borderColor: accent.pillBorder },
-          projected.modeToggleDisabled && styles.heightControlDisabled,
-          pressed && !projected.modeToggleDisabled && styles.pressed,
-        ]}
-        testID="control-hud-height-mode-toggle"
-      >
-        <View style={[styles.heightModeDot, state.active && styles.heightModeDotActive]} />
-        <Text numberOfLines={1} style={[styles.heightModeBtnText, state.active && { color: accent.pillInk }]}>
-          {state.active ? '升降中 · 退出' : '开启升降模式'}
-        </Text>
-      </Pressable>
-
-      <View style={styles.heightReadoutRow}>
-        <View style={styles.heightReadoutCell}>
-          <Text style={styles.heightReadoutLabel}>当前</Text>
-          <Text numberOfLines={1} style={styles.heightReadoutValue} testID="control-hud-height-current">{projected.currentText}</Text>
-        </View>
-        <View style={styles.heightReadoutCell}>
-          <Text style={styles.heightReadoutLabel}>目标</Text>
-          <Text
-            numberOfLines={1}
-            style={[styles.heightReadoutValue, state.active && { color: accent.highlightText }]}
-            testID="control-hud-height-target"
-          >
-            {projected.targetText}
-          </Text>
-        </View>
-      </View>
-
-      <View style={[styles.heightVerticalStage, compact && styles.heightVerticalStageCompact]}>
-        <View style={styles.heightVerticalTrackCol}>
-          <Pressable
-            accessibilityLabel="提高机身高度"
-            accessibilityRole="button"
-            accessibilityState={{ disabled: projected.incDisabled }}
-            disabled={projected.incDisabled}
-            onPress={() => stepHeight(BODY_HEIGHT_STEP_M)}
-            style={({ pressed }) => [
-              styles.heightStepBtn,
-              projected.incDisabled && styles.heightControlDisabled,
-              pressed && !projected.incDisabled && styles.pressed,
-            ]}
-            testID="control-hud-height-inc"
-          >
-            <Ionicons color={INK} name="add" size={14} />
-          </Pressable>
-
-          <View style={styles.heightSliderTrackWrap}>
-            <ControlSlider
-              accessibilityLabel="机身高度"
-              disabled={projected.adjustDisabled}
-              formatValue={value => formatBodyHeightMeters(value)}
-              glass
-              maximumValue={bounds.maxM}
-              minimumValue={bounds.minM}
-              orientation="vertical"
-              onSlidingComplete={value => {
-                if (!projected.adjustDisabled) onCommitHeight?.(clampBodyHeightM(value, state));
-              }}
-              onValueChange={value => {
-                if (!projected.adjustDisabled) onPreviewHeight?.(clampBodyHeightM(value, state));
-              }}
-              step={0.01}
-              testID="control-hud-height-slider"
-              value={projected.effectiveTargetM}
-            />
-          </View>
-
-          <Pressable
-            accessibilityLabel="降低机身高度"
-            accessibilityRole="button"
-            accessibilityState={{ disabled: projected.decDisabled }}
-            disabled={projected.decDisabled}
-            onPress={() => stepHeight(-BODY_HEIGHT_STEP_M)}
-            style={({ pressed }) => [
-              styles.heightStepBtn,
-              projected.decDisabled && styles.heightControlDisabled,
-              pressed && !projected.decDisabled && styles.pressed,
-            ]}
-            testID="control-hud-height-dec"
-          >
-            <Ionicons color={INK} name="remove" size={14} />
-          </Pressable>
-        </View>
-
-        <View style={styles.heightPresetCol}>
-          {verticalPresets.map(preset => {
-            const selected = projected.activePresetId === preset.id;
-            return (
-              <Pressable
-                key={preset.id}
-                accessibilityLabel={`机身高度${preset.label} ${preset.valueText}`}
-                accessibilityRole="button"
-                accessibilityState={{ disabled: projected.adjustDisabled, selected }}
-                disabled={projected.adjustDisabled}
-                onPress={() => {
-                  if (!projected.adjustDisabled) onCommitHeight?.(preset.valueM);
-                }}
-                style={({ pressed }) => [
-                  styles.heightPresetBtn,
-                  selected && { backgroundColor: accent.pillBg, borderColor: accent.pillBorder },
-                  projected.adjustDisabled && styles.heightControlDisabled,
-                  pressed && !projected.adjustDisabled && styles.pressed,
-                ]}
-                testID={`control-hud-height-preset-${preset.id}`}
-              >
-                <Text numberOfLines={1} style={[styles.heightPresetLabel, selected && { color: accent.pillInk, fontWeight: '600' }]}>{preset.label}</Text>
-                <Text numberOfLines={1} style={[styles.heightPresetValue, selected && { color: accent.pillInk }]}>{preset.valueText}</Text>
-              </Pressable>
-            );
-          })}
-        </View>
-      </View>
-
-      {noticeText ? (
+      <View pointerEvents="none" style={styles.heightFloatingReadout}>
         <Text
           numberOfLines={1}
-          style={[styles.heightHintText, error ? styles.heightErrorText : null]}
-          testID="control-hud-height-hint"
+          style={[
+            styles.heightFloatingValue,
+            compact && styles.heightFloatingValueCompact,
+            liveHeightM === null && styles.heightFloatingValueMuted,
+            isDrafting && styles.heightFloatingValueActive,
+          ]}
+          testID="control-hud-height-current"
         >
-          {noticeText}
+          {displayHeightNum}
         </Text>
-      ) : null}
+        <Text
+          numberOfLines={1}
+          style={[
+            styles.heightFloatingUnit,
+            liveHeightM === null && styles.heightFloatingUnitMuted,
+          ]}
+        >
+          m
+        </Text>
+      </View>
     </View>
   );
 }
@@ -1577,191 +1481,57 @@ const styles = StyleSheet.create({
     color: '#525252',
   },
 
-  /* Vertical Body Height Rail */
-  heightRailCard: {
-    backgroundColor: 'rgba(20, 20, 20, 0.88)',
-    borderColor: 'rgba(255, 255, 255, 0.12)',
-    borderRadius: 15,
-    gap: 5,
-    paddingHorizontal: 9,
-    paddingVertical: 7,
-  },
-  heightRailCardCompact: {
-    borderRadius: 13,
-    gap: 4,
-    paddingHorizontal: 8,
-    paddingVertical: 6,
-  },
-  heightRailHeader: {
+  /* Card-less Floating Vertical Body Height Slider + Minimal Readout */
+  heightFloatingRoot: {
     alignItems: 'center',
     flexDirection: 'row',
-    gap: 4,
-    justifyContent: 'space-between',
+    gap: 10,
   },
-  heightRailTitle: {
-    color: INK,
-    flexShrink: 0,
-    fontSize: 11.5,
-    fontWeight: '700',
-    lineHeight: 15,
+  heightFloatingRootCompact: {
+    gap: 8,
   },
-  heightRailCloseBtn: {
+  heightFloatingSliderWrap: {
     alignItems: 'center',
-    backgroundColor: 'rgba(255, 255, 255, 0.07)',
-    borderRadius: 10,
-    height: 20,
-    justifyContent: 'center',
-    width: 20,
+    height: '100%',
+    width: 52,
   },
-  heightRangeBadge: {
-    backgroundColor: WELL_BG,
-    borderColor: SUBTLE_BORDER,
-    borderRadius: 5,
-    borderWidth: 1,
-    paddingHorizontal: 4,
-    paddingVertical: 1,
-  },
-  heightRangeText: {
-    color: MUTED,
-    fontSize: 9,
-    fontVariant: ['tabular-nums'],
-    fontWeight: '600',
-    lineHeight: 11,
-  },
-  heightModeBtn: {
-    alignItems: 'center',
-    backgroundColor: WELL_BG,
-    borderColor: PANEL_BORDER,
-    borderRadius: 999,
-    borderWidth: 1,
+  heightFloatingReadout: {
+    alignItems: 'baseline',
     flexDirection: 'row',
-    gap: 5,
-    justifyContent: 'center',
-    minHeight: 23,
-    paddingHorizontal: 8,
-    paddingVertical: 2,
-  },
-  heightModeBtnRail: {
-    width: '100%',
-  },
-  heightModeDot: {
-    backgroundColor: '#6B6B6B',
-    borderRadius: 3,
-    height: 6,
-    width: 6,
-  },
-  heightModeDotActive: {
-    backgroundColor: GREEN,
-  },
-  heightModeBtnText: {
-    color: INK,
-    fontSize: 10.5,
-    fontWeight: '600',
-    lineHeight: 14,
-  },
-  heightReadoutRow: {
-    flexDirection: 'row',
-    gap: 4,
-  },
-  heightReadoutCell: {
-    alignItems: 'center',
-    backgroundColor: WELL_BG,
-    borderColor: SUBTLE_BORDER,
-    borderRadius: 7,
-    borderWidth: 1,
-    flex: 1,
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    paddingHorizontal: 6,
-    paddingVertical: 2.5,
-  },
-  heightReadoutLabel: {
-    color: MUTED,
-    fontSize: 9.5,
-    fontWeight: '500',
-    lineHeight: 12,
-  },
-  heightReadoutValue: {
-    color: INK,
-    fontSize: 10.5,
-    fontVariant: ['tabular-nums'],
-    fontWeight: '700',
-    lineHeight: 13,
-  },
-  heightVerticalStage: {
-    alignItems: 'stretch',
-    flexDirection: 'row',
-    gap: 5,
-    height: 110,
-  },
-  heightVerticalStageCompact: {
-    gap: 4,
-    height: 92,
-  },
-  heightVerticalTrackCol: {
-    alignItems: 'center',
     gap: 3,
-    justifyContent: 'space-between',
-    width: 30,
   },
-  heightSliderTrackWrap: {
-    alignItems: 'center',
-    flex: 1,
-    minHeight: 56,
-    width: '100%',
-  },
-  heightStepBtn: {
-    alignItems: 'center',
-    backgroundColor: WELL_BG,
-    borderColor: PANEL_BORDER,
-    borderRadius: 10,
-    borderWidth: 1,
-    height: 20,
-    justifyContent: 'center',
-    width: 20,
-  },
-  heightPresetCol: {
-    flex: 1,
-    gap: 4,
-    justifyContent: 'space-between',
-    minWidth: 0,
-  },
-  heightPresetBtn: {
-    alignItems: 'center',
-    backgroundColor: WELL_BG,
-    borderColor: SUBTLE_BORDER,
-    borderRadius: 7,
-    borderWidth: 1,
-    flex: 1,
-    flexDirection: 'row',
-    gap: 4,
-    justifyContent: 'space-between',
-    paddingHorizontal: 7,
-    paddingVertical: 2,
-  },
-  heightPresetLabel: {
-    color: INK,
-    fontSize: 10.5,
-    fontWeight: '600',
-    lineHeight: 14,
-  },
-  heightPresetValue: {
-    color: MUTED,
-    fontSize: 9.5,
+  heightFloatingValue: {
+    color: '#F5F6F8',
+    fontSize: 24,
     fontVariant: ['tabular-nums'],
-    lineHeight: 12,
+    fontWeight: '600',
+    letterSpacing: -0.4,
+    lineHeight: 28,
+    textShadowColor: 'rgba(0, 0, 0, 0.70)',
+    textShadowOffset: { width: 0, height: 1 },
+    textShadowRadius: 5,
   },
-  heightControlDisabled: {
-    opacity: 0.42,
+  heightFloatingValueCompact: {
+    fontSize: 20,
+    lineHeight: 24,
   },
-  heightHintText: {
-    color: MUTED,
-    fontSize: 10,
-    lineHeight: 13,
-    textAlign: 'center',
+  heightFloatingValueMuted: {
+    color: 'rgba(255, 255, 255, 0.46)',
   },
-  heightErrorText: {
-    color: '#FCA5A5',
+  heightFloatingValueActive: {
+    color: '#FFFFFF',
+  },
+  heightFloatingUnit: {
+    color: 'rgba(255, 255, 255, 0.74)',
+    fontSize: 13,
+    fontWeight: '500',
+    lineHeight: 16,
+    textShadowColor: 'rgba(0, 0, 0, 0.70)',
+    textShadowOffset: { width: 0, height: 1 },
+    textShadowRadius: 4,
+  },
+  heightFloatingUnitMuted: {
+    color: 'rgba(255, 255, 255, 0.36)',
   },
   pressed: {
     opacity: 0.72,

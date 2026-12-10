@@ -3,7 +3,7 @@
     "name": "DOSO",
     "slug": "hongsen",
     "scheme": "doso",
-    "version": "0.0.28",
+    "version": "0.0.29",
     "orientation": "landscape",
     "icon": "./assets/brand/doso-robot-app-icon.png",
     "userInterfaceStyle": "automatic",
@@ -23,7 +23,7 @@
       },
       "predictiveBackGestureEnabled": false,
       "package": "com.doso.robot",
-      "versionCode": 28,
+      "versionCode": 29,
       "intentFilters": [
         {
           "action": "VIEW",

@@ -113,7 +113,7 @@ export type LandscapePolicyOption = Readonly<{
 }>;
 
 export type LandscapePostureOption = Readonly<{
-  id: 'stand' | 'sit' | 'prone' | 'recover';
+  id: 'stand' | 'sit' | 'recover';
   label: string;
   disabled: boolean;
   selected: boolean;
@@ -888,7 +888,6 @@ export function controlLandscapeHud({
   const tempSummary = projectJointTemperatures('motor', joints);
   const standOption = postures.find(item => item.id === 'stand');
   const sitOption = postures.find(item => item.id === 'sit');
-  const proneOption = postures.find(item => item.id === 'prone');
   const recoverOption = postures.find(item => item.id === 'recover');
   const recoveryModeSelected = runtimeState?.recoveryMode?.selected === true;
   const speedLimitClamped = Math.min(100, Math.max(10, Math.round(speedLimitPercent)));
@@ -944,11 +943,18 @@ export function controlLandscapeHud({
     || hasVoiceOverlay
     || !joystick,
   );
-  const heightRailW = shortStage ? 156 : 168;
+  const heightRailW = shortStage ? 132 : 148;
   const lingtuHeightClearance = hasLingtuOverlay ? sp(52) : 0;
+  // Center the card-less floating vertical slider cleanly between Row 4 speed sign (~126dp) and bottom dock.
+  const heightRailMinTop = edgeTop + (shortStage ? 124 : compactStage ? 138 : sp(148));
   const heightRailTop = Math.min(
-    Math.max(edgeTop + lingtuHeightClearance + (shortStage ? 122 : compactStage ? 134 : sp(142)), edgeTop + 108),
-    Math.max(edgeTop + 108, effectiveStageH - bottomBarClearance - (shortStage ? 196 : 234)),
+    edgeTop + lingtuHeightClearance + (shortStage ? 128 : compactStage ? 142 : sp(152)),
+    Math.max(heightRailMinTop, effectiveStageH - bottomBarClearance - (shortStage ? 188 : 254)),
+  );
+  const heightRailAvailH = Math.max(148, effectiveStageH - bottomBarClearance - heightRailTop - (shortStage ? 12 : 18));
+  const heightVerticalStageH = Math.max(
+    shortStage ? 148 : 196,
+    Math.min(shortStage ? 196 : 264, heightRailAvailH),
   );
   const suppressEmptyVideo = anyFloatingPanel || hasVoiceOverlay || hasMediaGalleryOverlay || hasLingtuMapPickerOverlay || leftCategory !== 'policy' || Boolean(settingsMenu) || statusCardOpen;
   const showAlertBanner = Boolean(alertsEnabled && alertBanner && !centerModalOpen && !confirmation && leftCategory === 'policy');
@@ -1047,11 +1053,9 @@ export function controlLandscapeHud({
     ? '站立'
     : sitOption?.selected
       ? '坐下'
-      : proneOption?.selected
-        ? '趴下'
-        : (recoverOption?.selected || recoveryModeSelected)
-          ? '恢复'
-          : '控制';
+      : (recoverOption?.selected || recoveryModeSelected)
+        ? '恢复'
+        : '控制';
 
   const cycleLeftCategory = () => {
     const order: readonly HudLeftCategory[] = ['policy', 'action'];
@@ -1393,7 +1397,7 @@ export function controlLandscapeHud({
               })()}
             </View>
 
-            {/* Center Dock: Collapsible (使能 | 站立 坐下 趴下 摔倒恢复 | 动作 ▾ | ‹) */}
+            {/* Center Dock: Collapsible (使能 | 站立 坐下 摔倒恢复 | 动作 ▾ | ‹) */}
             <View
               style={[
                 styles.dockCard,
@@ -1470,31 +1474,6 @@ export function controlLandscapeHud({
                     >
                       <Text numberOfLines={1} style={[styles.cardItemText, { fontSize: dockFont, lineHeight: dockLine }, sitOption?.selected && styles.cardItemTextActive]}>坐下</Text>
                     </Pressable>
-
-                    {proneOption ? (
-                      <Pressable
-                        accessibilityHint={proneOption.hint}
-                        accessibilityLabel={proneOption.label}
-                        accessibilityRole="button"
-                        accessibilityState={{ disabled: proneOption.disabled || proneOption.selected, selected: proneOption.selected }}
-                        disabled={proneOption.disabled || proneOption.selected}
-                        onPress={() => {
-                          if (!proneOption.disabled && !proneOption.selected) proneOption.onPress();
-                        }}
-                        style={({ pressed }) => [
-                          styles.cardItemBtn,
-                          { minHeight: shortStage ? 26 : sp(30), paddingHorizontal: dockPadX },
-                          proneOption.selected && styles.dockItemBtnActive,
-                          proneOption.disabled && !proneOption.selected && styles.disabled,
-                          pressed && styles.pressed,
-                        ]}
-                        testID={(proneOption.selected ? 'control-hud-posture-selected-' : 'control-hud-posture-') + 'prone'}
-                      >
-                        <Text numberOfLines={1} style={[styles.cardItemText, { fontSize: dockFont, lineHeight: dockLine }, proneOption.selected && styles.cardItemTextActive]}>
-                          {proneOption.label}
-                        </Text>
-                      </Pressable>
-                    ) : null}
 
                     {recoverOption ? (
                       <Pressable
@@ -1846,7 +1825,6 @@ export function controlLandscapeHud({
                                 if (selected) {
                                   onToggleHudStanceExpanded?.();
                                 } else if (!stanceDisabled) {
-                                  if (bodyHeightPanelOpen && onToggleBodyHeightPanel) onToggleBodyHeightPanel();
                                   onSelectStance?.(stanceId);
                                 }
                               }}
@@ -2249,6 +2227,7 @@ export function controlLandscapeHud({
               busy: bodyHeightBusy,
               error: bodyHeightError,
               compact: shortStage,
+              verticalStageHeight: heightVerticalStageH,
               onToggleMode: onSetBodyHeightMode,
               onPreviewHeight: onPreviewBodyHeight,
               onCommitHeight: onCommitBodyHeight,

@@ -2718,6 +2718,15 @@ export function ControlScreen({
         if (mountedRef.current) setBodyHeightBusy(false);
       });
   };
+  const canAutoExitBodyHeight = Boolean(
+    immersiveConnectionReady
+    && bodyHeight?.active
+    && runtimeState?.faultStatus !== 'active'
+    && !bodyHeightRemoteBlocked
+    && !bodyHeightLeased
+    && !bodyHeightMoving
+    && onSetBodyHeightMode,
+  );
   const toggleBodyHeightPanel = () => {
     const next = !bodyHeightPanelOpen;
     if (next) {
@@ -2734,12 +2743,20 @@ export function ControlScreen({
       if (canAutoEnterBodyHeight) {
         handleSetBodyHeightMode(true);
       } else if (immersiveConnectionReady) {
+        if (runtimeState?.faultStatus === 'active') showHudNotice('存在本体故障');
+        else if (runtimeState?.controlOwner === 'robot-remote-avoid') showHudNotice('遥控避障中');
+        else if (runtimeState?.controlOwner === 'robot-remote') showHudNotice('遥控器使用中');
+        else if (runtimeState?.controlOwner === 'remote') showHudNotice('其他设备操控中');
+        else if (!bodyHeight?.active && !bodyHeight?.available) showHudNotice('升降模式未就绪');
         void onRefreshBodyHeight?.().catch(() => undefined);
       }
     } else {
       setBodyHeightPanelOpen(false);
       setBodyHeightDraftM(null);
       setBodyHeightError(null);
+      if (canAutoExitBodyHeight) {
+        handleSetBodyHeightMode(false);
+      }
     }
   };
   const handleCommitBodyHeight = (heightM: number) => {
@@ -2812,8 +2829,8 @@ export function ControlScreen({
       skipConfirm: options?.skipConfirm,
     });
   };
-  const landscapePostures = (['stand', 'sit', 'prone', ...(recovery ? ['recover' as const] : [])] as const).map(id => {
-    const label = id === 'stand' ? '站立' : id === 'sit' ? '坐下' : id === 'prone' ? '趴下' : '摔倒恢复';
+  const landscapePostures = (['stand', 'sit', ...(recovery ? ['recover' as const] : [])] as const).map(id => {
+    const label = id === 'stand' ? '站立' : id === 'sit' ? '坐下' : '摔倒恢复';
     const action = id === 'stand' ? 'stand' as const : id === 'sit' ? 'sit' as const : null;
     if (id === 'recover') {
       const followUp = recoveryOperator.view.actions.exit.enabled
@@ -2833,33 +2850,6 @@ export function ControlScreen({
         id, label: recoveryOperator.view.actions.begin.label, disabled: !recoveryOperator.beginEnabled, selected: false,
         hint: recoveryOperator.displayReason ?? recoveryOperator.view.actions.begin.reason ?? undefined,
         onPress: recoveryOperator.requestBegin,
-      };
-    }
-    if (id === 'prone') {
-      const lieDownSynced = gestureLinkReady && gestureCatalogSynced && syncedGestureNames.has('lie_down');
-      const lieDownReady = Boolean(
-        lieDownSynced
-        && runtimeState?.controlLink === 'connected'
-        && runtimeState.posture === 'standing'
-        && runtimeState.motorState === 'enabled'
-        && gestureReadiness.ready,
-      );
-      const lieDownHint = runtimeState?.controlLink !== 'connected'
-        ? '未连接'
-        : !lieDownSynced
-          ? '趴下未同步'
-          : runtimeState.posture !== 'standing'
-            ? '请先站立'
-            : gestureReadiness.blockedReason;
-      return {
-        id,
-        label,
-        disabled: !lieDownReady,
-        selected: false,
-        hint: lieDownHint,
-        onPress: () => {
-          if (lieDownReady) runOperation('playGesture', renderGeneration, 'lie_down');
-        },
       };
     }
     if (!action) {
