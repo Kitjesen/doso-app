@@ -19,7 +19,6 @@ import { useLingtuControl, type LingtuEstopOutcome } from '../features/control/u
 import { useRobotVoiceChat } from '../features/control/useRobotVoiceChat';
 import { clampBodyHeightM, clampSpeedLimitPercent, collectHudFaults, DEFAULT_THUNDER_GESTURES, projectHudGestures, scaleControlVector, type HudBodyHeightState, type HudCameraPosition, type HudForwardDirection, type HudGestureCategoryId, type HudGestureInput, type HudHeadlightMode, type HudJointModuleKind, type HudLeftCategory, type HudLegId } from '../components/controlHudModel';
 import { triggerControlHaptic } from '../utils/haptics';
-import { RobotRecoveryControls } from '../components/RobotRecoveryControls';
 import { Ionicons } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
 import { DosoWordmark, PostureGlyph, normalizeSettingsCategory, renderControlSettings, controlHudColors, controlSettingsColors, type ControlSettingsCategory, type ControlSettingsSnapshot, type ControlSettingsSubview } from '../components/ControlReferenceUi';
@@ -244,19 +243,26 @@ type OperationConfirmation = Readonly<{ action: ControlOperation; policyId?: str
 
 type RecoveryProp = NonNullable<Props['recovery']> | null | undefined;
 
-function useRecoveryOperator(recovery: RecoveryProp, runtimeState: ControlRuntimeState | undefined, blockedReason: string | null) {
-  const [confirming, setConfirming] = useState(false);
+function useRecoveryOperator(
+  recovery: RecoveryProp,
+  runtimeState: ControlRuntimeState | undefined,
+  blockedReason: string | null,
+  onNotice?: (message: string) => void,
+) {
   const [pending, setPending] = useState(false);
   const [starting, setStarting] = useState(false);
   const [cancelPending, setCancelPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const startSeqRef = useRef(0);
+  const autoExitedRef = useRef(false);
+  const onNoticeRef = useRef(onNotice);
+  onNoticeRef.current = onNotice;
   const clearError = useCallback(() => { setError(null); }, []);
   useEffect(() => {
     if (runtimeState?.controlLink !== 'connected') {
       startSeqRef.current += 1;
+      autoExitedRef.current = false;
       setError(null);
-      setConfirming(false);
       setStarting(false);
       setPending(false);
       setCancelPending(false);
@@ -268,25 +274,20 @@ function useRecoveryOperator(recovery: RecoveryProp, runtimeState: ControlRuntim
     return () => { clearTimeout(timer); };
   }, [error]);
   const view = presentRobotRecovery({ status: recovery?.status ?? null, profile: recovery?.profile, runtimeState });
-  const beginEnabled = Boolean(recovery) && view.actions.begin.enabled && !blockedReason && !pending && !cancelPending && !confirming;
+  const beginEnabled = Boolean(recovery) && view.actions.begin.enabled && !blockedReason && !pending && !cancelPending;
   const displayReason = !recovery ? null
     : view.sessionActive ? view.reason
       : blockedReason && view.actions.begin.enabled ? blockedReason
         : view.reason;
-  const requestBegin = () => {
-    if (!beginEnabled) return;
-    setError(null);
-    setConfirming(true);
-  };
-  const dismiss = () => { if (!pending && !cancelPending) setConfirming(false); };
-  const confirm = () => {
+  const startRecovery = () => {
     if (!recovery || pending || cancelPending || !view.actions.begin.enabled || blockedReason) return;
     triggerControlHaptic('confirm');
     const seq = ++startSeqRef.current;
-    setConfirming(false);
+    autoExitedRef.current = false;
     setStarting(true);
     setPending(true);
     setError(null);
+    onNoticeRef.current?.('正在恢复');
     void beginRobotRecovery(command => {
       if (startSeqRef.current !== seq) {
         return Promise.reject(new Error('已取消摔倒恢复'));
@@ -294,7 +295,9 @@ function useRecoveryOperator(recovery: RecoveryProp, runtimeState: ControlRuntim
       return recovery.onCommand(command);
     }).catch(caught => {
       if (startSeqRef.current === seq) {
-        setError(caught instanceof Error && caught.message ? caught.message : '未能进入倒地恢复');
+        const msg = caught instanceof Error && caught.message ? caught.message : '恢复失败';
+        setError(msg);
+        onNoticeRef.current?.(msg);
       }
     }).finally(() => {
       if (startSeqRef.current === seq) {
@@ -303,20 +306,24 @@ function useRecoveryOperator(recovery: RecoveryProp, runtimeState: ControlRuntim
       }
     });
   };
-  const followUp = (action: Extract<RobotRecoveryOperatorAction, 'cancel' | 'exit'>) => {
+  const followUp = useCallback((action: Extract<RobotRecoveryOperatorAction, 'cancel' | 'exit'>) => {
     // Stable stand uses RobotRecovery.Exit. Terrain changes stay on SwitchProfile.
     if (!recovery || cancelPending) return;
     if (action === 'cancel') {
       if (!starting && !view.actions.cancel.enabled) return;
       triggerControlHaptic('confirm');
       startSeqRef.current += 1;
+      autoExitedRef.current = false;
       setStarting(false);
       setPending(false);
       setCancelPending(true);
       setError(null);
-      setConfirming(false);
-      void Promise.resolve(recovery.onCommand('cancel')).catch(caught => {
-        setError(caught instanceof Error && caught.message ? caught.message : '未能取消摔倒恢复');
+      void Promise.resolve(recovery.onCommand('cancel')).then(() => {
+        onNoticeRef.current?.('已取消');
+      }).catch(caught => {
+        const msg = caught instanceof Error && caught.message ? caught.message : '取消失败';
+        setError(msg);
+        onNoticeRef.current?.(msg);
       }).finally(() => { setCancelPending(false); });
       return;
     }
@@ -324,12 +331,39 @@ function useRecoveryOperator(recovery: RecoveryProp, runtimeState: ControlRuntim
     triggerControlHaptic('confirm');
     setPending(true);
     setError(null);
-    setConfirming(false);
-    void Promise.resolve(recovery.onCommand(action)).catch(caught => {
-      setError(caught instanceof Error && caught.message ? caught.message : '未能确认摔倒恢复操作');
+    void Promise.resolve(recovery.onCommand(action)).then(() => {
+      onNoticeRef.current?.('已站稳');
+    }).catch(caught => {
+      const msg = caught instanceof Error && caught.message ? caught.message : '退出失败';
+      setError(msg);
+      onNoticeRef.current?.(msg);
     }).finally(() => { setPending(false); });
+  }, [recovery, cancelPending, starting, pending, view.actions]);
+  // Automatically return to normal standing/locomotion as soon as recovery reaches stable-stand.
+  useEffect(() => {
+    if (!view.sessionActive || !view.actions.exit.enabled) {
+      autoExitedRef.current = false;
+      return;
+    }
+    if (pending || cancelPending || autoExitedRef.current) return;
+    autoExitedRef.current = true;
+    followUp('exit');
+  }, [view.sessionActive, view.actions.exit.enabled, pending, cancelPending, followUp]);
+  return {
+    view,
+    confirming: false,
+    pending,
+    starting,
+    cancelPending,
+    error,
+    clearError,
+    beginEnabled,
+    displayReason,
+    requestBegin: startRecovery,
+    dismiss: () => { },
+    confirm: startRecovery,
+    followUp,
   };
-  return { view, confirming: Boolean(recovery) && confirming, pending, starting, cancelPending, error, clearError, beginEnabled, displayReason, requestBegin, dismiss, confirm, followUp };
 }
 
 export function ControlScreen({
@@ -789,7 +823,6 @@ export function ControlScreen({
   const [inlineConnBusy, setInlineConnBusy] = useState(false);
   const [inlineConnMsg, setInlineConnMsg] = useState<string | null>(null);
   const [showTelemetry, setShowTelemetry] = useState(true);
-  const [gestureLibraryOpen, setGestureLibraryOpen] = useState(false);
   const [postureMenuOpen, setPostureMenuOpen] = useState(false);
   const g20StopGate = useRef(new G20IntentGate());
   const g20Gate = useRef(new G20IntentGate());
@@ -987,7 +1020,7 @@ export function ControlScreen({
     && fontScale <= 1.35
   );
   const hideNavigation = landscapeImmersiveStage && appActive && !leaving
-    && !inputSettingsOpen && !joystickSettingsOpen && !gestureLibraryOpen;
+    && !inputSettingsOpen && !joystickSettingsOpen;
   useEffect(() => {
     let current = true;
     void setControlNavigationHidden(hideNavigation).then(inset => {
@@ -1223,13 +1256,13 @@ export function ControlScreen({
   }, [fullScreenOverlayBlockingMotion, interruptInput, resetControls]);
   const previewControlsEnabled = __DEV__ && allowInteractionPreview && appActive && !leaving;
   const offlinePreview = !connected && runtimeState?.controlLink !== 'connected' && !(__DEV__ && developmentInput?.ready && !productionInput);
-  const controlsEnabled = !offlinePreview && !fullScreenOverlayBlockingMotion && !settingsMenuOpen && !statusCardOpen && !postureMenuOpen && !joystickSettingsOpen && !inputSettingsOpen && !gestureLibraryOpen && !operationInFlight && !visibleConfirmation && !selectingPolicy && (productionInput
+  const controlsEnabled = !offlinePreview && !fullScreenOverlayBlockingMotion && !settingsMenuOpen && !statusCardOpen && !postureMenuOpen && !joystickSettingsOpen && !inputSettingsOpen && !operationInFlight && !visibleConfirmation && !selectingPolicy && (productionInput
     ? connected && runtimeState?.controlLink !== 'disconnected' && (productionInput.touchReady ?? (canUseManualControl && productionInput.ready)) && appActive && !leaving
     : developmentInput
       ? __DEV__ && developmentInput.ready && appActive && !leaving
       : previewControlsEnabled);
   const previewAvailable = offlinePreview && !fullScreenOverlayBlockingMotion && appActive && !leaving && !settingsMenuOpen && !statusCardOpen && !joystickSettingsOpen
-    && !inputSettingsOpen && !gestureLibraryOpen && !postureMenuOpen && !operationInFlight && !visibleConfirmation && !selectingPolicy;
+    && !inputSettingsOpen && !postureMenuOpen && !operationInFlight && !visibleConfirmation && !selectingPolicy;
   const canRequestAutonomousTakeover = Boolean(
     connected
     && runtimeState?.controlLink === 'connected'
@@ -1237,7 +1270,7 @@ export function ControlScreen({
     && !leaving
     && !fullScreenOverlayBlockingMotion
     && !settingsMenuOpen && !statusCardOpen && !postureMenuOpen
-    && !joystickSettingsOpen && !inputSettingsOpen && !gestureLibraryOpen
+    && !joystickSettingsOpen && !inputSettingsOpen
     && !operationInFlight && !visibleConfirmation && !selectingPolicy
     && lingtuAutonomousSticky
     && !lingtuControl.state?.estopActive
@@ -1841,7 +1874,7 @@ export function ControlScreen({
   }, [closeSettingsMenu, revokeOperationIntent, startOperation, resetControls]);
   const physicalContext = useRef({ observingStop: false, observing: false, allowed: false, motion: false, offlinePreview: false, controlOwner: runtimeState?.controlOwner, generation: renderGeneration, runOperation, productionInput });
   const observingPhysicalStop = physicalAvailable && appActive && !leaving;
-  const observingPhysical = selectedInputSource === 'physical' && physicalAvailable && !inputSettingsOpen && !joystickSettingsOpen && !gestureLibraryOpen && appActive && !leaving;
+  const observingPhysical = selectedInputSource === 'physical' && physicalAvailable && !inputSettingsOpen && !joystickSettingsOpen && appActive && !leaving;
   physicalContext.current = {
     observingStop: observingPhysicalStop,
     observing: observingPhysical,
@@ -2308,10 +2341,6 @@ export function ControlScreen({
   const recoveryLabel = runtimeState?.recoveryMode?.selected ? '当前模式'
     : runtimeState?.recoveryMode?.status === 'available' ? '已配置'
       : runtimeState?.recoveryMode?.status === 'unavailable' ? '未就绪' : '未同步';
-  const openRecovery = () => {
-    physicalContext.current.allowed = false;
-    handleCancel(); revokeOperationIntent(); setGestureLibraryOpen(true);
-  };
   const renderImmersiveIntent = () => selectingPolicy ? <>
     <Pressable testID="control-mode-dismiss" accessibilityRole="button" accessibilityLabel="关闭模式菜单"
       onPress={revokeOperationIntent} style={styles.modeMenuDismiss} />
@@ -2492,8 +2521,12 @@ export function ControlScreen({
 
   const cameraHud = landscapeImmersiveStage && Boolean(videoProbeHost || videoPresentation && videoPresentation.phase !== 'unconfigured' || recovery || landscapeDocksExpanded !== undefined);
   cameraHudActiveRef.current = cameraHud;
-  const recoveryOperator = useRecoveryOperator(recovery, runtimeState, visibleConfirmation || selectingPolicy ? '请先确认或取消当前操作。' : null);
-  const closeRecovery = () => { handleCancel(); setGestureLibraryOpen(false); };
+  const recoveryOperator = useRecoveryOperator(
+    recovery,
+    runtimeState,
+    visibleConfirmation || selectingPolicy ? '请先确认或取消当前操作。' : null,
+    showHudNotice,
+  );
   const voiceChatHost = workspaceSettings?.connection?.host ?? videoProbeHost ?? null;
   const voiceChatConnected = immersiveConnectionReady
     || Boolean(workspaceSettings?.connection?.readonlyConnected)
@@ -2546,7 +2579,6 @@ export function ControlScreen({
       else if (jointTempOpen) setJointTempOpen(false);
       else if (speedLimitExpanded) setSpeedLimitExpanded(false);
       else if (leftCategory !== 'policy') setLeftCategory('policy');
-      else if (gestureLibraryOpen) closeRecovery();
       else if (joystickSettingsOpen) closeJoystickSettings();
       else if (inputSettingsOpen) closeInputSettings();
       else if (settingsMenuRef.current && settingsSubview !== 'tabs') leaveFirmwareSubview(() => {
@@ -2924,25 +2956,6 @@ export function ControlScreen({
       }
     }
   };
-  const recoveryPanel = recovery ? RobotRecoveryControls({
-    view: recoveryOperator.view,
-    displayReason: recoveryOperator.displayReason,
-    confirming: recoveryOperator.confirming,
-    pending: recoveryOperator.pending,
-    cancelPending: recoveryOperator.cancelPending,
-    canCancelStarting: recoveryOperator.starting,
-    error: recoveryOperator.error,
-    showActions: !cameraHud,
-    variant: cameraHud ? 'landscape' : 'portrait',
-    ink: cameraHud ? '#F2F2F2' : appearance.ink,
-    muted: cameraHud ? 'rgba(242, 242, 242, 0.78)' : appearance.secondary,
-    surface: cameraHud ? 'rgba(22, 22, 22, 0.92)' : appearance.surface,
-    line: cameraHud ? 'rgba(255, 255, 255, 0.16)' : 'transparent',
-    onRequestBegin: recoveryOperator.requestBegin,
-    onConfirm: recoveryOperator.confirm,
-    onDismiss: recoveryOperator.dismiss,
-    onFollowUp: recoveryOperator.followUp,
-  }) : null;
   const toggleDualCamera = () => {
     const next = !dualCameraEnabled;
     depthAutoEnabledDualRef.current = false;
@@ -3077,7 +3090,6 @@ export function ControlScreen({
   const turnStickSpec = { axis: 'x' as const, label: '转向', onActiveChange: offlinePreview ? (active: boolean) => previewTouchActive('turn', active) : (active: boolean) => touchActive('turn', active), onChange: offlinePreview ? handleOfflinePreviewTurn : productionInput || developmentInput ? handleTurn : ignoreLocalInput, onSample: !offlinePreview && productionInput ? handleTurn : undefined, testID: 'control-turn-stick' };
   const hudSettingsVisible = settingsMenuOpen || joystickSettingsOpen || Boolean(inputSettingsOpen && g20Controller);
   const activeHudSubview: ControlSettingsSubview = joystickSettingsOpen ? 'layout' : inputSettingsOpen && g20Controller ? 'input' : settingsSubview;
-  const showLandscapeRecovery = Boolean(cameraHud && recovery && (recoveryOperator.confirming || recoveryOperator.starting || recoveryOperator.error || recoveryOperator.view.sessionActive));
   const lastOpenSettingsSignalRef = useRef(0);
   useEffect(() => {
     const next = openSettingsSignal ?? 0;
@@ -4192,7 +4204,6 @@ export function ControlScreen({
       rearVideoReceiving: effectiveRearVideo?.phase === 'receiving',
       feedback: activeOperationFeedback,
       confirmation: renderImmersiveIntent(),
-      recovery: showLandscapeRecovery ? recoveryPanel : undefined,
     })}
   </View>;
 
@@ -4386,18 +4397,6 @@ export function ControlScreen({
     {renderImmersiveIntent()}
   </View>;
 
-  if (gestureLibraryOpen) return <SafeAreaView edges={['top', 'left', 'right', 'bottom']} style={[styles.safe, { backgroundColor: appearance.canvas }]} testID="control-gesture-library">
-    <View style={styles.gestureHeader}>
-      <Pressable testID="control-close-gestures" accessibilityRole="button" accessibilityLabel="返回控制页"
-        onPress={closeRecovery} style={styles.back}>
-        <Ionicons name="arrow-back" size={24} color={appearance.ink} />
-      </Pressable>
-      <Text accessibilityRole="header" style={[styles.title, { color: appearance.ink }]}>摔倒恢复</Text>
-    </View>
-    <View style={styles.gestureEmpty}>
-      <Text style={[styles.caption, { color: appearance.secondary }]}>{recoveryLabel}</Text>
-    </View>
-  </SafeAreaView>;
   if (joystickSettingsOpen && !cameraHud) return <SafeAreaView edges={['top', 'left', 'right', 'bottom']} style={[styles.safe, { backgroundColor: controlSetupAppearance.canvas }]}>
     <ControlSetupPage title="摇杆布局" onBack={closeJoystickSettings} header={isLandscape ? renderControlHeader(closeJoystickSettings) : undefined} media={{ presentation: video, surface: videoSurface, active: appActive && !leaving, onInterrupted: handleCancel }}>
       {renderLayoutEditor(false)}
@@ -4425,7 +4424,6 @@ export function ControlScreen({
           showsVerticalScrollIndicator={false}
           style={styles.scroll}
         >
-          {recoveryPanel}
           <View style={styles.header}>
             <Pressable
               accessibilityLabel="返回" accessibilityRole="button" onPress={handleBack}
@@ -4748,12 +4746,45 @@ export function ControlScreen({
                           <Text style={[styles.caption, { color: selected ? appearance.actionInk : colors.ink }]}>{option.label}</Text>
                         </Pressable>;
                       })}
-                      <Pressable testID="control-terrain-mode-recovery" accessibilityRole="button" accessibilityLabel="查看摔倒恢复"
-                        accessibilityHint={recoveryLabel} onPress={openRecovery}
-                        accessibilityState={{ selected: runtimeState?.recoveryMode?.selected === true }}
-                        style={[styles.terrainModeOption, { backgroundColor: colors.surfaceStrong, borderColor: appearance.border }]}>
-                        <Text style={[styles.caption, { color: colors.ink }]}>摔倒恢复</Text>
-                      </Pressable>
+                      {(() => {
+                        const portraitFollowUp = recoveryOperator.view.actions.exit.enabled
+                          ? 'exit' as const
+                          : (recoveryOperator.view.actions.cancel.enabled || recoveryOperator.starting)
+                            ? 'cancel' as const
+                            : null;
+                        const label = portraitFollowUp
+                          ? recoveryOperator.view.actions[portraitFollowUp].label
+                          : '摔倒恢复';
+                        const disabled = portraitFollowUp
+                          ? (portraitFollowUp === 'cancel' ? recoveryOperator.cancelPending : recoveryOperator.pending)
+                          : !recoveryOperator.beginEnabled;
+                        const active = Boolean(portraitFollowUp) || runtimeState?.recoveryMode?.selected === true;
+                        const hint = portraitFollowUp
+                          ? recoveryOperator.view.phaseLabel
+                          : (recoveryOperator.displayReason ?? recoveryOperator.view.actions.begin.reason ?? recoveryLabel);
+                        return <Pressable
+                          testID="control-terrain-mode-recovery"
+                          accessibilityRole="button"
+                          accessibilityLabel={label}
+                          accessibilityHint={hint}
+                          disabled={disabled}
+                          onPress={() => {
+                            if (portraitFollowUp) recoveryOperator.followUp(portraitFollowUp);
+                            else recoveryOperator.requestBegin();
+                          }}
+                          accessibilityState={{ disabled, selected: active }}
+                          style={[
+                            styles.terrainModeOption,
+                            {
+                              backgroundColor: active ? appearance.action : colors.surfaceStrong,
+                              borderColor: active ? appearance.blueInk : appearance.border,
+                              opacity: disabled ? 0.55 : 1,
+                            },
+                          ]}
+                        >
+                          <Text style={[styles.caption, { color: active ? appearance.actionInk : colors.ink }]}>{label}</Text>
+                        </Pressable>;
+                      })()}
                     </View>
                     <Text style={[styles.caption, { color: colors.muted }]} testID="control-terrain-mode-reason">{terrainModeBlockedReason}</Text>
                   </View>
@@ -4828,8 +4859,6 @@ export function ControlScreen({
 
 const styles = StyleSheet.create({
   safe: { flex: 1 },
-  gestureHeader: { flexDirection: 'row', alignItems: 'center', gap: 12, paddingHorizontal: 16, paddingTop: 8 },
-  gestureEmpty: { flex: 1, alignItems: 'center', justifyContent: 'center', gap: 12, padding: 24 },
   viewport: { flex: 1 },
   layoutEditor: { flex: 1, gap: 12, alignItems: 'center' },
   layoutEditorWide: { flexDirection: 'row', alignItems: 'stretch' },

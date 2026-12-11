@@ -2950,7 +2950,7 @@ function recoveryStatus(patch = {}) {
   };
 }
 
-test('one confirmed press enters recovery and a stable stand returns through Exit', async () => {
+test('one tap starts recovery directly without separate modal/panel and auto-exits on stable stand', async () => {
   const commands = [];
   const policies = [];
   const standing = { controlLink: 'connected', controlAuthority: 'held', posture: 'standing', motorState: 'enabled', speed: { linearMps: 0, lateralMps: 0, yawRps: 0, source: 'device' } };
@@ -2974,21 +2974,13 @@ test('one confirmed press enters recovery and a stable stand returns through Exi
   const dock = () => screen.find('control-hud-posture-recover');
   assert.equal(dock().props.disabled, false);
   assert.equal(dock().props.accessibilityLabel, '摔倒恢复');
-  assert.equal(screen.find('control-recovery-begin'), undefined);
+  assert.equal(screen.find('control-recovery-panel'), undefined, 'no separate floating recovery panel');
   assert.doesNotMatch(screen.copy, /进入恢复|使能恢复|摔倒起立|退出并回到运动/);
+  // Single tap immediately triggers enter -> enable -> start with zero confirmation dialog!
   dock().props.onPress();
-  screen.render();
-  assert.deepEqual(commands, []);
-  assert.match(screen.copy, /摔倒恢复会让机器狗从倒地姿态起身/);
-  assert.ok(screen.find('control-recovery-confirm-submit'));
-  assert.equal(screen.copy.includes('确认') && screen.copy.includes('返回'), true);
-  screen.find('control-recovery-confirm-dismiss').props.onPress();
-  screen.render();
-  assert.deepEqual(commands, []);
-  dock().props.onPress();
-  screen.render();
-  screen.find('control-recovery-confirm-submit').props.onPress();
   await screen.settle();
+  assert.equal(screen.find('control-recovery-confirm-submit'), undefined, 'no separate confirmation modal');
+  assert.equal(screen.find('control-recovery-panel'), undefined, 'no separate recovery overlay');
   assert.deepEqual(commands, ['enter', 'enable', 'start']);
   assert.deepEqual(policies, []);
   screen.render({ recovery: { ...recovery, status: recoveryStatus({ phase: 'getting-up', sessionSelected: true, heartbeatFresh: true }) } });
@@ -2997,9 +2989,8 @@ test('one confirmed press enters recovery and a stable stand returns through Exi
   dock().props.onPress();
   await screen.settle();
   assert.deepEqual(commands, ['enter', 'enable', 'start', 'cancel']);
+  // Reaching stable-stand automatically calls Exit to return to normal control without an extra tap!
   screen.render({ recovery: { ...recovery, status: recoveryStatus({ phase: 'stable-stand', sessionSelected: true, stableStand: true, locomotionAvailable: true, heartbeatFresh: true }) } });
-  assert.equal(dock().props.accessibilityLabel, '运动模式');
-  dock().props.onPress();
   await screen.settle();
   assert.deepEqual(commands.at(-1), 'exit');
   assert.deepEqual(policies, []);
@@ -3017,17 +3008,32 @@ test('one confirmed press enters recovery and a stable stand returns through Exi
   screen.unmount();
 });
 
-test('portrait recovery offers one button and does not open when the channel is absent', () => {
+test('portrait recovery triggers inline without opening a separate page or card', async () => {
   const standing = { controlLink: 'connected', controlAuthority: 'held', posture: 'sitting', motorState: 'disabled', speed: { linearMps: 0, lateralMps: 0, yawRps: 0, source: 'device' } };
+  const calls = [];
   const screen = mount({
     landscapeDocksExpanded: true,
     dev: false, connected: true, runtimeState: standing,
-    recovery: { status: recoveryStatus(), profile: recoveryProfile, onCommand: async () => { throw new Error('未确认，不应调用'); } },
+    recovery: {
+      status: recoveryStatus(),
+      profile: recoveryProfile,
+      onCommand: async command => {
+        calls.push(command);
+        if (command === 'enter') return recoveryStatus({ phase: 'selected', sessionSelected: true, heartbeatFresh: true });
+        if (command === 'enable') return recoveryStatus({ phase: 'enabled', sessionSelected: true, heartbeatFresh: true });
+        return recoveryStatus({ phase: 'getting-up', sessionSelected: true, heartbeatFresh: true });
+      },
+    },
   });
-  assert.equal(screen.find('control-recovery-begin').props.accessibilityState.disabled, false);
-  assert.match(screen.copy, /摔倒恢复/);
-  assert.equal(screen.find('control-hud-posture-recover'), undefined);
-  assert.doesNotMatch(screen.copy, /进入恢复|使能恢复|摔倒起立|退出并回到运动/);
+  assert.equal(screen.find('control-recovery-panel'), undefined, 'portrait must not show separate recovery card');
+  assert.equal(screen.find('control-gesture-library'), undefined);
+  const inlineBtn = screen.find('control-terrain-mode-recovery');
+  assert.equal(inlineBtn.props.disabled, false);
+  assert.equal(inlineBtn.props.accessibilityLabel, '摔倒恢复');
+  inlineBtn.props.onPress();
+  await screen.settle();
+  assert.equal(screen.find('control-gesture-library'), undefined, 'tapping must not open a separate recovery page');
+  assert.deepEqual(calls, ['enter', 'enable', 'start']);
   screen.unmount();
   const closed = mount({ landscapeDocksExpanded: true, dev: false, dimensions: { width: 844, height: 390, fontScale: 1 }, connected: true, runtimeState: standing });
   assert.equal(closed.find('control-hud-posture-recover'), undefined);
@@ -6411,7 +6417,7 @@ test('recovery cancel stays reachable and dispatches immediately while recovery 
     return idleStatus;
   };
 
-  // Landscape HUD path
+  // Landscape HUD path — single tap starts immediately!
   const screen = mount({
     dev: false,
     landscapeDocksExpanded: true,
@@ -6422,8 +6428,6 @@ test('recovery cancel stays reachable and dispatches immediately while recovery 
   });
   await screen.settle();
   screen.find('control-hud-posture-recover').props.onPress();
-  await screen.settle();
-  screen.find('control-recovery-confirm-submit').props.onPress();
   await screen.settle();
   assert.deepEqual(sent, ['enter', 'enable', 'start']);
 
@@ -6439,7 +6443,7 @@ test('recovery cancel stays reachable and dispatches immediately while recovery 
   await screen.settle();
   screen.unmount();
 
-  // Portrait path
+  // Portrait path — inline button starts immediately and flips to Cancel in place!
   sent.length = 0;
   const portrait = mount({
     dev: false,
@@ -6449,13 +6453,12 @@ test('recovery cancel stays reachable and dispatches immediately while recovery 
     recovery: { status: idleStatus, profile: recoveryProfile, onCommand },
   });
   await portrait.settle();
-  portrait.find('control-recovery-begin').props.onPress();
+  portrait.find('control-terrain-mode-recovery').props.onPress();
   await portrait.settle();
-  portrait.find('control-recovery-confirm-submit').props.onPress();
-  await portrait.settle();
-  const portraitCancel = portrait.find('control-recovery-cancel');
+  const portraitCancel = portrait.find('control-terrain-mode-recovery');
   assert.ok(portraitCancel);
   assert.equal(portraitCancel.props.disabled, false);
+  assert.equal(portraitCancel.props.accessibilityLabel, '取消恢复');
   portraitCancel.props.onPress();
   await portrait.settle();
   assert.deepEqual(sent, ['enter', 'enable', 'start', 'cancel']);
