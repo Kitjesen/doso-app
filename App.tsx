@@ -1296,21 +1296,27 @@ export default function App() {
     directEndpoint?.port,
   ]);
 
+  const robotOtaProfileRef = useRef(robotOtaProfile);
+  robotOtaProfileRef.current = robotOtaProfile;
+  const robotOtaBadgeKey = `${directEndpoint?.host ?? ''}|${robotOtaProfile?.deviceId ?? ''}|${robotOtaProfile?.model ?? ''}|${robotOtaProfile?.hardwareRevision ?? ''}|${robotOtaProfile?.currentVersion ?? ''}|${workspaceRobotVersion}`;
+
   useEffect(() => {
     let cancelled = false;
     if (!directEndpoint?.host) {
       setFirmwareUpdateBadge(null);
       return undefined;
     }
+    const profileSnapshot = robotOtaProfileRef.current;
     void fetchPublicStableFirmware({
-      model: robotOtaProfile?.model ?? 'THUNDER 01',
-      hardwareRevision: robotOtaProfile?.hardwareRevision,
+      model: profileSnapshot?.model ?? 'THUNDER 01',
+      hardwareRevision: profileSnapshot?.hardwareRevision,
     })
       .then((latest) => {
         if (cancelled || !latest) return;
-        if (robotOtaProfile) {
+        const liveProfile = robotOtaProfileRef.current;
+        if (liveProfile) {
           setFirmwareUpdateBadge(
-            isReleaseNewerThanRobot(latest.release, robotOtaProfile)
+            isReleaseNewerThanRobot(latest.release, liveProfile)
               ? `有新版本 v${latest.release.version}`
               : null,
           );
@@ -1329,7 +1335,7 @@ export default function App() {
       })
       .catch(() => undefined);
     return () => { cancelled = true; };
-  }, [directEndpoint?.host, robotOtaProfile, workspaceRobotVersion]);
+  }, [robotOtaBadgeKey, directEndpoint?.host, workspaceRobotVersion]);
 
   const handleEnterFirmwareSafeState = useCallback(async (
     onStep?: (step: SafePrepStep) => void,

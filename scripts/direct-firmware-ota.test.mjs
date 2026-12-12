@@ -1581,3 +1581,17 @@ test('selectNonConflictingGroupIds prevents duplicate installs on Select All and
     assert.equal(capturedTimeoutMs, 8000, 'native internetGet timeout must align with 8s catalog budget');
   }
 });
+
+test('FirmwareUpdateScreen prevents knownReleases -> refreshAll 429 loop and formats HTTP 429 cleanly', async () => {
+  assert.equal(formatDirectOtaError(new Error('检查固件失败 (429)')), '请求频繁，请稍后重试');
+  assert.equal(formatDirectOtaError(new Error('HTTP 429 Too Many Requests')), '请求频繁，请稍后重试');
+  const screenSrc = await readFile(new URL('../src/screens/FirmwareUpdateScreen.tsx', import.meta.url), 'utf8');
+  assert.match(screenSrc, /knownReleasesRef\s*=\s*useRef\(knownReleases\)/, 'reconcile callbacks must read knownReleases via ref');
+  assert.doesNotMatch(
+    screenSrc,
+    /useEffect\(\(\)\s*=>\s*\{\s*void refreshAll\(\);\s*\},\s*\[refreshAll\]\)/,
+    'initial refresh effect must not depend on refreshAll identity (prevents infinite 429 loop)',
+  );
+  assert.match(screenSrc, /inFlightCloudRefreshRef/, 'refreshCloud must deduplicate overlapping in-flight requests');
+  assert.match(screenSrc, /\[refreshTargetKey\]/, 'refresh effect must only re-run when target host actually changes');
+});

@@ -416,6 +416,7 @@ export function ControlScreen({
   const pendingSpeedLimitScaleRef = useRef<number | null>(null);
   const speedLimitRetryCountRef = useRef(0);
   const didSyncSpeedLimitOnConnectRef = useRef(false);
+  const initialSpeedSyncTargetPctRef = useRef<number | null>(null);
   const onChangeSpeedLimitScaleRef = useRef(onChangeSpeedLimitScale);
   onChangeSpeedLimitScaleRef.current = onChangeSpeedLimitScale;
   const speedModeRef = useRef(speedMode);
@@ -438,9 +439,13 @@ export function ControlScreen({
           try {
             await fn(nextScale);
             speedLimitRetryCountRef.current = 0;
+            if (initialSpeedSyncTargetPctRef.current !== null
+              && Math.abs(nextScale * 100 - initialSpeedSyncTargetPctRef.current) < 1) {
+              initialSpeedSyncTargetPctRef.current = null;
+            }
           } catch (caught) {
             const code = caught && typeof caught === 'object' && 'code' in caught ? String((caught as { code: unknown }).code) : '';
-            if (code === 'busy' && speedLimitRetryCountRef.current < 4 && pendingSpeedLimitScaleRef.current === null) {
+            if ((code === 'busy' || code === 'precondition') && speedLimitRetryCountRef.current < 8 && pendingSpeedLimitScaleRef.current === null) {
               speedLimitRetryCountRef.current += 1;
               retryScale = nextScale;
               break;
@@ -463,6 +468,7 @@ export function ControlScreen({
     void drain();
   }, []);
   const scheduleSpeedLimitScaleSync = useCallback((percent: number) => {
+    initialSpeedSyncTargetPctRef.current = null;
     if (!controlLinkConnected || !onChangeSpeedLimitScaleRef.current || speedModeRef.current === 'unsupported') return;
     const targetScale = clampSpeedLimitPercent(percent) / 100;
     speedLimitRetryCountRef.current = 0;
@@ -481,6 +487,7 @@ export function ControlScreen({
   useEffect(() => {
     if (!controlLinkConnected) {
       didSyncSpeedLimitOnConnectRef.current = false;
+      initialSpeedSyncTargetPctRef.current = null;
       pendingSpeedLimitScaleRef.current = null;
       speedLimitRetryCountRef.current = 0;
       return;
@@ -491,12 +498,23 @@ export function ControlScreen({
     if (!didSyncSpeedLimitOnConnectRef.current) {
       didSyncSpeedLimitOnConnectRef.current = true;
       if (localPct < robotPct) {
+        initialSpeedSyncTargetPctRef.current = localPct;
         flushSpeedLimitScaleSync(localPct / 100);
       } else if (robotPct < localPct) {
         setSpeedLimitPercent(robotPct);
         updateControlPrefs({ speedLimitPercent: robotPct });
       }
       return;
+    }
+    if (initialSpeedSyncTargetPctRef.current !== null) {
+      if (robotPct <= initialSpeedSyncTargetPctRef.current) {
+        initialSpeedSyncTargetPctRef.current = null;
+      } else if (!speedLimitSyncInFlightRef.current && speedLimitSyncTimerRef.current === null) {
+        flushSpeedLimitScaleSync(initialSpeedSyncTargetPctRef.current / 100);
+        return;
+      } else {
+        return;
+      }
     }
     if (!speedLimitSyncInFlightRef.current && speedLimitSyncTimerRef.current === null && robotPct !== localPct) {
       setSpeedLimitPercent(robotPct);

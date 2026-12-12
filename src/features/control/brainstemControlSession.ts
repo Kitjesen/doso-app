@@ -133,6 +133,7 @@ export class BrainstemControlSession {
   private lastNotifiedSpeed = { linearMps: 0, lateralMps: 0, yawRps: 0 };
   private currentSpeedMode: 'normal' | 'high' | 'unsupported' | null = null;
   private currentSpeedLimit: ControlSpeedLimitState | null = null;
+  private speedModeReading: Promise<void> | null = null;
   private bodyHeightStatus: BrainstemBodyHeightStatus | null = null;
   private bodyHeightUnsupported = false;
   private bodyHeightReading: Promise<void> | null = null;
@@ -383,7 +384,8 @@ export class BrainstemControlSession {
     return prevMode !== mode;
   }
 
-  async refreshSpeedMode(): Promise<void> {
+  async refreshSpeedMode(options?: { retryOnBusy?: boolean }): Promise<void> {
+    if (this.speedModeReading) return this.speedModeReading;
     if (!this.sessionId || !this.transport.getSpeedMode || this.retired) {
       if (this.sessionId && !this.transport.getSpeedMode && this.currentSpeedMode === null) {
         this.currentSpeedMode = 'unsupported';
@@ -391,26 +393,48 @@ export class BrainstemControlSession {
       }
       return;
     }
-    if (this.busy || this.reading || this.inputBusy || this.moving || this.pendingAction !== null
-      || this.auxPending.size > 0 || this.acquirePending !== null || this.state.leaseActive) return;
     const epoch = this.epoch;
     const id = this.sessionId;
-    try {
-      const snap = await this.trackAux(this.transport.getSpeedMode(id));
-      if (!this.valid(epoch) || this.sessionId !== id) return;
-      if (this.applySpeedLimitSnapshot(snap)) {
-        this.notify();
+    const retryDelays = options?.retryOnBusy ? [120, 250] : [];
+    const task = (async () => {
+      let attempt = 0;
+      while (true) {
+        if (this.readDone && options?.retryOnBusy) await this.readDone;
+        if (!this.valid(epoch) || this.sessionId !== id || this.currentSpeedMode === 'unsupported') return;
+        if (this.busy || this.reading || this.inputBusy || this.moving || this.pendingAction !== null
+          || this.auxPending.size > 0 || this.acquirePending !== null || this.state.leaseActive) {
+          if (attempt >= retryDelays.length) return;
+          await this.sleep(retryDelays[attempt++]);
+          continue;
+        }
+        try {
+          const snap = await this.trackAux(this.transport.getSpeedMode!(id));
+          if (!this.valid(epoch) || this.sessionId !== id) return;
+          if (this.applySpeedLimitSnapshot(snap)) {
+            this.notify();
+          }
+          return;
+        } catch (error) {
+          if (!this.valid(epoch) || this.sessionId !== id) return;
+          const code = error && typeof error === 'object' && 'code' in error ? String((error as { code: unknown }).code) : '';
+          if (code === 'busy') {
+            if (attempt < retryDelays.length) {
+              await this.sleep(retryDelays[attempt++]);
+              continue;
+            }
+            return;
+          }
+          if (code === 'unimplemented') {
+            this.currentSpeedMode = 'unsupported';
+            this.currentSpeedLimit = null;
+            this.notify();
+          }
+          return;
+        }
       }
-    } catch (error) {
-      if (!this.valid(epoch) || this.sessionId !== id) return;
-      const code = error && typeof error === 'object' && 'code' in error ? String((error as { code: unknown }).code) : '';
-      if (code === 'busy') return;
-      if (code === 'unimplemented' && this.currentSpeedMode !== 'unsupported') {
-        this.currentSpeedMode = 'unsupported';
-        this.currentSpeedLimit = null;
-        this.notify();
-      }
-    }
+    })();
+    this.speedModeReading = task;
+    try { await task; } finally { if (this.speedModeReading === task) this.speedModeReading = null; }
   }
   async setSpeedMode(mode: 'normal' | 'high', speedScale?: number): Promise<void> {
     const epoch = this.epoch;
@@ -958,8 +982,8 @@ export class BrainstemControlSession {
     if (activePolicySwitched && this.sessionId && this.transport.getSpeedMode && this.currentSpeedMode !== 'unsupported') {
       const targetSessionId = this.sessionId;
       queueMicrotask(() => {
-        if (!this.retired && this.sessionId === targetSessionId && !this.busy && !this.pendingAction && !this.state.leaseActive) {
-          void this.refreshSpeedMode();
+        if (!this.retired && this.sessionId === targetSessionId && !this.state.leaseActive) {
+          void this.refreshSpeedMode({ retryOnBusy: true });
         }
       });
     }
@@ -981,6 +1005,7 @@ export class BrainstemControlSession {
     this.measuredLatencyMs = null;
     this.currentSpeedMode = null;
     this.currentSpeedLimit = null;
+    this.speedModeReading = null;
     this.bodyHeightStatus = null;
     this.bodyHeightUnsupported = false;
     this.bodyHeightReading = null;
@@ -1015,6 +1040,7 @@ export class BrainstemControlSession {
     this.measuredLatencyMs = null;
     this.currentSpeedMode = null;
     this.currentSpeedLimit = null;
+    this.speedModeReading = null;
     this.bodyHeightStatus = null;
     this.bodyHeightUnsupported = false;
     this.bodyHeightReading = null;
@@ -1288,7 +1314,7 @@ export class BrainstemControlSession {
       }
       this.pendingAction = null; this.busy = false; this.apply(reply);
       if (action === 'switch-profile' && this.currentSpeedMode !== 'unsupported') {
-        void this.refreshSpeedMode();
+        void this.refreshSpeedMode({ retryOnBusy: true });
       }
     } catch (error) {
       if (dispatched) {
@@ -1474,21 +1500,29 @@ export class BrainstemControlSession {
         // Operator/screen +X points right; Brainstem body +Y is left and +Z is CCW.
         // When Brainstem reports active policy limits + robot-wide speed_scale, map full unscaled stick
         // to the active mode's policy limit so ControlScreen's speedLimitPercent scales linearly with zero double-scaling.
+        const activeProfile = this.currentProfile();
+        const activeTerrain = activeProfile ? terrainModeFromProfile(activeProfile).current : null;
         const sl = this.currentSpeedLimit;
         const serverAware = Boolean(sl && sl.serverScaleSupported && sl.scale > 0);
         const scaleDenom = serverAware ? sl!.scale : 1;
-        const linearScale = serverAware
+        const rawLinearScale = serverAware
           ? (this.currentSpeedMode === 'high' ? sl!.highVxMax : sl!.normalVxMax)
           : (this.currentSpeedMode === 'high' ? 2.5 : 1);
+        const normalStairsOrHeight = this.currentSpeedMode !== 'high'
+          && (activeTerrain === 'stairs' || this.bodyHeight.active);
+        const linearScale = normalStairsOrHeight
+          ? Math.min(rawLinearScale, 1.0)
+          : rawLinearScale;
+        const reverseScale = this.currentSpeedMode !== 'high' && activeTerrain === 'stairs'
+          ? Math.min(linearScale, 0.75)
+          : linearScale;
         const lateralScale = serverAware
           ? (sl!.effectiveVyMax / scaleDenom)
           : linearScale;
-        const activeProfile = this.currentProfile();
-        const activeTerrain = activeProfile ? terrainModeFromProfile(activeProfile).current : null;
         const yawScale = activeTerrain === 'spin'
           ? 9.5
           : (serverAware ? (sl!.effectiveYawMax / scaleDenom) : 1);
-        const forward = -input.drive.y * linearScale;
+        const forward = -input.drive.y * (input.drive.y > 0 ? reverseScale : linearScale);
         const lateral = -input.drive.x * lateralScale;
         const yawRate = -input.turn.x * yawScale;
         this.authorityTouched = true;
@@ -1598,6 +1632,7 @@ export class BrainstemControlSession {
     this.measuredLatencyMs = null;
     this.currentSpeedMode = null;
     this.currentSpeedLimit = null;
+    this.speedModeReading = null;
     this.bodyHeightStatus = null;
     this.bodyHeightUnsupported = false;
     this.bodyHeightReading = null;

@@ -858,6 +858,7 @@ export function formatDirectOtaError(raw: unknown): string {
   if (lower.includes('ota_job_already_active') || lower.includes('ota_upload_in_progress')) return '设备正在更新中';
   if (lower.includes('ota_authorization_required') || lower.includes('ota_admin_required')) return '设备未开启直连升级';
   if (lower.includes('public_firmware_not_found')) return '暂无可用固件';
+  if (lower.includes('(429)') || lower.includes('too many requests')) return '请求频繁，请稍后重试';
   if (lower.includes('abort') || lower.includes('timeout')) return '连接超时';
   if (
     lower.includes('internet_offline')

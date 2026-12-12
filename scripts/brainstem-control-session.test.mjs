@@ -2883,3 +2883,68 @@ test('robot-wide speedLimit scale syncs even while YunZhuo owns control and maps
     f.session.dispose();
   }
 });
+
+test('stairs Normal mode hard-caps forward to <=1.0 m/s and reverse to <=0.75 m/s even if robot advertises legacy vx_max=3.8', async () => {
+  const f = fixture();
+  let mode = 'normal';
+  let getSpeedCalls = 0;
+  f.transport.getSpeedMode = async () => {
+    getSpeedCalls += 1;
+    if (getSpeedCalls === 1) throw Object.assign(new Error('busy'), { code: 'busy' });
+    return {
+      speedMode: mode,
+      speedScale: 1.0,
+      serverScaleSupported: true,
+      normalVxMax: 3.8,
+      highVxMax: 3.8,
+      effectiveVxMax: 3.8,
+      effectiveVyMax: 1.0,
+      effectiveYawMax: 1.7,
+    };
+  };
+  f.transport.setSpeedMode = async (_id, nextMode) => {
+    mode = nextMode;
+    return {
+      ...f.reply({ leaseActive: false, principalVerified: true }),
+      speedMode: mode,
+      speedScale: 1.0,
+      serverScaleSupported: true,
+      normalVxMax: 3.8,
+      highVxMax: 3.8,
+      effectiveVxMax: 3.8,
+      effectiveVyMax: 1.0,
+      effectiveYawMax: 1.7,
+    };
+  };
+  try {
+    await f.session.connect(endpoint, 'doso-g20@robot');
+    f.set({ fsmKind: 'standing', motorOutputEnabled: true, owner: 'none', grpcLeaseActive: false });
+    f.transport.read = async () => ({
+      ...f.reply({ leaseActive: false, principalVerified: true }),
+      profile: { current: 'stairs', available: ['flat', 'stairs'], descriptions: ['平地', '楼梯'], currentDescription: '楼梯', activeModeId: 'stairs' },
+    });
+    await f.session.refresh();
+    await f.session.refreshSpeedMode({ retryOnBusy: true });
+    assert.equal(getSpeedCalls, 2, 'retryOnBusy must retry after transient busy error');
+
+    await f.session.acquire();
+    await f.session.drive({ x: 0, y: -1.0 });
+    const fwdInput = f.calls.filter(c => c[0] === 'input').at(-1);
+    assert.ok(Math.abs(fwdInput[1] - 1.0) < 1e-6, `stairs Normal forward must cap at 1.0 m/s, got ${fwdInput[1]}`);
+
+    await f.session.interrupt();
+    await f.session.acquire();
+    await f.session.drive({ x: 0, y: 1.0 });
+    const revInput = f.calls.filter(c => c[0] === 'input').at(-1);
+    assert.ok(Math.abs(revInput[1] - (-0.75)) < 1e-6, `stairs Normal reverse must cap at -0.75 m/s, got ${revInput[1]}`);
+
+    await f.session.interrupt();
+    await f.session.setSpeedMode('high', 1.0);
+    await f.session.acquire();
+    await f.session.drive({ x: 0, y: -1.0 });
+    const highInput = f.calls.filter(c => c[0] === 'input').at(-1);
+    assert.ok(Math.abs(highInput[1] - 3.8) < 1e-6, `stairs High forward must still allow 3.8 m/s, got ${highInput[1]}`);
+  } finally {
+    f.session.dispose();
+  }
+});

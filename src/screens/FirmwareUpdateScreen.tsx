@@ -327,10 +327,12 @@ export function FirmwareUpdateScreen({
   const [internalWizardStep, setInternalWizardStep] = useState<FirmwareWizardStep>('firmware');
   const headerControlledSteps = embedded && wizardStepProp !== undefined && typeof onWizardStepChange === 'function';
   const wizardStep = headerControlledSteps ? wizardStepProp : internalWizardStep;
+  const onWizardStepChangeRef = useRef(onWizardStepChange);
+  onWizardStepChangeRef.current = onWizardStepChange;
   const setWizardStep = useCallback((next: FirmwareWizardStep) => {
     setInternalWizardStep(next);
-    onWizardStepChange?.(next);
-  }, [onWizardStepChange]);
+    onWizardStepChangeRef.current?.(next);
+  }, []);
   const [checkingCloud, setCheckingCloud] = useState(true);
   const [cloudLatest, setCloudLatest] = useState<PublicFirmwareLatestPayload | null>(null);
   const [selectedGroupIds, setSelectedGroupIds] = useState<string[]>([]);
@@ -402,6 +404,8 @@ export function FirmwareUpdateScreen({
     }
     return Array.from(map.values());
   }, [cachedPackages, cloudLatest]);
+  const knownReleasesRef = useRef(knownReleases);
+  knownReleasesRef.current = knownReleases;
 
   useEffect(() => {
     if (robotHost) {
@@ -441,6 +445,7 @@ export function FirmwareUpdateScreen({
   const refreshAllSeqRef = useRef(0);
   const cloudRefreshSeqRef = useRef(0);
   const cloudTargetRef = useRef<{ model: string; hw: string } | null>(null);
+  const inFlightCloudRefreshRef = useRef<{ key: string; promise: Promise<void> } | null>(null);
   const otaTransferActive = pushing || serviceInitializing || safeStateBusy || Boolean(activeJob && !isTerminalOtaPhase(activeJob.phase));
   const otaTransferActiveRef = useRef(otaTransferActive);
   otaTransferActiveRef.current = otaTransferActive;
@@ -474,9 +479,14 @@ export function FirmwareUpdateScreen({
     profile?: RobotLocalOtaStatus['profile'] | null,
     releaseId?: string | null,
   ) => {
-    const seq = ++cloudRefreshSeqRef.current;
     const targetModel = (profile?.model?.trim() || DEFAULT_ROBOT_MODEL).toLowerCase();
     const targetHw = (profile?.hardwareRevision?.trim() || DEFAULT_ROBOT_HW_REV).toLowerCase();
+    const requestKey = `${targetModel}|${targetHw}|${releaseId ?? ''}`;
+    const existing = inFlightCloudRefreshRef.current;
+    if (existing && existing.key === requestKey) {
+      return existing.promise;
+    }
+    const seq = ++cloudRefreshSeqRef.current;
     const targetChanged = Boolean(
       cloudTargetRef.current
       && (cloudTargetRef.current.model !== targetModel || cloudTargetRef.current.hw !== targetHw),
@@ -488,31 +498,40 @@ export function FirmwareUpdateScreen({
     setCheckingCloud(true);
     setCloudError(null);
     setCloudOffline(false);
-    try {
-      const latest = await fetchPublicStableFirmware({
-        model: profile?.model,
-        hardwareRevision: profile?.hardwareRevision,
-        releaseId: releaseId ?? undefined,
-      });
-      if (!mountedRef.current || cloudRefreshSeqRef.current !== seq) return;
-      cloudTargetRef.current = { model: targetModel, hw: targetHw };
-      setCloudLatest(latest);
-      if (latest && !hasUserEditedSelectionRef.current) {
-        setSelectedGroupIds((prev) => (prev.length > 0 ? prev : [latest.release.releaseId]));
+    const promise = (async () => {
+      try {
+        const latest = await fetchPublicStableFirmware({
+          model: profile?.model,
+          hardwareRevision: profile?.hardwareRevision,
+          releaseId: releaseId ?? undefined,
+        });
+        if (!mountedRef.current || cloudRefreshSeqRef.current !== seq) return;
+        cloudTargetRef.current = { model: targetModel, hw: targetHw };
+        setCloudLatest(latest);
+        if (latest && !hasUserEditedSelectionRef.current) {
+          setSelectedGroupIds((prev) => (prev.length > 0 ? prev : [latest.release.releaseId]));
+        }
+      } catch (err) {
+        if (!mountedRef.current || cloudRefreshSeqRef.current !== seq) return;
+        const msg = formatDirectOtaError(err);
+        if (msg === '当前无外网连接' || msg === '连接超时') {
+          setCloudOffline(true);
+        } else {
+          if (targetChanged) {
+            cloudTargetRef.current = null;
+            setCloudLatest(null);
+          }
+          setCloudError(msg);
+        }
+      } finally {
+        if (inFlightCloudRefreshRef.current?.key === requestKey) {
+          inFlightCloudRefreshRef.current = null;
+        }
+        if (mountedRef.current && cloudRefreshSeqRef.current === seq) setCheckingCloud(false);
       }
-    } catch (err) {
-      if (!mountedRef.current || cloudRefreshSeqRef.current !== seq) return;
-      const msg = formatDirectOtaError(err);
-      if (msg === '当前无外网连接' || msg === '连接超时') {
-        setCloudOffline(true);
-      } else {
-        cloudTargetRef.current = null;
-        setCloudLatest(null);
-        setCloudError(msg);
-      }
-    } finally {
-      if (mountedRef.current && cloudRefreshSeqRef.current === seq) setCheckingCloud(false);
-    }
+    })();
+    inFlightCloudRefreshRef.current = { key: requestKey, promise };
+    return promise;
   }, []);
 
   const reconcileTerminalJobBatch = useCallback((
@@ -538,13 +557,13 @@ export function FirmwareUpdateScreen({
       setRobotError('设备地址变化，请确认后继续');
       return;
     }
-    const finishedLabel = formatDirectOtaJobStatusMessage(job, { knownReleases }).targetLabel;
+    const finishedLabel = formatDirectOtaJobStatusMessage(job, { knownReleases: knownReleasesRef.current }).targetLabel;
     const nextCompleted = finishedLabel && !pending.completedLabels.includes(finishedLabel)
       ? [...pending.completedLabels, finishedLabel]
       : pending.completedLabels;
     setCompletedBatchLabels(nextCompleted);
     void runPushBatchRef.current?.(pending.remaining, verifiedHost, nextCompleted);
-  }, [knownReleases]);
+  }, []);
 
   const reconcileMissingJob = useCallback((
     prevJobId: string,
@@ -573,7 +592,7 @@ export function FirmwareUpdateScreen({
               phase: 'succeeded',
               error: null,
             },
-            { knownReleases },
+            { knownReleases: knownReleasesRef.current },
           ).targetLabel;
           const nextCompleted = finishedLabel && !pending.completedLabels.includes(finishedLabel)
             ? [...pending.completedLabels, finishedLabel]
@@ -604,7 +623,7 @@ export function FirmwareUpdateScreen({
       setRobotError('升级结果未确认，请检查版本后重试');
     }
     return false; // Confirmed missing across >=2 observations; unlock UI while preserving pendingBatchRef.
-  }, [knownReleases]);
+  }, []);
 
   const refreshRobot = useCallback(async (
     overrideHost?: string | null,
@@ -793,9 +812,13 @@ export function FirmwareUpdateScreen({
     await cachePromise;
   }, [connectedOverrideHost, refreshCloud, refreshRobot, robotHost]);
 
+  const refreshAllRef = useRef(refreshAll);
+  refreshAllRef.current = refreshAll;
+  const refreshTargetKey = `${connectedOverrideHost ?? ''}|${robotHost ?? ''}`;
+
   useEffect(() => {
-    void refreshAll();
-  }, [refreshAll]);
+    void refreshAllRef.current();
+  }, [refreshTargetKey]);
 
   useEffect(() => {
     stopPolling();
