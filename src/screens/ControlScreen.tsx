@@ -16,6 +16,7 @@ import { isMediaGalleryAvailable, type MediaGalleryItem } from '../services/cont
 import { useRobotHardwareStatus } from '../features/control/useRobotHardwareStatus';
 import { BatteryAlertMonitor, playBatteryPureTone } from '../features/control/batteryAlertCue';
 import { useLingtuControl, type LingtuEstopOutcome } from '../features/control/useLingtuControl';
+import { useLingtuNavigation } from '../features/control/useLingtuNavigation';
 import { useRobotVoiceChat } from '../features/control/useRobotVoiceChat';
 import { clampBodyHeightM, clampSpeedLimitPercent, collectHudFaults, DEFAULT_THUNDER_GESTURES, projectHudGestures, scaleControlVector, type HudBodyHeightState, type HudCameraPosition, type HudForwardDirection, type HudGestureCategoryId, type HudGestureInput, type HudHeadlightMode, type HudJointModuleKind, type HudLeftCategory, type HudLegId } from '../components/controlHudModel';
 import { triggerControlHaptic } from '../utils/haptics';
@@ -725,6 +726,23 @@ export function ControlScreen({
     host: lingtuHost,
     onNotice: showHudNotice,
   });
+  const lingtuNavRobotPose = useMemo(() => {
+    const loc = lingtuControl.localization;
+    if (!loc || !loc.hasOdometry || loc.poseFresh === false || loc.x == null || loc.y == null) return null;
+    return { x: loc.x, y: loc.y, z: loc.z, yaw: loc.yaw };
+  }, [lingtuControl.localization]);
+  const lingtuNav = useLingtuNavigation({
+    available: lingtuControl.available,
+    appActive: appActive && !leaving,
+    origin: lingtuControl.origin,
+    mode: lingtuControl.state?.mode ?? null,
+    activeMapName: lingtuControl.state?.activeMap ?? null,
+    selectedMapName: null,
+    mapOpen: lingtuControl.pickingMap,
+    estopActive: Boolean(lingtuControl.estopActive),
+    robotPose: lingtuNavRobotPose,
+    onNotice: showHudNotice,
+  });
   lingtuPanelOpenRef.current = lingtuControl.panelOpen;
   lingtuAvailableRef.current = lingtuControl.available;
   lingtuHasTargetRef.current = Boolean(lingtuControl.origin);
@@ -741,8 +759,16 @@ export function ControlScreen({
     || (lingtuControl.origin && lastAutonomousOriginRef.current === lingtuControl.origin && !lingtuControl.state),
   );
   lingtuAutonomousRef.current = lingtuAutonomousSticky;
-  lingtuEstopRef.current = lingtuControl.onEstop;
-  lingtuTakeoverRef.current = lingtuControl.onManualTakeover;
+  lingtuEstopRef.current = () => {
+    void lingtuNav.emergencyStopNav('operator_estop');
+    return lingtuControl.onEstop();
+  };
+  lingtuTakeoverRef.current = () => {
+    if (lingtuNav.taskActive) {
+      void lingtuNav.cancelTask('operator_joystick_takeover');
+    }
+    return lingtuControl.onManualTakeover();
+  };
   const lingtuControlState = lingtuControl.controlState ?? lingtuControl.state?.controlState ?? null;
   const lingtuAvoidOwnsRobot = lingtuControlState?.owner === 'yunzhuo_avoid';
   useEffect(() => {
@@ -4110,6 +4136,58 @@ export function ControlScreen({
           ?? (runtimeState?.controlOwner === 'this-device' ? { label: '手机手控', tone: 'ok' as const } : null))
         : null,
       lingtuControlCue: lingtuControl.available ? lingtuControl.controlCue : null,
+      lingtuAvoidanceCue: lingtuControl.available ? lingtuNav.avoidanceCue : null,
+      lingtuNavTaskBar: lingtuControl.available && lingtuNav.taskActive ? (
+        <View style={styles.lingtuNavHudPill} testID="lingtu-hud-nav-task-pill">
+          <Pressable
+            accessibilityRole="button"
+            onPress={() => lingtuControl.setPickingMap(true)}
+            style={styles.lingtuNavHudMain}
+            testID="lingtu-hud-nav-open-map"
+          >
+            <View
+              style={[
+                styles.lingtuNavHudDot,
+                lingtuNav.navStatus?.taskState === 'PAUSED' && styles.lingtuNavHudDotPaused,
+              ]}
+            />
+            <Text numberOfLines={1} style={styles.lingtuNavHudText}>
+              {lingtuNav.navStatus?.taskState === 'PAUSED'
+                ? '导航已暂停'
+                : lingtuNav.navStatus?.remainingDistanceM != null
+                  ? `导航中 · 剩 ${lingtuNav.navStatus.remainingDistanceM.toFixed(1)} m`
+                  : '自主导航中'}
+            </Text>
+          </Pressable>
+          {lingtuNav.navStatus?.taskState === 'PAUSED' ? (
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => { void lingtuNav.resumeTask(); }}
+              style={({ pressed }) => [styles.lingtuNavHudBtn, pressed && styles.pressed]}
+              testID="lingtu-hud-nav-resume"
+            >
+              <Text style={styles.lingtuNavHudBtnText}>继续</Text>
+            </Pressable>
+          ) : (
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => { void lingtuNav.pauseTask(); }}
+              style={({ pressed }) => [styles.lingtuNavHudBtn, pressed && styles.pressed]}
+              testID="lingtu-hud-nav-pause"
+            >
+              <Text style={styles.lingtuNavHudBtnText}>暂停</Text>
+            </Pressable>
+          )}
+          <Pressable
+            accessibilityRole="button"
+            onPress={() => { void lingtuNav.cancelTask('operator_hud_cancel'); }}
+            style={({ pressed }) => [styles.lingtuNavHudCancelBtn, pressed && styles.pressed]}
+            testID="lingtu-hud-nav-cancel"
+          >
+            <Text style={styles.lingtuNavHudCancelText}>取消</Text>
+          </Pressable>
+        </View>
+      ) : null,
       lingtuLocalizationLabel: lingtuControl.localization?.label ?? null,
       lingtuLocalizationTone: lingtuControl.localization?.tone ?? 'idle',
       onToggleLingtuPanel: lingtuControl.available ? () => {
@@ -4142,6 +4220,7 @@ export function ControlScreen({
         <LingtuMapPickerModal
           accentTone={accentTone}
           controller={lingtuControl}
+          navController={lingtuNav}
           fullScreen
           maxHeight={effectiveSafeHeight}
           maxWidth={effectiveSafeWidth}
@@ -5033,4 +5112,33 @@ const styles = StyleSheet.create({
   referenceCornerLabel: { fontSize: 13, lineHeight: 18, fontWeight: '600' },
   referenceMap: { position: 'absolute', left: '4.5%', bottom: '4.5%', justifyContent: 'center', alignItems: 'center', elevation: 4, zIndex: 4 },
   referenceSettings: { position: 'absolute', right: '4.5%', bottom: '4.5%', justifyContent: 'center', alignItems: 'center', elevation: 4, zIndex: 4 },
+  lingtuNavHudPill: {
+    alignItems: 'center',
+    backgroundColor: 'rgba(18, 22, 28, 0.88)',
+    borderColor: 'rgba(52, 211, 153, 0.36)',
+    borderRadius: 999,
+    borderWidth: 1,
+    flexDirection: 'row',
+    gap: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+  },
+  lingtuNavHudMain: { alignItems: 'center', flexDirection: 'row', gap: 6, paddingRight: 4 },
+  lingtuNavHudDot: { backgroundColor: '#34D399', borderRadius: 4, height: 7, width: 7 },
+  lingtuNavHudDotPaused: { backgroundColor: '#F59E0B' },
+  lingtuNavHudText: { color: '#F2F2F2', fontSize: 11.5, fontWeight: '600' },
+  lingtuNavHudBtn: {
+    backgroundColor: 'rgba(52, 211, 153, 0.22)',
+    borderRadius: 999,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+  },
+  lingtuNavHudBtnText: { color: '#34D399', fontSize: 11, fontWeight: '700' },
+  lingtuNavHudCancelBtn: {
+    backgroundColor: 'rgba(239, 68, 68, 0.22)',
+    borderRadius: 999,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+  },
+  lingtuNavHudCancelText: { color: '#FCA5A5', fontSize: 11, fontWeight: '700' },
 });

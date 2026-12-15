@@ -267,6 +267,8 @@ export type ControlLandscapeHudProps = Readonly<{
   onToggleLingtuAvoid?: () => void;
   lingtuControlBadge?: Readonly<{ label: string; tone: 'ok' | 'warn' | 'error' | 'idle' }> | null;
   lingtuControlCue?: Readonly<{ label: string; tone: 'ok' | 'warn' | 'error' | 'idle' }> | null;
+  lingtuAvoidanceCue?: Readonly<{ label: string; tone: 'ok' | 'warn' | 'error' | 'muted' | 'idle' }> | null;
+  lingtuNavTaskBar?: ReactNode;
   lingtuLocalizationLabel?: string | null;
   lingtuLocalizationTone?: 'ok' | 'warn' | 'error' | 'idle';
   lingtuMapPickerOpen?: boolean;
@@ -746,6 +748,8 @@ export function controlLandscapeHud({
   onToggleLingtuAvoid,
   lingtuControlBadge = null,
   lingtuControlCue = null,
+  lingtuAvoidanceCue = null,
+  lingtuNavTaskBar = null,
   lingtuLocalizationLabel = null,
   lingtuLocalizationTone = 'idle',
   lingtuMapPickerOpen = false,
@@ -2027,7 +2031,7 @@ export function controlLandscapeHud({
               </View>
             </View>
 
-            {!voiceWingCompactTelemetry && (lingtuControlBadge || lingtuControlCue) ? (
+            {!voiceWingCompactTelemetry && (lingtuControlBadge || lingtuControlCue || lingtuAvoidanceCue) ? (
               <View style={[styles.microStatusRow, { gap: sp(6), marginTop: sp(4) }]} testID="control-hud-lingtu-state">
                 {lingtuControlBadge ? (
                   <View
@@ -2067,6 +2071,29 @@ export function controlLandscapeHud({
                   <View style={[styles.microTag, styles.microTagWarn]} testID="control-hud-lingtu-cue">
                     <Text numberOfLines={1} style={[styles.microTagText, { color: '#FDE68A', fontSize: Math.max(9.5, sp(10.5)), lineHeight: sp(13) }]}>
                       {lingtuControlCue.label}
+                    </Text>
+                  </View>
+                ) : null}
+                {lingtuAvoidanceCue ? (
+                  <View
+                    style={[
+                      styles.microTag,
+                      lingtuAvoidanceCue.tone === 'error' && styles.microTagDanger,
+                      lingtuAvoidanceCue.tone === 'warn' && styles.microTagWarn,
+                    ]}
+                    testID="control-hud-lingtu-avoidance"
+                  >
+                    <Text
+                      numberOfLines={1}
+                      style={[
+                        styles.microTagText,
+                        { fontSize: Math.max(9.5, sp(10.5)), lineHeight: sp(13) },
+                        lingtuAvoidanceCue.tone === 'ok' && { color: EMERALD_INK },
+                        lingtuAvoidanceCue.tone === 'error' && { color: '#FCA5A5' },
+                        lingtuAvoidanceCue.tone === 'warn' && { color: '#FDE68A' },
+                      ]}
+                    >
+                      {lingtuAvoidanceCue.label}
                     </Text>
                   </View>
                 ) : null}
@@ -2426,7 +2453,7 @@ export function controlLandscapeHud({
             - Driving HUD: single flex column strictly below topBarClearance & horizontally clear of left telemetry / voice wing / right PiP.
             - Modal / Floating Panel Open: active transient toasts anchor cleanly at bottom-center without obscuring modal headers or jumping panels. */}
         {!centerModalOpen ? (
-          (showAlertBanner || (visibleFeedback && !confirmation) || (hudNotice && !confirmation) || !activeMainFeedReceiving) ? (
+          (lingtuNavTaskBar || showAlertBanner || (visibleFeedback && !confirmation) || (hudNotice && !confirmation) || !activeMainFeedReceiving) ? (
             <View
               pointerEvents="box-none"
               style={[
@@ -2440,6 +2467,11 @@ export function controlLandscapeHud({
               ]}
               testID="control-hud-notice-stack"
             >
+              {lingtuNavTaskBar ? (
+                <View pointerEvents="box-none" testID="control-hud-lingtu-nav-task-bar">
+                  {lingtuNavTaskBar}
+                </View>
+              ) : null}
               {showAlertBanner && alertBanner ? (
                 <View
                   style={[

@@ -70,7 +70,7 @@ function createPlatformTransport(): LingtuControlTransport {
   return (method, url, jsonBody, timeoutMs, options) => {
     try {
       const host = new URL(url).hostname;
-      if (isPrivateLanOrLoopbackHost(host)) {
+      if (isPrivateLanOrLoopbackHost(host) && (method === 'GET' || method === 'POST')) {
         const signal = options?.signal;
         if (signal?.aborted) {
           return Promise.reject(new Error('lan_request_cancelled'));

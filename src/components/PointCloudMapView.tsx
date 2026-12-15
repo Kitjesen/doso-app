@@ -6,6 +6,41 @@ import {
   type LingtuMapPointCloud,
 } from '../services/lingtuControl';
 
+export type PointCloudInteractionMode = 'measure' | 'navigate' | 'relocalize';
+
+export type PointCloudPathOverlay = Readonly<{
+  points: readonly Readonly<{ x: number; y: number; z?: number | null }>[];
+  mode: 'preview' | 'active';
+}>;
+
+export type PointCloudGoalMarker = Readonly<{
+  x: number;
+  y: number;
+  z?: number | null;
+  yaw?: number | null;
+}>;
+
+export type PointCloudNoGoZone = Readonly<{
+  id: string;
+  name?: string;
+  points: readonly Readonly<{ x: number; y: number }>[];
+}>;
+
+export type PointCloudPoiMarker = Readonly<{
+  id: string;
+  name: string;
+  x: number;
+  y: number;
+  z?: number | null;
+}>;
+
+export type RelocalizePoseTarget = Readonly<{
+  x: number;
+  y: number;
+  z: number;
+  yaw: number;
+}>;
+
 export type PointCloudRobotPose = Readonly<{
   x: number;
   y: number;
@@ -29,7 +64,14 @@ export type PointCloudMapViewProps = Readonly<{
   backgroundColor?: string;
   /** Shifts optical projection center right so a docked left drawer never hides the map center. */
   viewportInsetLeft?: number;
+  interactionMode?: PointCloudInteractionMode;
+  plannedPath?: PointCloudPathOverlay | null;
+  goalMarker?: PointCloudGoalMarker | null;
+  noGoZones?: readonly PointCloudNoGoZone[];
+  pois?: readonly PointCloudPoiMarker[];
+  relocalizePose?: RelocalizePoseTarget | null;
   onPickPoint?: (picked: PickedPointCloudTarget | null) => void;
+  onRelocalizePoseChange?: (pose: RelocalizePoseTarget | null) => void;
   onRenderFailed?: (reason: string) => void;
 }>;
 
@@ -842,6 +884,13 @@ function buildPointCloudViewerHtml(bgHex = '#000000'): string {
     -webkit-user-select: none;
   }
   canvas { display: block; width: 100%; height: 100%; }
+  #navOverlay {
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+  }
   #axes {
     position: fixed;
     right: 12px;
@@ -854,12 +903,15 @@ function buildPointCloudViewerHtml(bgHex = '#000000'): string {
 </head>
 <body>
 <canvas id="c"></canvas>
+<canvas id="navOverlay"></canvas>
 <canvas id="axes"></canvas>
 <script>
 (function() {
   var BG_HEX = ${JSON.stringify(safeBg)};
   var BG_RGB = [${bgR}, ${bgG}, ${bgB}];
   var canvas = document.getElementById('c');
+  var navCanvas = document.getElementById('navOverlay');
+  var navCtx = navCanvas ? navCanvas.getContext('2d') : null;
   var axesCanvas = document.getElementById('axes');
   var axesCtx = axesCanvas ? axesCanvas.getContext('2d') : null;
   var state = {
@@ -877,6 +929,10 @@ function buildPointCloudViewerHtml(bgHex = '#000000'): string {
     targetPanX: 0,
     targetPanY: 0,
     targetInsetLeft: 0,
+    preset: 'iso',
+    interactionMode: 'measure',
+    navOverlay: null,
+    relocDraft: null,
     picked: null,
     dirty: true,
     gl: null,
@@ -1301,8 +1357,37 @@ function buildPointCloudViewerHtml(bgHex = '#000000'): string {
     }
   }
 
-  function pickAtClientPos(clientX, clientY) {
-    if (!state.scene || !state.verts) return;
+  function intersectPlaneZ(clientX, clientY, targetZ) {
+    if (!state.scene) return null;
+    var rect = canvas.getBoundingClientRect();
+    var dpr = Math.min(2, window.devicePixelRatio || 1);
+    var w = Math.max(1, Math.round(rect.width * dpr));
+    var h = Math.max(1, Math.round(rect.height * dpr));
+    var sx = (clientX - rect.left) * dpr;
+    var sy = (clientY - rect.top) * dpr;
+    var ndcX = (sx / w) * 2 - 1;
+    var ndcY = 1 - (sy / h) * 2;
+    var m = computeMvp(w, h).mvp;
+    var zVal = Number.isFinite(targetZ) ? targetZ : 0;
+    var a11 = m[0] - ndcX * m[3];
+    var a12 = m[4] - ndcX * m[7];
+    var b1 = ndcX * (m[11] * zVal + m[15]) - (m[8] * zVal + m[12]);
+    var a21 = m[1] - ndcY * m[3];
+    var a22 = m[5] - ndcY * m[7];
+    var b2 = ndcY * (m[11] * zVal + m[15]) - (m[9] * zVal + m[13]);
+    var det = a11 * a22 - a12 * a21;
+    if (Math.abs(det) < 1e-6) return null;
+    var ix = (b1 * a22 - b2 * a12) / det;
+    var iy = (a11 * b2 - a21 * b1) / det;
+    var cw = m[3] * ix + m[7] * iy + m[11] * zVal + m[15];
+    if (cw <= 0.1) return null;
+    var maxReach = Math.max(40, (state.scene.radius || 12) * 3.5);
+    if (Math.hypot(ix, iy) > maxReach) return null;
+    return { x: ix, y: iy, z: zVal };
+  }
+
+  function findBestPointHit(clientX, clientY) {
+    if (!state.scene || !state.verts) return null;
     var rect = canvas.getBoundingClientRect();
     var dpr = Math.min(2, window.devicePixelRatio || 1);
     var w = Math.max(1, Math.round(rect.width * dpr));
@@ -1330,7 +1415,6 @@ function buildPointCloudViewerHtml(bgHex = '#000000'): string {
       var dx = px - sx, dy = py - sy;
       var d2 = dx * dx + dy * dy;
       if (d2 < maxDistSq) {
-        // Depth-aware foreground preference: pick closer point when within hit cone, tie-break by 2D distance.
         if (cw < bestDepth - 0.18 || (Math.abs(cw - bestDepth) <= 0.18 && d2 < bestDistSq)) {
           bestDepth = cw;
           bestDistSq = d2;
@@ -1338,7 +1422,15 @@ function buildPointCloudViewerHtml(bgHex = '#000000'): string {
         }
       }
     }
-    var best = bestIdx >= 0 ? { x: verts[bestIdx], y: verts[bestIdx + 1], z: verts[bestIdx + 2] } : null;
+    return bestIdx >= 0 ? { x: verts[bestIdx], y: verts[bestIdx + 1], z: verts[bestIdx + 2] } : null;
+  }
+
+  function pickAtClientPos(clientX, clientY) {
+    if (!state.scene || !state.verts) return;
+    var best = findBestPointHit(clientX, clientY);
+    if (!best && state.interactionMode === 'navigate') {
+      best = intersectPlaneZ(clientX, clientY, 0);
+    }
     state.picked = best;
     if (hasGl) uploadOverlaysGl();
     markDirty();
@@ -1353,6 +1445,160 @@ function buildPointCloudViewerHtml(bgHex = '#000000'): string {
     } : { type: 'PICK', clear: true };
     if (window.ReactNativeWebView && window.ReactNativeWebView.postMessage) {
       window.ReactNativeWebView.postMessage(JSON.stringify(payload));
+    }
+  }
+
+  function drawNavOverlay(w, h, m) {
+    if (!navCanvas || !navCtx) return;
+    if (navCanvas.width !== w || navCanvas.height !== h) {
+      navCanvas.width = w;
+      navCanvas.height = h;
+    }
+    navCtx.clearRect(0, 0, w, h);
+    if (!state.scene) return;
+    var ov = state.navOverlay;
+    var dpr = Math.min(2, window.devicePixelRatio || 1);
+    var pOut = [0, 0, 0];
+
+    if (ov && ov.noGoZones && ov.noGoZones.length) {
+      for (var zi = 0; zi < ov.noGoZones.length; zi++) {
+        var zone = ov.noGoZones[zi];
+        var pts = zone && zone.points;
+        if (!pts || pts.length < 3) continue;
+        var sxSum = 0, sySum = 0, sxCnt = 0;
+        navCtx.beginPath();
+        var started = false;
+        for (var pi = 0; pi < pts.length; pi++) {
+          if (projectPtInto(m, pts[pi].x, pts[pi].y, 0.03, w, h, pOut)) {
+            if (!started) { navCtx.moveTo(pOut[0], pOut[1]); started = true; }
+            else navCtx.lineTo(pOut[0], pOut[1]);
+            sxSum += pOut[0]; sySum += pOut[1]; sxCnt++;
+          }
+        }
+        if (started) {
+          navCtx.closePath();
+          navCtx.fillStyle = 'rgba(239, 68, 68, 0.22)';
+          navCtx.fill();
+          navCtx.lineWidth = 1.5 * dpr;
+          navCtx.strokeStyle = 'rgba(248, 113, 113, 0.88)';
+          navCtx.stroke();
+          if (zone.name && sxCnt > 0) {
+            navCtx.font = '600 ' + Math.round(10 * dpr) + 'px system-ui, sans-serif';
+            navCtx.fillStyle = '#FCA5A5';
+            navCtx.textAlign = 'center';
+            navCtx.textBaseline = 'middle';
+            navCtx.fillText(zone.name, sxSum / sxCnt, sySum / sxCnt);
+          }
+        }
+      }
+    }
+
+    if (ov && ov.pois && ov.pois.length) {
+      navCtx.font = '600 ' + Math.round(10.5 * dpr) + 'px system-ui, sans-serif';
+      navCtx.textAlign = 'left';
+      navCtx.textBaseline = 'middle';
+      for (var k = 0; k < ov.pois.length; k++) {
+        var poi = ov.pois[k];
+        if (!projectPtInto(m, poi.x, poi.y, poi.z || 0.08, w, h, pOut)) continue;
+        var px = pOut[0], py = pOut[1];
+        navCtx.beginPath();
+        navCtx.arc(px, py, 7.5 * dpr, 0, Math.PI * 2);
+        navCtx.fillStyle = 'rgba(245, 158, 11, 0.24)';
+        navCtx.fill();
+        navCtx.beginPath();
+        navCtx.arc(px, py, 3.6 * dpr, 0, Math.PI * 2);
+        navCtx.fillStyle = '#FBBF24';
+        navCtx.fill();
+        navCtx.lineWidth = 1.2 * dpr;
+        navCtx.strokeStyle = '#FFFFFF';
+        navCtx.stroke();
+        if (poi.name) {
+          var tw = navCtx.measureText(poi.name).width;
+          var bx = px + 8 * dpr, by = py - 9 * dpr;
+          navCtx.fillStyle = 'rgba(12, 16, 22, 0.78)';
+          navCtx.fillRect(bx, by, tw + 10 * dpr, 18 * dpr);
+          navCtx.fillStyle = '#FEF3C7';
+          navCtx.fillText(poi.name, bx + 5 * dpr, py);
+        }
+      }
+    }
+
+    if (ov && ov.path && ov.path.length >= 2) {
+      var isPreview = ov.pathMode === 'preview';
+      navCtx.save();
+      navCtx.lineCap = 'round';
+      navCtx.lineJoin = 'round';
+      if (isPreview) navCtx.setLineDash([7 * dpr, 5 * dpr]);
+      navCtx.beginPath();
+      var pathStarted = false;
+      for (var j = 0; j < ov.path.length; j++) {
+        var wp = ov.path[j];
+        if (projectPtInto(m, wp.x, wp.y, wp.z || 0.08, w, h, pOut)) {
+          if (!pathStarted) { navCtx.moveTo(pOut[0], pOut[1]); pathStarted = true; }
+          else navCtx.lineTo(pOut[0], pOut[1]);
+        }
+      }
+      if (pathStarted) {
+        navCtx.strokeStyle = isPreview ? 'rgba(56, 189, 248, 0.28)' : 'rgba(16, 185, 129, 0.30)';
+        navCtx.lineWidth = 6 * dpr;
+        navCtx.stroke();
+        navCtx.strokeStyle = isPreview ? '#38BDF8' : '#10B981';
+        navCtx.lineWidth = 2.4 * dpr;
+        navCtx.stroke();
+      }
+      navCtx.restore();
+    }
+
+    if (ov && ov.goal && projectPtInto(m, ov.goal.x, ov.goal.y, ov.goal.z || 0.1, w, h, pOut)) {
+      var gx = pOut[0], gy = pOut[1];
+      navCtx.beginPath();
+      navCtx.arc(gx, gy, 11 * dpr, 0, Math.PI * 2);
+      navCtx.fillStyle = 'rgba(16, 185, 129, 0.25)';
+      navCtx.fill();
+      navCtx.beginPath();
+      navCtx.arc(gx, gy, 6 * dpr, 0, Math.PI * 2);
+      navCtx.fillStyle = '#10B981';
+      navCtx.fill();
+      navCtx.lineWidth = 2 * dpr;
+      navCtx.strokeStyle = '#FFFFFF';
+      navCtx.stroke();
+    }
+
+    var rp = state.relocDraft || (ov && ov.relocalizePose) || null;
+    if (rp && projectPtInto(m, rp.x, rp.y, rp.z || 0.12, w, h, pOut)) {
+      var rx = pOut[0], ry = pOut[1];
+      var arrowLen = Math.max(1.2, (state.scene.radius || 10) * 0.14);
+      var ax = rp.x + Math.cos(rp.yaw || 0) * arrowLen;
+      var ay = rp.y + Math.sin(rp.yaw || 0) * arrowLen;
+      navCtx.beginPath();
+      navCtx.arc(rx, ry, 10 * dpr, 0, Math.PI * 2);
+      navCtx.fillStyle = 'rgba(34, 211, 238, 0.28)';
+      navCtx.fill();
+      if (projectPtInto(m, ax, ay, rp.z || 0.12, w, h, pOut)) {
+        var tx = pOut[0], ty = pOut[1];
+        navCtx.beginPath();
+        navCtx.moveTo(rx, ry);
+        navCtx.lineTo(tx, ty);
+        navCtx.strokeStyle = '#22D3EE';
+        navCtx.lineWidth = 2.8 * dpr;
+        navCtx.stroke();
+        var ang = Math.atan2(ty - ry, tx - rx);
+        var hs = 8 * dpr;
+        navCtx.beginPath();
+        navCtx.moveTo(tx, ty);
+        navCtx.lineTo(tx - hs * Math.cos(ang - 0.45), ty - hs * Math.sin(ang - 0.45));
+        navCtx.lineTo(tx - hs * Math.cos(ang + 0.45), ty - hs * Math.sin(ang + 0.45));
+        navCtx.closePath();
+        navCtx.fillStyle = '#22D3EE';
+        navCtx.fill();
+      }
+      navCtx.beginPath();
+      navCtx.arc(rx, ry, 4.5 * dpr, 0, Math.PI * 2);
+      navCtx.fillStyle = '#22D3EE';
+      navCtx.fill();
+      navCtx.lineWidth = 1.6 * dpr;
+      navCtx.strokeStyle = '#FFFFFF';
+      navCtx.stroke();
     }
   }
 
@@ -1390,6 +1636,7 @@ function buildPointCloudViewerHtml(bgHex = '#000000'): string {
     var cam = computeMvp(w, h);
     if (hasGl) drawGl(w, h, cam);
     else draw2dFallback(w, h, cam);
+    drawNavOverlay(w, h, cam.mvp);
     drawAxesTriad(cam.view);
   }
 
@@ -1427,20 +1674,56 @@ function buildPointCloudViewerHtml(bgHex = '#000000'): string {
   var lastPinchMid = null;
   var tapCandidate = null;
   var lastTapTs = 0;
+  var relocDrag = null;
+
+  function emitRelocPose(rp) {
+    if (!rp || !state.scene) return;
+    if (window.ReactNativeWebView && window.ReactNativeWebView.postMessage) {
+      window.ReactNativeWebView.postMessage(JSON.stringify({
+        type: 'RELOCALIZE_POSE',
+        x: Number((rp.x + state.scene.cx).toFixed(2)),
+        y: Number((rp.y + state.scene.cy).toFixed(2)),
+        z: Number((rp.z + state.scene.floorZ).toFixed(2)),
+        yaw: Number((rp.yaw || 0).toFixed(3))
+      }));
+    }
+  }
 
   canvas.addEventListener('pointerdown', function(e) {
     canvas.setPointerCapture(e.pointerId);
     pointers.set(e.pointerId, { x: e.clientX, y: e.clientY, button: e.button, shift: e.shiftKey });
     if (pointers.size === 1) {
       tapCandidate = { x: e.clientX, y: e.clientY, moved: false };
+      if (state.interactionMode === 'relocalize' && e.button !== 2 && !e.shiftKey) {
+        var hit = findBestPointHit(e.clientX, e.clientY) || intersectPlaneZ(e.clientX, e.clientY, 0);
+        if (hit) {
+          var initYaw = state.relocDraft ? state.relocDraft.yaw : (state.scene && state.scene.robot && state.scene.robot.yaw != null ? state.scene.robot.yaw : 0);
+          relocDrag = { active: true, pointerId: e.pointerId, startClientX: e.clientX, startClientY: e.clientY, x: hit.x, y: hit.y, z: hit.z, yaw: initYaw };
+          state.relocDraft = { x: hit.x, y: hit.y, z: hit.z, yaw: initYaw };
+          markDirty();
+        }
+      }
     } else {
       tapCandidate = null;
+      relocDrag = null;
     }
   });
   canvas.addEventListener('pointermove', function(e) {
     if (!pointers.has(e.pointerId)) return;
     var prev = pointers.get(e.pointerId);
     pointers.set(e.pointerId, { x: e.clientX, y: e.clientY, button: prev.button, shift: e.shiftKey || prev.shift });
+    if (pointers.size === 1 && relocDrag && relocDrag.active && relocDrag.pointerId === e.pointerId) {
+      if (Math.hypot(e.clientX - relocDrag.startClientX, e.clientY - relocDrag.startClientY) > 6) {
+        if (tapCandidate) tapCandidate.moved = true;
+        var aim = intersectPlaneZ(e.clientX, e.clientY, relocDrag.z) || intersectPlaneZ(e.clientX, e.clientY, 0);
+        if (aim && Math.hypot(aim.x - relocDrag.x, aim.y - relocDrag.y) > 0.08) {
+          relocDrag.yaw = Math.atan2(aim.y - relocDrag.y, aim.x - relocDrag.x);
+          state.relocDraft = { x: relocDrag.x, y: relocDrag.y, z: relocDrag.z, yaw: relocDrag.yaw };
+          markDirty();
+        }
+      }
+      return;
+    }
     if (pointers.size === 1) {
       var dx = e.clientX - prev.x, dy = e.clientY - prev.y;
       if (tapCandidate && Math.hypot(e.clientX - tapCandidate.x, e.clientY - tapCandidate.y) > 6) {
@@ -1485,10 +1768,18 @@ function buildPointCloudViewerHtml(bgHex = '#000000'): string {
     }
   });
   function releasePointer(e) {
+    if (relocDrag && relocDrag.active && relocDrag.pointerId === e.pointerId && pointers.size === 1) {
+      emitRelocPose({ x: relocDrag.x, y: relocDrag.y, z: relocDrag.z, yaw: relocDrag.yaw });
+      relocDrag = null;
+      tapCandidate = null;
+      pointers.delete(e.pointerId);
+      return;
+    }
+    relocDrag = null;
     if (tapCandidate && !tapCandidate.moved && pointers.size === 1) {
       var now = Date.now();
-      if (now - lastTapTs < 280) {
-        window.__dosoPointCloud.reset('iso');
+      if (now - lastTapTs < 280 && state.interactionMode === 'measure') {
+        window.__dosoPointCloud.reset(state.preset || 'iso');
       } else {
         pickAtClientPos(e.clientX, e.clientY);
       }
@@ -1539,7 +1830,8 @@ function buildPointCloudViewerHtml(bgHex = '#000000'): string {
       }
     },
     setPreset: function(preset) {
-      state.targetPitch = preset === 'top' ? 1.54 : 0.62;
+      state.preset = preset === 'top' ? 'top' : 'iso';
+      state.targetPitch = state.preset === 'top' ? 1.54 : 0.62;
       markDirty();
     },
     setZoom: function(zoom) {
@@ -1550,13 +1842,30 @@ function buildPointCloudViewerHtml(bgHex = '#000000'): string {
       state.targetInsetLeft = Math.max(0, Number(px) || 0);
       markDirty();
     },
+    setInteractionMode: function(mode) {
+      state.interactionMode = mode === 'navigate' || mode === 'relocalize' ? mode : 'measure';
+      if (state.interactionMode !== 'relocalize') {
+        state.relocDraft = null;
+      }
+      markDirty();
+    },
+    setOverlay: function(overlay) {
+      state.navOverlay = overlay || null;
+      if (!overlay || !overlay.relocalizePose) {
+        state.relocDraft = null;
+      }
+      markDirty();
+    },
     reset: function(preset) {
+      var resolved = preset === 'top' || preset === 'iso' ? preset : (state.preset || 'iso');
+      state.preset = resolved;
       state.targetYaw = -0.68;
-      state.targetPitch = preset === 'top' ? 1.54 : 0.62;
+      state.targetPitch = resolved === 'top' ? 1.54 : 0.62;
       state.targetZoom = 1.0;
       state.targetPanX = 0;
       state.targetPanY = 0;
       state.picked = null;
+      state.relocDraft = null;
       if (hasGl) uploadOverlaysGl();
       markDirty();
       if (window.ReactNativeWebView && window.ReactNativeWebView.postMessage) {
@@ -1571,6 +1880,76 @@ function buildPointCloudViewerHtml(bgHex = '#000000'): string {
 </script>
 </body>
 </html>`;
+}
+
+type PackedNavOverlay = Readonly<{
+  path: readonly Readonly<{ x: number; y: number; z: number }>[];
+  pathMode: 'preview' | 'active';
+  goal: Readonly<{ x: number; y: number; z: number; yaw: number | null }> | null;
+  noGoZones: readonly Readonly<{ id: string; name: string; points: readonly Readonly<{ x: number; y: number }>[] }>[];
+  pois: readonly Readonly<{ id: string; name: string; x: number; y: number; z: number }>[];
+  relocalizePose: RelocalizePoseTarget | null;
+}>;
+
+function packNavOverlayForScene(
+  scene: PackedCloudScene,
+  input: {
+    plannedPath?: PointCloudPathOverlay | null;
+    goalMarker?: PointCloudGoalMarker | null;
+    noGoZones?: readonly PointCloudNoGoZone[];
+    pois?: readonly PointCloudPoiMarker[];
+    relocalizePose?: RelocalizePoseTarget | null;
+  },
+): PackedNavOverlay | null {
+  const path = input.plannedPath?.points
+    ? input.plannedPath.points.map(p => ({
+        x: Number((p.x - scene.cx).toFixed(3)),
+        y: Number((p.y - scene.cy).toFixed(3)),
+        z: Number((((typeof p.z === 'number' && Number.isFinite(p.z) ? p.z : scene.floorZ) - scene.floorZ) + 0.06).toFixed(3)),
+      }))
+    : [];
+  const goal = input.goalMarker && Number.isFinite(input.goalMarker.x) && Number.isFinite(input.goalMarker.y)
+    ? {
+        x: Number((input.goalMarker.x - scene.cx).toFixed(3)),
+        y: Number((input.goalMarker.y - scene.cy).toFixed(3)),
+        z: Number((((typeof input.goalMarker.z === 'number' && Number.isFinite(input.goalMarker.z) ? input.goalMarker.z : scene.floorZ) - scene.floorZ) + 0.08).toFixed(3)),
+        yaw: typeof input.goalMarker.yaw === 'number' && Number.isFinite(input.goalMarker.yaw) ? input.goalMarker.yaw : null,
+      }
+    : null;
+  const noGoZones = (input.noGoZones ?? []).map(zone => ({
+    id: zone.id,
+    name: zone.name ?? '',
+    points: zone.points.map(pt => ({
+      x: Number((pt.x - scene.cx).toFixed(3)),
+      y: Number((pt.y - scene.cy).toFixed(3)),
+    })),
+  }));
+  const pois = (input.pois ?? []).map(poi => ({
+    id: poi.id,
+    name: poi.name,
+    x: Number((poi.x - scene.cx).toFixed(3)),
+    y: Number((poi.y - scene.cy).toFixed(3)),
+    z: Number((((typeof poi.z === 'number' && Number.isFinite(poi.z) ? poi.z : scene.floorZ) - scene.floorZ) + 0.08).toFixed(3)),
+  }));
+  const relocalizePose = input.relocalizePose && Number.isFinite(input.relocalizePose.x) && Number.isFinite(input.relocalizePose.y)
+    ? {
+        x: Number((input.relocalizePose.x - scene.cx).toFixed(3)),
+        y: Number((input.relocalizePose.y - scene.cy).toFixed(3)),
+        z: Number((((Number.isFinite(input.relocalizePose.z) ? input.relocalizePose.z : scene.floorZ) - scene.floorZ) + 0.1).toFixed(3)),
+        yaw: Number.isFinite(input.relocalizePose.yaw) ? input.relocalizePose.yaw : 0,
+      }
+    : null;
+  if (path.length === 0 && !goal && noGoZones.length === 0 && pois.length === 0 && !relocalizePose) {
+    return null;
+  }
+  return {
+    path,
+    pathMode: input.plannedPath?.mode ?? 'active',
+    goal,
+    noGoZones,
+    pois,
+    relocalizePose,
+  };
 }
 
 function packRobotPoseForScene(
@@ -1601,7 +1980,10 @@ function WebPointCloudCanvas({
   resetToken,
   backgroundColor = '#000000',
   viewportInsetLeft = 0,
+  interactionMode = 'measure',
+  overlay = null,
   onPickPoint,
+  onRelocalizePoseChange,
 }: {
   scene: PackedCloudScene;
   robot: PackedCloudScene['robot'];
@@ -1610,18 +1992,28 @@ function WebPointCloudCanvas({
   resetToken: number;
   backgroundColor?: string;
   viewportInsetLeft?: number;
+  interactionMode?: PointCloudInteractionMode;
+  overlay?: PackedNavOverlay | null;
   onPickPoint?: (picked: PickedPointCloudTarget | null) => void;
+  onRelocalizePoseChange?: (pose: RelocalizePoseTarget | null) => void;
 }) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const cameraRef = useRef({ yaw: -0.68, pitch: cameraPreset === 'top' ? 1.54 : 0.62, zoom: 1.0, panX: 0, panY: 0 });
   const pickedRef = useRef<{ x: number; y: number; z: number } | null>(null);
+  const relocDraftRef = useRef<RelocalizePoseTarget | null>(null);
   const robotRef = useRef<PackedCloudScene['robot']>(robot);
   robotRef.current = robot;
-  const dragRef = useRef<{ active: boolean; startX: number; startY: number; x: number; y: number; moved: boolean; pan: boolean }>({
-    active: false, startX: 0, startY: 0, x: 0, y: 0, moved: false, pan: false,
+  const overlayRef = useRef<PackedNavOverlay | null>(overlay);
+  overlayRef.current = overlay;
+  const interactionModeRef = useRef<PointCloudInteractionMode>(interactionMode);
+  interactionModeRef.current = interactionMode;
+  const dragRef = useRef<{ active: boolean; startX: number; startY: number; x: number; y: number; moved: boolean; pan: boolean; reloc: boolean }>({
+    active: false, startX: 0, startY: 0, x: 0, y: 0, moved: false, pan: false, reloc: false,
   });
   const onPickRef = useRef(onPickPoint);
   onPickRef.current = onPickPoint;
+  const onRelocRef = useRef(onRelocalizePoseChange);
+  onRelocRef.current = onRelocalizePoseChange;
   const scheduleDrawRef = useRef<(() => void) | null>(null);
   const cameraPresetRef = useRef(cameraPreset);
   cameraPresetRef.current = cameraPreset;
@@ -1669,8 +2061,10 @@ function WebPointCloudCanvas({
   }, [zoomLevel]);
 
   useEffect(() => {
+    if (interactionMode !== 'relocalize') relocDraftRef.current = null;
+    if (!overlay?.relocalizePose) relocDraftRef.current = null;
     scheduleDrawRef.current?.();
-  }, [backgroundColor, viewportInsetLeft]);
+  }, [backgroundColor, viewportInsetLeft, overlay, interactionMode]);
 
   const unpacked = useMemo(() => {
     const inv = 1 / scene.scale;
@@ -1947,6 +2341,135 @@ function WebPointCloudCanvas({
         }
       }
 
+      // Navigation overlays (no-go polygons, POIs, planned path, goal pin, relocalize yaw arrow)
+      const ov = overlayRef.current;
+      if (ov) {
+        for (const zone of ov.noGoZones) {
+          if (zone.points.length < 3) continue;
+          ctx.beginPath();
+          let started = false;
+          let sxSum = 0;
+          let sySum = 0;
+          let sxCnt = 0;
+          for (const pt of zone.points) {
+            if (projectInto(mvp, pt.x, pt.y, 0.03, w, h, ptOut)) {
+              if (!started) { ctx.moveTo(ptOut[0], ptOut[1]); started = true; }
+              else ctx.lineTo(ptOut[0], ptOut[1]);
+              sxSum += ptOut[0];
+              sySum += ptOut[1];
+              sxCnt += 1;
+            }
+          }
+          if (started) {
+            ctx.closePath();
+            ctx.fillStyle = 'rgba(239, 68, 68, 0.22)';
+            ctx.fill();
+            ctx.lineWidth = 1.5 * dpr;
+            ctx.strokeStyle = 'rgba(248, 113, 113, 0.88)';
+            ctx.stroke();
+            if (zone.name && sxCnt > 0) {
+              ctx.font = `600 ${Math.round(10 * dpr)}px system-ui, sans-serif`;
+              ctx.fillStyle = '#FCA5A5';
+              ctx.textAlign = 'center';
+              ctx.textBaseline = 'middle';
+              ctx.fillText(zone.name, sxSum / sxCnt, sySum / sxCnt);
+            }
+          }
+        }
+
+        ctx.font = `600 ${Math.round(10.5 * dpr)}px system-ui, sans-serif`;
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        for (const poi of ov.pois) {
+          if (!projectInto(mvp, poi.x, poi.y, poi.z, w, h, ptOut)) continue;
+          const px = ptOut[0], py = ptOut[1];
+          ctx.beginPath();
+          ctx.arc(px, py, 7.5 * dpr, 0, Math.PI * 2);
+          ctx.fillStyle = 'rgba(245, 158, 11, 0.24)';
+          ctx.fill();
+          ctx.beginPath();
+          ctx.arc(px, py, 3.6 * dpr, 0, Math.PI * 2);
+          ctx.fillStyle = '#FBBF24';
+          ctx.fill();
+          ctx.lineWidth = 1.2 * dpr;
+          ctx.strokeStyle = '#FFFFFF';
+          ctx.stroke();
+          if (poi.name) {
+            const tw = ctx.measureText(poi.name).width;
+            ctx.fillStyle = 'rgba(12, 16, 22, 0.78)';
+            ctx.fillRect(px + 8 * dpr, py - 9 * dpr, tw + 10 * dpr, 18 * dpr);
+            ctx.fillStyle = '#FEF3C7';
+            ctx.fillText(poi.name, px + 13 * dpr, py);
+          }
+        }
+
+        if (ov.path.length >= 2) {
+          const isPreview = ov.pathMode === 'preview';
+          ctx.save();
+          ctx.lineCap = 'round';
+          ctx.lineJoin = 'round';
+          if (isPreview) ctx.setLineDash([7 * dpr, 5 * dpr]);
+          ctx.beginPath();
+          let started = false;
+          for (const wp of ov.path) {
+            if (projectInto(mvp, wp.x, wp.y, wp.z, w, h, ptOut)) {
+              if (!started) { ctx.moveTo(ptOut[0], ptOut[1]); started = true; }
+              else ctx.lineTo(ptOut[0], ptOut[1]);
+            }
+          }
+          if (started) {
+            ctx.strokeStyle = isPreview ? 'rgba(56, 189, 248, 0.28)' : 'rgba(16, 185, 129, 0.30)';
+            ctx.lineWidth = 6 * dpr;
+            ctx.stroke();
+            ctx.strokeStyle = isPreview ? '#38BDF8' : '#10B981';
+            ctx.lineWidth = 2.4 * dpr;
+            ctx.stroke();
+          }
+          ctx.restore();
+        }
+
+        if (ov.goal && projectInto(mvp, ov.goal.x, ov.goal.y, ov.goal.z, w, h, ptOut)) {
+          const gx = ptOut[0], gy = ptOut[1];
+          ctx.beginPath();
+          ctx.arc(gx, gy, 11 * dpr, 0, Math.PI * 2);
+          ctx.fillStyle = 'rgba(16, 185, 129, 0.25)';
+          ctx.fill();
+          ctx.beginPath();
+          ctx.arc(gx, gy, 6 * dpr, 0, Math.PI * 2);
+          ctx.fillStyle = '#10B981';
+          ctx.fill();
+          ctx.lineWidth = 2 * dpr;
+          ctx.strokeStyle = '#FFFFFF';
+          ctx.stroke();
+        }
+      }
+
+      const activeReloc = relocDraftRef.current ?? overlayRef.current?.relocalizePose ?? null;
+      if (activeReloc && projectInto(mvp, activeReloc.x, activeReloc.y, activeReloc.z, w, h, ptOut)) {
+        const rx = ptOut[0], ry = ptOut[1];
+        const arrowLen = Math.max(1.2, scene.radius * 0.14);
+        ctx.beginPath();
+        ctx.arc(rx, ry, 10 * dpr, 0, Math.PI * 2);
+        ctx.fillStyle = 'rgba(34, 211, 238, 0.28)';
+        ctx.fill();
+        if (projectInto(mvp, activeReloc.x + Math.cos(activeReloc.yaw) * arrowLen, activeReloc.y + Math.sin(activeReloc.yaw) * arrowLen, activeReloc.z, w, h, ptOut)) {
+          const tx = ptOut[0], ty = ptOut[1];
+          ctx.beginPath();
+          ctx.moveTo(rx, ry);
+          ctx.lineTo(tx, ty);
+          ctx.strokeStyle = '#22D3EE';
+          ctx.lineWidth = 2.8 * dpr;
+          ctx.stroke();
+        }
+        ctx.beginPath();
+        ctx.arc(rx, ry, 4.5 * dpr, 0, Math.PI * 2);
+        ctx.fillStyle = '#22D3EE';
+        ctx.fill();
+        ctx.lineWidth = 1.6 * dpr;
+        ctx.strokeStyle = '#FFFFFF';
+        ctx.stroke();
+      }
+
       // Live-rotating uncaptioned XYZ orientation triad at bottom-right
       const tCx = w - 34 * dpr;
       const tCy = h - 46 * dpr;
@@ -1984,7 +2507,33 @@ function WebPointCloudCanvas({
     };
     scheduleDrawRef.current = scheduleDraw;
 
-    const pickAt = (clientX: number, clientY: number) => {
+    const intersectPlaneZ = (clientX: number, clientY: number, targetZ: number) => {
+      const rect = canvas.getBoundingClientRect();
+      const dpr = Math.min(2, typeof window !== 'undefined' ? (window.devicePixelRatio || 1) : 1);
+      const w = Math.max(1, Math.round(rect.width * dpr));
+      const h = Math.max(1, Math.round(rect.height * dpr));
+      const sx = (clientX - rect.left) * dpr;
+      const sy = (clientY - rect.top) * dpr;
+      const ndcX = (sx / w) * 2 - 1;
+      const ndcY = 1 - (sy / h) * 2;
+      const { mvp } = computeMvp(w, h, dpr);
+      const zVal = Number.isFinite(targetZ) ? targetZ : 0;
+      const a11 = mvp[0] - ndcX * mvp[3];
+      const a12 = mvp[4] - ndcX * mvp[7];
+      const b1 = ndcX * (mvp[11] * zVal + mvp[15]) - (mvp[8] * zVal + mvp[12]);
+      const a21 = mvp[1] - ndcY * mvp[3];
+      const a22 = mvp[5] - ndcY * mvp[7];
+      const b2 = ndcY * (mvp[11] * zVal + mvp[15]) - (mvp[9] * zVal + mvp[13]);
+      const det = a11 * a22 - a12 * a21;
+      if (Math.abs(det) < 1e-6) return null;
+      const ix = (b1 * a22 - b2 * a12) / det;
+      const iy = (a11 * b2 - a21 * b1) / det;
+      const cw = mvp[3] * ix + mvp[7] * iy + mvp[11] * zVal + mvp[15];
+      if (cw <= 0.1 || Math.hypot(ix, iy) > Math.max(40, scene.radius * 3.5)) return null;
+      return { x: ix, y: iy, z: zVal };
+    };
+
+    const findBestHit = (clientX: number, clientY: number) => {
       const rect = canvas.getBoundingClientRect();
       const dpr = Math.min(2, typeof window !== 'undefined' ? (window.devicePixelRatio || 1) : 1);
       const w = Math.max(1, Math.round(rect.width * dpr));
@@ -2020,7 +2569,14 @@ function WebPointCloudCanvas({
           }
         }
       }
-      const best = bestIdx >= 0 ? { x: coords[bestIdx], y: coords[bestIdx + 1], z: coords[bestIdx + 2] } : null;
+      return bestIdx >= 0 ? { x: coords[bestIdx], y: coords[bestIdx + 1], z: coords[bestIdx + 2] } : null;
+    };
+
+    const pickAt = (clientX: number, clientY: number) => {
+      let best = findBestHit(clientX, clientY);
+      if (!best && interactionModeRef.current === 'navigate') {
+        best = intersectPlaneZ(clientX, clientY, 0);
+      }
       pickedRef.current = best;
       scheduleDraw();
       if (best) {
@@ -2040,6 +2596,18 @@ function WebPointCloudCanvas({
 
     scheduleDraw();
     const onDown = (e: PointerEvent) => {
+      const isReloc = interactionModeRef.current === 'relocalize' && e.button !== 2 && !e.shiftKey;
+      let startedReloc = false;
+      if (isReloc) {
+        const hit = findBestHit(e.clientX, e.clientY) ?? intersectPlaneZ(e.clientX, e.clientY, 0);
+        if (hit) {
+          const liveRobot = robotRef.current ?? scene.robot;
+          const initYaw = relocDraftRef.current?.yaw ?? liveRobot?.yaw ?? 0;
+          relocDraftRef.current = { x: hit.x, y: hit.y, z: hit.z, yaw: initYaw };
+          startedReloc = true;
+          scheduleDraw();
+        }
+      }
       dragRef.current = {
         active: true,
         startX: e.clientX,
@@ -2048,6 +2616,7 @@ function WebPointCloudCanvas({
         y: e.clientY,
         moved: false,
         pan: e.button === 2 || e.shiftKey,
+        reloc: startedReloc,
       };
     };
     const onMove = (e: PointerEvent) => {
@@ -2059,6 +2628,19 @@ function WebPointCloudCanvas({
       }
       dragRef.current.x = e.clientX;
       dragRef.current.y = e.clientY;
+      if (dragRef.current.reloc && relocDraftRef.current) {
+        if (dragRef.current.moved) {
+          const aim = intersectPlaneZ(e.clientX, e.clientY, relocDraftRef.current.z) ?? intersectPlaneZ(e.clientX, e.clientY, 0);
+          if (aim && Math.hypot(aim.x - relocDraftRef.current.x, aim.y - relocDraftRef.current.y) > 0.08) {
+            relocDraftRef.current = {
+              ...relocDraftRef.current,
+              yaw: Math.atan2(aim.y - relocDraftRef.current.y, aim.x - relocDraftRef.current.x),
+            };
+            scheduleDraw();
+          }
+        }
+        return;
+      }
       if (dragRef.current.pan) {
         const ps = scene.radius * 0.0032 * cameraRef.current.zoom;
         const sy = Math.sin(cameraRef.current.yaw);
@@ -2072,10 +2654,19 @@ function WebPointCloudCanvas({
       scheduleDraw();
     };
     const onUp = (e: PointerEvent) => {
-      if (dragRef.current.active && !dragRef.current.moved) {
+      if (dragRef.current.active && dragRef.current.reloc && relocDraftRef.current) {
+        const rp = relocDraftRef.current;
+        onRelocRef.current?.({
+          x: Number((rp.x + scene.cx).toFixed(2)),
+          y: Number((rp.y + scene.cy).toFixed(2)),
+          z: Number((rp.z + scene.floorZ).toFixed(2)),
+          yaw: Number(rp.yaw.toFixed(3)),
+        });
+      } else if (dragRef.current.active && !dragRef.current.moved) {
         pickAt(e.clientX, e.clientY);
       }
       dragRef.current.active = false;
+      dragRef.current.reloc = false;
     };
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
@@ -2123,7 +2714,14 @@ function PointCloudMapViewImpl({
   resetToken = 0,
   backgroundColor = '#000000',
   viewportInsetLeft = 0,
+  interactionMode = 'measure',
+  plannedPath = null,
+  goalMarker = null,
+  noGoZones = [],
+  pois = [],
+  relocalizePose = null,
   onPickPoint,
+  onRelocalizePoseChange,
   onRenderFailed,
 }: PointCloudMapViewProps) {
   // Static cloud geometry is packed ONLY when pointCloud changes — never on 2 Hz robotPose ticks.
@@ -2136,6 +2734,11 @@ function PointCloudMapViewImpl({
     [scene, robotPose?.x, robotPose?.y, robotPose?.z, robotPose?.yaw],
   );
   const packedRobotJson = useMemo(() => JSON.stringify(packedRobot), [packedRobot]);
+  const packedOverlay = useMemo(
+    () => packNavOverlayForScene(scene, { plannedPath, goalMarker, noGoZones, pois, relocalizePose }),
+    [scene, plannedPath, goalMarker, noGoZones, pois, relocalizePose],
+  );
+  const packedOverlayJson = useMemo(() => JSON.stringify(packedOverlay), [packedOverlay]);
   const viewerHtml = useMemo(() => buildPointCloudViewerHtml(backgroundColor), [backgroundColor]);
   const webViewSource = useMemo(() => ({ html: viewerHtml }), [viewerHtml]);
   const webViewRef = useRef<WebViewHandle | null>(null);
@@ -2143,6 +2746,8 @@ function PointCloudMapViewImpl({
   onRenderFailedRef.current = onRenderFailed;
   const onPickPointRef = useRef(onPickPoint);
   onPickPointRef.current = onPickPoint;
+  const onRelocalizePoseChangeRef = useRef(onRelocalizePoseChange);
+  onRelocalizePoseChangeRef.current = onRelocalizePoseChange;
   const cameraPresetRef = useRef(cameraPreset);
   cameraPresetRef.current = cameraPreset;
   const latestHydrationRef = useRef({
@@ -2151,8 +2756,10 @@ function PointCloudMapViewImpl({
     cameraPreset,
     zoomLevel,
     viewportInsetLeft,
+    interactionMode,
+    packedOverlayJson,
   });
-  latestHydrationRef.current = { scene, packedRobotJson, cameraPreset, zoomLevel, viewportInsetLeft };
+  latestHydrationRef.current = { scene, packedRobotJson, cameraPreset, zoomLevel, viewportInsetLeft, interactionMode, packedOverlayJson };
   const hydratedReadySeqRef = useRef(0);
   const [readySeq, setReadySeq] = useState(0);
   const webViewReady = readySeq > 0;
@@ -2186,11 +2793,11 @@ function PointCloudMapViewImpl({
     hydratedReadySeqRef.current = readySeq;
     if (isFreshReady) {
       webViewRef.current.injectJavaScript(
-        `if(window.__dosoPointCloud){var d=window.__dosoPointCloud;d.setScene(${sceneJson});d.setRobotPose(${cur.packedRobotJson});d.setPreset(${JSON.stringify(cur.cameraPreset)});d.setZoom(${Number(cur.zoomLevel.toFixed(3))});d.setInsetLeft(${Math.max(0, Math.round(cur.viewportInsetLeft))});}true;`,
+        `if(window.__dosoPointCloud){var d=window.__dosoPointCloud;d.setScene(${sceneJson});d.setRobotPose(${cur.packedRobotJson});d.setPreset(${JSON.stringify(cur.cameraPreset)});d.setZoom(${Number(cur.zoomLevel.toFixed(3))});d.setInsetLeft(${Math.max(0, Math.round(cur.viewportInsetLeft))});d.setInteractionMode(${JSON.stringify(cur.interactionMode)});d.setOverlay(${cur.packedOverlayJson});}true;`,
       );
     } else {
       webViewRef.current.injectJavaScript(
-        `if(window.__dosoPointCloud){var d=window.__dosoPointCloud;d.setScene(${sceneJson});d.setRobotPose(${cur.packedRobotJson});}true;`,
+        `if(window.__dosoPointCloud){var d=window.__dosoPointCloud;d.setScene(${sceneJson});d.setRobotPose(${cur.packedRobotJson});d.setOverlay(${cur.packedOverlayJson});}true;`,
       );
     }
   }, [scene, readySeq, webViewReady]);
@@ -2224,6 +2831,20 @@ function PointCloudMapViewImpl({
   }, [viewportInsetLeft, readySeq, webViewReady]);
 
   useEffect(() => {
+    if (!webViewReady || hydratedReadySeqRef.current !== readySeq || !webViewRef.current?.injectJavaScript) return;
+    webViewRef.current.injectJavaScript(
+      `window.__dosoPointCloud&&window.__dosoPointCloud.setInteractionMode(${JSON.stringify(interactionMode)});true;`,
+    );
+  }, [interactionMode, readySeq, webViewReady]);
+
+  useEffect(() => {
+    if (!webViewReady || hydratedReadySeqRef.current !== readySeq || !webViewRef.current?.injectJavaScript) return;
+    webViewRef.current.injectJavaScript(
+      `window.__dosoPointCloud&&window.__dosoPointCloud.setOverlay(${packedOverlayJson});true;`,
+    );
+  }, [packedOverlayJson, readySeq, webViewReady]);
+
+  useEffect(() => {
     if (!webViewReady || !webViewRef.current?.injectJavaScript || resetToken === 0) return;
     webViewRef.current.injectJavaScript(
       `window.__dosoPointCloud&&window.__dosoPointCloud.reset(${JSON.stringify(cameraPresetRef.current)});true;`,
@@ -2236,7 +2857,10 @@ function PointCloudMapViewImpl({
         <WebPointCloudCanvas
           backgroundColor={backgroundColor}
           cameraPreset={cameraPreset}
+          interactionMode={interactionMode}
           onPickPoint={onPickPoint}
+          onRelocalizePoseChange={onRelocalizePoseChange}
+          overlay={packedOverlay}
           resetToken={resetToken}
           robot={packedRobot}
           scene={scene}
@@ -2267,9 +2891,18 @@ function PointCloudMapViewImpl({
             const raw = event?.nativeEvent?.data;
             if (!raw) return;
             try {
-              const msg = JSON.parse(raw) as { type?: string; clear?: boolean; x?: number; y?: number; z?: number; distanceFromRobotM?: number | null };
+              const msg = JSON.parse(raw) as { type?: string; clear?: boolean; x?: number; y?: number; z?: number; yaw?: number; distanceFromRobotM?: number | null };
               if (msg.type === 'READY') {
                 setReadySeq(s => s + 1);
+              } else if (msg.type === 'RELOCALIZE_POSE') {
+                if (typeof msg.x === 'number' && typeof msg.y === 'number' && typeof msg.z === 'number' && typeof msg.yaw === 'number') {
+                  onRelocalizePoseChangeRef.current?.({
+                    x: msg.x,
+                    y: msg.y,
+                    z: msg.z,
+                    yaw: msg.yaw,
+                  });
+                }
               } else if (msg.type === 'PICK') {
                 if (msg.clear || typeof msg.x !== 'number' || typeof msg.y !== 'number' || typeof msg.z !== 'number') {
                   onPickPointRef.current?.(null);

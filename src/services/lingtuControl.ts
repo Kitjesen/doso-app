@@ -74,8 +74,10 @@ export type LingtuTransportOptions = Readonly<{
   signal?: AbortSignal;
 }>;
 
+export type LingtuHttpMethod = 'GET' | 'POST' | 'PUT' | 'DELETE';
+
 export type LingtuControlTransport = (
-  method: 'GET' | 'POST',
+  method: LingtuHttpMethod,
   url: string,
   jsonBody: string | null,
   timeoutMs: number,
@@ -709,10 +711,21 @@ export function parseLingtuMapPreviewPayload(
 
   for (let i = 0; i < rawLen; i += 1) {
     const item = rawPts[i];
-    if (!Array.isArray(item) || item.length < 3) continue;
-    const x = item[0];
-    const y = item[1];
-    const z = item[2];
+    let x: unknown;
+    let y: unknown;
+    let z: unknown;
+    if (Array.isArray(item) && item.length >= 3) {
+      x = item[0];
+      y = item[1];
+      z = item[2];
+    } else if (item && typeof item === 'object') {
+      const rec = item as Record<string, unknown>;
+      x = rec.x;
+      y = rec.y;
+      z = rec.z;
+    } else {
+      continue;
+    }
     if (
       typeof x !== 'number' || x - x !== 0
       || typeof y !== 'number' || y - y !== 0
@@ -725,7 +738,9 @@ export function parseLingtuMapPreviewPayload(
     packedCoords[off + 1] = y;
     packedCoords[off + 2] = z;
     if (points !== null) {
-      points[validCount] = item.length === 3 ? (item as [number, number, number]) : [x, y, z];
+      points[validCount] = Array.isArray(item) && item.length === 3
+        ? (item as [number, number, number])
+        : [x, y, z];
     }
     validCount += 1;
     if (x < minX) minX = x;
@@ -1472,14 +1487,28 @@ export async function readLingtuMapPointCloud(
     params.push(`max_points=${maxPoints}`);
   }
   const query = params.length > 0 ? `?${params.join('&')}` : '';
-  const url = `${origin}/api/v1/maps/${encodeURIComponent(cleanName)}/preview${query}`;
-  try {
-    const res = await transport('GET', url, null, 10_000, options.signal ? { signal: options.signal } : undefined);
-    if (res.status < 200 || res.status >= 300) return null;
-    return parseLingtuMapPreviewPayload(parseJson(res.body), cleanName, maxPoints);
-  } catch {
-    return null;
+  const encodedName = encodeURIComponent(cleanName);
+  // Support both legacy Python host (/preview) and pure-Rust Gateway (/points).
+  const candidateUrls = [
+    `${origin}/api/v1/maps/${encodedName}/preview${query}`,
+    `${origin}/api/v1/maps/${encodedName}/points${query}`,
+  ];
+  for (const url of candidateUrls) {
+    try {
+      const res = await transport('GET', url, null, 10_000, options.signal ? { signal: options.signal } : undefined);
+      if (res.status >= 200 && res.status < 300) {
+        const parsed = parseLingtuMapPreviewPayload(parseJson(res.body), cleanName, maxPoints);
+        if (parsed) return parsed;
+      } else if (res.status !== 404 && res.status !== 405 && res.status !== 501) {
+        return null;
+      }
+    } catch (error) {
+      if (options.signal?.aborted || (error instanceof Error && error.message === 'lan_request_cancelled')) {
+        return null;
+      }
+    }
   }
+  return null;
 }
 
 export async function switchLingtuMode(

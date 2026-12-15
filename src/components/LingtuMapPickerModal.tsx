@@ -6,15 +6,19 @@ import {
   PointCloudMapView,
   renderPointCloudThumbnailDataUri,
   type PickedPointCloudTarget,
+  type PointCloudInteractionMode,
+  type RelocalizePoseTarget,
 } from './PointCloudMapView';
 import type { ControlAccentTone } from '../features/control/controlPreferences';
 import type { LingtuControlController } from '../features/control/useLingtuControl';
+import type { LingtuNavigationController } from '../features/control/useLingtuNavigation';
 import {
   compressLingtuPointCloud,
   type LingtuMapMinimap,
   type LingtuMapPointCloud,
   type LingtuSavedMapSummary,
 } from '../services/lingtuControl';
+import type { LingtuNavSpeedPreset } from '../services/lingtuNavigation';
 
 type IoniconsComponent = ComponentType<{
   color?: string;
@@ -86,6 +90,7 @@ function writeCachedRowMeta(key: string, meta: CachedMapRowMeta): void {
 
 export type LingtuMapPickerModalProps = Readonly<{
   controller: LingtuControlController;
+  navController?: LingtuNavigationController | null;
   accentTone?: ControlAccentTone;
   fullScreen?: boolean;
   safeInsets?: Readonly<{ top: number; right: number; bottom: number; left: number }>;
@@ -93,6 +98,14 @@ export type LingtuMapPickerModalProps = Readonly<{
   maxHeight: number;
   onClose: () => void;
 }>;
+
+type NavOverlayTab = 'navigate' | 'relocalize' | 'pois';
+
+const SPEED_PRESET_ITEMS: readonly Readonly<{ key: LingtuNavSpeedPreset; label: string }>[] = [
+  { key: 'slow', label: '慢速' },
+  { key: 'normal', label: '标准' },
+  { key: 'fast', label: '快速' },
+];
 
 type PreviewStatus = 'idle' | 'loading' | 'ready' | 'unavailable';
 
@@ -165,6 +178,7 @@ function buildFallbackCatalog(
 
 export function LingtuMapPickerModal({
   controller,
+  navController = null,
   fullScreen = false,
   safeInsets,
   maxWidth,
@@ -216,6 +230,9 @@ export function LingtuMapPickerModal({
   const [activating, setActivating] = useState(false);
   const [activateError, setActivateError] = useState<string | null>(null);
   const [pickedPoint, setPickedPoint] = useState<PickedPointCloudTarget | null>(null);
+  const [navTab, setNavTab] = useState<NavOverlayTab>('navigate');
+  const [manualRelocPose, setManualRelocPose] = useState<RelocalizePoseTarget | null>(null);
+  const autoPresetAppliedRef = useRef(false);
   const loadGenRef = useRef(0);
   const refreshEpochRef = useRef(0);
   const cloudsRef = useRef<Record<string, LingtuMapPointCloud>>({});
@@ -547,6 +564,81 @@ export function LingtuMapPickerModal({
   }, [activeMapName, controller.localization, selectedEntry]);
 
   const alreadyActiveInNav = Boolean(selectedEntry && selectedEntry.isActive && currentMode === 'nav');
+  const navInteractive = Boolean(navController && alreadyActiveInNav);
+
+  useEffect(() => {
+    if (navInteractive && !autoPresetAppliedRef.current) {
+      autoPresetAppliedRef.current = true;
+      setCameraPreset('top');
+    } else if (!navInteractive) {
+      autoPresetAppliedRef.current = false;
+    }
+  }, [navInteractive]);
+
+  const handleMapPointPicked = useCallback((picked: PickedPointCloudTarget | null) => {
+    setPickedPoint(picked);
+    if (navInteractive && navController && navTab === 'navigate') {
+      if (picked) {
+        setDrawerOpen(false);
+        void navController.pickNavigationPoint({ x: picked.x, y: picked.y, z: picked.z });
+      } else {
+        navController.clearPreview();
+      }
+    }
+  }, [navController, navInteractive, navTab]);
+
+  const mapInteractionMode: PointCloudInteractionMode = navInteractive
+    ? (navTab === 'relocalize' ? 'relocalize' : navTab === 'navigate' ? 'navigate' : 'measure')
+    : 'measure';
+
+  const overlayPlannedPath = useMemo(() => {
+    if (!navController || selectedEntry?.name !== activeMapName) return null;
+    if (navController.previewResult && navController.previewResult.pathPoints.length >= 2) {
+      return { points: navController.previewResult.pathPoints, mode: 'preview' as const };
+    }
+    if (navController.previewTarget && robotPose) {
+      return {
+        points: [
+          { x: robotPose.x, y: robotPose.y, z: robotPose.z ?? 0 },
+          { x: navController.previewTarget.x, y: navController.previewTarget.y, z: navController.previewTarget.z },
+        ],
+        mode: 'preview' as const,
+      };
+    }
+    if (navController.activePath.points.length >= 2) {
+      return { points: navController.activePath.points, mode: 'active' as const };
+    }
+    return null;
+  }, [activeMapName, navController, robotPose, selectedEntry?.name]);
+
+  const overlayGoalMarker = useMemo(() => {
+    if (!navController || selectedEntry?.name !== activeMapName) return null;
+    if (navController.previewTarget) return navController.previewTarget;
+    if (navController.taskActive && navController.activePath.goal) return navController.activePath.goal;
+    return null;
+  }, [activeMapName, navController, selectedEntry?.name]);
+
+  const overlayNoGoZones = useMemo(() => (
+    navController && selectedEntry?.name === activeMapName ? navController.noGoZones : []
+  ), [activeMapName, navController, selectedEntry?.name]);
+
+  const overlayPois = useMemo(() => (
+    navController && selectedEntry?.name === activeMapName ? navController.pois : []
+  ), [activeMapName, navController, selectedEntry?.name]);
+
+  const handleSaveCurrentPoi = useCallback(() => {
+    if (!navController || !robotPose) return;
+    const count = navController.pois.length + 1;
+    void navController.saveCurrentAsPoi(`常用点 ${count}`);
+  }, [navController, robotPose]);
+
+  const handleSubmitManualReloc = useCallback(async () => {
+    if (!navController || !manualRelocPose) return;
+    const ack = await navController.submitManualInitialPose(manualRelocPose);
+    if (ack.ok && mountedRef.current) {
+      setManualRelocPose(null);
+    }
+  }, [manualRelocPose, navController]);
   const confirmDisabled = !navAvailable || !selectedEntry || !selectedEntry.canActivate || busy || activating || alreadyActiveInNav;
   const confirmLabel = !navAvailable
     ? '启用此图'
@@ -585,9 +677,16 @@ export function LingtuMapPickerModal({
             <PointCloudMapView
               backgroundColor={PAGE_BG}
               cameraPreset={cameraPreset}
-              onPickPoint={setPickedPoint}
+              goalMarker={overlayGoalMarker}
+              interactionMode={mapInteractionMode}
+              noGoZones={overlayNoGoZones}
+              onPickPoint={handleMapPointPicked}
+              onRelocalizePoseChange={setManualRelocPose}
               onRenderFailed={handleRender3dFailed}
+              plannedPath={overlayPlannedPath}
               pointCloud={keepWebViewMountedCloud}
+              pois={overlayPois}
+              relocalizePose={navTab === 'relocalize' ? manualRelocPose : null}
               resetToken={resetToken}
               robotPose={heroCloud ? robotPose : null}
               viewportInsetLeft={openLeftInset}
@@ -727,6 +826,41 @@ export function LingtuMapPickerModal({
         </View>
       ) : null}
 
+      {/* Navigation Workspace Mode Switcher (指点导航 | 重定位 | 常用点位) when active map is in nav mode */}
+      {heroCloud && navInteractive ? (
+        <View
+          style={[
+            styles.navTabCapsule,
+            { top: padTop + 36, right: fullScreen ? padRight + 78 : padRight },
+          ]}
+          testID="lingtu-nav-tab-capsule"
+        >
+          {(
+            [
+              { key: 'navigate', label: '指点导航' },
+              { key: 'relocalize', label: '重定位' },
+              { key: 'pois', label: '常用点位' },
+            ] as const
+          ).map(item => {
+            const active = navTab === item.key;
+            return (
+              <Pressable
+                key={item.key}
+                accessibilityRole="button"
+                accessibilityState={{ selected: active }}
+                onPress={() => setNavTab(item.key)}
+                style={[styles.capsuleSegBtn, active && styles.navTabBtnActive]}
+                testID={`lingtu-nav-tab-${item.key}`}
+              >
+                <Text style={[styles.capsuleSegText, active && styles.navTabTextActive]}>
+                  {item.label}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </View>
+      ) : null}
+
       {/* Open 3D Canvas Bottom-Left: Quiet Picked Distance or Gesture Cue */}
       {heroCloud ? (
         <View
@@ -741,9 +875,261 @@ export function LingtuMapPickerModal({
               </Text>
             </View>
           ) : (
-            <Text style={styles.gestureWhisper}>拖动旋转 · 点选测距</Text>
+            <Text style={styles.gestureWhisper}>
+              {navInteractive
+                ? navTab === 'navigate'
+                  ? '轻点地图选目标 · 双指缩放平移'
+                  : navTab === 'relocalize'
+                    ? '点按并拖拽方向校准朝向'
+                    : '选择常用点位快速前往'
+                : '拖动旋转 · 点选测距'}
+            </Text>
           )}
         </View>
+      ) : null}
+
+      {/* Navigation Floating Action Bars / POI Drawer */}
+      {heroCloud && navInteractive && navController ? (
+        <>
+          {navTab === 'navigate' && (navController.previewTarget || navController.taskActive) ? (
+            <View
+              style={[
+                styles.navBottomBar,
+                {
+                  left: openLeftInset + 12,
+                  right: padRight + 92,
+                  bottom: padBottom + 24,
+                },
+              ]}
+              testID="lingtu-nav-bottom-bar"
+            >
+              {navController.previewTarget ? (
+                <View style={styles.navBarInner}>
+                  <View style={styles.navBarMetaCol}>
+                    <Text numberOfLines={1} style={styles.navBarTitle}>
+                      {navController.previewLoading
+                        ? '正在规划路径…'
+                        : navController.previewResult?.reachable === false
+                          ? (navController.previewResult.reason ?? '目标点不可达')
+                          : `目标 (${navController.previewTarget.x.toFixed(1)}, ${navController.previewTarget.y.toFixed(1)})`}
+                    </Text>
+                    <Text numberOfLines={1} style={styles.navBarSub}>
+                      {navController.previewResult?.distanceM != null
+                        ? `预计路程 ${navController.previewResult.distanceM.toFixed(1)} m`
+                        : pickedPoint?.distanceFromRobotM != null
+                          ? `直线约 ${pickedPoint.distanceFromRobotM.toFixed(1)} m`
+                          : '点击出发后自动避障前往'}
+                    </Text>
+                  </View>
+                  <View style={styles.navBarBtns}>
+                    <Pressable
+                      accessibilityRole="button"
+                      onPress={() => {
+                        navController.clearPreview();
+                        setPickedPoint(null);
+                      }}
+                      style={({ pressed }) => [styles.navSecondaryBtn, pressed && styles.pressed]}
+                      testID="lingtu-nav-clear-preview"
+                    >
+                      <Text style={styles.navSecondaryText}>取消选点</Text>
+                    </Pressable>
+                    <Pressable
+                      accessibilityRole="button"
+                      disabled={navController.busy || navController.previewResult?.reachable === false}
+                      onPress={() => { void navController.confirmGoToPreview(); }}
+                      style={({ pressed }) => [
+                        styles.navPrimaryBtn,
+                        (navController.busy || navController.previewResult?.reachable === false) && styles.confirmBtnMuted,
+                        pressed && styles.pressed,
+                      ]}
+                      testID="lingtu-nav-go"
+                    >
+                      <Text style={styles.navPrimaryText}>
+                        {navController.busy ? '下发中…' : '出发前往'}
+                      </Text>
+                    </Pressable>
+                  </View>
+                </View>
+              ) : (
+                <View style={styles.navBarInner}>
+                  <View style={styles.navBarMetaCol}>
+                    <Text numberOfLines={1} style={styles.navBarTitle}>
+                      {navController.navStatus?.taskState === 'PAUSED' ? '导航已暂停' : '自主导航中'}
+                    </Text>
+                    <Text numberOfLines={1} style={styles.navBarSub}>
+                      {navController.navStatus?.remainingDistanceM != null
+                        ? `剩余 ${navController.navStatus.remainingDistanceM.toFixed(1)} m`
+                        : navController.avoidanceCue?.label ?? '实时避障运行中'}
+                    </Text>
+                  </View>
+                  <View style={styles.navBarBtns}>
+                    <View style={styles.speedPillRow}>
+                      {SPEED_PRESET_ITEMS.map(sp => {
+                        const active = navController.speedPreset === sp.key;
+                        return (
+                          <Pressable
+                            key={sp.key}
+                            accessibilityRole="button"
+                            onPress={() => { void navController.setSpeedPreset(sp.key); }}
+                            style={[styles.speedPillBtn, active && styles.speedPillBtnActive]}
+                            testID={`lingtu-nav-speed-${sp.key}`}
+                          >
+                            <Text style={[styles.speedPillText, active && styles.speedPillTextActive]}>
+                              {sp.label}
+                            </Text>
+                          </Pressable>
+                        );
+                      })}
+                    </View>
+                    {navController.navStatus?.taskState === 'PAUSED' ? (
+                      <Pressable
+                        accessibilityRole="button"
+                        onPress={() => { void navController.resumeTask(); }}
+                        style={({ pressed }) => [styles.navPrimaryBtn, pressed && styles.pressed]}
+                        testID="lingtu-nav-resume"
+                      >
+                        <Text style={styles.navPrimaryText}>继续</Text>
+                      </Pressable>
+                    ) : (
+                      <Pressable
+                        accessibilityRole="button"
+                        onPress={() => { void navController.pauseTask(); }}
+                        style={({ pressed }) => [styles.navSecondaryBtn, pressed && styles.pressed]}
+                        testID="lingtu-nav-pause"
+                      >
+                        <Text style={styles.navSecondaryText}>暂停</Text>
+                      </Pressable>
+                    )}
+                    <Pressable
+                      accessibilityRole="button"
+                      onPress={() => { void navController.cancelTask('operator_cancel'); }}
+                      style={({ pressed }) => [styles.navDangerBtn, pressed && styles.pressed]}
+                      testID="lingtu-nav-cancel"
+                    >
+                      <Text style={styles.navDangerText}>取消</Text>
+                    </Pressable>
+                  </View>
+                </View>
+              )}
+            </View>
+          ) : null}
+
+          {navTab === 'relocalize' ? (
+            <View
+              style={[
+                styles.navBottomBar,
+                {
+                  left: openLeftInset + 12,
+                  right: padRight + 92,
+                  bottom: padBottom + 24,
+                },
+              ]}
+              testID="lingtu-nav-relocalize-bar"
+            >
+              <View style={styles.navBarInner}>
+                <View style={styles.navBarMetaCol}>
+                  <Text numberOfLines={1} style={styles.navBarTitle}>
+                    {`定位状态：${controller.localization?.label ?? '待校准'}`}
+                  </Text>
+                  <Text numberOfLines={1} style={styles.navBarSub}>
+                    {manualRelocPose
+                      ? `已标定 (${manualRelocPose.x.toFixed(1)}, ${manualRelocPose.y.toFixed(1)}) · ${(manualRelocPose.yaw * 57.3).toFixed(0)}°`
+                      : '可一键全局重定位，或在地图拖出机器人朝向'}
+                  </Text>
+                </View>
+                <View style={styles.navBarBtns}>
+                  <Pressable
+                    accessibilityRole="button"
+                    disabled={navController.relocalizing}
+                    onPress={() => { void navController.runGlobalRelocalize(); }}
+                    style={({ pressed }) => [styles.navSecondaryBtn, pressed && styles.pressed]}
+                    testID="lingtu-nav-global-relocalize"
+                  >
+                    <Text style={styles.navSecondaryText}>
+                      {navController.relocalizing ? '定位中…' : '一键全局重定位'}
+                    </Text>
+                  </Pressable>
+                  <Pressable
+                    accessibilityRole="button"
+                    disabled={!manualRelocPose || navController.relocalizing}
+                    onPress={() => { void handleSubmitManualReloc(); }}
+                    style={({ pressed }) => [
+                      styles.navPrimaryBtn,
+                      (!manualRelocPose || navController.relocalizing) && styles.confirmBtnMuted,
+                      pressed && styles.pressed,
+                    ]}
+                    testID="lingtu-nav-confirm-relocalize"
+                  >
+                    <Text style={styles.navPrimaryText}>确认校准</Text>
+                  </Pressable>
+                </View>
+              </View>
+            </View>
+          ) : null}
+
+          {navTab === 'pois' ? (
+            <View
+              style={[
+                styles.poiFloatingCard,
+                {
+                  top: padTop + 74,
+                  right: fullScreen ? padRight + 10 : padRight,
+                  maxHeight: Math.max(140, maxHeight - padTop - padBottom - 110),
+                },
+              ]}
+              testID="lingtu-nav-poi-card"
+            >
+              <View style={styles.poiCardHeader}>
+                <Text style={styles.poiCardTitle}>常用点位</Text>
+                <Pressable
+                  accessibilityRole="button"
+                  disabled={!robotPose || navController.busy}
+                  onPress={handleSaveCurrentPoi}
+                  style={({ pressed }) => [
+                    styles.poiSaveBtn,
+                    !robotPose && styles.confirmBtnMuted,
+                    pressed && styles.pressed,
+                  ]}
+                  testID="lingtu-nav-poi-save"
+                >
+                  <Text style={styles.poiSaveBtnText}>+ 收藏位置</Text>
+                </Pressable>
+              </View>
+              {navController.pois.length === 0 ? (
+                <Text style={styles.poiEmptyText}>暂无常用点位，可定位后点击上方收藏</Text>
+              ) : (
+                <ScrollView nestedScrollEnabled showsVerticalScrollIndicator={false} style={styles.poiList}>
+                  {navController.pois.map(poi => (
+                    <View key={poi.id} style={styles.poiRow} testID={`lingtu-nav-poi-row-${poi.id}`}>
+                      <Pressable
+                        accessibilityRole="button"
+                        onPress={() => {
+                          void navController.goToPoi(poi);
+                          setNavTab('navigate');
+                          setDrawerOpen(false);
+                        }}
+                        style={({ pressed }) => [styles.poiMainBtn, pressed && styles.pressed]}
+                        testID={`lingtu-nav-poi-go-${poi.id}`}
+                      >
+                        <Text numberOfLines={1} style={styles.poiName}>{poi.name}</Text>
+                        <Text numberOfLines={1} style={styles.poiCoords}>{`(${poi.x.toFixed(1)}, ${poi.y.toFixed(1)}) · 前往`}</Text>
+                      </Pressable>
+                      <Pressable
+                        accessibilityLabel={`删除 ${poi.name}`}
+                        accessibilityRole="button"
+                        onPress={() => { void navController.removePoi(poi); }}
+                        style={({ pressed }) => [styles.poiDelBtn, pressed && styles.pressed]}
+                        testID={`lingtu-nav-poi-del-${poi.id}`}
+                      >
+                        <Text style={styles.poiDelText}>✕</Text>
+                      </Pressable>
+                    </View>
+                  ))}
+                </ScrollView>
+              )}
+            </View>
+          ) : null}
+        </>
       ) : null}
 
       {/* Open 3D Canvas Bottom-Right: LingTu Signature Minimal Grid Scale Bracket */}
@@ -1502,6 +1888,199 @@ const styles = StyleSheet.create({
     fontWeight: '600',
     marginBottom: 4,
     textAlign: 'center',
+  },
+  navTabCapsule: {
+    position: 'absolute',
+    height: 28,
+    paddingHorizontal: 3,
+    borderRadius: 14,
+    backgroundColor: FLOAT_BG,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 2,
+    zIndex: 12,
+  },
+  navTabBtnActive: {
+    backgroundColor: GREEN,
+  },
+  navTabTextActive: {
+    color: PAGE_BG,
+    fontWeight: '700',
+  },
+  navBottomBar: {
+    position: 'absolute',
+    borderRadius: 14,
+    backgroundColor: 'rgba(14, 16, 20, 0.92)',
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    borderWidth: 1,
+    borderColor: HAIRLINE,
+    zIndex: 13,
+  },
+  navBarInner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+  },
+  navBarMetaCol: {
+    flex: 1,
+    minWidth: 110,
+  },
+  navBarTitle: {
+    color: INK,
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  navBarSub: {
+    color: MUTED,
+    fontSize: 10.5,
+    marginTop: 2,
+  },
+  navBarBtns: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  navPrimaryBtn: {
+    height: 30,
+    paddingHorizontal: 12,
+    borderRadius: 15,
+    backgroundColor: GREEN_SOFT,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  navPrimaryText: {
+    color: PAGE_BG,
+    fontSize: 11.5,
+    fontWeight: '700',
+  },
+  navSecondaryBtn: {
+    height: 30,
+    paddingHorizontal: 10,
+    borderRadius: 15,
+    backgroundColor: ICON_BG,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  navSecondaryText: {
+    color: INK_BODY,
+    fontSize: 11.5,
+    fontWeight: '600',
+  },
+  navDangerBtn: {
+    height: 30,
+    paddingHorizontal: 10,
+    borderRadius: 15,
+    backgroundColor: 'rgba(239, 68, 68, 0.22)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  navDangerText: {
+    color: '#FCA5A5',
+    fontSize: 11.5,
+    fontWeight: '700',
+  },
+  speedPillRow: {
+    flexDirection: 'row',
+    backgroundColor: ICON_BG,
+    borderRadius: 12,
+    padding: 2,
+    gap: 2,
+  },
+  speedPillBtn: {
+    height: 24,
+    paddingHorizontal: 7,
+    borderRadius: 10,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  speedPillBtnActive: {
+    backgroundColor: FLOAT_ACTIVE_BG,
+  },
+  speedPillText: {
+    color: MUTED,
+    fontSize: 10,
+    fontWeight: '600',
+  },
+  speedPillTextActive: {
+    color: INK,
+  },
+  poiFloatingCard: {
+    position: 'absolute',
+    width: 224,
+    borderRadius: 14,
+    backgroundColor: 'rgba(14, 16, 20, 0.92)',
+    borderWidth: 1,
+    borderColor: HAIRLINE,
+    padding: 10,
+    zIndex: 13,
+  },
+  poiCardHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 8,
+  },
+  poiCardTitle: {
+    color: INK,
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  poiSaveBtn: {
+    paddingHorizontal: 9,
+    height: 24,
+    borderRadius: 12,
+    backgroundColor: GREEN_SOFT,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  poiSaveBtnText: {
+    color: PAGE_BG,
+    fontSize: 10.5,
+    fontWeight: '700',
+  },
+  poiEmptyText: {
+    color: MUTED,
+    fontSize: 11,
+    paddingVertical: 8,
+  },
+  poiList: {
+    maxHeight: 200,
+  },
+  poiRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingVertical: 5,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: HAIRLINE,
+  },
+  poiMainBtn: {
+    flex: 1,
+  },
+  poiName: {
+    color: INK_BODY,
+    fontSize: 11.5,
+    fontWeight: '600',
+  },
+  poiCoords: {
+    color: GREEN_SOFT,
+    fontSize: 10,
+    marginTop: 1,
+  },
+  poiDelBtn: {
+    width: 24,
+    height: 24,
+    borderRadius: 12,
+    backgroundColor: ICON_BG,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  poiDelText: {
+    color: MUTED,
+    fontSize: 11,
+    fontWeight: '700',
   },
   pressed: {
     opacity: 0.74,

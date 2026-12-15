@@ -1,0 +1,386 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import test from 'node:test';
+import vm from 'node:vm';
+import ts from 'typescript';
+
+const rootDir = resolve(import.meta.dirname, '..');
+
+function compileModule(relPath, customRequire) {
+  const source = readFileSync(resolve(rootDir, relPath), 'utf8');
+  const transpiled = ts.transpileModule(source, {
+    compilerOptions: {
+      jsx: ts.JsxEmit.ReactJSX,
+      module: ts.ModuleKind.CommonJS,
+      target: ts.ScriptTarget.ES2022,
+    },
+  }).outputText;
+
+  const mod = { exports: {} };
+  vm.runInNewContext(transpiled, {
+    module: mod,
+    exports: mod.exports,
+    Buffer,
+    console,
+    Date,
+    Math,
+    Number,
+    JSON,
+    Promise,
+    URL,
+    AbortController,
+    AbortSignal,
+    setTimeout,
+    clearTimeout,
+    fetch: async () => {
+      throw new Error('Unexpected real fetch in navigation unit tests');
+    },
+    require(name) {
+      if (customRequire) {
+        const hit = customRequire(name);
+        if (hit !== undefined) return hit;
+      }
+      throw new Error(`Unexpected module dependency in ${relPath}: ${name}`);
+    },
+  });
+  return mod.exports;
+}
+
+const lingtuControl = compileModule('src/services/lingtuControl.ts');
+const lingtuNav = compileModule('src/services/lingtuNavigation.ts', name => {
+  if (name === './lingtuControl') return lingtuControl;
+  return undefined;
+});
+
+test('dual-gateway pointcloud preview falls back from /preview to /points and accepts array & object points', async () => {
+  const calls = [];
+  const cloud = await lingtuControl.readLingtuMapPointCloud(
+    'http://192.168.1.237:5050',
+    'office_v2',
+    undefined,
+    async (method, url) => {
+      calls.push(`${method} ${url}`);
+      if (url.includes('/preview')) {
+        return { status: 404, body: '{"detail":"not found"}' };
+      }
+      return {
+        status: 200,
+        body: JSON.stringify({
+          map_name: 'office_v2',
+          points: [
+            { x: 0, y: 0, z: 0.1 },
+            { x: 2, y: 0, z: 0.2 },
+            [2, 3, 0.3],
+          ],
+          bounds: { min_x: 0, max_x: 2, min_y: 0, max_y: 3, min_z: 0.1, max_z: 0.3 },
+        }),
+      };
+    },
+  );
+
+  assert.equal(calls.length, 2);
+  assert.ok(calls[0].includes('/api/v1/maps/office_v2/preview'));
+  assert.ok(calls[1].includes('/api/v1/maps/office_v2/points'));
+  assert.ok(cloud);
+  assert.equal(cloud.rawCount, 3);
+  assert.equal(
+    JSON.stringify(cloud.points),
+    JSON.stringify([
+      [0, 0, 0.1],
+      [2, 0, 0.2],
+      [2, 3, 0.3],
+    ]),
+  );
+});
+
+test('previewLingtuGoal falls back to /plan when /goal_candidate lacks path and dispatchLingtuGoal acquires lease + falls back to /goal', async () => {
+  const previewCalls = [];
+  const preview = await lingtuNav.previewLingtuGoal(
+    'http://192.168.1.237:5050',
+    { x: 4, y: 3, z: 0.1 },
+    async (method, url) => {
+      previewCalls.push(`${method} ${url}`);
+      if (url.endsWith('/goal_candidate')) {
+        return { status: 200, body: JSON.stringify({ ok: true, status: 'accepted' }) };
+      }
+      return {
+        status: 200,
+        body: JSON.stringify({
+          ok: true,
+          reachable: true,
+          path: [
+            { x: 0, y: 0, z: 0 },
+            { x: 4, y: 0, z: 0 },
+            { x: 4, y: 3, z: 0 },
+          ],
+        }),
+      };
+    },
+  );
+
+  assert.deepEqual(previewCalls, [
+    'POST http://192.168.1.237:5050/api/v1/navigation/goal_candidate',
+    'POST http://192.168.1.237:5050/api/v1/navigation/plan',
+  ]);
+  assert.equal(preview.ok, true);
+  assert.equal(preview.reachable, true);
+  assert.equal(preview.pathPoints.length, 3);
+  assert.equal(preview.distanceM, 7);
+
+  const dispatchCalls = [];
+  const ack = await lingtuNav.dispatchLingtuGoal(
+    'http://192.168.1.237:5050',
+    { x: 4, y: 3, z: 0, maxSpeedMps: 0.8 },
+    async (method, url, body) => {
+      dispatchCalls.push({ method, url, body: body ? JSON.parse(body) : null });
+      if (url.endsWith('/api/v1/lease')) {
+        return { status: 200, body: JSON.stringify({ ok: true }) };
+      }
+      if (url.endsWith('/api/v1/navigation/goal')) {
+        return { status: 404, body: 'not found' };
+      }
+      return { status: 200, body: JSON.stringify({ ok: true, accepted: true, task_id: 'task-88' }) };
+    },
+  );
+
+  assert.equal(dispatchCalls.length, 3);
+  assert.equal(dispatchCalls[0].url, 'http://192.168.1.237:5050/api/v1/lease');
+  assert.equal(dispatchCalls[0].body.action, 'acquire');
+  assert.equal(dispatchCalls[0].body.ttl, 180);
+  assert.equal(dispatchCalls[0].body.ttl_s, 180);
+  assert.equal(dispatchCalls[1].url, 'http://192.168.1.237:5050/api/v1/navigation/goal');
+  assert.equal(dispatchCalls[2].url, 'http://192.168.1.237:5050/api/v1/goal');
+  assert.equal(dispatchCalls[2].body.max_speed_mps, 0.8);
+  assert.equal(ack.ok, true);
+  assert.equal(ack.taskId, 'task-88');
+});
+
+test('task controls (pause, resume, cancel, speed-limit, stopLingtuMotionAndNav) call expected endpoints', async () => {
+  const seen = [];
+  const mockTransport = async (method, url, body) => {
+    seen.push({ method, url, body: body ? JSON.parse(body) : null });
+    return { status: 200, body: JSON.stringify({ ok: true }) };
+  };
+
+  const pauseAck = await lingtuNav.pauseLingtuTask('http://192.168.1.237:5050', 't-1', 'user', mockTransport);
+  const resumeAck = await lingtuNav.resumeLingtuTask('http://192.168.1.237:5050', 't-1', 'user', 'doso-app', mockTransport);
+  const speedAck = await lingtuNav.setLingtuTaskSpeedLimit('http://192.168.1.237:5050', 't-1', 1.2, mockTransport);
+  const cancelAck = await lingtuNav.cancelLingtuTask('http://192.168.1.237:5050', 't-1', 'user', 'doso-app', mockTransport);
+  const stopAck = await lingtuNav.stopLingtuMotionAndNav('http://192.168.1.237:5050', 't-1', 'estop', 'doso-app', mockTransport);
+
+  assert.equal(pauseAck.ok, true);
+  assert.equal(resumeAck.ok, true);
+  assert.equal(speedAck.ok, true);
+  assert.equal(cancelAck.ok, true);
+  assert.equal(stopAck.ok, true);
+
+  assert.equal(seen[0].url, 'http://192.168.1.237:5050/api/v1/navigation/tasks/t-1/pause');
+  assert.equal(seen[1].url, 'http://192.168.1.237:5050/api/v1/lease');
+  assert.equal(seen[2].url, 'http://192.168.1.237:5050/api/v1/navigation/tasks/t-1/resume');
+  assert.equal(seen[3].url, 'http://192.168.1.237:5050/api/v1/navigation/tasks/t-1/speed-limit');
+  assert.equal(seen[3].body.max_speed_mps, 1.2);
+  assert.equal(seen[4].url, 'http://192.168.1.237:5050/api/v1/navigation/tasks/t-1/cancel');
+  assert.ok(seen.some(item => item.url === 'http://192.168.1.237:5050/api/v1/motion/stop'));
+});
+
+test('dds_snapshot avoidance snapshot parses fields and formats user-facing cues', () => {
+  const stopSnap = lingtuNav.parseLingtuAvoidanceSnapshot({
+    nav_status: {
+      last_local: { near_field_stop: true, final_safety: { stopped: true, reason: 'obstacle' }, path_found: false },
+      local_map: { occupied_cells: 42 },
+    },
+  });
+  assert.ok(stopSnap);
+  assert.equal(stopSnap.nearFieldStop, true);
+  assert.equal(stopSnap.occupiedCells, 42);
+  assert.deepEqual(
+    { ...lingtuNav.formatAvoidanceCue(stopSnap, true) },
+    { label: '前方近场刹停', tone: 'warn', nearFieldStop: true, safetyStopped: true },
+  );
+
+  const bypassSnap = lingtuNav.parseLingtuAvoidanceSnapshot({
+    nav_status: {
+      last_local: { near_field_stop: false, path_found: true, local_path_points: 18 },
+      local_map: { occupied_cells: 12 },
+    },
+  });
+  assert.equal(lingtuNav.formatAvoidanceCue(bypassSnap, true)?.label, '自主避障绕行中');
+  assert.equal(lingtuNav.formatAvoidanceCue(bypassSnap, false), null);
+});
+
+test('relocalization, no_go zones, and POI CRUD support dual-gateway fallbacks', async () => {
+  const relocPluralCalls = [];
+  const relocGlobalPlural = await lingtuNav.triggerLingtuGlobalRelocalize(
+    'http://192.168.1.237:5050',
+    async (method, url, body) => {
+      relocPluralCalls.push({ method, url, body: JSON.parse(body) });
+      return { status: 200, body: JSON.stringify({ ok: true }) };
+    },
+    '903room_thunder_20261201',
+  );
+  assert.equal(relocGlobalPlural.ok, true);
+  assert.equal(relocPluralCalls[0].url, 'http://192.168.1.237:5050/api/v1/localization/relocalizations');
+  assert.deepEqual(Object.keys(relocPluralCalls[0].body).sort(), ['map_name', 'mode']);
+  assert.equal(relocPluralCalls[0].body.map_name, '903room_thunder_20261201');
+  assert.equal(relocPluralCalls[0].body.mode, 'global');
+
+  const seededPluralCalls = [];
+  const seededPlural = await lingtuNav.sendLingtuInitialPose(
+    'http://192.168.1.237:5050',
+    { x: 1.5, y: -2.0, z: 0.1, yaw: 1.57 },
+    async (_method, url, body) => {
+      seededPluralCalls.push({ url, body: JSON.parse(body) });
+      return { status: 200, body: JSON.stringify({ ok: true }) };
+    },
+    '903room_thunder_20261201',
+  );
+  assert.equal(seededPlural.ok, true);
+  assert.equal(seededPluralCalls[0].url, 'http://192.168.1.237:5050/api/v1/localization/relocalizations');
+  assert.deepEqual(Object.keys(seededPluralCalls[0].body).sort(), ['initial_pose', 'map_name', 'mode']);
+  assert.deepEqual(seededPluralCalls[0].body.initial_pose, { x: 1.5, y: -2.0, z: 0.1, yaw: 1.57 });
+
+  const relocGlobal = await lingtuNav.triggerLingtuGlobalRelocalize(
+    'http://192.168.1.237:5050',
+    async (method, url, body) => {
+      assert.equal(method, 'POST');
+      assert.equal(url, 'http://192.168.1.237:5050/api/v1/localization/relocalize');
+      assert.equal(JSON.parse(body).mode, 'global');
+      return { status: 200, body: JSON.stringify({ ok: true }) };
+    },
+  );
+  assert.equal(relocGlobal.ok, true);
+
+  const seedUrls = [];
+  const seeded = await lingtuNav.sendLingtuInitialPose(
+    'http://192.168.1.237:5050',
+    { x: 1.5, y: -2.0, z: 0, yaw: 1.57 },
+    async (_method, url) => {
+      seedUrls.push(url);
+      if (url.endsWith('/relocalizations') || url.endsWith('/relocalize')) return { status: 404, body: 'not found' };
+      return { status: 200, body: JSON.stringify({ ok: true }) };
+    },
+    '903room_thunder_20261201',
+  );
+  assert.deepEqual(seedUrls, [
+    'http://192.168.1.237:5050/api/v1/localization/relocalizations',
+    'http://192.168.1.237:5050/api/v1/localization/relocalize',
+    'http://192.168.1.237:5050/api/v1/localization/initial-pose',
+  ]);
+  assert.equal(seeded.ok, true);
+
+  const noGo = await lingtuNav.readLingtuNoGoZones(
+    'http://192.168.1.237:5050',
+    'lab',
+    async () => ({
+      status: 200,
+      body: JSON.stringify({
+        zones: [{ id: 'z1', name: '楼梯禁行', points: [[0, 0], [1, 0], [1, 1], [0, 1]] }],
+      }),
+    }),
+  );
+  assert.equal(noGo.length, 1);
+  assert.equal(noGo[0].name, '楼梯禁行');
+  assert.equal(noGo[0].points.length, 4);
+
+  const poiCalls = [];
+  const pois = await lingtuNav.readLingtuPois(
+    'http://192.168.1.237:5050',
+    'lab',
+    async (_m, url) => {
+      poiCalls.push(url);
+      if (url.includes('/pois')) return { status: 404, body: '' };
+      return { status: 200, body: JSON.stringify({ locations: [{ id: 'p1', name: '充电桩', x: 1.2, y: 3.4 }] }) };
+    },
+  );
+  assert.equal(pois.length, 1);
+  assert.equal(pois[0].name, '充电桩');
+  assert.ok(poiCalls.some(u => u.includes('/locations')));
+
+  const delUrls = [];
+  const delAck = await lingtuNav.deleteLingtuPoi(
+    'http://192.168.1.237:5050',
+    'lab',
+    pois[0],
+    async (method, url) => {
+      assert.equal(method, 'DELETE');
+      delUrls.push(url);
+      if (url.includes('/pois/')) return { status: 404, body: '' };
+      return { status: 200, body: JSON.stringify({ ok: true }) };
+    },
+  );
+  assert.equal(delAck.ok, true);
+  assert.equal(delUrls.length, 2);
+});
+
+test('PointCloudMapView inline WebView script compiles cleanly and exposes navigation overlay + relocalize bridge', () => {
+  const pcMod = compileModule('src/components/PointCloudMapView.tsx', name => {
+    if (name === 'react') {
+      return {
+        createElement: (type, props) => ({ type, props }),
+        memo: x => x,
+        useEffect: () => {},
+        useMemo: f => f(),
+        useRef: init => ({ current: init }),
+        useState: init => [typeof init === 'function' ? init() : init, () => {}],
+      };
+    }
+    if (name === 'react/jsx-runtime') {
+      return {
+        jsx: (type, props) => ({ type, props }),
+        jsxs: (type, props) => ({ type, props }),
+      };
+    }
+    if (name === 'react-native') {
+      return {
+        Platform: { OS: 'android' },
+        StyleSheet: { create: v => v, absoluteFill: {} },
+        View: 'View',
+      };
+    }
+    if (name === 'react-native-webview') {
+      return { WebView: 'MockWebView' };
+    }
+    if (name === '../services/lingtuControl') return lingtuControl;
+    return undefined;
+  });
+
+  const el = pcMod.PointCloudMapView({
+    pointCloud: {
+      points: [0, 0, 0, 1, 1, 0.2],
+      bounds: { minX: -1, maxX: 2, minY: -1, maxY: 2, minZ: 0, maxZ: 1 },
+    },
+    interactionMode: 'relocalize',
+    plannedPath: { points: [{ x: 0, y: 0, z: 0 }, { x: 1, y: 1, z: 0 }], mode: 'preview' },
+    goalMarker: { x: 1, y: 1, z: 0 },
+    noGoZones: [{ id: 'n1', name: '禁区', points: [{ x: 0, y: 0 }, { x: 1, y: 0 }, { x: 1, y: 1 }] }],
+    pois: [{ id: 'p1', name: '入口', x: 0.5, y: 0.5, z: 0 }],
+    relocalizePose: { x: 0, y: 0, z: 0, yaw: 0.5 },
+  });
+
+  const html = el.props.children.props.source.html;
+  const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+  assert.ok(scriptMatch, 'expected inline script inside WebView viewer HTML');
+  assert.doesNotThrow(() => new Function(scriptMatch[1]));
+  assert.match(scriptMatch[1], /setOverlay/);
+  assert.match(scriptMatch[1], /setInteractionMode/);
+  assert.match(scriptMatch[1], /RELOCALIZE_POSE/);
+  assert.match(scriptMatch[1], /drawNavOverlay/);
+  assert.match(scriptMatch[1], /intersectPlaneZ/);
+});
+
+test('LingtuMapPickerModal and ControlScreen UI copy avoid leaking protocol internals', () => {
+  const modalSrc = readFileSync(resolve(rootDir, 'src/components/LingtuMapPickerModal.tsx'), 'utf8');
+  const hudSrc = readFileSync(resolve(rootDir, 'src/components/controlLandscapeHud.tsx'), 'utf8');
+  const screenSrc = readFileSync(resolve(rootDir, 'src/screens/ControlScreen.tsx'), 'utf8');
+
+  assert.match(modalSrc, /lingtu-nav-tab-capsule/);
+  assert.match(modalSrc, /lingtu-nav-go/);
+  assert.match(modalSrc, /lingtu-nav-global-relocalize/);
+  assert.match(modalSrc, /lingtu-nav-poi-save/);
+  assert.match(hudSrc, /control-hud-lingtu-avoidance/);
+  assert.match(hudSrc, /control-hud-lingtu-nav-task-bar/);
+  assert.match(screenSrc, /useLingtuNavigation\(/);
+  assert.match(screenSrc, /emergencyStopNav\(/);
+  assert.match(screenSrc, /operator_joystick_takeover/);
+});
