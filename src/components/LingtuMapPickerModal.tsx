@@ -7,6 +7,7 @@ import {
   renderPointCloudThumbnailDataUri,
   type PickedPointCloudTarget,
   type PointCloudInteractionMode,
+  type PointCloudRouteWaypoint,
   type RelocalizePoseTarget,
 } from './PointCloudMapView';
 import type { ControlAccentTone } from '../features/control/controlPreferences';
@@ -99,7 +100,9 @@ export type LingtuMapPickerModalProps = Readonly<{
   onClose: () => void;
 }>;
 
-type NavOverlayTab = 'navigate' | 'relocalize' | 'pois';
+type NavOverlayTab = 'navigate' | 'routes' | 'relocalize' | 'pois';
+
+const ROUTE_LOOP_OPTIONS = [1, 2, 3] as const;
 
 const SPEED_PRESET_ITEMS: readonly Readonly<{ key: LingtuNavSpeedPreset; label: string }>[] = [
   { key: 'slow', label: '慢速' },
@@ -232,6 +235,10 @@ export function LingtuMapPickerModal({
   const [pickedPoint, setPickedPoint] = useState<PickedPointCloudTarget | null>(null);
   const [navTab, setNavTab] = useState<NavOverlayTab>('navigate');
   const [manualRelocPose, setManualRelocPose] = useState<RelocalizePoseTarget | null>(null);
+  const [routeDraftMode, setRouteDraftMode] = useState(false);
+  const [routeDraftPoints, setRouteDraftPoints] = useState<readonly PointCloudRouteWaypoint[]>([]);
+  const [routeLoopCount, setRouteLoopCount] = useState<number>(1);
+  const [selectedRouteId, setSelectedRouteId] = useState<string | null>(null);
   const autoPresetAppliedRef = useRef(false);
   const loadGenRef = useRef(0);
   const refreshEpochRef = useRef(0);
@@ -577,18 +584,37 @@ export function LingtuMapPickerModal({
 
   const handleMapPointPicked = useCallback((picked: PickedPointCloudTarget | null) => {
     setPickedPoint(picked);
-    if (navInteractive && navController && navTab === 'navigate') {
+    if (!navInteractive || !navController) return;
+    if (navTab === 'navigate') {
       if (picked) {
         setDrawerOpen(false);
         void navController.pickNavigationPoint({ x: picked.x, y: picked.y, z: picked.z });
       } else {
         navController.clearPreview();
       }
+      return;
     }
-  }, [navController, navInteractive, navTab]);
+    if (navTab === 'routes' && routeDraftMode && picked) {
+      setDrawerOpen(false);
+      setRouteDraftPoints(prev => [
+        ...prev,
+        {
+          id: `wp-${Date.now().toString(36)}-${prev.length + 1}`,
+          x: picked.x,
+          y: picked.y,
+          z: picked.z,
+          label: String(prev.length + 1),
+        },
+      ]);
+    }
+  }, [navController, navInteractive, navTab, routeDraftMode]);
 
   const mapInteractionMode: PointCloudInteractionMode = navInteractive
-    ? (navTab === 'relocalize' ? 'relocalize' : navTab === 'navigate' ? 'navigate' : 'measure')
+    ? (navTab === 'relocalize'
+      ? 'relocalize'
+      : (navTab === 'navigate' || (navTab === 'routes' && routeDraftMode))
+        ? 'navigate'
+        : 'measure')
     : 'measure';
 
   const overlayPlannedPath = useMemo(() => {
@@ -625,6 +651,68 @@ export function LingtuMapPickerModal({
   const overlayPois = useMemo(() => (
     navController && selectedEntry?.name === activeMapName ? navController.pois : []
   ), [activeMapName, navController, selectedEntry?.name]);
+
+  const previewedRoute = useMemo(() => {
+    if (!navController || selectedEntry?.name !== activeMapName) return null;
+    if (navController.inspectionActive && navController.inspectionStatus?.routeId) {
+      const running = navController.inspectionRoutes.find(r => r.id === navController.inspectionStatus?.routeId);
+      if (running) return running;
+    }
+    if (selectedRouteId) {
+      const chosen = navController.inspectionRoutes.find(r => r.id === selectedRouteId);
+      if (chosen) return chosen;
+    }
+    return navController.inspectionRoutes[0] ?? null;
+  }, [activeMapName, navController, selectedEntry?.name, selectedRouteId]);
+
+  const overlayWaypoints = useMemo<readonly PointCloudRouteWaypoint[]>(() => {
+    if (!navController || selectedEntry?.name !== activeMapName) return [];
+    if (navTab === 'routes' && routeDraftMode) return routeDraftPoints;
+    if (navController.inspectionActive && previewedRoute) {
+      return previewedRoute.points.map((pt, idx) => ({ id: pt.id, x: pt.x, y: pt.y, z: pt.z, label: String(idx + 1) }));
+    }
+    if (navTab === 'routes' && previewedRoute) {
+      return previewedRoute.points.map((pt, idx) => ({ id: pt.id, x: pt.x, y: pt.y, z: pt.z, label: String(idx + 1) }));
+    }
+    return [];
+  }, [activeMapName, navController, navTab, previewedRoute, routeDraftMode, routeDraftPoints, selectedEntry?.name]);
+
+  const overlayActiveWaypointIndex = (
+    navController?.inspectionActive && navController.inspectionStatus
+      ? navController.inspectionStatus.pointIndex
+      : null
+  );
+
+  const handleSaveInspectionDraft = useCallback(async (andStart: boolean) => {
+    if (!navController || routeDraftPoints.length < 2) return;
+    const nextIdx = navController.inspectionRoutes.length + 1;
+    const name = `路线 ${nextIdx}`;
+    const epoch = selectedEntry?.contentEpoch ?? null;
+    if (andStart) {
+      const ack = await navController.saveAndStartInspectionRoute({
+        name,
+        points: routeDraftPoints,
+        loopCount: routeLoopCount,
+        mapContentEpoch: epoch,
+      });
+      if (ack.ok && mountedRef.current) {
+        setRouteDraftMode(false);
+        setRouteDraftPoints([]);
+      }
+    } else {
+      const ack = await navController.saveInspectionRoute({
+        name,
+        points: routeDraftPoints,
+        loopCount: routeLoopCount,
+        mapContentEpoch: epoch,
+      });
+      if (ack.ok && mountedRef.current) {
+        setRouteDraftMode(false);
+        setRouteDraftPoints([]);
+        if (ack.route) setSelectedRouteId(ack.route.id);
+      }
+    }
+  }, [navController, routeDraftPoints, routeLoopCount, selectedEntry?.contentEpoch]);
 
   const handleSaveCurrentPoi = useCallback(() => {
     if (!navController || !robotPose) return;
@@ -675,6 +763,7 @@ export function LingtuMapPickerModal({
         {keepWebViewMountedCloud ? (
           <>
             <PointCloudMapView
+              activeWaypointIndex={overlayActiveWaypointIndex}
               backgroundColor={PAGE_BG}
               cameraPreset={cameraPreset}
               goalMarker={overlayGoalMarker}
@@ -689,6 +778,7 @@ export function LingtuMapPickerModal({
               relocalizePose={navTab === 'relocalize' ? manualRelocPose : null}
               resetToken={resetToken}
               robotPose={heroCloud ? robotPose : null}
+              routeWaypoints={overlayWaypoints}
               viewportInsetLeft={openLeftInset}
               zoomLevel={zoomLevel}
             />
@@ -826,7 +916,7 @@ export function LingtuMapPickerModal({
         </View>
       ) : null}
 
-      {/* Navigation Workspace Mode Switcher (指点导航 | 重定位 | 常用点位) when active map is in nav mode */}
+      {/* Navigation Workspace Mode Switcher (指点导航 | 多点路线 | 重定位 | 常用点位) when active map is in nav mode */}
       {heroCloud && navInteractive ? (
         <View
           style={[
@@ -838,6 +928,7 @@ export function LingtuMapPickerModal({
           {(
             [
               { key: 'navigate', label: '指点导航' },
+              { key: 'routes', label: '多点路线' },
               { key: 'relocalize', label: '重定位' },
               { key: 'pois', label: '常用点位' },
             ] as const
@@ -879,9 +970,11 @@ export function LingtuMapPickerModal({
               {navInteractive
                 ? navTab === 'navigate'
                   ? '轻点地图选目标 · 双指缩放平移'
-                  : navTab === 'relocalize'
-                    ? '点按并拖拽方向校准朝向'
-                    : '选择常用点位快速前往'
+                  : navTab === 'routes'
+                    ? (routeDraftMode ? '依次轻点地图添加航点 · 双指缩放' : '选择或新建多点巡检路线')
+                    : navTab === 'relocalize'
+                      ? '点按并拖拽方向校准朝向'
+                      : '选择常用点位快速前往'
                 : '拖动旋转 · 点选测距'}
             </Text>
           )}
@@ -1064,6 +1157,242 @@ export function LingtuMapPickerModal({
                   </Pressable>
                 </View>
               </View>
+            </View>
+          ) : null}
+
+          {navTab === 'routes' && navController.inspectionActive ? (
+            <View
+              style={[
+                styles.navBottomBar,
+                {
+                  left: openLeftInset + 12,
+                  right: padRight + 92,
+                  bottom: padBottom + 24,
+                },
+              ]}
+              testID="lingtu-nav-route-running-bar"
+            >
+              <View style={styles.navBarInner}>
+                <View style={styles.navBarMetaCol}>
+                  <Text numberOfLines={1} style={styles.navBarTitle}>
+                    {navController.inspectionStatus?.paused ? '多点路线已暂停' : '多点巡航中'}
+                  </Text>
+                  <Text numberOfLines={1} style={styles.navBarSub}>
+                    {navController.inspectionStatus && navController.inspectionStatus.pointCount > 0
+                      ? `第 ${navController.inspectionStatus.pointIndex + 1}/${navController.inspectionStatus.pointCount} 点 · 第 ${navController.inspectionStatus.loopIndex + 1} 圈`
+                      : '自主导航执行中'}
+                  </Text>
+                </View>
+                <View style={styles.navBarBtns}>
+                  {navController.inspectionStatus?.paused ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      disabled={navController.busy}
+                      onPress={() => { void navController.resumeInspection(); }}
+                      style={({ pressed }) => [styles.navPrimaryBtn, pressed && styles.pressed]}
+                      testID="lingtu-nav-route-resume"
+                    >
+                      <Text style={styles.navPrimaryText}>继续</Text>
+                    </Pressable>
+                  ) : (
+                    <Pressable
+                      accessibilityRole="button"
+                      disabled={navController.busy}
+                      onPress={() => { void navController.pauseInspection(); }}
+                      style={({ pressed }) => [styles.navSecondaryBtn, pressed && styles.pressed]}
+                      testID="lingtu-nav-route-pause"
+                    >
+                      <Text style={styles.navSecondaryText}>暂停</Text>
+                    </Pressable>
+                  )}
+                  <Pressable
+                    accessibilityRole="button"
+                    disabled={navController.busy}
+                    onPress={() => { void navController.cancelInspection('operator_cancel'); }}
+                    style={({ pressed }) => [styles.navDangerBtn, pressed && styles.pressed]}
+                    testID="lingtu-nav-route-cancel"
+                  >
+                    <Text style={styles.navDangerText}>取消</Text>
+                  </Pressable>
+                </View>
+              </View>
+            </View>
+          ) : navTab === 'routes' && routeDraftMode ? (
+            <View
+              style={[
+                styles.navBottomBar,
+                {
+                  left: openLeftInset + 12,
+                  right: padRight + 92,
+                  bottom: padBottom + 24,
+                },
+              ]}
+              testID="lingtu-nav-route-draft-bar"
+            >
+              <View style={styles.navBarInner}>
+                <View style={styles.navBarMetaCol}>
+                  <Text numberOfLines={1} style={styles.navBarTitle}>
+                    {`新建路线 · 已选 ${routeDraftPoints.length} 点`}
+                  </Text>
+                  <Text numberOfLines={1} style={styles.navBarSub}>
+                    {routeDraftPoints.length < 2 ? '至少轻点 2 个航点后可出发' : '点击保存后即可反复调用'}
+                  </Text>
+                </View>
+                <View style={styles.navBarBtns}>
+                  <View style={styles.speedPillRow}>
+                    {ROUTE_LOOP_OPTIONS.map(cnt => {
+                      const active = routeLoopCount === cnt;
+                      return (
+                        <Pressable
+                          key={cnt}
+                          accessibilityRole="button"
+                          onPress={() => setRouteLoopCount(cnt)}
+                          style={[styles.speedPillBtn, active && styles.speedPillBtnActive]}
+                          testID={`lingtu-nav-route-loop-${cnt}`}
+                        >
+                          <Text style={[styles.speedPillText, active && styles.speedPillTextActive]}>
+                            {`${cnt}圈`}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                  </View>
+                  <Pressable
+                    accessibilityRole="button"
+                    disabled={routeDraftPoints.length === 0 || navController.busy}
+                    onPress={() => setRouteDraftPoints(prev => prev.slice(0, -1))}
+                    style={({ pressed }) => [
+                      styles.navSecondaryBtn,
+                      routeDraftPoints.length === 0 && styles.confirmBtnMuted,
+                      pressed && styles.pressed,
+                    ]}
+                    testID="lingtu-nav-route-undo"
+                  >
+                    <Text style={styles.navSecondaryText}>撤销</Text>
+                  </Pressable>
+                  <Pressable
+                    accessibilityRole="button"
+                    onPress={() => {
+                      setRouteDraftMode(false);
+                      setRouteDraftPoints([]);
+                    }}
+                    style={({ pressed }) => [styles.navSecondaryBtn, pressed && styles.pressed]}
+                    testID="lingtu-nav-route-exit-draft"
+                  >
+                    <Text style={styles.navSecondaryText}>退出</Text>
+                  </Pressable>
+                  <Pressable
+                    accessibilityRole="button"
+                    disabled={routeDraftPoints.length < 2 || navController.busy}
+                    onPress={() => { void handleSaveInspectionDraft(false); }}
+                    style={({ pressed }) => [
+                      styles.navSecondaryBtn,
+                      routeDraftPoints.length < 2 && styles.confirmBtnMuted,
+                      pressed && styles.pressed,
+                    ]}
+                    testID="lingtu-nav-route-save-only"
+                  >
+                    <Text style={styles.navSecondaryText}>保存</Text>
+                  </Pressable>
+                  <Pressable
+                    accessibilityRole="button"
+                    disabled={routeDraftPoints.length < 2 || navController.busy}
+                    onPress={() => { void handleSaveInspectionDraft(true); }}
+                    style={({ pressed }) => [
+                      styles.navPrimaryBtn,
+                      (routeDraftPoints.length < 2 || navController.busy) && styles.confirmBtnMuted,
+                      pressed && styles.pressed,
+                    ]}
+                    testID="lingtu-nav-route-save-go"
+                  >
+                    <Text style={styles.navPrimaryText}>
+                      {navController.busy ? '下发中…' : '保存并出发'}
+                    </Text>
+                  </Pressable>
+                </View>
+              </View>
+            </View>
+          ) : navTab === 'routes' ? (
+            <View
+              style={[
+                styles.poiFloatingCard,
+                {
+                  top: padTop + 74,
+                  right: fullScreen ? padRight + 10 : padRight,
+                  maxHeight: Math.max(150, maxHeight - padTop - padBottom - 110),
+                  width: 248,
+                },
+              ]}
+              testID="lingtu-nav-routes-card"
+            >
+              <View style={styles.poiCardHeader}>
+                <Text style={styles.poiCardTitle}>多点路线</Text>
+                <Pressable
+                  accessibilityRole="button"
+                  disabled={navController.busy}
+                  onPress={() => {
+                    setDrawerOpen(false);
+                    setRouteDraftPoints([]);
+                    setRouteLoopCount(1);
+                    setRouteDraftMode(true);
+                  }}
+                  style={({ pressed }) => [styles.poiSaveBtn, pressed && styles.pressed]}
+                  testID="lingtu-nav-route-new"
+                >
+                  <Text style={styles.poiSaveBtnText}>+ 新建路线</Text>
+                </Pressable>
+              </View>
+              {navController.inspectionRoutes.length === 0 ? (
+                <Text style={styles.poiEmptyText}>暂无路线，点击「+ 新建路线」在地图选多个航点</Text>
+              ) : (
+                <ScrollView nestedScrollEnabled showsVerticalScrollIndicator={false} style={styles.poiList}>
+                  {navController.inspectionRoutes.map(route => {
+                    const isSel = previewedRoute?.id === route.id;
+                    return (
+                      <View
+                        key={route.id}
+                        style={[styles.poiRow, isSel && styles.routeRowSelected]}
+                        testID={`lingtu-nav-route-row-${route.id}`}
+                      >
+                        <Pressable
+                          accessibilityRole="button"
+                          onPress={() => setSelectedRouteId(route.id)}
+                          style={styles.poiMainBtn}
+                          testID={`lingtu-nav-route-select-${route.id}`}
+                        >
+                          <Text numberOfLines={1} style={styles.poiName}>{route.name}</Text>
+                          <Text numberOfLines={1} style={styles.poiCoords}>
+                            {`${route.points.length} 个航点 · ${route.loopCount} 圈`}
+                          </Text>
+                        </Pressable>
+                        <Pressable
+                          accessibilityRole="button"
+                          disabled={navController.busy}
+                          onPress={() => {
+                            setSelectedRouteId(route.id);
+                            setDrawerOpen(false);
+                            void navController.startInspectionRoute(route);
+                          }}
+                          style={({ pressed }) => [styles.routeStartBtn, pressed && styles.pressed]}
+                          testID={`lingtu-nav-route-go-${route.id}`}
+                        >
+                          <Text style={styles.routeStartText}>出发</Text>
+                        </Pressable>
+                        <Pressable
+                          accessibilityLabel={`删除 ${route.name}`}
+                          accessibilityRole="button"
+                          disabled={navController.busy}
+                          onPress={() => { void navController.removeInspectionRoute(route.id); }}
+                          style={({ pressed }) => [styles.poiDelBtn, pressed && styles.pressed]}
+                          testID={`lingtu-nav-route-del-${route.id}`}
+                        >
+                          <Text style={styles.poiDelText}>✕</Text>
+                        </Pressable>
+                      </View>
+                    );
+                  })}
+                </ScrollView>
+              )}
             </View>
           ) : null}
 
@@ -2080,6 +2409,24 @@ const styles = StyleSheet.create({
   poiDelText: {
     color: MUTED,
     fontSize: 11,
+    fontWeight: '700',
+  },
+  routeRowSelected: {
+    backgroundColor: 'rgba(139, 92, 246, 0.14)',
+    borderRadius: 8,
+    paddingHorizontal: 4,
+  },
+  routeStartBtn: {
+    height: 24,
+    paddingHorizontal: 9,
+    borderRadius: 12,
+    backgroundColor: GREEN_SOFT,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  routeStartText: {
+    color: PAGE_BG,
+    fontSize: 10.5,
     fontWeight: '700',
   },
   pressed: {

@@ -96,6 +96,50 @@ export type LingtuNavActionAck = Readonly<{
   taskId?: string | null;
 }>;
 
+export type LingtuInspectionPoint = Readonly<{
+  id: string;
+  x: number;
+  y: number;
+  z: number;
+  yaw: number | null;
+  tolerance: number;
+  dwell: number;
+  action: string;
+  enabled: boolean;
+}>;
+
+export type LingtuInspectionRoute = Readonly<{
+  id: string;
+  name: string;
+  mapId: string;
+  mapContentEpoch: number;
+  revision: number;
+  loopCount: number;
+  failurePolicy: string;
+  maxRetries: number;
+  points: readonly LingtuInspectionPoint[];
+}>;
+
+export type LingtuInspectionStatus = Readonly<{
+  state: string;
+  active: boolean;
+  paused: boolean;
+  taskId: string | null;
+  routeId: string | null;
+  mapId: string | null;
+  pointIndex: number;
+  pointCount: number;
+  loopIndex: number;
+  reason: string | null;
+}>;
+
+export type LingtuInspectionRouteAck = Readonly<{
+  ok: boolean;
+  message: string;
+  route?: LingtuInspectionRoute | null;
+  taskId?: string | null;
+}>;
+
 export type LingtuNavSpeedPreset = 'slow' | 'normal' | 'fast';
 
 export const NAV_SPEED_PRESETS: Readonly<Record<LingtuNavSpeedPreset, { label: string; mps: number }>> = {
@@ -976,4 +1020,303 @@ export async function deleteLingtuPoi(
   } catch (error) {
     return { ok: false, message: error instanceof Error ? error.message : '删除点位失败' };
   }
+}
+
+export function parseLingtuInspectionRoute(payload: unknown): LingtuInspectionRoute | null {
+  const rec = asRecord(payload);
+  if (!rec) return null;
+  const id = nonEmptyString(rec.id) ?? nonEmptyString(rec.route_id);
+  const name = nonEmptyString(rec.name) ?? id;
+  if (!id || !name) return null;
+
+  const rawPoints = Array.isArray(rec.points) ? rec.points : [];
+  const points: LingtuInspectionPoint[] = [];
+  for (let idx = 0; idx < rawPoints.length; idx += 1) {
+    const pt = asRecord(rawPoints[idx]);
+    if (!pt) continue;
+    const x = finiteNumber(pt.x);
+    const y = finiteNumber(pt.y);
+    if (x === null || y === null) continue;
+    const z = finiteNumber(pt.z) ?? 0;
+    const yaw = finiteNumber(pt.yaw);
+    const tolerance = finiteNumber(pt.tolerance) ?? finiteNumber(pt.position_tolerance_m) ?? 0.35;
+    const dwell = finiteNumber(pt.dwell) ?? finiteNumber(pt.dwell_s) ?? 0;
+    points.push({
+      id: nonEmptyString(pt.id) ?? `point-${idx + 1}`,
+      x,
+      y,
+      z,
+      yaw,
+      tolerance,
+      dwell,
+      action: typeof pt.action === 'string' ? pt.action : '',
+      enabled: pt.enabled !== false,
+    });
+  }
+
+  const rawEpoch = finiteNumber(rec.map_content_epoch) ?? 0;
+  const rawRev = finiteNumber(rec.revision) ?? 1;
+  const rawLoops = finiteNumber(rec.loop_count) ?? 1;
+  const rawRetries = finiteNumber(rec.max_retries) ?? 0;
+
+  return {
+    id,
+    name,
+    mapId: nonEmptyString(rec.map_id) ?? '',
+    mapContentEpoch: rawEpoch >= 0 ? Math.round(rawEpoch) : 0,
+    revision: Math.max(1, Math.round(rawRev)),
+    loopCount: Math.max(1, Math.round(rawLoops)),
+    failurePolicy: nonEmptyString(rec.failure_policy) ?? 'stop',
+    maxRetries: Math.max(0, Math.round(rawRetries)),
+    points,
+  };
+}
+
+export function parseLingtuInspectionStatus(payload: unknown): LingtuInspectionStatus | null {
+  const obj = asRecord(payload);
+  if (!obj) return null;
+  const st = asRecord(obj.status) ?? obj;
+  const state = (nonEmptyString(st.state) ?? 'idle').toLowerCase();
+  const active = !['', 'idle', 'completed', 'succeeded', 'cancelled', 'failed', 'error'].includes(state);
+  const paused = state === 'paused';
+  return {
+    state,
+    active,
+    paused,
+    taskId: nonEmptyString(st.task_id),
+    routeId: nonEmptyString(st.route_id),
+    mapId: nonEmptyString(st.map_id),
+    pointIndex: Math.max(0, Math.round(finiteNumber(st.point_index) ?? 0)),
+    pointCount: Math.max(0, Math.round(finiteNumber(st.point_count) ?? 0)),
+    loopIndex: Math.max(0, Math.round(finiteNumber(st.loop_index) ?? 0)),
+    reason: nonEmptyString(st.reason),
+  };
+}
+
+export async function readLingtuInspectionRoutes(
+  origin: string,
+  mapName: string,
+  transport: LingtuControlTransport = createFetchTransport(),
+  options?: LingtuTransportOptions,
+): Promise<LingtuInspectionRoute[]> {
+  const clean = mapName.trim();
+  if (!clean) return [];
+  try {
+    const res = await transport(
+      'GET',
+      `${origin}/api/v1/inspection/routes?map_id=${encodeURIComponent(clean)}`,
+      null,
+      4_500,
+      options,
+    );
+    if (res.status < 200 || res.status >= 300) return [];
+    const parsed = parseJson(res.body);
+    const arr = Array.isArray(parsed?.routes) ? parsed.routes : [];
+    return arr.map(parseLingtuInspectionRoute).filter((item): item is LingtuInspectionRoute => Boolean(item));
+  } catch {
+    return [];
+  }
+}
+
+export async function saveLingtuInspectionRoute(
+  origin: string,
+  input: {
+    id?: string;
+    name: string;
+    mapId: string;
+    mapContentEpoch?: number | null;
+    revision?: number;
+    loopCount?: number;
+    points: readonly { x: number; y: number; z?: number | null; yaw?: number | null; tolerance?: number; dwell?: number }[];
+  },
+  transport: LingtuControlTransport = createFetchTransport(),
+): Promise<LingtuInspectionRouteAck> {
+  const cleanMap = input.mapId.trim();
+  const cleanName = input.name.trim();
+  if (!cleanMap || !cleanName) return { ok: false, message: '地图或路线名称不能为空' };
+  if (input.points.length < 2) return { ok: false, message: '多点路线至少需要 2 个航点' };
+
+  const routeId = (input.id ?? '').trim() || `route-${Date.now().toString(36)}`;
+  const epoch = typeof input.mapContentEpoch === 'number' && Number.isFinite(input.mapContentEpoch) && input.mapContentEpoch >= 0
+    ? Math.round(input.mapContentEpoch)
+    : 0;
+  const payload = {
+    id: routeId,
+    name: cleanName,
+    map_id: cleanMap,
+    map_content_epoch: epoch,
+    revision: Math.max(1, Math.round(input.revision ?? 1)),
+    loop_count: Math.max(1, Math.round(input.loopCount ?? 1)),
+    failure_policy: 'stop',
+    max_retries: 0,
+    points: input.points.map((pt, idx) => ({
+      id: `point-${idx + 1}`,
+      x: pt.x,
+      y: pt.y,
+      z: finiteNumber(pt.z) ?? 0,
+      yaw: typeof pt.yaw === 'number' && Number.isFinite(pt.yaw) ? pt.yaw : null,
+      tolerance: finiteNumber(pt.tolerance) ?? 0.35,
+      dwell: finiteNumber(pt.dwell) ?? 0,
+      action: '',
+      enabled: true,
+    })),
+  };
+
+  try {
+    const res = await transport(
+      'POST',
+      `${origin}/api/v1/inspection/routes`,
+      JSON.stringify(payload),
+      5_000,
+    );
+    const data = parseJson(res.body);
+    if (res.status >= 200 && res.status < 300 && data?.ok !== false) {
+      const saved = parseLingtuInspectionRoute(data?.route ?? payload);
+      return { ok: true, message: `路线「${cleanName}」已保存`, route: saved };
+    }
+    return { ok: false, message: extractErrorDetail(data) ?? formatLingtuError(res.status, null) };
+  } catch (error) {
+    return { ok: false, message: error instanceof Error ? error.message : '保存路线失败' };
+  }
+}
+
+export async function deleteLingtuInspectionRoute(
+  origin: string,
+  routeId: string,
+  mapName?: string | null,
+  transport: LingtuControlTransport = createFetchTransport(),
+): Promise<LingtuNavActionAck> {
+  const cleanId = routeId.trim();
+  if (!cleanId) return { ok: false, message: '无效路线' };
+  const suffix = mapName && mapName.trim() ? `?map_id=${encodeURIComponent(mapName.trim())}` : '';
+  try {
+    const res = await transport(
+      'DELETE',
+      `${origin}/api/v1/inspection/routes/${encodeURIComponent(cleanId)}${suffix}`,
+      null,
+      4_500,
+    );
+    const data = parseJson(res.body);
+    if (res.status >= 200 && res.status < 300 && data?.ok !== false) {
+      return { ok: true, message: '已删除路线' };
+    }
+    return { ok: false, message: extractErrorDetail(data) ?? formatLingtuError(res.status, null) };
+  } catch (error) {
+    return { ok: false, message: error instanceof Error ? error.message : '删除路线失败' };
+  }
+}
+
+export async function startLingtuInspectionTask(
+  origin: string,
+  params: { routeId: string; mapId: string; revision?: number; clientId?: string },
+  transport: LingtuControlTransport = createFetchTransport(),
+): Promise<LingtuNavActionAck> {
+  const cleanRoute = params.routeId.trim();
+  const cleanMap = params.mapId.trim();
+  if (!cleanRoute || !cleanMap) return { ok: false, message: '请先选定地图与路线' };
+
+  const clientId = params.clientId ?? DEFAULT_NAV_CLIENT_ID;
+  const leaseRes = await acquireLingtuLease(origin, clientId, 180, transport);
+  if (!leaseRes.ok) return leaseRes;
+
+  try {
+    const res = await transport(
+      'POST',
+      `${origin}/api/v1/inspection/tasks`,
+      JSON.stringify({
+        route_id: cleanRoute,
+        map_id: cleanMap,
+        revision: Math.max(1, Math.round(params.revision ?? 1)),
+        request_id: `inspection_start_${Date.now().toString(36)}`,
+      }),
+      6_000,
+    );
+    const data = parseJson(res.body);
+    if (res.status >= 200 && res.status < 300 && data?.ok !== false && data?.accepted !== false) {
+      return {
+        ok: true,
+        message: '多点路线任务已下发',
+        taskId: nonEmptyString(data?.task_id) ?? nonEmptyString(asRecord(data?.task)?.task_id),
+      };
+    }
+    const detail = extractErrorDetail(data);
+    return { ok: false, message: detail ? formatNavStatusReason(detail) : formatLingtuError(res.status, null) };
+  } catch (error) {
+    return { ok: false, message: error instanceof Error ? error.message : '启动多点路线失败' };
+  }
+}
+
+export async function readLingtuInspectionStatus(
+  origin: string,
+  transport: LingtuControlTransport = createFetchTransport(),
+  options?: LingtuTransportOptions,
+): Promise<LingtuInspectionStatus | null> {
+  try {
+    const res = await transport('GET', `${origin}/api/v1/inspection/status`, null, 2_500, options);
+    if (res.status < 200 || res.status >= 300) return null;
+    return parseLingtuInspectionStatus(parseJson(res.body));
+  } catch {
+    return null;
+  }
+}
+
+async function postInspectionTaskAction(
+  origin: string,
+  taskId: string | null | undefined,
+  action: 'pause' | 'resume' | 'cancel',
+  reason: string,
+  successMsg: string,
+  failMsg: string,
+  transport: LingtuControlTransport,
+): Promise<LingtuNavActionAck> {
+  const cleanId = (taskId ?? '').trim();
+  if (!cleanId) return { ok: false, message: '当前无活动的多点路线任务' };
+  if (action === 'resume') {
+    await acquireLingtuLease(origin, DEFAULT_NAV_CLIENT_ID, 180, transport);
+  }
+  try {
+    const res = await transport(
+      'POST',
+      `${origin}/api/v1/inspection/tasks/${encodeURIComponent(cleanId)}/${action}`,
+      JSON.stringify({
+        reason,
+        request_id: `inspection_${action}_${Date.now().toString(36)}`,
+      }),
+      4_500,
+    );
+    const data = parseJson(res.body);
+    if (res.status >= 200 && res.status < 300 && data?.ok !== false && data?.accepted !== false) {
+      return { ok: true, message: successMsg, taskId: cleanId };
+    }
+    return { ok: false, message: formatNavStatusReason(extractErrorDetail(data)) };
+  } catch (error) {
+    return { ok: false, message: error instanceof Error ? error.message : failMsg };
+  }
+}
+
+export function pauseLingtuInspectionTask(
+  origin: string,
+  taskId: string | null | undefined,
+  reason = 'operator_pause',
+  transport: LingtuControlTransport = createFetchTransport(),
+): Promise<LingtuNavActionAck> {
+  return postInspectionTaskAction(origin, taskId, 'pause', reason, '多点路线已暂停', '暂停路线失败', transport);
+}
+
+export function resumeLingtuInspectionTask(
+  origin: string,
+  taskId: string | null | undefined,
+  reason = 'operator_resume',
+  transport: LingtuControlTransport = createFetchTransport(),
+): Promise<LingtuNavActionAck> {
+  return postInspectionTaskAction(origin, taskId, 'resume', reason, '多点路线已恢复', '恢复路线失败', transport);
+}
+
+export function cancelLingtuInspectionTask(
+  origin: string,
+  taskId: string | null | undefined,
+  reason = 'operator_cancel',
+  transport: LingtuControlTransport = createFetchTransport(),
+): Promise<LingtuNavActionAck> {
+  return postInspectionTaskAction(origin, taskId, 'cancel', reason, '已取消多点路线', '取消路线失败', transport);
 }

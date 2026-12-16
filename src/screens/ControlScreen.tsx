@@ -856,12 +856,19 @@ export function ControlScreen({
     if (!loc || !loc.hasOdometry || loc.poseFresh === false || loc.x == null || loc.y == null) return null;
     return { x: loc.x, y: loc.y, z: loc.z, yaw: loc.yaw };
   }, [lingtuControl.localization]);
+  const lingtuActiveMapContentEpoch = useMemo(() => {
+    const active = lingtuControl.state?.activeMap;
+    if (!active) return null;
+    const hit = lingtuControl.mapCatalog?.find(entry => entry.name === active);
+    return hit?.contentEpoch ?? null;
+  }, [lingtuControl.mapCatalog, lingtuControl.state?.activeMap]);
   const lingtuNav = useLingtuNavigation({
     available: lingtuControl.available,
     appActive: appActive && !leaving,
     origin: lingtuControl.origin,
     mode: lingtuControl.state?.mode ?? null,
     activeMapName: lingtuControl.state?.activeMap ?? null,
+    activeMapContentEpoch: lingtuActiveMapContentEpoch,
     selectedMapName: null,
     mapOpen: lingtuControl.pickingMap,
     estopActive: Boolean(lingtuControl.estopActive),
@@ -891,6 +898,9 @@ export function ControlScreen({
   lingtuTakeoverRef.current = () => {
     if (lingtuNav.taskActive) {
       void lingtuNav.cancelTask('operator_joystick_takeover');
+    }
+    if (lingtuNav.inspectionActive) {
+      void lingtuNav.cancelInspection('operator_joystick_takeover');
     }
     return lingtuControl.onManualTakeover();
   };
@@ -5219,7 +5229,57 @@ export function ControlScreen({
         : null,
       lingtuControlCue: lingtuControl.available ? lingtuControl.controlCue : null,
       lingtuAvoidanceCue: lingtuControl.available ? lingtuNav.avoidanceCue : null,
-      lingtuNavTaskBar: lingtuControl.available && lingtuNav.taskActive ? (
+      lingtuNavTaskBar: lingtuControl.available && lingtuNav.inspectionActive ? (
+        <View style={styles.lingtuNavHudPill} testID="lingtu-hud-nav-task-pill">
+          <Pressable
+            accessibilityRole="button"
+            onPress={() => lingtuControl.setPickingMap(true)}
+            style={styles.lingtuNavHudMain}
+            testID="lingtu-hud-nav-open-map"
+          >
+            <View
+              style={[
+                styles.lingtuNavHudDot,
+                lingtuNav.inspectionStatus?.paused && styles.lingtuNavHudDotPaused,
+              ]}
+            />
+            <Text numberOfLines={1} style={styles.lingtuNavHudText}>
+              {lingtuNav.inspectionStatus?.paused
+                ? '多点已暂停'
+                : lingtuNav.inspectionStatus && lingtuNav.inspectionStatus.pointCount > 0
+                  ? `多点导航 · ${lingtuNav.inspectionStatus.pointIndex + 1}/${lingtuNav.inspectionStatus.pointCount}`
+                  : '多点导航中'}
+            </Text>
+          </Pressable>
+          {lingtuNav.inspectionStatus?.paused ? (
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => { void lingtuNav.resumeInspection(); }}
+              style={({ pressed }) => [styles.lingtuNavHudBtn, pressed && styles.pressed]}
+              testID="lingtu-hud-nav-resume"
+            >
+              <Text style={styles.lingtuNavHudBtnText}>继续</Text>
+            </Pressable>
+          ) : (
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => { void lingtuNav.pauseInspection(); }}
+              style={({ pressed }) => [styles.lingtuNavHudBtn, pressed && styles.pressed]}
+              testID="lingtu-hud-nav-pause"
+            >
+              <Text style={styles.lingtuNavHudBtnText}>暂停</Text>
+            </Pressable>
+          )}
+          <Pressable
+            accessibilityRole="button"
+            onPress={() => { void lingtuNav.cancelInspection('operator_hud_cancel'); }}
+            style={({ pressed }) => [styles.lingtuNavHudCancelBtn, pressed && styles.pressed]}
+            testID="lingtu-hud-nav-cancel"
+          >
+            <Text style={styles.lingtuNavHudCancelText}>取消</Text>
+          </Pressable>
+        </View>
+      ) : lingtuControl.available && lingtuNav.taskActive ? (
         <View style={styles.lingtuNavHudPill} testID="lingtu-hud-nav-task-pill">
           <Pressable
             accessibilityRole="button"

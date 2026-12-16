@@ -34,6 +34,14 @@ export type PointCloudPoiMarker = Readonly<{
   z?: number | null;
 }>;
 
+export type PointCloudRouteWaypoint = Readonly<{
+  id: string;
+  x: number;
+  y: number;
+  z?: number | null;
+  label?: string;
+}>;
+
 export type RelocalizePoseTarget = Readonly<{
   x: number;
   y: number;
@@ -69,6 +77,8 @@ export type PointCloudMapViewProps = Readonly<{
   goalMarker?: PointCloudGoalMarker | null;
   noGoZones?: readonly PointCloudNoGoZone[];
   pois?: readonly PointCloudPoiMarker[];
+  routeWaypoints?: readonly PointCloudRouteWaypoint[];
+  activeWaypointIndex?: number | null;
   relocalizePose?: RelocalizePoseTarget | null;
   onPickPoint?: (picked: PickedPointCloudTarget | null) => void;
   onRelocalizePoseChange?: (pose: RelocalizePoseTarget | null) => void;
@@ -1564,6 +1574,50 @@ function buildPointCloudViewerHtml(bgHex = '#000000'): string {
       navCtx.stroke();
     }
 
+    if (ov && ov.waypoints && ov.waypoints.length) {
+      var activeIdx = typeof ov.activeWaypointIndex === 'number' ? ov.activeWaypointIndex : -1;
+      var wPts = [];
+      for (var wi = 0; wi < ov.waypoints.length; wi++) {
+        var wpt = ov.waypoints[wi];
+        if (projectPtInto(m, wpt.x, wpt.y, wpt.z || 0.1, w, h, pOut)) {
+          wPts.push({ idx: wi, sx: pOut[0], sy: pOut[1], label: wpt.label || String(wi + 1) });
+        }
+      }
+      if (wPts.length >= 2) {
+        navCtx.save();
+        navCtx.setLineDash([6 * dpr, 4 * dpr]);
+        navCtx.beginPath();
+        navCtx.moveTo(wPts[0].sx, wPts[0].sy);
+        for (var li = 1; li < wPts.length; li++) navCtx.lineTo(wPts[li].sx, wPts[li].sy);
+        navCtx.strokeStyle = 'rgba(167, 139, 250, 0.85)';
+        navCtx.lineWidth = 2.2 * dpr;
+        navCtx.stroke();
+        navCtx.restore();
+      }
+      navCtx.font = '700 ' + Math.round(10 * dpr) + 'px system-ui, sans-serif';
+      navCtx.textAlign = 'center';
+      navCtx.textBaseline = 'middle';
+      for (var bi = 0; bi < wPts.length; bi++) {
+        var wpItem = wPts[bi];
+        var isCur = wpItem.idx === activeIdx;
+        if (isCur) {
+          navCtx.beginPath();
+          navCtx.arc(wpItem.sx, wpItem.sy, 13 * dpr, 0, Math.PI * 2);
+          navCtx.fillStyle = 'rgba(52, 211, 153, 0.28)';
+          navCtx.fill();
+        }
+        navCtx.beginPath();
+        navCtx.arc(wpItem.sx, wpItem.sy, 8.5 * dpr, 0, Math.PI * 2);
+        navCtx.fillStyle = isCur ? '#10B981' : '#8B5CF6';
+        navCtx.fill();
+        navCtx.lineWidth = 1.6 * dpr;
+        navCtx.strokeStyle = '#FFFFFF';
+        navCtx.stroke();
+        navCtx.fillStyle = '#FFFFFF';
+        navCtx.fillText(wpItem.label, wpItem.sx, wpItem.sy + 0.5 * dpr);
+      }
+    }
+
     var rp = state.relocDraft || (ov && ov.relocalizePose) || null;
     if (rp && projectPtInto(m, rp.x, rp.y, rp.z || 0.12, w, h, pOut)) {
       var rx = pOut[0], ry = pOut[1];
@@ -1888,6 +1942,8 @@ type PackedNavOverlay = Readonly<{
   goal: Readonly<{ x: number; y: number; z: number; yaw: number | null }> | null;
   noGoZones: readonly Readonly<{ id: string; name: string; points: readonly Readonly<{ x: number; y: number }>[] }>[];
   pois: readonly Readonly<{ id: string; name: string; x: number; y: number; z: number }>[];
+  waypoints: readonly Readonly<{ id: string; x: number; y: number; z: number; label: string }>[];
+  activeWaypointIndex: number | null;
   relocalizePose: RelocalizePoseTarget | null;
 }>;
 
@@ -1898,6 +1954,8 @@ function packNavOverlayForScene(
     goalMarker?: PointCloudGoalMarker | null;
     noGoZones?: readonly PointCloudNoGoZone[];
     pois?: readonly PointCloudPoiMarker[];
+    routeWaypoints?: readonly PointCloudRouteWaypoint[];
+    activeWaypointIndex?: number | null;
     relocalizePose?: RelocalizePoseTarget | null;
   },
 ): PackedNavOverlay | null {
@@ -1931,6 +1989,16 @@ function packNavOverlayForScene(
     y: Number((poi.y - scene.cy).toFixed(3)),
     z: Number((((typeof poi.z === 'number' && Number.isFinite(poi.z) ? poi.z : scene.floorZ) - scene.floorZ) + 0.08).toFixed(3)),
   }));
+  const waypoints = (input.routeWaypoints ?? []).map((wp, idx) => ({
+    id: wp.id,
+    label: wp.label ?? String(idx + 1),
+    x: Number((wp.x - scene.cx).toFixed(3)),
+    y: Number((wp.y - scene.cy).toFixed(3)),
+    z: Number((((typeof wp.z === 'number' && Number.isFinite(wp.z) ? wp.z : scene.floorZ) - scene.floorZ) + 0.09).toFixed(3)),
+  }));
+  const activeWaypointIndex = typeof input.activeWaypointIndex === 'number' && Number.isFinite(input.activeWaypointIndex)
+    ? Math.max(0, Math.round(input.activeWaypointIndex))
+    : null;
   const relocalizePose = input.relocalizePose && Number.isFinite(input.relocalizePose.x) && Number.isFinite(input.relocalizePose.y)
     ? {
         x: Number((input.relocalizePose.x - scene.cx).toFixed(3)),
@@ -1939,7 +2007,7 @@ function packNavOverlayForScene(
         yaw: Number.isFinite(input.relocalizePose.yaw) ? input.relocalizePose.yaw : 0,
       }
     : null;
-  if (path.length === 0 && !goal && noGoZones.length === 0 && pois.length === 0 && !relocalizePose) {
+  if (path.length === 0 && !goal && noGoZones.length === 0 && pois.length === 0 && waypoints.length === 0 && !relocalizePose) {
     return null;
   }
   return {
@@ -1948,6 +2016,8 @@ function packNavOverlayForScene(
     goal,
     noGoZones,
     pois,
+    waypoints,
+    activeWaypointIndex,
     relocalizePose,
   };
 }
@@ -2442,6 +2512,50 @@ function WebPointCloudCanvas({
           ctx.strokeStyle = '#FFFFFF';
           ctx.stroke();
         }
+
+        if (ov.waypoints.length > 0) {
+          const activeIdx = ov.activeWaypointIndex ?? -1;
+          const projected: { idx: number; sx: number; sy: number; label: string }[] = [];
+          ov.waypoints.forEach((wp, wi) => {
+            if (projectInto(mvp, wp.x, wp.y, wp.z, w, h, ptOut)) {
+              projected.push({ idx: wi, sx: ptOut[0], sy: ptOut[1], label: wp.label });
+            }
+          });
+          if (projected.length >= 2) {
+            ctx.save();
+            ctx.setLineDash([6 * dpr, 4 * dpr]);
+            ctx.beginPath();
+            ctx.moveTo(projected[0].sx, projected[0].sy);
+            for (let li = 1; li < projected.length; li += 1) {
+              ctx.lineTo(projected[li].sx, projected[li].sy);
+            }
+            ctx.strokeStyle = 'rgba(167, 139, 250, 0.85)';
+            ctx.lineWidth = 2.2 * dpr;
+            ctx.stroke();
+            ctx.restore();
+          }
+          ctx.font = `700 ${Math.round(10 * dpr)}px system-ui, sans-serif`;
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          for (const item of projected) {
+            const isCur = item.idx === activeIdx;
+            if (isCur) {
+              ctx.beginPath();
+              ctx.arc(item.sx, item.sy, 13 * dpr, 0, Math.PI * 2);
+              ctx.fillStyle = 'rgba(52, 211, 153, 0.28)';
+              ctx.fill();
+            }
+            ctx.beginPath();
+            ctx.arc(item.sx, item.sy, 8.5 * dpr, 0, Math.PI * 2);
+            ctx.fillStyle = isCur ? '#10B981' : '#8B5CF6';
+            ctx.fill();
+            ctx.lineWidth = 1.6 * dpr;
+            ctx.strokeStyle = '#FFFFFF';
+            ctx.stroke();
+            ctx.fillStyle = '#FFFFFF';
+            ctx.fillText(item.label, item.sx, item.sy + 0.5 * dpr);
+          }
+        }
       }
 
       const activeReloc = relocDraftRef.current ?? overlayRef.current?.relocalizePose ?? null;
@@ -2719,6 +2833,8 @@ function PointCloudMapViewImpl({
   goalMarker = null,
   noGoZones = [],
   pois = [],
+  routeWaypoints = [],
+  activeWaypointIndex = null,
   relocalizePose = null,
   onPickPoint,
   onRelocalizePoseChange,
@@ -2735,8 +2851,8 @@ function PointCloudMapViewImpl({
   );
   const packedRobotJson = useMemo(() => JSON.stringify(packedRobot), [packedRobot]);
   const packedOverlay = useMemo(
-    () => packNavOverlayForScene(scene, { plannedPath, goalMarker, noGoZones, pois, relocalizePose }),
-    [scene, plannedPath, goalMarker, noGoZones, pois, relocalizePose],
+    () => packNavOverlayForScene(scene, { plannedPath, goalMarker, noGoZones, pois, routeWaypoints, activeWaypointIndex, relocalizePose }),
+    [scene, plannedPath, goalMarker, noGoZones, pois, routeWaypoints, activeWaypointIndex, relocalizePose],
   );
   const packedOverlayJson = useMemo(() => JSON.stringify(packedOverlay), [packedOverlay]);
   const viewerHtml = useMemo(() => buildPointCloudViewerHtml(backgroundColor), [backgroundColor]);

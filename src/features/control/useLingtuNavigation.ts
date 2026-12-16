@@ -9,30 +9,41 @@ import {
   type LingtuRuntimeMode,
 } from '../../services/lingtuControl';
 import {
+  cancelLingtuInspectionTask,
   cancelLingtuTask,
   DEFAULT_NAV_CLIENT_ID,
+  deleteLingtuInspectionRoute,
   deleteLingtuPoi,
   dispatchLingtuGoal,
   formatAvoidanceCue,
   NAV_SPEED_PRESETS,
+  pauseLingtuInspectionTask,
   pauseLingtuTask,
   previewLingtuGoal,
   readLingtuActivePath,
   readLingtuAvoidanceSnapshot,
+  readLingtuInspectionRoutes,
+  readLingtuInspectionStatus,
   readLingtuNavigationStatus,
   readLingtuNoGoZones,
   readLingtuPois,
   releaseLingtuLease,
+  resumeLingtuInspectionTask,
   resumeLingtuTask,
+  saveLingtuInspectionRoute,
   saveLingtuPoi,
   sendLingtuInitialPose,
   setLingtuTaskSpeedLimit,
+  startLingtuInspectionTask,
   stopLingtuMotionAndNav,
   triggerLingtuGlobalRelocalize,
   type LingtuActivePath,
   type LingtuAvoidanceCue,
   type LingtuAvoidanceSnapshot,
   type LingtuGoalPreview,
+  type LingtuInspectionRoute,
+  type LingtuInspectionRouteAck,
+  type LingtuInspectionStatus,
   type LingtuNavActionAck,
   type LingtuNavGoal,
   type LingtuNavPoint,
@@ -127,6 +138,7 @@ export type UseLingtuNavigationOptions = Readonly<{
   origin: string | null;
   mode: LingtuRuntimeMode | null;
   activeMapName: string | null;
+  activeMapContentEpoch?: number | null;
   selectedMapName?: string | null;
   mapOpen: boolean;
   estopActive: boolean;
@@ -141,6 +153,7 @@ export function useLingtuNavigation({
   origin,
   mode,
   activeMapName,
+  activeMapContentEpoch = null,
   selectedMapName = null,
   mapOpen,
   estopActive,
@@ -168,6 +181,8 @@ export function useLingtuNavigation({
   const [noGoZones, setNoGoZones] = useState<readonly LingtuNoGoZone[]>([]);
   const [pois, setPois] = useState<readonly LingtuPoi[]>([]);
   const [poisLoading, setPoisLoading] = useState(false);
+  const [inspectionRoutes, setInspectionRoutes] = useState<readonly LingtuInspectionRoute[]>([]);
+  const [inspectionStatus, setInspectionStatus] = useState<LingtuInspectionStatus | null>(null);
 
   const [busy, setBusy] = useState(false);
   const [relocalizing, setRelocalizing] = useState(false);
@@ -201,24 +216,28 @@ export function useLingtuNavigation({
       setPreviewLoading(false);
       setNoGoZones([]);
       setPois([]);
+      setInspectionRoutes([]);
+      setInspectionStatus(null);
       setNavError(null);
     }
   }, [available, origin]);
 
-  // Poll navigation status + planned path when in nav mode or map is open.
+  // Poll navigation status + planned path + inspection task status when in nav mode or map is open.
   useEffect(() => {
     if (!available || !appActive || !origin) return;
     if (mode !== 'nav' && !mapOpen) return;
 
     let cancelled = false;
     const poll = async () => {
-      const [status, path] = await Promise.all([
+      const [status, path, inspStatus] = await Promise.all([
         readLingtuNavigationStatus(origin, transport),
         readLingtuActivePath(origin, transport),
+        readLingtuInspectionStatus(origin, transport),
       ]);
       if (cancelled || !mountedRef.current) return;
       if (status) setNavStatus(status);
       if (path) setActivePath(path);
+      if (inspStatus) setInspectionStatus(inspStatus);
     };
     void poll();
     const timer = setInterval(() => {
@@ -262,17 +281,20 @@ export function useLingtuNavigation({
     if (!available || !origin || !name) {
       setNoGoZones([]);
       setPois([]);
+      setInspectionRoutes([]);
       return;
     }
     setPoisLoading(true);
     try {
-      const [zones, loadedPois] = await Promise.all([
+      const [zones, loadedPois, loadedRoutes] = await Promise.all([
         readLingtuNoGoZones(origin, name, transport),
         readLingtuPois(origin, name, transport),
+        readLingtuInspectionRoutes(origin, name, transport),
       ]);
       if (!mountedRef.current) return;
       setNoGoZones(zones);
       setPois(loadedPois);
+      setInspectionRoutes(loadedRoutes);
     } finally {
       if (mountedRef.current) setPoisLoading(false);
     }
@@ -488,13 +510,148 @@ export function useLingtuNavigation({
     }
   }, [activeMapName, available, origin, targetMapForAssets, transport]);
 
+  const saveInspectionRoute = useCallback(async (input: {
+    name: string;
+    points: readonly { x: number; y: number; z?: number | null; yaw?: number | null }[];
+    loopCount?: number;
+    mapContentEpoch?: number | null;
+  }): Promise<LingtuInspectionRouteAck> => {
+    const mapId = (targetMapForAssets ?? '').trim();
+    if (!available || !origin || !mapId) {
+      return { ok: false, message: '请先选定地图' };
+    }
+    setBusy(true);
+    try {
+      const ack = await saveLingtuInspectionRoute(
+        origin,
+        {
+          name: input.name,
+          mapId,
+          mapContentEpoch: input.mapContentEpoch ?? activeMapContentEpoch ?? 0,
+          loopCount: input.loopCount ?? 1,
+          points: input.points,
+        },
+        transport,
+      );
+      if (mountedRef.current) {
+        onNoticeRef.current?.(ack.message);
+        if (ack.ok) void refreshMapAssets(mapId);
+      }
+      return ack;
+    } finally {
+      if (mountedRef.current) setBusy(false);
+    }
+  }, [activeMapContentEpoch, available, origin, refreshMapAssets, targetMapForAssets, transport]);
+
+  const startInspectionRoute = useCallback(async (route: LingtuInspectionRoute): Promise<LingtuNavActionAck> => {
+    if (!available || !origin) return { ok: false, message: '导航服务未就绪' };
+    if (estopActive) {
+      const msg = '急停已锁定，请先解除急停';
+      onNoticeRef.current?.(msg);
+      return { ok: false, message: msg };
+    }
+    const mapId = route.mapId.trim() || (targetMapForAssets ?? '').trim();
+    setBusy(true);
+    try {
+      const ack = await startLingtuInspectionTask(
+        origin,
+        { routeId: route.id, mapId, revision: route.revision },
+        transport,
+      );
+      if (mountedRef.current) {
+        onNoticeRef.current?.(ack.message);
+        if (ack.ok) {
+          const st = await readLingtuInspectionStatus(origin, transport);
+          if (st && mountedRef.current) setInspectionStatus(st);
+        }
+      }
+      return ack;
+    } finally {
+      if (mountedRef.current) setBusy(false);
+    }
+  }, [available, estopActive, origin, targetMapForAssets, transport]);
+
+  const saveAndStartInspectionRoute = useCallback(async (input: {
+    name: string;
+    points: readonly { x: number; y: number; z?: number | null; yaw?: number | null }[];
+    loopCount?: number;
+    mapContentEpoch?: number | null;
+  }): Promise<LingtuNavActionAck> => {
+    const saved = await saveInspectionRoute(input);
+    if (!saved.ok || !saved.route) {
+      return { ok: false, message: saved.message };
+    }
+    return startInspectionRoute(saved.route);
+  }, [saveInspectionRoute, startInspectionRoute]);
+
+  const removeInspectionRoute = useCallback(async (routeId: string) => {
+    if (!available || !origin) return { ok: false, message: '导航服务未就绪' } as LingtuNavActionAck;
+    const ack = await deleteLingtuInspectionRoute(origin, routeId, targetMapForAssets, transport);
+    if (mountedRef.current) {
+      onNoticeRef.current?.(ack.message);
+      if (ack.ok && targetMapForAssets) void refreshMapAssets(targetMapForAssets);
+    }
+    return ack;
+  }, [available, origin, refreshMapAssets, targetMapForAssets, transport]);
+
+  const pauseInspection = useCallback(async () => {
+    if (!available || !origin) return;
+    setBusy(true);
+    try {
+      const ack = await pauseLingtuInspectionTask(origin, inspectionStatus?.taskId, 'operator_pause', transport);
+      if (mountedRef.current) {
+        onNoticeRef.current?.(ack.message);
+        const st = await readLingtuInspectionStatus(origin, transport);
+        if (st && mountedRef.current) setInspectionStatus(st);
+      }
+    } finally {
+      if (mountedRef.current) setBusy(false);
+    }
+  }, [available, inspectionStatus?.taskId, origin, transport]);
+
+  const resumeInspection = useCallback(async () => {
+    if (!available || !origin) return;
+    setBusy(true);
+    try {
+      const ack = await resumeLingtuInspectionTask(origin, inspectionStatus?.taskId, 'operator_resume', transport);
+      if (mountedRef.current) {
+        onNoticeRef.current?.(ack.message);
+        const st = await readLingtuInspectionStatus(origin, transport);
+        if (st && mountedRef.current) setInspectionStatus(st);
+      }
+    } finally {
+      if (mountedRef.current) setBusy(false);
+    }
+  }, [available, inspectionStatus?.taskId, origin, transport]);
+
+  const cancelInspection = useCallback(async (reason = 'operator_cancel') => {
+    if (!available || !origin) return;
+    setBusy(true);
+    try {
+      const ack = await cancelLingtuInspectionTask(origin, inspectionStatus?.taskId, reason, transport);
+      await releaseLingtuLease(origin, DEFAULT_NAV_CLIENT_ID, transport);
+      if (mountedRef.current) {
+        onNoticeRef.current?.(ack.message);
+        const st = await readLingtuInspectionStatus(origin, transport);
+        if (st && mountedRef.current) setInspectionStatus(st);
+      }
+    } finally {
+      if (mountedRef.current) setBusy(false);
+    }
+  }, [available, inspectionStatus?.taskId, origin, transport]);
+
   const emergencyStopNav = useCallback(async (reason = 'operator estop') => {
     if (!origin) return;
-    await stopLingtuMotionAndNav(origin, navStatus?.taskId, reason, DEFAULT_NAV_CLIENT_ID, transport);
+    await Promise.all([
+      stopLingtuMotionAndNav(origin, navStatus?.taskId, reason, DEFAULT_NAV_CLIENT_ID, transport),
+      inspectionStatus?.taskId
+        ? cancelLingtuInspectionTask(origin, inspectionStatus.taskId, reason, transport)
+        : Promise.resolve(null),
+    ]);
     if (mountedRef.current) {
       setActivePath({ points: [], localPoints: [], goal: null });
     }
-  }, [navStatus?.taskId, origin, transport]);
+  }, [inspectionStatus?.taskId, navStatus?.taskId, origin, transport]);
 
   const avoidanceCue: LingtuAvoidanceCue | null = useMemo(
     () => formatAvoidanceCue(avoidSnapshot, mode === 'teleop_avoid'),
@@ -502,6 +659,7 @@ export function useLingtuNavigation({
   );
 
   const taskActive = navStatus?.taskState === 'EXECUTING' || navStatus?.taskState === 'PAUSED';
+  const inspectionActive = Boolean(inspectionStatus?.active);
 
   return useMemo(() => ({
     navStatus,
@@ -516,6 +674,9 @@ export function useLingtuNavigation({
     noGoZones,
     pois,
     poisLoading,
+    inspectionRoutes,
+    inspectionStatus,
+    inspectionActive,
     busy,
     relocalizing,
     navError,
@@ -530,6 +691,13 @@ export function useLingtuNavigation({
     resumeTask,
     cancelTask,
     setSpeedPreset,
+    saveInspectionRoute,
+    saveAndStartInspectionRoute,
+    startInspectionRoute,
+    removeInspectionRoute,
+    pauseInspection,
+    resumeInspection,
+    cancelInspection,
     runGlobalRelocalize,
     submitManualInitialPose,
     emergencyStopNav,
@@ -538,14 +706,19 @@ export function useLingtuNavigation({
     avoidSnapshot,
     avoidanceCue,
     busy,
+    cancelInspection,
     cancelTask,
     clearPreview,
     confirmGoToPreview,
     emergencyStopNav,
     goToPoi,
+    inspectionActive,
+    inspectionRoutes,
+    inspectionStatus,
     navError,
     navStatus,
     noGoZones,
+    pauseInspection,
     pauseTask,
     pickNavigationPoint,
     pois,
@@ -555,12 +728,17 @@ export function useLingtuNavigation({
     previewTarget,
     refreshMapAssets,
     relocalizing,
+    removeInspectionRoute,
     removePoi,
+    resumeInspection,
     resumeTask,
     runGlobalRelocalize,
+    saveAndStartInspectionRoute,
     saveCurrentAsPoi,
+    saveInspectionRoute,
     setSpeedPreset,
     speedPreset,
+    startInspectionRoute,
     submitManualInitialPose,
     taskActive,
   ]);

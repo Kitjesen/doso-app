@@ -355,6 +355,11 @@ test('PointCloudMapView inline WebView script compiles cleanly and exposes navig
     goalMarker: { x: 1, y: 1, z: 0 },
     noGoZones: [{ id: 'n1', name: '禁区', points: [{ x: 0, y: 0 }, { x: 1, y: 0 }, { x: 1, y: 1 }] }],
     pois: [{ id: 'p1', name: '入口', x: 0.5, y: 0.5, z: 0 }],
+    routeWaypoints: [
+      { id: 'w1', x: 0.2, y: 0.2, z: 0, label: '1' },
+      { id: 'w2', x: 1.2, y: 0.8, z: 0, label: '2' },
+    ],
+    activeWaypointIndex: 0,
     relocalizePose: { x: 0, y: 0, z: 0, yaw: 0.5 },
   });
 
@@ -367,6 +372,7 @@ test('PointCloudMapView inline WebView script compiles cleanly and exposes navig
   assert.match(scriptMatch[1], /RELOCALIZE_POSE/);
   assert.match(scriptMatch[1], /drawNavOverlay/);
   assert.match(scriptMatch[1], /intersectPlaneZ/);
+  assert.match(scriptMatch[1], /activeWaypointIndex/);
 });
 
 test('LingtuMapPickerModal and ControlScreen UI copy avoid leaking protocol internals', () => {
@@ -375,6 +381,9 @@ test('LingtuMapPickerModal and ControlScreen UI copy avoid leaking protocol inte
   const screenSrc = readFileSync(resolve(rootDir, 'src/screens/ControlScreen.tsx'), 'utf8');
 
   assert.match(modalSrc, /lingtu-nav-tab-capsule/);
+  assert.match(modalSrc, /key:\s*'routes',\s*label:\s*'多点路线'/);
+  assert.match(modalSrc, /testID=\{`lingtu-nav-tab-\$\{item\.key\}`\}/);
+  assert.match(modalSrc, /lingtu-nav-route-save-go/);
   assert.match(modalSrc, /lingtu-nav-go/);
   assert.match(modalSrc, /lingtu-nav-global-relocalize/);
   assert.match(modalSrc, /lingtu-nav-poi-save/);
@@ -382,5 +391,103 @@ test('LingtuMapPickerModal and ControlScreen UI copy avoid leaking protocol inte
   assert.match(hudSrc, /control-hud-lingtu-nav-task-bar/);
   assert.match(screenSrc, /useLingtuNavigation\(/);
   assert.match(screenSrc, /emergencyStopNav\(/);
+  assert.match(screenSrc, /cancelInspection\(/);
   assert.match(screenSrc, /operator_joystick_takeover/);
+});
+
+test('multi-point inspection routes API matches LingTu web contract (list, create, start, status, pause/resume/cancel, delete)', async () => {
+  const seen = [];
+  const sampleRoutePayload = {
+    id: 'route-abc',
+    name: '路线 1',
+    map_id: 'map_1216_1734',
+    map_content_epoch: 7,
+    revision: 1,
+    loop_count: 2,
+    failure_policy: 'stop',
+    max_retries: 0,
+    points: [
+      { id: 'point-1', x: 1.0, y: 2.0, z: 0, yaw: null, position_tolerance_m: 0.35, dwell_s: 0, action: '', enabled: true },
+      { id: 'point-2', x: 4.5, y: 2.0, z: 0, yaw: null, tolerance: 0.4, dwell: 2.0, action: '', enabled: true },
+    ],
+  };
+
+  const mockTransport = async (method, url, body) => {
+    seen.push({ method, url, body: body ? JSON.parse(body) : null });
+    if (method === 'GET' && url.includes('/api/v1/inspection/routes')) {
+      return { status: 200, body: JSON.stringify({ ok: true, routes: [sampleRoutePayload] }) };
+    }
+    if (method === 'POST' && url.endsWith('/api/v1/inspection/routes')) {
+      return { status: 200, body: JSON.stringify({ ok: true, route: sampleRoutePayload }) };
+    }
+    if (method === 'POST' && url.endsWith('/api/v1/lease')) {
+      return { status: 200, body: JSON.stringify({ ok: true }) };
+    }
+    if (method === 'POST' && url.endsWith('/api/v1/inspection/tasks')) {
+      return { status: 200, body: JSON.stringify({ ok: true, accepted: true, task_id: 'insp-task-1' }) };
+    }
+    if (method === 'GET' && url.endsWith('/api/v1/inspection/status')) {
+      return {
+        status: 200,
+        body: JSON.stringify({
+          ok: true,
+          status: { state: 'executing', task_id: 'insp-task-1', route_id: 'route-abc', map_id: 'map_1216_1734', point_index: 1, point_count: 2, loop_index: 0 },
+        }),
+      };
+    }
+    if (method === 'POST' && /\/api\/v1\/inspection\/tasks\/[^/]+\/(pause|resume|cancel)$/.test(url)) {
+      return { status: 200, body: JSON.stringify({ ok: true, accepted: true }) };
+    }
+    if (method === 'DELETE' && url.includes('/api/v1/inspection/routes/route-abc')) {
+      return { status: 200, body: JSON.stringify({ ok: true }) };
+    }
+    return { status: 404, body: '' };
+  };
+
+  const routes = await lingtuNav.readLingtuInspectionRoutes('http://192.168.1.25:5050', 'map_1216_1734', mockTransport);
+  assert.equal(routes.length, 1);
+  assert.equal(routes[0].points[0].tolerance, 0.35);
+  assert.equal(routes[0].points[1].dwell, 2.0);
+
+  const saved = await lingtuNav.saveLingtuInspectionRoute(
+    'http://192.168.1.25:5050',
+    {
+      name: '路线 1',
+      mapId: 'map_1216_1734',
+      mapContentEpoch: 7,
+      loopCount: 2,
+      points: [{ x: 1, y: 2 }, { x: 4.5, y: 2 }],
+    },
+    mockTransport,
+  );
+  assert.equal(saved.ok, true);
+  assert.ok(saved.route);
+  const saveReq = seen.find(item => item.method === 'POST' && item.url.endsWith('/api/v1/inspection/routes'));
+  assert.equal(saveReq.body.map_content_epoch, 7);
+  assert.equal(saveReq.body.loop_count, 2);
+  assert.equal(saveReq.body.failure_policy, 'stop');
+  assert.equal(saveReq.body.points.length, 2);
+
+  const started = await lingtuNav.startLingtuInspectionTask(
+    'http://192.168.1.25:5050',
+    { routeId: 'route-abc', mapId: 'map_1216_1734', revision: 1 },
+    mockTransport,
+  );
+  assert.equal(started.ok, true);
+  assert.equal(started.taskId, 'insp-task-1');
+
+  const st = await lingtuNav.readLingtuInspectionStatus('http://192.168.1.25:5050', mockTransport);
+  assert.ok(st);
+  assert.equal(st.active, true);
+  assert.equal(st.pointIndex, 1);
+  assert.equal(st.pointCount, 2);
+
+  const paused = await lingtuNav.pauseLingtuInspectionTask('http://192.168.1.25:5050', 'insp-task-1', 'operator_pause', mockTransport);
+  const resumed = await lingtuNav.resumeLingtuInspectionTask('http://192.168.1.25:5050', 'insp-task-1', 'operator_resume', mockTransport);
+  const cancelled = await lingtuNav.cancelLingtuInspectionTask('http://192.168.1.25:5050', 'insp-task-1', 'operator_cancel', mockTransport);
+  const deleted = await lingtuNav.deleteLingtuInspectionRoute('http://192.168.1.25:5050', 'route-abc', 'map_1216_1734', mockTransport);
+  assert.equal(paused.ok, true);
+  assert.equal(resumed.ok, true);
+  assert.equal(cancelled.ok, true);
+  assert.equal(deleted.ok, true);
 });
