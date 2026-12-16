@@ -1,4 +1,10 @@
 import type { ControlBodyHeightState, ControlJointState, ControlRuntimeState } from '../features/control/controlOperations';
+import {
+  aggregateRobotFaults,
+  type RobotFaultDomain,
+  type RobotFaultItem,
+  type RobotFaultLevel,
+} from '../features/control/robotFaultDictionary';
 
 export type HudLegId = 'front-left' | 'rear-left' | 'front-right' | 'rear-right';
 export type HudJointModuleKind = 'motor' | 'driver';
@@ -199,6 +205,13 @@ export type HudFaultItem = Readonly<{
   title: string;
   detail: string;
   severity: 'critical' | 'warning';
+  code?: string;
+  domain?: RobotFaultDomain;
+  level?: RobotFaultLevel;
+  levelLabel?: string;
+  componentMask?: number;
+  affectedLabels?: readonly string[];
+  clearable?: boolean;
 }>;
 
 export function collectHudFaults({
@@ -209,67 +222,8 @@ export function collectHudFaults({
   runtimeState?: ControlRuntimeState;
   sessionError?: string | null;
   recoveryError?: string | null;
-}): readonly HudFaultItem[] {
-  const items: HudFaultItem[] = [];
-  if (runtimeState?.faultStatus === 'active') {
-    const jointFaultNotes = (runtimeState.joints ?? [])
-      .filter(j => j.source === 'device' && (j.fault === 'active' || (j.errors?.length ?? 0) > 0))
-      .map(j => j.label);
-    const detail = runtimeState.faultSummary
-      || (jointFaultNotes.length > 0
-        ? `异常关节：${jointFaultNotes.join('、')}`
-        : '控制器上报核心异常，请检查关节状态或立即急停。');
-    items.push({
-      id: 'robot-critical-fault',
-      title: '机器狗本体异常',
-      detail,
-      severity: 'critical',
-    });
-  }
-  for (const joint of runtimeState?.joints ?? []) {
-    if (joint.source !== 'device') continue;
-    const errors = joint.errors?.filter(code => Number.isInteger(code) && code >= 0) ?? [];
-    if (joint.online === false) {
-      items.push({
-        id: `joint-offline-${joint.id}`,
-        title: `${joint.label} 离线`,
-        detail: '检查关节连接',
-        severity: 'critical',
-      });
-    } else if (joint.fault === 'active' || errors.length > 0) {
-      items.push({
-        id: `joint-fault-${joint.id}`,
-        title: `${joint.label} 故障`,
-        detail: errors.length ? `错误码：${errors.join('、')}` : '控制器标记该关节存在运行异常。',
-        severity: 'critical',
-      });
-    } else if (typeof joint.temperatureC === 'number' && Number.isFinite(joint.temperatureC) && joint.temperatureC >= 65) {
-      const overheat = joint.temperatureC >= 75;
-      items.push({
-        id: `joint-temp-${joint.id}`,
-        title: `${joint.label} ${overheat ? '电机过热保护' : '电机温度预警'}`,
-        detail: `当前电机温度 ${Math.round(joint.temperatureC)}°C，请注意散热。`,
-        severity: overheat ? 'critical' : 'warning',
-      });
-    }
-  }
-  if (sessionError) {
-    items.push({
-      id: 'control-session-error',
-      title: '控制链路提示',
-      detail: sessionError,
-      severity: 'warning',
-    });
-  }
-  if (recoveryError) {
-    items.push({
-      id: 'recovery-error',
-      title: '恢复动作异常',
-      detail: recoveryError,
-      severity: 'warning',
-    });
-  }
-  return items;
+}): readonly RobotFaultItem[] {
+  return aggregateRobotFaults({ runtimeState, sessionError, recoveryError });
 }
 
 export function projectTopSignalBadges({
@@ -338,17 +292,13 @@ export function scaleControlVector<T extends { readonly x: number; readonly y: n
 }
 
 export type HudBasicActionSpec = Readonly<{
-  id: 'walk' | 'step' | 'crawl' | 'follow' | 'wave';
+  id: 'walk';
   label: string;
   supported: boolean;
 }>;
 
 export const HUD_BASIC_ACTIONS: readonly HudBasicActionSpec[] = Object.freeze([
   Object.freeze({ id: 'walk', label: '常规行走', supported: true }),
-  Object.freeze({ id: 'step', label: '原地踏步', supported: false }),
-  Object.freeze({ id: 'crawl', label: '匍匐前进', supported: false }),
-  Object.freeze({ id: 'follow', label: '智能跟随', supported: false }),
-  Object.freeze({ id: 'wave', label: '打招呼', supported: false }),
 ]);
 
 export type HudGestureCategoryId = 'all' | 'social' | 'observe' | 'rhythm' | 'stage';

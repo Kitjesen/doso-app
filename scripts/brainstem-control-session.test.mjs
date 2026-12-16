@@ -2028,7 +2028,7 @@ test('listGestures waits for in-flight readDone, retries up to 3x on busy, and t
   }
 });
 
-test('operationReadiness.stop stays ready whenever connected without a stick lease, and emergencyStop forces transport.interrupt', async () => {
+test('operationReadiness.stop stays ready whenever connected without a stick lease, and emergencyStop requires confirmed stopped reply', async () => {
   const f = fixture();
   try {
     await f.session.connect(endpoint, 'doso-g20@robot');
@@ -2041,13 +2041,22 @@ test('operationReadiness.stop stays ready whenever connected without a stick lea
     await f.session.interrupt();
     assert.equal(f.calls.filter(c => c[0] === 'interrupt').length, 0);
 
-    // Explicit emergencyStop() ALWAYS dispatches interrupt over transport while connected.
+    // Explicit emergencyStop() dispatches interrupt/emergencyStop over transport and confirms stopped status.
+    f.transport.interrupt = async () => {
+      f.calls.push(['interrupt']);
+      f.set({ fsmKind: 'damping', motorOutputEnabled: false, owner: 'none', grpcLeaseActive: false });
+      return f.reply();
+    };
     await f.session.emergencyStop();
     assert.equal(f.calls.filter(c => c[0] === 'interrupt').length, 1);
 
     // When transport provides dedicated emergencyStop (hardware stop for external LingTu/AskMe/YunZhuo), prefer it.
     let dedicatedCalls = 0;
-    f.transport.emergencyStop = async () => { dedicatedCalls += 1; return null; };
+    f.transport.emergencyStop = async () => {
+      dedicatedCalls += 1;
+      f.set({ fsmKind: 'damping', motorOutputEnabled: false, owner: 'none', grpcLeaseActive: false });
+      return f.reply();
+    };
     await f.session.emergencyStop();
     assert.equal(dedicatedCalls, 1);
   } finally {
@@ -2170,23 +2179,52 @@ test('idle touch lease auto-releases after 1.5s inactivity so robot arbiter retu
   }
 });
 
-test('emergencyStop with null native interrupt reply preserves fresh non-leased status instead of flickering disconnected', async () => {
-  const f = fixture();
+test('R3-P1-12: emergencyStop with null legacy interrupt reply or still-walking external status latches stop_unconfirmed', async () => {
+  // 1. Legacy bridge lacking emergencyStopControl falls back to interruptControl returning null while robot walks.
+  const fNull = fixture();
   try {
-    await f.session.connect(endpoint, 'doso-g20@robot');
-    f.set({ fsmKind: 'standing', motorOutputEnabled: true, grpcLeaseActive: false, owner: 'none' });
-    await f.session.refresh();
-    assert.equal(f.session.runtimeState.controlLink, 'connected');
-
-    // Mirrors Android ControlSession.interrupt() returning no status when no lease token was held.
-    f.transport.interrupt = async () => null;
-    await f.session.emergencyStop();
-    assert.equal(f.session.state.connected, true);
-    assert.equal(f.session.state.phase, 'ready');
-    assert.equal(f.session.runtimeState.controlLink, 'connected');
-    assert.equal(f.session.runtimeState.controlAuthority, 'not-held');
+    await fNull.session.connect(endpoint, 'doso-g20@robot');
+    fNull.set({ fsmKind: 'walking', motorOutputEnabled: true, grpcLeaseActive: false, owner: 'yunzhuo' });
+    await fNull.session.refresh();
+    fNull.transport.interrupt = async () => null;
+    await assert.rejects(() => fNull.session.emergencyStop(), /停止请求未确认/);
+    assert.equal(fNull.session.state.failureCode, 'stop_unconfirmed');
+    assert.equal(fNull.session.canReconnectAfterFailure, false);
   } finally {
-    f.session.dispose();
+    fNull.session.dispose();
+  }
+
+  // 2. Fallback reply still reporting walking + motorOutputEnabled=true without local hold latches stop_unconfirmed.
+  const fWalking = fixture();
+  try {
+    await fWalking.session.connect(endpoint, 'doso-g20@robot');
+    fWalking.set({ fsmKind: 'walking', motorOutputEnabled: true, grpcLeaseActive: false, owner: 'yunzhuo' });
+    await fWalking.session.refresh();
+    fWalking.transport.interrupt = async () => fWalking.reply({ leaseActive: false, leaseOwnerMatched: false });
+    await assert.rejects(() => fWalking.session.emergencyStop(), /停止请求未确认/);
+    assert.equal(fWalking.session.state.failureCode, 'stop_unconfirmed');
+    assert.equal(fWalking.session.canReconnectAfterFailure, false);
+  } finally {
+    fWalking.session.dispose();
+  }
+
+  // 3. Confirmed stopped reply (damping) keeps session cleanly ready without flickering disconnected.
+  const fConfirmed = fixture();
+  try {
+    await fConfirmed.session.connect(endpoint, 'doso-g20@robot');
+    fConfirmed.set({ fsmKind: 'standing', motorOutputEnabled: true, grpcLeaseActive: false, owner: 'none' });
+    await fConfirmed.session.refresh();
+    fConfirmed.transport.emergencyStop = async () => {
+      fConfirmed.set({ fsmKind: 'damping', motorOutputEnabled: false, grpcLeaseActive: false, owner: 'none' });
+      return fConfirmed.reply({ leaseActive: false, leaseOwnerMatched: false });
+    };
+    await fConfirmed.session.emergencyStop();
+    assert.equal(fConfirmed.session.state.connected, true);
+    assert.equal(fConfirmed.session.state.phase, 'ready');
+    assert.equal(fConfirmed.session.runtimeState.controlLink, 'connected');
+    assert.equal(fConfirmed.session.runtimeState.controlAuthority, 'not-held');
+  } finally {
+    fConfirmed.session.dispose();
   }
 });
 
@@ -2946,5 +2984,2592 @@ test('stairs Normal mode hard-caps forward to <=1.0 m/s and reverse to <=0.75 m/
     assert.ok(Math.abs(highInput[1] - 3.8) < 1e-6, `stairs High forward must still allow 3.8 m/s, got ${highInput[1]}`);
   } finally {
     f.session.dispose();
+  }
+});
+
+test('failed emergencyStop latches stop_unconfirmed even when no local lease was touched and error is cancelled or background', async () => {
+  for (const code of ['cancelled', 'background', 'unavailable']) {
+    const f = fixture();
+    f.transport.emergencyStop = async () => { throw Object.assign(new Error(code), { code }); };
+    try {
+      await f.session.connect(endpoint, 'doso-g20@robot');
+      await assert.rejects(() => f.session.emergencyStop(), /停止请求未确认/);
+      assert.equal(f.session.state.failureCode, 'stop_unconfirmed', `code=${code} must latch stop_unconfirmed`);
+      assert.equal(f.session.canReconnectAfterFailure, false, `code=${code} must block automatic reconnect`);
+    } finally {
+      f.session.dispose();
+    }
+  }
+});
+
+test('history speed crossing 0.05 m/s threshold (0.049 -> 0.051) immediately notifies listeners and blocks switch-profile', async () => {
+  let emitHistory = null;
+  const f = fixture();
+  f.transport.listenHistory = (_id, cb) => { emitHistory = cb; return () => { emitHistory = null; }; };
+  try {
+    await f.session.connect(endpoint, 'doso-g20@robot');
+    f.set({ fsmKind: 'standing', motorOutputEnabled: true, owner: 'none', grpcLeaseActive: false });
+    await f.session.refresh();
+    assert.ok(emitHistory, 'history listener must be armed');
+    emitHistory({ commandKind: 'walk', walkX: 0.049, walkY: 0, walkZ: 0 });
+    assert.equal(f.session.operationReadiness.switchPolicy.ready, true);
+
+    let notifications = 0;
+    const unsub = f.session.subscribe(() => { notifications += 1; });
+    emitHistory({ commandKind: 'walk', walkX: 0.051, walkY: 0, walkZ: 0 });
+    assert.equal(notifications, 1, '0.049 -> 0.051 m/s threshold crossing must immediately notify React');
+    assert.equal(f.session.operationReadiness.switchPolicy.ready, false);
+    assert.equal(f.session.operationReadiness.switchPolicy.blockedReason, '行走中不可切换');
+    const actionCallsBefore = f.calls.filter(c => c[0] === 'action').length;
+    await assert.rejects(() => f.session.action('switch-profile', 'stairs'), /不允许/);
+    assert.equal(f.calls.filter(c => c[0] === 'action').length, actionCallsBefore, 'moving speed > 0.05 m/s must block wire switch-profile');
+
+    notifications = 0;
+    emitHistory({ commandKind: 'walk', walkX: 0.049, walkY: 0, walkZ: 0 });
+    assert.equal(notifications, 1, '0.051 -> 0.049 m/s threshold crossing back below gate must notify React');
+    assert.equal(f.session.operationReadiness.switchPolicy.ready, true);
+    unsub();
+  } finally {
+    f.session.dispose();
+  }
+});
+
+test('R4-P0-01 / R4-P0-04 / R4-P0-07: external fatal gate blocks queued recovery/sit/disable after readDone, double-tap emergencyStop retries transport, and acquiring-state legacy interrupt latches stop_unconfirmed', async () => {
+  for (const scenario of ['recovery-enter', 'ota-sit', 'ota-disable']) {
+    const f = fixture();
+    let fatalBlocked = false;
+    let releaseRead = null;
+    const dispatched = [];
+    const origRead = f.transport.read;
+    const origAction = f.transport.action;
+    f.transport.action = async (id, act, profile, joints) => {
+      dispatched.push(['action', act]);
+      return origAction(id, act, profile, joints);
+    };
+    f.transport.recoveryCommand = async (_id, cmd) => {
+      dispatched.push(['recovery', cmd]);
+      return { service: 'available', active: false, phase: 'idle', sessionSelected: false, profileSupported: true };
+    };
+    try {
+      await f.session.connect(endpoint, 'doso-g20@robot');
+      f.set(scenario === 'ota-disable'
+        ? { fsmKind: 'grounded', motorOutputEnabled: true, owner: 'none', grpcLeaseActive: false, criticalMotorFault: false }
+        : { fsmKind: 'standing', motorOutputEnabled: true, owner: 'none', grpcLeaseActive: false, criticalMotorFault: false });
+      await f.session.refresh();
+      f.session.setExternalFatalMotorFaultGate(() => fatalBlocked);
+
+      f.transport.read = () => new Promise(resolve => { releaseRead = () => resolve(f.reply()); });
+      const pendingRefresh = f.session.refresh();
+      const opPromise = scenario === 'recovery-enter'
+        ? f.session.recoveryCommand('enter')
+        : scenario === 'ota-sit'
+          ? f.session.action('sit-down', undefined, undefined, { blockOnExternalFatal: true })
+          : f.session.action('disable', undefined, undefined, { blockOnExternalFatal: true });
+      fatalBlocked = true;
+      f.transport.read = origRead;
+      releaseRead();
+      await pendingRefresh;
+      await assert.rejects(() => opPromise, /critical_motor_fault|存在严重电机故障/);
+      assert.deepEqual(dispatched, [], `${scenario}: fatal fault during readDone must block transport dispatch`);
+      if (scenario === 'recovery-enter') {
+        await f.session.recoveryCommand('cancel');
+        assert.deepEqual(dispatched, [['recovery', 'cancel']], 'recovery cancel must remain reachable under fatal fault');
+      }
+    } finally {
+      f.session.dispose();
+    }
+  }
+
+  {
+    const f = fixture();
+    let stopTransportCalls = 0;
+    let resolveFirstStop = null;
+    f.transport.emergencyStop = () => {
+      stopTransportCalls += 1;
+      if (stopTransportCalls === 1) {
+        return new Promise(resolve => {
+          resolveFirstStop = () => {
+            f.set({ fsmKind: 'damping', motorOutputEnabled: false, owner: 'none', grpcLeaseActive: false });
+            resolve(f.reply({ leaseActive: false, leaseOwnerMatched: false }));
+          };
+        });
+      }
+      f.set({ fsmKind: 'damping', motorOutputEnabled: false, owner: 'none', grpcLeaseActive: false });
+      return Promise.resolve(f.reply({ leaseActive: false, leaseOwnerMatched: false }));
+    };
+    try {
+      await f.session.connect(endpoint, 'doso-g20@robot');
+      const first = f.session.emergencyStop();
+      assert.equal(stopTransportCalls, 1);
+      const second = f.session.emergencyStop();
+      resolveFirstStop();
+      await Promise.all([first, second]);
+      assert.equal(stopTransportCalls, 2, 'R4-P0-04: second STOP during in-flight first STOP must dispatch a 2nd transport RPC');
+    } finally {
+      f.session.dispose();
+    }
+  }
+
+  {
+    const f = fixture();
+    f.transport.emergencyStop = undefined;
+    let resolveAcquire = null;
+    f.transport.acquire = () => new Promise(resolve => { resolveAcquire = resolve; });
+    try {
+      await f.session.connect(endpoint, 'doso-g20@robot');
+      f.set({ fsmKind: 'standing', motorOutputEnabled: true, owner: 'none', grpcLeaseActive: false });
+      await f.session.refresh();
+      const acquiringPromise = f.session.acquire();
+      f.set({ fsmKind: 'walking', motorOutputEnabled: true, owner: 'yunzhuo', grpcLeaseActive: false });
+      f.transport.interrupt = async () => f.reply({ leaseActive: false, leaseOwnerMatched: false });
+      await assert.rejects(() => f.session.emergencyStop(), /停止请求未确认/);
+      assert.equal(f.session.state.failureCode, 'stop_unconfirmed', 'R4-P0-07: acquiring-state legacy interrupt with walking external remote must latch stop_unconfirmed');
+      resolveAcquire?.(f.reply({ leaseActive: false, leaseOwnerMatched: false }));
+      await acquiringPromise.catch(() => undefined);
+    } finally {
+      f.session.dispose();
+    }
+  }
+});
+
+test('R5-P0-01 / R5-P0-02 / R5-P1-01 / R5-P1-02: double STOP retries on timeout/walking and never cross-fires to s2, Clear-All gate blocks J31 after readDone, acquire re-checks fatal after publish, and setSpeedMode high blocks external fatal', async () => {
+  // 1a. R5-P0-01: First emergencyStop times out -> queued 2nd emergencyStop STILL dispatches on s1 BEFORE fail()!
+  {
+    const f = fixture();
+    const stopSessions = [];
+    let settleFirst = null;
+    f.transport.emergencyStop = (id) => {
+      stopSessions.push(id);
+      if (stopSessions.length === 1) {
+        return new Promise((_res, rej) => { settleFirst = () => rej({ code: 'timeout' }); });
+      }
+      f.set({ fsmKind: 'damping', motorOutputEnabled: false, owner: 'none', grpcLeaseActive: false });
+      return Promise.resolve(f.reply({ leaseActive: false, leaseOwnerMatched: false }));
+    };
+    try {
+      await f.session.connect(endpoint, 'doso-g20@robot');
+      const p1 = f.session.emergencyStop();
+      const p2 = f.session.emergencyStop();
+      settleFirst();
+      const [r1, r2] = await Promise.allSettled([p1, p2]);
+      assert.deepEqual(stopSessions, ['s1', 's1'], 'R5-P0-01: timeout on 1st STOP must still dispatch queued 2nd STOP on s1');
+      assert.equal(r1.status, 'rejected');
+      assert.equal(r2.status, 'fulfilled');
+      assert.equal(f.session.state.phase, 'ready');
+    } finally {
+      f.session.dispose();
+    }
+  }
+
+  // 1b. R5-P0-01: First emergencyStop returns external walking -> queued 2nd STOP also returns walking -> BOTH dispatch on s1, BOTH reject, stop_unconfirmed latched!
+  {
+    const f = fixture();
+    const stopSessions = [];
+    let settleFirst = null;
+    f.transport.emergencyStop = (id) => {
+      stopSessions.push(id);
+      f.set({ fsmKind: 'walking', motorOutputEnabled: true, owner: 'yunzhuo', grpcLeaseActive: false });
+      if (stopSessions.length === 1) {
+        return new Promise(res => { settleFirst = () => res(f.reply({ leaseActive: false, leaseOwnerMatched: false })); });
+      }
+      return Promise.resolve(f.reply({ leaseActive: false, leaseOwnerMatched: false }));
+    };
+    try {
+      await f.session.connect(endpoint, 'doso-g20@robot');
+      const p1 = f.session.emergencyStop();
+      const p2 = f.session.emergencyStop();
+      settleFirst();
+      const [r1, r2] = await Promise.allSettled([p1, p2]);
+      assert.deepEqual(stopSessions, ['s1', 's1'], 'R5-P0-01: external walking on 1st STOP must still execute 2nd STOP on s1');
+      assert.equal(r1.status, 'rejected');
+      assert.equal(r2.status, 'rejected');
+      assert.equal(f.session.state.failureCode, 'stop_unconfirmed');
+    } finally {
+      f.session.dispose();
+    }
+  }
+
+  // 1c. R5-P0-01: Disconnect s1 and connect s2 while 1st STOP + queued 2nd STOP are pending -> ZERO cross-fire on s2!
+  {
+    const f = fixture();
+    const stopSessions = [];
+    let settleFirst = null;
+    f.transport.emergencyStop = (id) => {
+      stopSessions.push(id);
+      if (stopSessions.length === 1) {
+        return new Promise(res => {
+          settleFirst = () => {
+            f.set({ fsmKind: 'damping', motorOutputEnabled: false, owner: 'none', grpcLeaseActive: false });
+            res(f.reply({ leaseActive: false, leaseOwnerMatched: false }));
+          };
+        });
+      }
+      return Promise.resolve(f.reply({ leaseActive: false, leaseOwnerMatched: false }));
+    };
+    try {
+      await f.session.connect(endpoint, 'doso-g20@robot');
+      const p1 = f.session.emergencyStop();
+      const p2 = f.session.emergencyStop();
+      await f.session.disconnect();
+      assert.equal(f.session.state.failureCode, 'stop_unconfirmed', 'disconnect during in-flight force stop latches stop_unconfirmed');
+      await assert.rejects(() => p2, /停止请求未确认/);
+      assert.equal(await f.session.connect({ ...endpoint, host: '192.0.2.2' }, 'doso-g20@robot'), true);
+      settleFirst();
+      await p1;
+      assert.deepEqual(stopSessions, ['s1'], 'R5-P0-01: queued STOP retry from s1 MUST NEVER fire on replacement session s2');
+    } finally {
+      f.session.dispose();
+    }
+  }
+
+  // 2. R5-P0-02: Queued Clear-All (jointIds=undefined) blocked when externalClearFaultGate flips false during readDone!
+  {
+    const f = fixture();
+    let allowClearAll = true;
+    let releaseRead = null;
+    const actionCalls = [];
+    const origRead = f.transport.read;
+    const origAction = f.transport.action;
+    f.transport.action = async (id, act, profile, joints) => {
+      actionCalls.push([act, joints ?? null]);
+      return origAction(id, act, profile, joints);
+    };
+    try {
+      await f.session.connect(endpoint, 'doso-g20@robot');
+      f.set({ fsmKind: 'grounded', motorOutputEnabled: false, owner: 'none', grpcLeaseActive: false, criticalMotorFault: true });
+      await f.session.refresh();
+      f.session.setExternalClearFaultGate(ids => (!ids || ids.length === 0 ? allowClearAll : true));
+      f.transport.read = () => new Promise(resolve => { releaseRead = () => resolve(f.reply()); });
+      const pendingRead = f.session.refresh();
+      const clearPromise = f.session.action('clear-motor-fault', undefined, undefined);
+      allowClearAll = false; // J31 0x40 arrives during readDone!
+      f.transport.read = origRead;
+      releaseRead();
+      await pendingRead;
+      await assert.rejects(() => clearPromise, /clear_motor_fault_blocked/);
+      assert.deepEqual(actionCalls, [], 'R5-P0-02: queued Clear-All must NOT dispatch after J31 fault arrives during readDone');
+    } finally {
+      f.session.dispose();
+    }
+  }
+
+  // 3. R5-P1-01: Fatal injected synchronously inside publish('operating') subscriber aborts acquire() before transport.acquire!
+  {
+    const f = fixture();
+    let fatal = false;
+    let acquireCalls = 0;
+    const origAcquire = f.transport.acquire;
+    f.transport.acquire = async (...args) => {
+      acquireCalls += 1;
+      return origAcquire(...args);
+    };
+    try {
+      await f.session.connect(endpoint, 'doso-g20@robot');
+      f.set({ fsmKind: 'standing', motorOutputEnabled: true, owner: 'none', grpcLeaseActive: false, criticalMotorFault: false });
+      await f.session.refresh();
+      f.session.setExternalFatalMotorFaultGate(() => fatal);
+      const unsub = f.session.subscribe(() => {
+        if (f.session.state.phase === 'operating') {
+          fatal = true;
+        }
+      });
+      await f.session.acquire();
+      unsub();
+      assert.equal(acquireCalls, 0, 'R5-P1-01: fatal injected during publish(operating) must abort BEFORE transport.acquire');
+      assert.equal(f.session.state.leaseActive, false);
+      assert.equal(f.session.state.phase, 'ready');
+    } finally {
+      f.session.dispose();
+    }
+  }
+
+  // 4. R5-P1-02: External fatal arriving during refresh() blocks setSpeedMode('high', 0.7) AND setSpeedMode('high')!
+  for (const scale of [0.7, undefined]) {
+    const f = fixture();
+    let fatal = false;
+    let releaseRead = null;
+    const speedCalls = [];
+    const origRead = f.transport.read;
+    f.transport.setSpeedMode = async (id, mode, s) => {
+      speedCalls.push([id, mode, s]);
+      return { ...f.reply(), speedMode: mode, speedScale: s ?? 1, serverScaleSupported: true };
+    };
+    try {
+      await f.session.connect(endpoint, 'doso-g20@robot');
+      f.set({ fsmKind: 'standing', motorOutputEnabled: true, owner: 'none', grpcLeaseActive: false, criticalMotorFault: false });
+      await f.session.refresh();
+      f.session.setExternalFatalMotorFaultGate(() => fatal);
+      f.transport.read = () => new Promise(resolve => { releaseRead = () => resolve(f.reply()); });
+      const pendingRead = f.session.refresh();
+      const speedPromise = scale === undefined
+        ? f.session.setSpeedMode('high')
+        : f.session.setSpeedMode('high', scale);
+      fatal = true;
+      f.transport.read = origRead;
+      releaseRead();
+      await pendingRead;
+      await assert.rejects(() => speedPromise, /不允许此操作/);
+      assert.deepEqual(speedCalls, [], `R5-P1-02: external fatal must block setSpeedMode('high', ${String(scale)})`);
+    } finally {
+      f.session.dispose();
+    }
+  }
+});
+
+test('R6-P0-03 / R6-P0-06 / R6-P1-03: distinct s1->s2 E-Stop exit-window zero orphans, yunzhuo walking unconfirmed, per-target unconfirmedStopTargets, compensating interrupt failure, acquire & onBeforeDispatch re-entry', async () => {
+  // 1. R6-P0-03 Variant A: Re-entrant emergencyStop() from subscriber AND microtask on exit window -> ZERO orphan promises!
+  for (const mode of ['subscriber', 'microtask']) {
+    const f = fixture();
+    const stopIds = [];
+    let callIdx = 0;
+    let resolveFirst = null;
+    f.transport.emergencyStop = (id) => {
+      stopIds.push(id);
+      callIdx += 1;
+      if (callIdx === 1) {
+        return new Promise(res => {
+          resolveFirst = () => {
+            f.set({ fsmKind: 'damping', motorOutputEnabled: false, owner: 'none', grpcLeaseActive: false });
+            res(f.reply({ leaseActive: false, leaseOwnerMatched: false }));
+          };
+        });
+      }
+      f.set({ fsmKind: 'damping', motorOutputEnabled: false, owner: 'none', grpcLeaseActive: false });
+      return Promise.resolve(f.reply({ leaseActive: false, leaseOwnerMatched: false }));
+    };
+    try {
+      await f.session.connect(endpoint, 'doso-g20@robot');
+      let secondPromise = null;
+      let fired = false;
+      const unsub = f.session.subscribe(() => {
+        if (mode === 'subscriber' && !fired && f.session.state.status?.fsmKind === 'damping') {
+          fired = true;
+          secondPromise = f.session.emergencyStop();
+        }
+      });
+      const firstPromise = f.session.emergencyStop();
+      resolveFirst();
+      if (mode === 'microtask') {
+        queueMicrotask(() => {
+          secondPromise = f.session.emergencyStop();
+        });
+      }
+      await firstPromise;
+      await Promise.resolve();
+      assert.ok(secondPromise, `${mode}: second emergencyStop must have been invoked`);
+      await Promise.race([
+        secondPromise,
+        new Promise((_, rej) => setTimeout(() => rej(new Error(`orphan promise in ${mode}`)), 150)),
+      ]);
+      unsub();
+      assert.deepEqual(stopIds, ['s1', 's1'], `R6-P0-03 (${mode}): both emergencyStop calls must execute cleanly without hanging`);
+    } finally {
+      f.session.dispose();
+    }
+  }
+
+  // 2. R6-P0-03 Variant C: Held local lease + external yunzhuo still walking MUST NOT confirm emergencyStop!
+  {
+    const f = fixture();
+    f.transport.emergencyStop = async () => {
+      f.set({ fsmKind: 'walking', motorOutputEnabled: true, owner: 'yunzhuo', grpcLeaseActive: false });
+      return f.reply({ leaseActive: false, leaseOwnerMatched: false });
+    };
+    try {
+      await f.session.connect(endpoint, 'doso-g20@robot');
+      f.set({ fsmKind: 'standing', motorOutputEnabled: true, owner: 'none', grpcLeaseActive: false });
+      await f.session.refresh();
+      await f.session.acquire();
+      assert.equal(f.session.state.leaseActive, true);
+      await assert.rejects(() => f.session.emergencyStop(), /停止请求未确认/);
+      assert.equal(f.session.state.phase, 'error');
+      assert.equal(f.session.state.failureCode, 'stop_unconfirmed', 'R6-P0-03 C: yunzhuo walking after local lease release must latch stop_unconfirmed');
+      assert.equal(f.session.canReconnectAfterFailure, false);
+    } finally {
+      f.session.dispose();
+    }
+  }
+
+  // 3. R6-P0-03 Variant D: Distinct session IDs s1 -> s2 preserve per-target unconfirmedStopTargets for Robot A!
+  {
+    const f = fixture();
+    let openSeq = 0;
+    const origOpen = f.transport.open;
+    f.transport.open = async (ep, principal) => {
+      const r = await origOpen(ep, principal);
+      openSeq += 1;
+      return { ...r, sessionId: `s${openSeq}` };
+    };
+    const stopSessions = [];
+    let settleFirst = null;
+    f.transport.emergencyStop = (id) => {
+      stopSessions.push(id);
+      if (stopSessions.length === 1) {
+        return new Promise(res => {
+          settleFirst = () => {
+            f.set({ fsmKind: 'walking', motorOutputEnabled: true, owner: 'yunzhuo', grpcLeaseActive: false });
+            res(f.reply({ leaseActive: false, leaseOwnerMatched: false }));
+          };
+        });
+      }
+      return Promise.resolve(f.reply({ leaseActive: false, leaseOwnerMatched: false }));
+    };
+    const epA = { ...endpoint, host: '192.0.2.1' };
+    const epB = { ...endpoint, host: '192.0.2.2' };
+    try {
+      await f.session.connect(epA, 'doso-g20@robot');
+      const seq1 = f.session.connectionSequence;
+      const p1 = f.session.emergencyStop();
+      await f.session.disconnect();
+      assert.equal(f.session.state.failureCode, 'stop_unconfirmed');
+      assert.equal(f.session.hasUnconfirmedStopForTarget(epA), true);
+      // Manual connect to Robot B succeeds with distinct session s2 and incremented connectionSequence,
+      // while Robot A's unconfirmed-stop record remains tracked independently!
+      assert.equal(await f.session.connect(epB, 'doso-g20@robot'), true);
+      assert.ok(f.session.connectionSequence > seq1);
+      assert.equal(f.session.state.phase, 'ready');
+      assert.equal(f.session.hasUnconfirmedStopForTarget(epA), true, 'R6-P0-03 D: Robot B connect must NOT erase Robot A unconfirmed-stop record');
+      assert.equal(f.session.hasUnconfirmedStopForTarget(epB), false);
+      assert.deepEqual(f.session.unconfirmedStopTargets, ['192.0.2.1:13145']);
+      // Automatic reconnect to Robot A remains blocked while Robot A has unconfirmed stop!
+      await f.session.disconnect();
+      assert.equal(await f.session.connect(epA, 'doso-g20@robot', true), false, 'automatic reconnect to unconfirmed target A must remain blocked');
+      settleFirst();
+      await assert.rejects(() => p1, /停止请求未确认/);
+      assert.deepEqual(stopSessions, ['s1'], 'distinct session IDs prove s1 stop never fired on s2');
+    } finally {
+      f.session.dispose();
+    }
+  }
+
+  // 4. R6-P0-06: Held local lease + external fatal precondition + failing compensating interrupt MUST latch stop_unconfirmed!
+  for (const opKind of ['action', 'speed', 'bodyHeight']) {
+    const f = fixture({
+      current: 'height_v2',
+      available: ['flat_v1', 'height_v2'],
+      descriptions: [],
+      currentDescription: '',
+      activeModeId: 'height',
+      modeCapabilities: [
+        { id: 'flat', kind: 'locomotion', available: true, availability: 'available', label: '', unavailableReason: '', profileId: 'flat_v1' },
+        {
+          id: 'height', kind: 'body-height', available: true, availability: 'available', label: '', unavailableReason: '',
+          profileId: 'height_v2', bodyHeight: { defaultHeightM: 0.375, minHeightM: 0.25, maxHeightM: 0.50, rateMps: 0.05 },
+        },
+      ],
+    });
+    let fatal = false;
+    f.transport.setSpeedMode = async () => { throw new Error('must not dispatch setSpeedMode'); };
+    f.transport.setBodyHeight = async () => { throw new Error('must not dispatch setBodyHeight'); };
+    f.transport.getBodyHeightStatus = async () => ({
+      supported: true, currentHeightM: 0.375, targetHeightM: 0.375, minHeightM: 0.25, maxHeightM: 0.50, rateMps: 0.05,
+    });
+    f.transport.interrupt = async () => { throw { code: 'stop_unconfirmed' }; };
+    try {
+      await f.session.connect(endpoint, 'doso-g20@robot');
+      await f.session.refreshBodyHeight();
+      f.set({ fsmKind: 'standing', motorOutputEnabled: true, owner: 'none', grpcLeaseActive: false });
+      await f.session.refresh();
+      await f.session.acquire();
+      assert.equal(f.session.state.leaseActive, true);
+      f.session.setExternalFatalMotorFaultGate(() => fatal);
+      fatal = true;
+      const runOp = opKind === 'action'
+        ? () => f.session.action('stand-up')
+        : opKind === 'speed'
+          ? () => f.session.setSpeedMode('high')
+          : () => f.session.setBodyHeight(0.32);
+      await assert.rejects(runOp, /停止请求未确认/);
+      assert.equal(f.session.state.phase, 'error', `R6-P0-06 (${opKind}): failed compensating interrupt must NOT publish ready`);
+      assert.equal(f.session.state.failureCode, 'stop_unconfirmed');
+      assert.equal(f.session.canReconnectAfterFailure, false);
+    } finally {
+      f.session.dispose();
+    }
+  }
+
+  // 5. R6-P1-03: Subscriber emergencyStop() during acquire()'s publish('operating') must NOT have its busy flag cleared by old acquire(),
+  //    AND emergencyStop() inside action()'s onBeforeDispatch MUST block transport.action!
+  {
+    const f = fixture();
+    let resolveStop = null;
+    let acquireWireCalls = 0;
+    const origAcquire = f.transport.acquire;
+    f.transport.acquire = async (...args) => {
+      acquireWireCalls += 1;
+      return origAcquire(...args);
+    };
+    f.transport.emergencyStop = () => new Promise(res => {
+      resolveStop = () => {
+        f.set({ fsmKind: 'damping', motorOutputEnabled: false, owner: 'none', grpcLeaseActive: false });
+        res(f.reply({ leaseActive: false, leaseOwnerMatched: false }));
+      };
+    });
+    try {
+      await f.session.connect(endpoint, 'doso-g20@robot');
+      f.set({ fsmKind: 'standing', motorOutputEnabled: true, owner: 'none', grpcLeaseActive: false });
+      await f.session.refresh();
+      let stopTriggered = false;
+      let stopPromise = null;
+      const unsub = f.session.subscribe(() => {
+        if (!stopTriggered && f.session.state.phase === 'operating') {
+          stopTriggered = true;
+          stopPromise = f.session.emergencyStop();
+        }
+      });
+      await f.session.acquire();
+      unsub();
+      assert.ok(stopPromise);
+      assert.equal(f.session.canAcquire, false, 'R6-P1-03: old acquire rollback must NOT clear busy while emergencyStop is pending');
+      await f.session.acquire();
+      assert.equal(acquireWireCalls, 0, 'R6-P1-03: second acquire while emergencyStop is pending must NOT hit wire');
+      resolveStop();
+      await stopPromise;
+    } finally {
+      f.session.dispose();
+    }
+  }
+  {
+    const f = fixture();
+    const wire = [];
+    const origAction = f.transport.action;
+    f.transport.action = async (id, act, p, j) => {
+      wire.push([act, id]);
+      return origAction(id, act, p, j);
+    };
+    f.transport.emergencyStop = async (id) => {
+      wire.push(['stop', id]);
+      f.set({ fsmKind: 'damping', motorOutputEnabled: false, owner: 'none', grpcLeaseActive: false });
+      return f.reply({ leaseActive: false, leaseOwnerMatched: false });
+    };
+    try {
+      await f.session.connect(endpoint, 'doso-g20@robot');
+      f.set({ fsmKind: 'grounded', motorOutputEnabled: false, owner: 'none', grpcLeaseActive: false, criticalMotorFault: true });
+      await f.session.refresh();
+      let stopPromise = null;
+      await assert.rejects(() => f.session.action('clear-motor-fault', undefined, undefined, {
+        onBeforeDispatch: () => {
+          stopPromise = f.session.emergencyStop();
+        },
+      }), /控制连接已变化/);
+      await stopPromise;
+      assert.deepEqual(wire, [['stop', 's1']], 'R6-P1-03: emergencyStop inside onBeforeDispatch must prevent transport.action dispatch');
+    } finally {
+      f.session.dispose();
+    }
+  }
+});
+
+test('R7-P0-03 / R7-P0-04 / R7-P0-05 / R7-P0-06: stale s1 E-Stop never erases s2 failure, canonical host keys block equivalent reconnects, contradictory walking+disabled never confirms stop, and status-less/null lease release fails closed', async () => {
+  // 1. R7-P0-03: s1 E-Stop hangs -> disconnect -> s2 connects to A & fails E-Stop -> connect B -> late s1 resolves confirmed
+  //    -> Robot A's newer s2 unconfirmed-stop record MUST survive and block automatic reconnect!
+  {
+    const f = fixture();
+    let openSeq = 0;
+    const origOpen = f.transport.open;
+    f.transport.open = async (ep, principal) => {
+      const r = await origOpen(ep, principal);
+      openSeq += 1;
+      return { ...r, sessionId: `s${openSeq}` };
+    };
+    let resolveS1Stop = null;
+    f.transport.emergencyStop = (id) => {
+      if (id === 's1') {
+        return new Promise(res => {
+          resolveS1Stop = () => res({
+            ...f.reply({ leaseActive: false, leaseOwnerMatched: false }),
+            status: { fsmKind: 'damping', transition: 'none', motorOutputEnabled: false, owner: 'none', criticalMotorFault: false, grpcLeaseActive: false, readyForWalk: false },
+          });
+        });
+      }
+      return Promise.reject({ code: 'stop_unconfirmed' });
+    };
+    const epA = { ...endpoint, host: '192.0.2.10' };
+    const epB = { ...endpoint, host: '192.0.2.20' };
+    try {
+      await f.session.connect(epA, 'doso-g20@robot');
+      const p1 = f.session.emergencyStop();
+      await f.session.disconnect();
+      assert.equal(f.session.hasUnconfirmedStopForTarget(epA), true);
+      // Manual reconnect s2 to Robot A, then s2 E-Stop fails!
+      assert.equal(await f.session.connect(epA, 'doso-g20@robot'), true);
+      await assert.rejects(() => f.session.emergencyStop(), /停止请求未确认/);
+      assert.equal(f.session.hasUnconfirmedStopForTarget(epA), true);
+      // Connect to Robot B, then late s1 E-Stop resolves confirmed!
+      assert.equal(await f.session.connect(epB, 'doso-g20@robot'), true);
+      resolveS1Stop();
+      await p1;
+      assert.equal(f.session.hasUnconfirmedStopForTarget(epA), true, 'R7-P0-03: late s1 E-Stop success must NOT delete newer s2 unconfirmed-stop record');
+      await f.session.disconnect();
+      assert.equal(await f.session.connect(epA, 'doso-g20@robot', true), false, 'R7-P0-03: automatic reconnect to A must remain blocked');
+    } finally {
+      f.session.dispose();
+    }
+  }
+
+  // 2. R7-P0-04: Equivalent host representations (DNS casing & IPv6 brackets/zeros) share one canonical unconfirmed-stop key!
+  for (const [firstHost, equivHost] of [
+    ['Robot.EXAMPLE.test', 'robot.example.test'],
+    ['[2001:0db8::1]', '2001:db8::1'],
+  ]) {
+    const f = fixture();
+    f.transport.emergencyStop = async () => { throw { code: 'stop_unconfirmed' }; };
+    try {
+      await f.session.connect({ ...endpoint, host: firstHost }, 'doso-g20@robot');
+      await assert.rejects(() => f.session.emergencyStop(), /停止请求未确认/);
+      assert.equal(f.session.hasUnconfirmedStopForTarget({ ...endpoint, host: equivHost }), true, `R7-P0-04: ${firstHost} must match ${equivHost}`);
+      const equivStr = equivHost.includes(':') ? `[${equivHost}]:13145` : `${equivHost}:13145`;
+      assert.equal(f.session.hasUnconfirmedStopForTarget(equivStr), true);
+      assert.equal(f.session.hasUnconfirmedStopForTarget(equivHost), true);
+      // Connect to another robot to clear global stopUnconfirmed, then attempt automatic reconnect with equivalent host spelling!
+      await f.session.connect({ ...endpoint, host: '192.0.2.99' }, 'doso-g20@robot');
+      await f.session.disconnect();
+      assert.equal(await f.session.connect({ ...endpoint, host: equivHost }, 'doso-g20@robot', true), false, `R7-P0-04: automatic reconnect via ${equivHost} must remain blocked`);
+    } finally {
+      f.session.dispose();
+    }
+  }
+
+  // 3. R7-P0-05: Contradictory { walking/transitioning + motorOutputEnabled: false } MUST NEVER confirm E-Stop or clear unconfirmedStopTargets!
+  for (const fsmKind of ['walking', 'transitioning']) {
+    const f = fixture();
+    f.transport.emergencyStop = async () => {
+      f.set({ fsmKind, motorOutputEnabled: false, owner: 'yunzhuo', grpcLeaseActive: false });
+      return f.reply({ leaseActive: false, leaseOwnerMatched: false });
+    };
+    try {
+      await f.session.connect(endpoint, 'doso-g20@robot');
+      await assert.rejects(() => f.session.emergencyStop(), /停止请求未确认/);
+      assert.equal(f.session.state.failureCode, 'stop_unconfirmed', `R7-P0-05: ${fsmKind}+motorOutputEnabled=false must NOT confirm stop`);
+      assert.equal(f.session.hasUnconfirmedStopForTarget(endpoint), true);
+      // Manual reconnect observing the same contradictory status must NOT clear unconfirmedStopTargets!
+      f.set({ fsmKind, motorOutputEnabled: false, owner: 'yunzhuo', grpcLeaseActive: false });
+      assert.equal(await f.session.connect(endpoint, 'doso-g20@robot'), true);
+      assert.equal(f.session.hasUnconfirmedStopForTarget(endpoint), true, `R7-P0-05: apply(${fsmKind}+disabled) must NOT clear unconfirmed stop`);
+    } finally {
+      f.session.dispose();
+    }
+  }
+
+  // 4. R7-P0-06: Compensating lease release receiving status-less still-leased reply or null without released readback MUST latch stop_unconfirmed!
+  for (const opKind of ['action', 'speed', 'bodyHeight']) {
+    const f = fixture({
+      current: 'height_v2',
+      available: ['flat_v1', 'height_v2'],
+      descriptions: [],
+      currentDescription: '',
+      activeModeId: 'height',
+      modeCapabilities: [
+        { id: 'flat', kind: 'locomotion', available: true, availability: 'available', label: '', unavailableReason: '', profileId: 'flat_v1' },
+        {
+          id: 'height', kind: 'body-height', available: true, availability: 'available', label: '', unavailableReason: '',
+          profileId: 'height_v2', bodyHeight: { defaultHeightM: 0.375, minHeightM: 0.25, maxHeightM: 0.50, rateMps: 0.05 },
+        },
+      ],
+    });
+    let fatal = false;
+    f.transport.setSpeedMode = async () => { throw new Error('must not dispatch setSpeedMode'); };
+    f.transport.setBodyHeight = async () => { throw new Error('must not dispatch setBodyHeight'); };
+    f.transport.getBodyHeightStatus = async () => ({
+      supported: true, currentHeightM: 0.375, targetHeightM: 0.375, minHeightM: 0.25, maxHeightM: 0.50, rateMps: 0.05,
+    });
+    // Transport returns null (status-less) while readback STILL shows grpcLeaseActive=true!
+    f.transport.interrupt = async () => null;
+    const origRead = f.transport.read;
+    let keepLeasedOnRead = false;
+    f.transport.read = async (id) => {
+      const r = await origRead(id);
+      if (!keepLeasedOnRead) return r;
+      return { ...r, leaseActive: true, leaseOwnerMatched: true, status: { ...r.status, owner: 'grpc', grpcLeaseActive: true } };
+    };
+    try {
+      await f.session.connect(endpoint, 'doso-g20@robot');
+      await f.session.refreshBodyHeight();
+      f.set({ fsmKind: 'standing', motorOutputEnabled: true, owner: 'none', grpcLeaseActive: false });
+      await f.session.refresh();
+      await f.session.acquire();
+      keepLeasedOnRead = true;
+      f.session.setExternalFatalMotorFaultGate(() => fatal);
+      fatal = true;
+      const runOp = opKind === 'action'
+        ? () => f.session.action('stand-up')
+        : opKind === 'speed'
+          ? () => f.session.setSpeedMode('high')
+          : () => f.session.setBodyHeight(0.32);
+      await assert.rejects(runOp, /停止请求未确认/);
+      assert.equal(f.session.state.phase, 'error', `R7-P0-06 (${opKind}): null interrupt + still-leased readback must NOT publish ready`);
+      assert.equal(f.session.state.failureCode, 'stop_unconfirmed');
+      assert.equal(f.session.canReconnectAfterFailure, false);
+    } finally {
+      f.session.dispose();
+    }
+  }
+
+  // Also test real brainstemControl.ts transport rejecting status-less { leaseActive: true, leaseOwnerMatched: true }!
+  {
+    const vm = await import('node:vm');
+    const ts = (await import('typescript')).default;
+    const { readFileSync } = await import('node:fs');
+    const src = readFileSync(new URL('../src/services/brainstemControl.ts', import.meta.url), 'utf8');
+    const mod = { exports: {} };
+    vm.runInNewContext(ts.transpileModule(src, {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+    }).outputText, {
+      module: mod,
+      exports: mod.exports,
+      Date,
+      require(name) {
+        if (name === 'expo') {
+          return {
+            requireOptionalNativeModule: () => ({
+              openControl: async () => ({}),
+              closeControl: async () => undefined,
+              readControlStatus: async () => ({}),
+              controlAction: async () => ({}),
+              acquireControl: async () => ({}),
+              sendControlInput: async () => ({}),
+              interruptControl: async () => ({ sessionId: 's1', leaseActive: true, leaseOwnerMatched: true }),
+              emergencyStopControl: async () => ({ sessionId: 's1', leaseActive: true, leaseOwnerMatched: true }),
+            }),
+          };
+        }
+        if (name === 'react-native') return { Platform: { OS: 'android' } };
+        if (name === './brainstemGrpc') return { validateBrainstemEndpoint: () => ({ host: '127.0.0.1', port: 13145 }), isBrainstemLanAvailable: () => false };
+        if (name === '../features/control/robotRecovery') return { isValidRobotRecoveryPhase: () => false, isValidRobotRecoveryAvailability: () => false };
+        if (name === '../features/control/robotModeCapabilities') return {};
+        throw new Error(`Unexpected dep ${name}`);
+      },
+    });
+    await assert.rejects(() => mod.exports.brainstemControlTransport.interrupt('s1'), /停止请求未确认/);
+    await assert.rejects(() => mod.exports.brainstemControlTransport.emergencyStop('s1'), /停止请求未确认/);
+  }
+});
+
+test('R8-P0-03 / R8-P0-04 / R8-P0-05 / R8-P2-01: unified lease release proof, cross-mode setSpeedMode release, sync disconnect during E-Stop publish(operating), and stale s1 failure after newer s2 confirmation', async () => {
+  // 1. R8-P0-03 (a): Normal interrupt() receiving null with still-leased readback OR grpcLeaseActive=true OR contradictory owner='grpc' MUST latch stop_unconfirmed!
+  for (const variant of ['null-still-leased', 'reply-still-leased', 'contradictory-owner-grpc']) {
+    const f = fixture();
+    const origRead = f.transport.read;
+    let keepLeased = false;
+    f.transport.read = async (id) => {
+      const r = await origRead(id);
+      if (!keepLeased) return r;
+      return { ...r, leaseActive: true, leaseOwnerMatched: true, status: { ...r.status, owner: 'grpc', grpcLeaseActive: true } };
+    };
+    f.transport.interrupt = async () => {
+      if (variant === 'null-still-leased') return null;
+      if (variant === 'reply-still-leased') {
+        return { ...f.reply({ leaseActive: true, leaseOwnerMatched: true }), status: { ...f.reply().status, owner: 'grpc', grpcLeaseActive: true } };
+      }
+      return { ...f.reply({ leaseActive: false, leaseOwnerMatched: false }), status: { ...f.reply().status, owner: 'grpc', grpcLeaseActive: false } };
+    };
+    try {
+      await f.session.connect(endpoint, 'doso-g20@robot');
+      f.set({ fsmKind: 'standing', motorOutputEnabled: true, owner: 'none', grpcLeaseActive: false });
+      await f.session.refresh();
+      await f.session.acquire();
+      keepLeased = true;
+      await assert.rejects(() => f.session.interrupt(), /停止请求未确认/);
+      assert.equal(f.session.state.phase, 'error', `R8-P0-03 normal interrupt (${variant}) must fail closed to error`);
+      assert.equal(f.session.state.failureCode, 'stop_unconfirmed', `R8-P0-03 normal interrupt (${variant}) must latch stop_unconfirmed`);
+      assert.equal(f.session.canReconnectAfterFailure, false);
+    } finally {
+      f.session.dispose();
+    }
+  }
+
+  // 2. R8-P0-03 (b): disconnect() cleanup when interrupt() leaves lease active MUST latch stop_unconfirmed & mark unconfirmed target!
+  {
+    const f = fixture();
+    f.transport.interrupt = async () => ({
+      ...f.reply({ leaseActive: true, leaseOwnerMatched: true }),
+      status: { ...f.reply().status, owner: 'grpc', grpcLeaseActive: true },
+    });
+    try {
+      await f.session.connect(endpoint, 'doso-g20@robot');
+      f.set({ fsmKind: 'standing', motorOutputEnabled: true, owner: 'none', grpcLeaseActive: false });
+      await f.session.refresh();
+      await f.session.acquire();
+      await f.session.disconnect();
+      assert.equal(f.session.state.failureCode, 'stop_unconfirmed', 'R8-P0-03 disconnect() with still-leased interrupt reply must latch stop_unconfirmed');
+      assert.equal(f.session.hasUnconfirmedStopForTarget(endpoint), true);
+      assert.equal(f.session.canReconnectAfterFailure, false);
+    } finally {
+      f.session.dispose();
+    }
+  }
+
+  // 3. R8-P0-03 (c): action rejection recovery where interrupt() returns null (no release proof) + read() times out MUST latch stop_unconfirmed!
+  {
+    const f = fixture();
+    f.transport.action = async () => { throw { code: 'precondition' }; };
+    f.transport.interrupt = async () => null;
+    const origRead = f.transport.read;
+    let failReadAfterAction = false;
+    f.transport.read = async (id) => {
+      if (failReadAfterAction) throw { code: 'timeout' };
+      return origRead(id);
+    };
+    try {
+      await f.session.connect(endpoint, 'doso-g20@robot');
+      f.set({ fsmKind: 'standing', motorOutputEnabled: true, owner: 'none', grpcLeaseActive: false });
+      await f.session.refresh();
+      await f.session.acquire();
+      failReadAfterAction = true;
+      await assert.rejects(() => f.session.action('sit-down'), error => error.code === 'stop_unconfirmed');
+      assert.equal(f.session.state.failureCode, 'stop_unconfirmed', 'R8-P0-03 action recovery interrupt->null + read->timeout must escalate to stop_unconfirmed');
+      assert.equal(f.session.canReconnectAfterFailure, false);
+    } finally {
+      f.session.dispose();
+    }
+  }
+
+  // 4. R8-P0-04: Cross-mode setSpeedMode('normal', 0.7) from 'high' while holding own lease MUST positively release lease BEFORE setSpeedMode
+  //    (even when setSpeedMode fails with precondition)!
+  {
+    const f = fixture();
+    const wire = [];
+    let currentSpeedMode = 'high';
+    f.transport.getSpeedMode = async () => ({
+      speedMode: currentSpeedMode, speedScale: 1, serverScaleSupported: true,
+      maxLinearSpeedMps: 2.0, maxLateralSpeedMps: 1.0, maxAngularSpeedRps: 2.0,
+    });
+    const origInterrupt = f.transport.interrupt;
+    f.transport.interrupt = async (id) => {
+      wire.push('interrupt');
+      await origInterrupt(id);
+      return f.reply({ leaseActive: false, leaseOwnerMatched: false });
+    };
+    f.transport.setSpeedMode = async (_id, mode, scale) => {
+      wire.push(`setSpeedMode:${mode}:${scale}`);
+      throw { code: 'precondition' };
+    };
+    try {
+      await f.session.connect(endpoint, 'doso-g20@robot');
+      await f.session.refreshSpeedMode();
+      f.set({ fsmKind: 'standing', motorOutputEnabled: true, owner: 'none', grpcLeaseActive: false });
+      await f.session.refresh();
+      await f.session.acquire();
+      assert.equal(f.session.state.leaseActive, true);
+      await assert.rejects(() => f.session.setSpeedMode('normal', 0.7), error => error.code === 'precondition');
+      assert.deepEqual(wire, ['interrupt', 'setSpeedMode:normal:0.7'], 'R8-P0-04: cross-mode setSpeedMode(normal, 0.7) from high must release own lease BEFORE SetSpeedMode RPC');
+      assert.equal(f.session.state.leaseActive, false);
+    } finally {
+      f.session.dispose();
+    }
+  }
+
+  // 5. R8-P0-05: Synchronous subscriber calling disconnect() during emergencyStop()'s initial publish('operating')
+  //    MUST still dispatch emergencyStop(s1) BEFORE close(s1) and keep stop_unconfirmed latched & automatic reconnect blocked!
+  {
+    const f = fixture();
+    const wire = [];
+    let resolveStop = null;
+    f.transport.emergencyStop = (id) => {
+      wire.push(['emergencyStop', id]);
+      return new Promise(res => { resolveStop = res; });
+    };
+    f.transport.close = async (id) => {
+      wire.push(['close', id]);
+    };
+    try {
+      await f.session.connect(endpoint, 'doso-g20@robot');
+      let fired = false;
+      const unsub = f.session.subscribe(() => {
+        if (!fired && f.session.state.phase === 'operating') {
+          fired = true;
+          void f.session.disconnect();
+        }
+      });
+      const stopP = f.session.emergencyStop();
+      unsub();
+      assert.equal(fired, true, 'subscriber must have observed publish(operating)');
+      assert.equal(f.session.hasUnconfirmedStopForTarget(endpoint), true, 'R8-P0-05: sync disconnect during E-Stop publish must latch unconfirmed target');
+      assert.equal(f.session.canReconnectAfterFailure, false, 'R8-P0-05: sync disconnect during E-Stop publish must block canReconnectAfterFailure');
+      assert.equal(await f.session.connect(endpoint, 'doso-g20@robot', true), false, 'R8-P0-05: automatic reconnect must stay blocked');
+      assert.equal(wire[0]?.[0], 'emergencyStop', `R8-P0-05: emergencyStop(s1) MUST fire BEFORE close(s1), got ${JSON.stringify(wire)}`);
+      assert.equal(wire[0]?.[1], 's1');
+      if (resolveStop) {
+        resolveStop(f.reply({ leaseActive: false, leaseOwnerMatched: false }));
+      }
+      await assert.rejects(() => stopP, /停止请求未确认/);
+      assert.equal(wire.some(([op, id]) => op === 'close' && id === 's1'), true);
+      const stopIdx = wire.findIndex(([op]) => op === 'emergencyStop');
+      const closeIdx = wire.findIndex(([op]) => op === 'close');
+      assert.ok(stopIdx >= 0 && closeIdx > stopIdx, `R8-P0-05: emergencyStop(${stopIdx}) must strictly precede close(${closeIdx})`);
+    } finally {
+      f.session.dispose();
+    }
+  }
+
+  // 6. R8-P2-01: s1 E-Stop hangs -> disconnect -> s2 reconnects & CONFIRMS stop -> late s1 rejects stop_unconfirmed
+  //    MUST NOT re-poison unconfirmedStopTargets!
+  {
+    const f = fixture();
+    let openSeq = 0;
+    const origOpen = f.transport.open;
+    f.transport.open = async (ep, principal) => {
+      const r = await origOpen(ep, principal);
+      openSeq += 1;
+      return { ...r, sessionId: `s${openSeq}` };
+    };
+    let rejectS1Stop = null;
+    f.transport.emergencyStop = (id) => {
+      if (id === 's1') {
+        return new Promise((_res, rej) => { rejectS1Stop = rej; });
+      }
+      f.set({ fsmKind: 'damping', motorOutputEnabled: false, owner: 'none', grpcLeaseActive: false });
+      return Promise.resolve({
+        ...f.reply({ leaseActive: false, leaseOwnerMatched: false }),
+        status: { fsmKind: 'damping', transition: 'none', motorOutputEnabled: false, owner: 'none', criticalMotorFault: false, grpcLeaseActive: false, readyForWalk: false },
+      });
+    };
+    try {
+      await f.session.connect(endpoint, 'doso-g20@robot');
+      const p1 = f.session.emergencyStop();
+      await f.session.disconnect();
+      assert.equal(f.session.hasUnconfirmedStopForTarget(endpoint), true);
+      // s2 connects manually and CONFIRMS stop cleanly!
+      assert.equal(await f.session.connect(endpoint, 'doso-g20@robot'), true);
+      await f.session.emergencyStop();
+      assert.deepEqual(f.session.unconfirmedStopTargets, [], 's2 confirmed stop clears target');
+      // Now late s1 finally rejects!
+      rejectS1Stop({ code: 'stop_unconfirmed' });
+      await assert.rejects(() => p1, /停止请求未确认/);
+      assert.deepEqual(f.session.unconfirmedStopTargets, [], 'R8-P2-01: late s1 stop failure must NOT re-add target after newer s2 confirmation');
+      assert.equal(f.session.hasUnconfirmedStopForTarget(endpoint), false);
+    } finally {
+      f.session.dispose();
+    }
+  }
+});
+
+test('R9-B1..B4: leased damping reconnect stays latched, late s1 disconnect cleanup cannot overwrite newer s2 confirmed stop, stale interrupt cannot corrupt healthy session after emergencyStop, and cross-mode setSpeedMode rechecks preemption and fatal fault after lease release', async () => {
+  // B1: Reconnect readback with fsmKind='damping' BUT owner='grpc' / grpcLeaseActive=true MUST keep target latched & block automatic reconnect!
+  {
+    const f = fixture();
+    try {
+      await f.session.connect(endpoint, 'doso-g20@robot');
+      f.transport.emergencyStop = async () => { throw { code: 'timeout' }; };
+      await assert.rejects(() => f.session.emergencyStop());
+      assert.deepEqual(f.session.unconfirmedStopTargets, ['192.0.2.1:13145']);
+      // Manual reconnect reads back damping while gRPC lease is still active!
+      f.set({ fsmKind: 'damping', motorOutputEnabled: true, owner: 'grpc', grpcLeaseActive: true, readyForWalk: false });
+      assert.equal(await f.session.connect(endpoint, 'doso-g20@robot'), true);
+      assert.deepEqual(f.session.unconfirmedStopTargets, ['192.0.2.1:13145'], 'R9-B1: damping with active gRPC lease must NOT clear unconfirmedStopTargets');
+      await f.session.disconnect();
+      assert.equal(await f.session.connect(endpoint, 'doso-g20@robot', true), false, 'R9-B1: automatic reconnect must stay blocked while target remains latched');
+    } finally {
+      f.session.dispose();
+    }
+  }
+
+  // B2: Late s1 disconnect() cleanup failure after newer s2 confirmed emergencyStop() MUST NOT re-poison unconfirmedStopTargets!
+  {
+    const f = fixture();
+    let openSeq = 0;
+    const origOpen = f.transport.open;
+    f.transport.open = async (ep, principal) => {
+      const r = await origOpen(ep, principal);
+      openSeq += 1;
+      return { ...r, sessionId: `s${openSeq}` };
+    };
+    try {
+      await f.session.connect(endpoint, 'doso-g20@robot');
+      f.set({ fsmKind: 'standing', motorOutputEnabled: true });
+      await f.session.refresh();
+      await f.session.acquire();
+      let rejectS1Cleanup = null;
+      f.transport.interrupt = () => new Promise((_res, rej) => { rejectS1Cleanup = rej; });
+      const discP = f.session.disconnect();
+      assert.equal(typeof rejectS1Cleanup, 'function');
+      f.set({ fsmKind: 'grounded', owner: 'none', grpcLeaseActive: false, motorOutputEnabled: false });
+      await f.session.connect(endpoint, 'doso-g20@robot');
+      f.transport.emergencyStop = async () => f.reply({ leaseActive: false, leaseOwnerMatched: false });
+      await f.session.emergencyStop();
+      assert.deepEqual(f.session.unconfirmedStopTargets, []);
+      rejectS1Cleanup({ code: 'timeout' });
+      await discP;
+      assert.deepEqual(f.session.unconfirmedStopTargets, [], 'R9-B2: late s1 disconnect cleanup failure must NOT re-add target after newer s2 confirmed stop');
+    } finally {
+      f.session.dispose();
+    }
+  }
+
+  // B3: Stale normal interrupt() superseded by emergencyStop() on the same connection MUST NOT overwrite ready session to error/stop_unconfirmed!
+  {
+    const f = fixture();
+    try {
+      await f.session.connect(endpoint, 'doso-g20@robot');
+      f.set({ fsmKind: 'standing', motorOutputEnabled: true });
+      await f.session.refresh();
+      await f.session.acquire();
+      let rejectStaleInterrupt = null;
+      f.transport.interrupt = () => new Promise((_res, rej) => { rejectStaleInterrupt = rej; });
+      const oldRelease = f.session.interrupt().catch(() => {});
+      assert.equal(typeof rejectStaleInterrupt, 'function');
+      f.transport.emergencyStop = async () => {
+        f.set({ owner: 'none', grpcLeaseActive: false, fsmKind: 'damping' });
+        return f.reply({ leaseActive: false, leaseOwnerMatched: false });
+      };
+      await f.session.emergencyStop();
+      assert.equal(f.session.state.phase, 'ready');
+      assert.equal(f.session.state.failureCode, null);
+      assert.equal(f.session.canReconnectAfterFailure, true);
+      rejectStaleInterrupt({ code: 'cancelled' });
+      await oldRelease;
+      assert.equal(f.session.state.phase, 'ready', 'R9-B3: stale superseded interrupt rejection must keep session ready');
+      assert.equal(f.session.state.failureCode, null, 'R9-B3: stale superseded interrupt rejection must NOT set stop_unconfirmed');
+      assert.deepEqual(f.session.unconfirmedStopTargets, []);
+      assert.equal(f.session.canReconnectAfterFailure, true);
+    } finally {
+      f.session.dispose();
+    }
+  }
+
+  // B4(a): Cross-mode setSpeedMode('high', 0.7) aborts with precondition if fatal fault arrives during lease release!
+  {
+    const f = fixture();
+    let releaseInterrupt = null;
+    let fatal = false;
+    const wire = [];
+    f.session.setExternalFatalMotorFaultGate(() => fatal);
+    f.transport.getSpeedMode = async () => 'normal';
+    f.transport.setSpeedMode = async (id, mode) => {
+      wire.push({ id, mode, fatal });
+      return f.reply({ leaseActive: false, leaseOwnerMatched: false, speedMode: mode });
+    };
+    try {
+      await f.session.connect(endpoint, 'doso-g20@robot');
+      await f.session.refreshSpeedMode();
+      f.set({ fsmKind: 'standing', motorOutputEnabled: true });
+      await f.session.refresh();
+      await f.session.acquire();
+      f.transport.interrupt = async () => {
+        await new Promise(resolve => { releaseInterrupt = resolve; });
+        f.set({ owner: 'none', grpcLeaseActive: false });
+        return f.reply({ leaseActive: false, leaseOwnerMatched: false });
+      };
+      const modeP = f.session.setSpeedMode('high', 0.7);
+      fatal = true;
+      releaseInterrupt();
+      await assert.rejects(() => modeP, err => err.code === 'precondition');
+      assert.deepEqual(wire, [], 'R9-B4(a): cross-mode setSpeedMode(high) must NOT hit wire when fatal fault arrived during lease release');
+    } finally {
+      f.session.dispose();
+    }
+  }
+
+  // B4(b): Cross-mode setSpeedMode('high', 0.6) preempted by emergencyStop() right after lease release resolves MUST NOT dispatch high after E-Stop!
+  {
+    const f = fixture();
+    const wire = [];
+    let releaseInterrupt = null;
+    f.transport.getSpeedMode = async () => 'normal';
+    f.transport.setSpeedMode = async (_id, mode) => {
+      wire.push(mode);
+      return f.reply({ leaseActive: false, leaseOwnerMatched: false, speedMode: mode });
+    };
+    f.transport.emergencyStop = async () => {
+      wire.push('E-stop');
+      f.set({ owner: 'none', grpcLeaseActive: false, fsmKind: 'damping' });
+      return f.reply({ leaseActive: false, leaseOwnerMatched: false });
+    };
+    try {
+      await f.session.connect(endpoint, 'doso-g20@robot');
+      await f.session.refreshSpeedMode();
+      f.set({ fsmKind: 'standing', motorOutputEnabled: true });
+      await f.session.refresh();
+      await f.session.acquire();
+      f.transport.interrupt = () => new Promise(resolve => { releaseInterrupt = resolve; });
+      const modeP = f.session.setSpeedMode('high', 0.6);
+      f.set({ owner: 'none', grpcLeaseActive: false });
+      releaseInterrupt(f.reply({ leaseActive: false, leaseOwnerMatched: false }));
+      await Promise.resolve();
+      const stopP = f.session.emergencyStop();
+      await assert.rejects(() => modeP);
+      await stopP;
+      assert.deepEqual(wire, ['E-stop'], 'R9-B4(b): emergencyStop preemption during cross-mode lease release must emit ZERO setSpeedMode after E-stop');
+    } finally {
+      f.session.dispose();
+    }
+  }
+});
+
+test('R10-P0-01 / R10-P1-02 / R10-P2-03 / R10-P2-04: malformed enum stop-proof rejection, release reply state sync, S2 grounded stop-proof ordering, and preempted release stopUnconfirmed cleanup', async () => {
+  // 1. R10-P0-01: Malformed fsmKind:['walking'] or owner:['grpc'] MUST NEVER confirm emergencyStop() or clear unconfirmedStopTargets in apply()!
+  {
+    const f = fixture();
+    try {
+      await f.session.connect(endpoint, 'doso-g20@robot');
+      f.set({ fsmKind: 'walking', motorOutputEnabled: true });
+      await f.session.refresh();
+      await f.session.acquire();
+      f.transport.emergencyStop = async () => ({
+        status: {
+          fsmKind: ['walking'],
+          transition: 'none',
+          owner: 'none',
+          motorOutputEnabled: false,
+          criticalMotorFault: false,
+          grpcLeaseActive: false,
+          readyForWalk: false,
+        },
+        leaseActive: false,
+        principalVerified: false,
+        leaseOwnerMatched: false,
+      });
+      await assert.rejects(() => f.session.emergencyStop(), /停止请求未确认/);
+      assert.equal(f.session.state.failureCode, 'stop_unconfirmed', 'R10-P0-01: array fsmKind must latch stop_unconfirmed');
+      assert.deepEqual(f.session.unconfirmedStopTargets, ['192.0.2.1:13145']);
+
+      // Reconnecting with a malformed fsmKind:['grounded'] must NOT clear unconfirmedStopTargets either!
+      const origOpen = f.transport.open;
+      f.transport.open = async (ep, principal) => {
+        const opened = await origOpen(ep, principal);
+        return {
+          ...opened,
+          status: {
+            ...opened.status,
+            fsmKind: ['grounded'],
+            owner: 'none',
+            motorOutputEnabled: false,
+            grpcLeaseActive: false,
+          },
+          leaseActive: false,
+          leaseOwnerMatched: false,
+        };
+      };
+      assert.equal(await f.session.connect(endpoint, 'doso-g20@robot'), true);
+      assert.deepEqual(f.session.unconfirmedStopTargets, ['192.0.2.1:13145'], 'R10-P0-01: apply() must reject malformed array fsmKind as stop proof');
+    } finally {
+      f.session.dispose();
+    }
+  }
+
+  // 2. R10-P1-02 (Path A): Release reply reporting criticalMotorFault:true syncs onto session state so immediate retry ALSO blocks setSpeedMode('high')!
+  {
+    const f = fixture();
+    const speedCalls = [];
+    f.transport.getSpeedMode = async () => 'normal';
+    f.transport.setSpeedMode = async (id, mode) => {
+      speedCalls.push([id, mode]);
+      return f.reply({ leaseActive: false, leaseOwnerMatched: false, speedMode: mode });
+    };
+    try {
+      await f.session.connect(endpoint, 'doso-g20@robot');
+      await f.session.refreshSpeedMode();
+      f.set({ fsmKind: 'standing', motorOutputEnabled: true, criticalMotorFault: false });
+      await f.session.refresh();
+      await f.session.acquire();
+      f.transport.interrupt = async () => {
+        f.set({ owner: 'none', grpcLeaseActive: false, criticalMotorFault: true });
+        return f.reply({ leaseActive: false, leaseOwnerMatched: false });
+      };
+      await assert.rejects(() => f.session.setSpeedMode('high'), err => err.code === 'precondition');
+      assert.equal(f.session.state.status?.criticalMotorFault, true, 'R10-P1-02A: release reply criticalMotorFault:true must persist in session state');
+      await assert.rejects(() => f.session.setSpeedMode('high'), err => err.code === 'precondition');
+      assert.deepEqual(speedCalls, [], 'R10-P1-02A: immediate retry after faulted release MUST NOT dispatch setSpeedMode(high)');
+    } finally {
+      f.session.dispose();
+    }
+  }
+
+  // 3. R10-P1-02 (Path B): interrupt() returning null -> fallback read() returns released lease with profile.activeModeId==='recovery' MUST block setSpeedMode('high')!
+  {
+    const recoveryProfile = {
+      current: 'recovery_v1',
+      available: ['flat', 'recovery_v1'],
+      descriptions: ['Flat', 'Recovery'],
+      currentDescription: 'Recovery',
+      activeModeId: 'recovery',
+    };
+    const f = fixture({
+      current: 'flat',
+      available: ['flat', 'recovery_v1'],
+      descriptions: ['Flat', 'Recovery'],
+      currentDescription: 'Flat',
+      activeModeId: 'flat',
+    });
+    const speedCalls = [];
+    f.transport.getSpeedMode = async () => 'normal';
+    f.transport.setSpeedMode = async (id, mode) => {
+      speedCalls.push([id, mode]);
+      return f.reply({ leaseActive: false, leaseOwnerMatched: false, speedMode: mode });
+    };
+    try {
+      await f.session.connect(endpoint, 'doso-g20@robot');
+      await f.session.refreshSpeedMode();
+      f.set({ fsmKind: 'standing', motorOutputEnabled: true, criticalMotorFault: false });
+      await f.session.refresh();
+      await f.session.acquire();
+      f.transport.interrupt = async () => null;
+      f.transport.read = async () => {
+        f.set({ owner: 'none', grpcLeaseActive: false });
+        return f.reply({ leaseActive: false, leaseOwnerMatched: false, profile: recoveryProfile });
+      };
+      await assert.rejects(() => f.session.setSpeedMode('high'), err => err.code === 'precondition');
+      assert.equal(f.session.state.profile?.activeModeId, 'recovery', 'R10-P1-02B: fallback read profile must sync onto session state');
+      assert.deepEqual(speedCalls, [], 'R10-P1-02B: null interrupt + recovery fallback read MUST NOT dispatch setSpeedMode(high)');
+    } finally {
+      f.session.dispose();
+    }
+  }
+
+  // 4. R10-P2-03: S1 disconnect cleanup hangs -> S2 reconnects reading grounded/no-lease/motors-off -> S1 cleanup fails -> target stays out of unconfirmedStopTargets!
+  {
+    const f = fixture();
+    let openSeq = 0;
+    const origOpen = f.transport.open;
+    f.transport.open = async (ep, principal) => {
+      const r = await origOpen(ep, principal);
+      openSeq += 1;
+      return { ...r, sessionId: `s${openSeq}` };
+    };
+    try {
+      await f.session.connect(endpoint, 'doso-g20@robot');
+      f.set({ fsmKind: 'standing', motorOutputEnabled: true });
+      await f.session.refresh();
+      await f.session.acquire();
+      let rejectS1Cleanup = null;
+      f.transport.interrupt = () => new Promise((_res, rej) => { rejectS1Cleanup = rej; });
+      const discP = f.session.disconnect();
+      assert.equal(typeof rejectS1Cleanup, 'function');
+      // S2 opens directly into grounded + motors off + no lease (no explicit emergencyStop called).
+      f.set({ fsmKind: 'grounded', owner: 'none', grpcLeaseActive: false, motorOutputEnabled: false });
+      assert.equal(await f.session.connect(endpoint, 'doso-g20@robot'), true);
+      assert.deepEqual(f.session.unconfirmedStopTargets, []);
+      // Now S1's older disconnect cleanup rejects.
+      rejectS1Cleanup({ code: 'timeout' });
+      await discP;
+      assert.deepEqual(
+        f.session.unconfirmedStopTargets,
+        [],
+        'R10-P2-03: S2 grounded/motors-off apply() must advance stop proof seq so older S1 cleanup failure cannot re-poison target',
+      );
+    } finally {
+      f.session.dispose();
+    }
+  }
+
+  // 5. R10-P2-04: Preempted setSpeedMode lease release failing right before emergencyStop() succeeds on same connection must leave canReconnectAfterFailure === true!
+  {
+    const f = fixture();
+    let rejectRelease = null;
+    let resolveStop = null;
+    f.transport.getSpeedMode = async () => 'normal';
+    f.transport.setSpeedMode = async (_id, mode) => f.reply({ leaseActive: false, leaseOwnerMatched: false, speedMode: mode });
+    try {
+      await f.session.connect(endpoint, 'doso-g20@robot');
+      await f.session.refreshSpeedMode();
+      f.set({ fsmKind: 'standing', motorOutputEnabled: true });
+      await f.session.refresh();
+      await f.session.acquire();
+      f.transport.interrupt = () => new Promise((_res, rej) => { rejectRelease = rej; });
+      f.transport.emergencyStop = () => new Promise(res => {
+        resolveStop = () => {
+          f.set({ owner: 'none', grpcLeaseActive: false, fsmKind: 'damping', motorOutputEnabled: false });
+          res(f.reply({ leaseActive: false, leaseOwnerMatched: false }));
+        };
+      });
+      const modeP = f.session.setSpeedMode('high');
+      assert.equal(typeof rejectRelease, 'function');
+      const stopP = f.session.emergencyStop();
+      assert.equal(typeof resolveStop, 'function');
+      // Release callback fails BEFORE preempting emergencyStop resolves!
+      rejectRelease({ code: 'timeout' });
+      await assert.rejects(() => modeP);
+      // Now preempting emergencyStop succeeds!
+      resolveStop();
+      await stopP;
+      assert.equal(f.session.state.phase, 'ready');
+      assert.deepEqual(f.session.unconfirmedStopTargets, []);
+      assert.equal(f.session.canReconnectAfterFailure, true, 'R10-P2-04: confirmed preempting emergencyStop must leave canReconnectAfterFailure === true');
+    } finally {
+      f.session.dispose();
+    }
+  }
+});
+
+test('R11-P1-01 / R11-P2-01 / R11-P2-02: setBodyHeight compensating lease release syncs fault/damping/profile, late stop proof clears disconnected stop_unconfirmed UI state, and malformed transition/boolean enums reject stop proofs', async () => {
+  // 1. R11-P1-01: setBodyHeight precondition rejection while holding lease -> compensating release syncs
+  //    (a) criticalMotorFault:true, (b) fsmKind:'damping', and (c) fallback read profile.activeModeId:'recovery'!
+  for (const variant of ['critical-fault', 'damping', 'fallback-recovery-profile']) {
+    const recoveryProfile = {
+      current: 'recovery_v1',
+      available: ['height_v2', 'recovery_v1'],
+      descriptions: ['Height', 'Recovery'],
+      currentDescription: 'Recovery',
+      activeModeId: 'recovery',
+    };
+    const f = fixture({
+      current: 'height_v2',
+      available: ['height_v2', 'recovery_v1'],
+      descriptions: ['Height', 'Recovery'],
+      currentDescription: 'Height',
+      activeModeId: 'height',
+      modeCapabilities: [
+        {
+          id: 'height', kind: 'body-height', available: true, availability: 'available', label: '', unavailableReason: '',
+          profileId: 'height_v2', bodyHeight: { defaultHeightM: 0.375, minHeightM: 0.25, maxHeightM: 0.50, rateMps: 0.05 },
+        },
+      ],
+    });
+    const speedCalls = [];
+    let fatalGate = false;
+    f.transport.getSpeedMode = async () => 'normal';
+    f.transport.setSpeedMode = async (id, mode) => {
+      speedCalls.push([id, mode]);
+      return f.reply({ leaseActive: false, leaseOwnerMatched: false, speedMode: mode });
+    };
+    f.transport.getBodyHeightStatus = async () => ({
+      supported: true, currentHeightM: 0.375, targetHeightM: 0.375, minHeightM: 0.25, maxHeightM: 0.50, rateMps: 0.05,
+    });
+    f.transport.setBodyHeight = async () => { throw new Error('must not dispatch setBodyHeight'); };
+    try {
+      await f.session.connect(endpoint, 'doso-g20@robot');
+      await f.session.refreshSpeedMode();
+      await f.session.refreshBodyHeight();
+      f.set({ fsmKind: 'standing', motorOutputEnabled: true, owner: 'none', grpcLeaseActive: false, criticalMotorFault: false });
+      await f.session.refresh();
+      await f.session.acquire();
+      assert.equal(f.session.state.leaseActive, true);
+      f.session.setExternalFatalMotorFaultGate(() => fatalGate);
+      fatalGate = true;
+      if (variant === 'critical-fault') {
+        f.transport.interrupt = async () => {
+          f.set({ owner: 'none', grpcLeaseActive: false, criticalMotorFault: true });
+          return f.reply({ leaseActive: false, leaseOwnerMatched: false });
+        };
+      } else if (variant === 'damping') {
+        f.transport.interrupt = async () => {
+          f.set({ owner: 'none', grpcLeaseActive: false, fsmKind: 'damping', motorOutputEnabled: false });
+          return f.reply({ leaseActive: false, leaseOwnerMatched: false });
+        };
+      } else {
+        f.transport.interrupt = async () => null;
+        f.transport.read = async () => {
+          f.set({ owner: 'none', grpcLeaseActive: false });
+          return f.reply({ leaseActive: false, leaseOwnerMatched: false, profile: recoveryProfile });
+        };
+      }
+      await assert.rejects(() => f.session.setBodyHeight(0.32), err => err.code === 'precondition');
+      // Clear external fatal gate so ONLY synced session status/profile can block the immediate setSpeedMode('high')!
+      fatalGate = false;
+      if (variant === 'critical-fault') {
+        assert.equal(f.session.state.status?.criticalMotorFault, true, 'R11-P1-01(a): setBodyHeight compensating release must sync criticalMotorFault');
+      } else if (variant === 'damping') {
+        assert.equal(f.session.state.status?.fsmKind, 'damping', 'R11-P1-01(b): setBodyHeight compensating release must sync fsmKind:damping');
+      } else {
+        assert.equal(f.session.state.profile?.activeModeId, 'recovery', 'R11-P1-01(c): setBodyHeight fallback read must sync profile.activeModeId:recovery');
+      }
+      await assert.rejects(() => f.session.setSpeedMode('high'), err => err.code === 'precondition');
+      assert.deepEqual(speedCalls, [], `R11-P1-01 (${variant}): immediate setSpeedMode(high) MUST NOT hit wire`);
+    } finally {
+      f.session.dispose();
+    }
+  }
+
+  // 2. R11-P2-01: Pending emergencyStop -> disconnect() latches stop_unconfirmed -> original emergencyStop
+  //    resolves with valid stop proof while disconnected -> clears error/stop_unconfirmed state & notifies UI!
+  {
+    const f = fixture();
+    let resolveStop = null;
+    f.transport.emergencyStop = () => new Promise(res => {
+      resolveStop = () => {
+        f.set({ fsmKind: 'damping', motorOutputEnabled: false, owner: 'none', grpcLeaseActive: false });
+        res(f.reply({ leaseActive: false, leaseOwnerMatched: false }));
+      };
+    });
+    try {
+      await f.session.connect(endpoint, 'doso-g20@robot');
+      const stopP = f.session.emergencyStop();
+      assert.equal(typeof resolveStop, 'function');
+      await f.session.disconnect();
+      assert.equal(f.session.state.phase, 'error');
+      assert.equal(f.session.state.failureCode, 'stop_unconfirmed');
+      assert.equal(f.session.canReconnectAfterFailure, false);
+      assert.deepEqual(f.session.unconfirmedStopTargets, ['192.0.2.1:13145']);
+
+      let notifications = 0;
+      const unsub = f.session.subscribe(() => { notifications += 1; });
+      resolveStop();
+      await stopP;
+      unsub();
+      assert.deepEqual(f.session.unconfirmedStopTargets, [], 'R11-P2-01: late valid stop proof must clear unconfirmedStopTargets');
+      assert.equal(f.session.canReconnectAfterFailure, true, 'R11-P2-01: late valid stop proof must restore canReconnectAfterFailure');
+      assert.equal(f.session.state.phase, 'disconnected', 'R11-P2-01: late valid stop proof must transition disconnected error state to disconnected');
+      assert.equal(f.session.state.failureCode, null, 'R11-P2-01: late valid stop proof must clear failureCode');
+      assert.equal(f.session.state.error, null, 'R11-P2-01: late valid stop proof must clear stale error banner');
+      assert.ok(notifications >= 1, 'R11-P2-01: late valid stop proof must notify subscribers');
+    } finally {
+      f.session.dispose();
+    }
+  }
+
+  // 3. R11-P2-02: Malformed transition:['stand_up'] or non-boolean motorOutputEnabled:'false' must NEVER confirm
+  //    emergencyStop() or clear unconfirmedStopTargets during reconnect apply()!
+  {
+    const f = fixture();
+    try {
+      await f.session.connect(endpoint, 'doso-g20@robot');
+      f.set({ fsmKind: 'walking', motorOutputEnabled: true });
+      await f.session.refresh();
+      await f.session.acquire();
+      f.transport.emergencyStop = async () => ({
+        status: {
+          fsmKind: 'grounded',
+          transition: ['stand_up'],
+          owner: 'none',
+          motorOutputEnabled: false,
+          criticalMotorFault: false,
+          grpcLeaseActive: false,
+          readyForWalk: false,
+        },
+        leaseActive: false,
+        principalVerified: false,
+        leaseOwnerMatched: false,
+      });
+      await assert.rejects(() => f.session.emergencyStop(), /停止请求未确认/);
+      assert.equal(f.session.state.failureCode, 'stop_unconfirmed', 'R11-P2-02: array transition must latch stop_unconfirmed');
+      assert.deepEqual(f.session.unconfirmedStopTargets, ['192.0.2.1:13145']);
+
+      const origOpen = f.transport.open;
+      f.transport.open = async (ep, principal) => {
+        const opened = await origOpen(ep, principal);
+        return {
+          ...opened,
+          status: {
+            ...opened.status,
+            fsmKind: 'grounded',
+            transition: ['stand_up'],
+            owner: 'none',
+            motorOutputEnabled: false,
+            grpcLeaseActive: false,
+          },
+          leaseActive: false,
+          leaseOwnerMatched: false,
+        };
+      };
+      assert.equal(await f.session.connect(endpoint, 'doso-g20@robot'), true);
+      assert.deepEqual(f.session.unconfirmedStopTargets, ['192.0.2.1:13145'], 'R11-P2-02: apply() must reject malformed array transition as stop proof');
+
+      // Also verify non-boolean motorOutputEnabled:'false' is rejected in emergencyStop().
+      f.transport.emergencyStop = async () => ({
+        status: {
+          fsmKind: 'grounded',
+          transition: 'none',
+          owner: 'none',
+          motorOutputEnabled: 'false',
+          criticalMotorFault: false,
+          grpcLeaseActive: false,
+          readyForWalk: false,
+        },
+        leaseActive: false,
+        principalVerified: false,
+        leaseOwnerMatched: false,
+      });
+      await assert.rejects(() => f.session.emergencyStop(), /停止请求未确认/);
+      assert.equal(f.session.state.failureCode, 'stop_unconfirmed', 'R11-P2-02: non-boolean motorOutputEnabled must latch stop_unconfirmed');
+    } finally {
+      f.session.dispose();
+    }
+  }
+  {
+    // R13-P2-03: Isolated connected fixture verifying string leaseOwnerMatched:'true' actually invokes
+    // transport.emergencyStop and latches stop_unconfirmed in isLeaseReleasedReply!
+    const f = fixture();
+    try {
+      await f.session.connect(endpoint, 'doso-g20@robot');
+      let stopCalls = 0;
+      f.transport.emergencyStop = async () => {
+        stopCalls += 1;
+        return {
+          status: {
+            fsmKind: 'damping',
+            transition: 'none',
+            owner: 'none',
+            motorOutputEnabled: false,
+            criticalMotorFault: false,
+            grpcLeaseActive: false,
+            readyForWalk: false,
+          },
+          leaseActive: false,
+          principalVerified: false,
+          leaseOwnerMatched: 'true',
+        };
+      };
+      await assert.rejects(() => f.session.emergencyStop(), /停止请求未确认/);
+      assert.equal(stopCalls, 1, 'R13-P2-03: isolated fixture must actually invoke emergencyStop transport');
+      assert.equal(f.session.state.failureCode, 'stop_unconfirmed', 'R13-P2-03: string leaseOwnerMatched must latch stop_unconfirmed');
+      assert.deepEqual(f.session.unconfirmedStopTargets, ['192.0.2.1:13145']);
+    } finally {
+      f.session.dispose();
+    }
+  }
+});
+
+test('R12-P1-01 / R12-P2-01: dispatched setBodyHeight/setSpeedMode native rejections re-read lease & fault state, and sync-subscriber disconnect emergencyStop proof clears stop_unconfirmed', async () => {
+  // 1a. R12-P1-01: Dispatched setBodyHeight where native releases lease, then sees criticalMotorFault:true and throws precondition!
+  {
+    const f = fixture({
+      current: 'height_v2',
+      available: ['height_v2', 'recovery_v1'],
+      descriptions: ['Height', 'Recovery'],
+      currentDescription: 'Height',
+      activeModeId: 'height',
+      modeCapabilities: [
+        {
+          id: 'height', kind: 'body-height', available: true, availability: 'available', label: '', unavailableReason: '',
+          profileId: 'height_v2', bodyHeight: { defaultHeightM: 0.375, minHeightM: 0.25, maxHeightM: 0.50, rateMps: 0.05 },
+        },
+      ],
+    });
+    const speedCalls = [];
+    f.transport.getSpeedMode = async () => 'normal';
+    f.transport.setSpeedMode = async (id, mode) => {
+      speedCalls.push([id, mode]);
+      return f.reply({ leaseActive: false, leaseOwnerMatched: false, speedMode: mode });
+    };
+    f.transport.getBodyHeightStatus = async () => ({
+      supported: true, currentHeightM: 0.375, targetHeightM: 0.375, minHeightM: 0.25, maxHeightM: 0.50, rateMps: 0.05,
+    });
+    f.transport.setBodyHeight = async () => {
+      // Simulate Android ControlSession.kt:805 releasing lease first, then observing criticalMotorFault:true and throwing precondition!
+      f.set({ owner: 'none', grpcLeaseActive: false, criticalMotorFault: true });
+      throw Object.assign(new Error('precondition'), { code: 'precondition' });
+    };
+    const origInterrupt = f.transport.interrupt;
+    f.transport.interrupt = async (id) => {
+      await origInterrupt(id);
+      return f.reply({ leaseActive: false, leaseOwnerMatched: false });
+    };
+    try {
+      await f.session.connect(endpoint, 'doso-g20@robot');
+      await f.session.refreshSpeedMode();
+      await f.session.refreshBodyHeight();
+      f.set({ fsmKind: 'standing', motorOutputEnabled: true, owner: 'none', grpcLeaseActive: false, criticalMotorFault: false });
+      await f.session.refresh();
+      await f.session.acquire();
+      assert.equal(f.session.state.leaseActive, true);
+      await assert.rejects(() => f.session.setBodyHeight(0.32), err => err.code === 'precondition');
+      assert.equal(f.session.state.phase, 'ready');
+      assert.equal(f.session.state.leaseActive, false);
+      assert.equal(f.session.state.leaseOwnerMatched, false);
+      assert.equal(f.session.state.status?.owner, 'none');
+      assert.equal(f.session.state.status?.grpcLeaseActive, false);
+      assert.equal(f.session.state.status?.criticalMotorFault, true, 'R12-P1-01: dispatched setBodyHeight native rejection must re-read criticalMotorFault:true');
+      await assert.rejects(() => f.session.setSpeedMode('high'), err => err.code === 'precondition');
+      assert.deepEqual(speedCalls, [], 'R12-P1-01: immediate setSpeedMode(high) after dispatched setBodyHeight fault MUST NOT hit wire');
+    } finally {
+      f.session.dispose();
+    }
+  }
+
+  // 1b. R12-P1-01 fail-closed: Dispatched setBodyHeight native precondition whose recovery interrupt cannot confirm release MUST latch stop_unconfirmed!
+  {
+    const f = fixture({
+      current: 'height_v2',
+      available: ['height_v2'],
+      descriptions: ['Height'],
+      currentDescription: 'Height',
+      activeModeId: 'height',
+      modeCapabilities: [
+        {
+          id: 'height', kind: 'body-height', available: true, availability: 'available', label: '', unavailableReason: '',
+          profileId: 'height_v2', bodyHeight: { defaultHeightM: 0.375, minHeightM: 0.25, maxHeightM: 0.50, rateMps: 0.05 },
+        },
+      ],
+    });
+    f.transport.getBodyHeightStatus = async () => ({
+      supported: true, currentHeightM: 0.375, targetHeightM: 0.375, minHeightM: 0.25, maxHeightM: 0.50, rateMps: 0.05,
+    });
+    f.transport.setBodyHeight = async () => { throw Object.assign(new Error('precondition'), { code: 'precondition' }); };
+    f.transport.interrupt = async () => { throw { code: 'timeout' }; };
+    try {
+      await f.session.connect(endpoint, 'doso-g20@robot');
+      await f.session.refreshBodyHeight();
+      f.set({ fsmKind: 'standing', motorOutputEnabled: true, owner: 'none', grpcLeaseActive: false, criticalMotorFault: false });
+      await f.session.refresh();
+      await f.session.acquire();
+      await assert.rejects(() => f.session.setBodyHeight(0.32), err => err.code === 'stop_unconfirmed');
+      assert.equal(f.session.state.phase, 'error');
+      assert.equal(f.session.state.failureCode, 'stop_unconfirmed');
+      assert.equal(f.session.canReconnectAfterFailure, false);
+    } finally {
+      f.session.dispose();
+    }
+  }
+
+  // 2. R12-P2-01: Sync subscriber triggers disconnect() during emergencyStop()'s initial publish('operating') ->
+  //    stop_unconfirmed is latched BEFORE stop settles -> valid stop proof returned to disconnect() clears
+  //    unconfirmedStopTargets, restores canReconnectAfterFailure === true, and sets phase:'disconnected'!
+  {
+    const f = fixture();
+    const wire = [];
+    let resolveStop = null;
+    let disconnectPromise = null;
+    f.transport.emergencyStop = (id) => {
+      wire.push(['emergencyStop', id]);
+      return new Promise(res => {
+        resolveStop = () => {
+          f.set({ fsmKind: 'damping', motorOutputEnabled: false, owner: 'none', grpcLeaseActive: false });
+          res(f.reply({ leaseActive: false, leaseOwnerMatched: false }));
+        };
+      });
+    };
+    f.transport.close = async (id) => {
+      wire.push(['close', id]);
+    };
+    try {
+      await f.session.connect(endpoint, 'doso-g20@robot');
+      let fired = false;
+      const unsub = f.session.subscribe(() => {
+        if (!fired && f.session.state.phase === 'operating') {
+          fired = true;
+          disconnectPromise = f.session.disconnect();
+        }
+      });
+      const stopP = f.session.emergencyStop();
+      unsub();
+      assert.equal(fired, true);
+      assert.ok(disconnectPromise);
+      assert.equal(f.session.state.phase, 'error', 'pre-proof state must stay error/stop_unconfirmed');
+      assert.equal(f.session.state.failureCode, 'stop_unconfirmed');
+      assert.deepEqual(f.session.unconfirmedStopTargets, ['192.0.2.1:13145']);
+      assert.equal(f.session.canReconnectAfterFailure, false);
+
+      let postProofNotifications = 0;
+      const unsubPost = f.session.subscribe(() => { postProofNotifications += 1; });
+      resolveStop();
+      await assert.rejects(() => stopP, /停止请求未确认/);
+      await disconnectPromise;
+      unsubPost();
+      assert.deepEqual(wire, [['emergencyStop', 's1'], ['close', 's1']]);
+      assert.deepEqual(f.session.unconfirmedStopTargets, [], 'R12-P2-01: valid stop proof in disconnect() must clear unconfirmedStopTargets');
+      assert.equal(f.session.canReconnectAfterFailure, true, 'R12-P2-01: valid stop proof in disconnect() must restore canReconnectAfterFailure');
+      assert.equal(f.session.state.phase, 'disconnected', 'R12-P2-01: valid stop proof in disconnect() must publish disconnected');
+      assert.equal(f.session.state.failureCode, null);
+      assert.equal(f.session.state.error, null);
+      assert.ok(postProofNotifications >= 1);
+    } finally {
+      f.session.dispose();
+    }
+  }
+});
+
+test('R13-P1-01 / R13-P2-01 / R13-P2-02: dispatched setSpeedMode scaleOnly & cross-mode rejections re-read lease/fault, failed recovery read escalates stop_unconfirmed, and finishSettling notifies subscribers', async () => {
+  // 1a. R13-P1-01 (scaleOnly): same-mode setSpeedMode('high', 0.7) while armed hits native criticalMotorFault ->
+  //     must disarm lease, refresh criticalMotorFault:true, and block subsequent drive() with 0 input RPCs!
+  {
+    const f = fixture();
+    const inputCalls = [];
+    f.transport.getSpeedMode = async () => ({
+      speedMode: 'high', speedScale: 1, serverScaleSupported: true,
+      maxLinearSpeedMps: 2.0, maxLateralSpeedMps: 1.0, maxAngularSpeedRps: 2.0,
+    });
+    f.transport.setSpeedMode = async () => {
+      f.set({ owner: 'none', grpcLeaseActive: false, criticalMotorFault: true });
+      throw Object.assign(new Error('precondition'), { code: 'precondition' });
+    };
+    const origInterrupt = f.transport.interrupt;
+    f.transport.interrupt = async (id) => {
+      await origInterrupt(id);
+      return f.reply({ leaseActive: false, leaseOwnerMatched: false });
+    };
+    f.transport.input = async (id, input) => {
+      inputCalls.push([id, input]);
+      return f.reply();
+    };
+    try {
+      await f.session.connect(endpoint, 'doso-g20@robot');
+      await f.session.refreshSpeedMode();
+      f.set({ fsmKind: 'standing', motorOutputEnabled: true, owner: 'none', grpcLeaseActive: false, criticalMotorFault: false });
+      await f.session.refresh();
+      await f.session.acquire();
+      assert.equal(f.session.state.leaseActive, true);
+      assert.equal(f.session.canUseManualControl, true);
+
+      await assert.rejects(() => f.session.setSpeedMode('high', 0.7), err => err.code === 'precondition');
+      assert.equal(f.session.state.phase, 'ready');
+      assert.equal(f.session.state.leaseActive, false, 'R13-P1-01 (scaleOnly): lease must be disarmed after native rejection');
+      assert.equal(f.session.canUseManualControl, false, 'R13-P1-01 (scaleOnly): manual control must be disabled after native rejection');
+      assert.equal(f.session.state.status?.criticalMotorFault, true, 'R13-P1-01 (scaleOnly): live criticalMotorFault must be refreshed');
+      await f.session.drive({ x: 0, y: -0.25 });
+      assert.deepEqual(inputCalls, [], 'R13-P1-01 (scaleOnly): immediate drive() after faulted setSpeedMode must emit 0 input RPCs');
+    } finally {
+      f.session.dispose();
+    }
+  }
+
+  // 1b. R13-P1-01 (cross-mode): setSpeedMode('high') from 'normal' releases lease once, fails natively on criticalMotorFault:true ->
+  //     must re-read fault without duplicate interrupt, and immediate 2nd setSpeedMode('high') must fail locally with 0 extra wire calls!
+  {
+    const f = fixture();
+    let interruptCalls = 0;
+    const speedCalls = [];
+    f.transport.getSpeedMode = async () => 'normal';
+    const origInterrupt = f.transport.interrupt;
+    f.transport.interrupt = async (id) => {
+      interruptCalls += 1;
+      await origInterrupt(id);
+      return f.reply({ leaseActive: false, leaseOwnerMatched: false });
+    };
+    f.transport.setSpeedMode = async (id, mode) => {
+      speedCalls.push([id, mode]);
+      f.set({ owner: 'none', grpcLeaseActive: false, criticalMotorFault: true });
+      throw Object.assign(new Error('precondition'), { code: 'precondition' });
+    };
+    try {
+      await f.session.connect(endpoint, 'doso-g20@robot');
+      await f.session.refreshSpeedMode();
+      f.set({ fsmKind: 'standing', motorOutputEnabled: true, owner: 'none', grpcLeaseActive: false, criticalMotorFault: false });
+      await f.session.refresh();
+      await f.session.acquire();
+      await assert.rejects(() => f.session.setSpeedMode('high'), err => err.code === 'precondition');
+      assert.equal(interruptCalls, 1, 'R13-P1-01 (cross-mode): must NOT emit duplicate interrupt after preRelease');
+      assert.equal(f.session.state.status?.criticalMotorFault, true, 'R13-P1-01 (cross-mode): must re-read live criticalMotorFault:true');
+      assert.equal(speedCalls.length, 1);
+
+      await assert.rejects(() => f.session.setSpeedMode('high'), err => err.code === 'precondition');
+      assert.equal(speedCalls.length, 1, 'R13-P1-01 (cross-mode): 2nd setSpeedMode(high) after refreshed fault must fail locally with 0 wire calls');
+    } finally {
+      f.session.dispose();
+    }
+  }
+
+  // 2. R13-P2-01: Dispatched setBodyHeight rejection whose recovery interrupt confirms release, then recovery read() throws timeout ->
+  //    MUST escalate to stop_unconfirmed and block auto-reconnect!
+  {
+    const f = fixture({
+      current: 'height_v2',
+      available: ['height_v2'],
+      descriptions: ['Height'],
+      currentDescription: 'Height',
+      activeModeId: 'height',
+      modeCapabilities: [
+        {
+          id: 'height', kind: 'body-height', available: true, availability: 'available', label: '', unavailableReason: '',
+          profileId: 'height_v2', bodyHeight: { defaultHeightM: 0.375, minHeightM: 0.25, maxHeightM: 0.50, rateMps: 0.05 },
+        },
+      ],
+    });
+    f.transport.getBodyHeightStatus = async () => ({
+      supported: true, currentHeightM: 0.375, targetHeightM: 0.375, minHeightM: 0.25, maxHeightM: 0.50, rateMps: 0.05,
+    });
+    f.transport.setBodyHeight = async () => { throw Object.assign(new Error('precondition'), { code: 'precondition' }); };
+    const origInterrupt = f.transport.interrupt;
+    f.transport.interrupt = async (id) => {
+      await origInterrupt(id);
+      return f.reply({ leaseActive: false, leaseOwnerMatched: false });
+    };
+    try {
+      await f.session.connect(endpoint, 'doso-g20@robot');
+      await f.session.refreshBodyHeight();
+      f.set({ fsmKind: 'standing', motorOutputEnabled: true, owner: 'none', grpcLeaseActive: false, criticalMotorFault: false });
+      await f.session.refresh();
+      await f.session.acquire();
+      f.transport.read = async () => { throw Object.assign(new Error('timeout'), { code: 'timeout' }); };
+      await assert.rejects(() => f.session.setBodyHeight(0.32), err => err.code === 'stop_unconfirmed');
+      assert.equal(f.session.state.phase, 'error');
+      assert.equal(f.session.state.failureCode, 'stop_unconfirmed', 'R13-P2-01: failed post-release read() must escalate to stop_unconfirmed');
+      assert.equal(f.session.canReconnectAfterFailure, false);
+      assert.deepEqual(f.session.unconfirmedStopTargets, ['192.0.2.1:13145']);
+    } finally {
+      f.session.dispose();
+    }
+  }
+
+  // 3. R13-P2-02: finishSettling() notifies subscribers in ALL stop-proof / close() settlement orders!
+  for (const order of ['sync-proof-before-close', 'dispatched-proof-before-close', 'dispatched-close-before-proof']) {
+    const f = fixture();
+    let resolveStop = null;
+    let resolveClose = null;
+    let disconnectPromise = null;
+    f.transport.emergencyStop = () => new Promise(res => {
+      resolveStop = () => {
+        f.set({ fsmKind: 'damping', motorOutputEnabled: false, owner: 'none', grpcLeaseActive: false });
+        res(f.reply({ leaseActive: false, leaseOwnerMatched: false }));
+      };
+    });
+    f.transport.close = () => new Promise(res => {
+      resolveClose = res;
+    });
+    try {
+      await f.session.connect(endpoint, 'doso-g20@robot');
+      let stopP = null;
+      if (order === 'sync-proof-before-close') {
+        let fired = false;
+        const unsubTrigger = f.session.subscribe(() => {
+          if (!fired && f.session.state.phase === 'operating') {
+            fired = true;
+            disconnectPromise = f.session.disconnect();
+          }
+        });
+        stopP = f.session.emergencyStop();
+        unsubTrigger();
+        assert.equal(fired, true);
+      } else {
+        stopP = f.session.emergencyStop();
+        await Promise.resolve();
+        await Promise.resolve();
+        assert.equal(typeof resolveStop, 'function');
+        disconnectPromise = f.session.disconnect();
+        await Promise.resolve();
+        assert.equal(typeof resolveClose, 'function');
+      }
+      assert.ok(disconnectPromise);
+
+      const snapshots = [];
+      const unsubWatch = f.session.subscribe(() => {
+        snapshots.push([f.session.state.phase, f.session.canReconnectAfterFailure]);
+      });
+
+      if (order === 'dispatched-close-before-proof') {
+        resolveClose();
+        await disconnectPromise;
+        assert.equal(f.session.canReconnectAfterFailure, false, 'R13-P2-02: still blocked while stop proof is pending');
+        resolveStop();
+        await stopP;
+      } else {
+        resolveStop();
+        if (order === 'sync-proof-before-close') {
+          await assert.rejects(() => stopP, /停止请求未确认/);
+        } else {
+          await stopP;
+        }
+        await Promise.resolve();
+        await Promise.resolve();
+        assert.equal(typeof resolveClose, 'function', `R13-P2-02 (${order}): close() must be pending`);
+        assert.equal(f.session.canReconnectAfterFailure, false, `R13-P2-02 (${order}): still settling while close() is pending`);
+        resolveClose();
+        await disconnectPromise;
+      }
+      unsubWatch();
+      assert.equal(f.session.state.phase, 'disconnected');
+      assert.equal(f.session.canReconnectAfterFailure, true);
+      assert.deepEqual(
+        snapshots[snapshots.length - 1],
+        ['disconnected', true],
+        `R13-P2-02 (${order}): final subscriber notification must observe canReconnectAfterFailure===true`,
+      );
+    } finally {
+      f.session.dispose();
+    }
+  }
+});
+
+test('R14-P1-05 / R14-P2-01 / R14-P2-02: rejection recovery forces fresh profile (clears stale profile on status-only readback), queued cross-mode op survives scaleOnly rejection, and sync disconnect during scaleOnly recovery never double-interrupts', async () => {
+  // 1a. R14-P1-05: Status-only recovery readback clears stale profile without falsely escalating stop_unconfirmed,
+  //     closes canAcquire, and blocks immediate setSpeedMode('high') with 0 extra wire calls!
+  {
+    const f = fixture({ current: 'flat', available: ['flat'], descriptions: ['Flat'], currentDescription: 'Flat', activeModeId: 'flat' });
+    const readOptions = [];
+    let speedCalls = 0;
+    f.transport.getSpeedMode = async () => ({
+      speedMode: 'high', speedScale: 1, serverScaleSupported: true,
+      maxLinearSpeedMps: 2.0, maxLateralSpeedMps: 1.0, maxAngularSpeedRps: 2.0,
+    });
+    f.transport.setSpeedMode = async () => {
+      speedCalls += 1;
+      throw Object.assign(new Error('precondition'), { code: 'precondition' });
+    };
+    const origInterrupt = f.transport.interrupt;
+    f.transport.interrupt = async (id) => {
+      await origInterrupt(id);
+      return f.reply({ leaseActive: false, leaseOwnerMatched: false });
+    };
+    f.transport.read = async (_id, opts) => {
+      readOptions.push(opts ?? null);
+      // Simulate status-only readback without fresh profile.
+      return f.reply({ leaseActive: false, leaseOwnerMatched: false });
+    };
+    try {
+      await f.session.connect(endpoint, 'doso-g20@robot');
+      await f.session.refreshSpeedMode();
+      f.set({ fsmKind: 'standing', motorOutputEnabled: true, owner: 'none', grpcLeaseActive: false });
+      await f.session.refresh();
+      assert.equal(f.session.canAcquire, true);
+
+      await assert.rejects(() => f.session.setSpeedMode('high', 0.7), err => err.code === 'precondition');
+      assert.deepEqual(readOptions.at(-1), { refreshProfile: true }, 'R14-P1-05: recovery readback must request refreshProfile:true');
+      assert.equal(f.session.state.phase, 'ready', 'R14-P1-05: confirmed release with unavailable profile must NOT falsely alarm stop_unconfirmed');
+      assert.equal(f.session.state.profile, null, 'R14-P1-05: status-only recovery readback must clear stale cached profile');
+      assert.equal(f.session.canAcquire, false, 'R14-P1-05: canAcquire must stay closed while profile is unverified');
+
+      await assert.rejects(() => f.session.setSpeedMode('high'), err => err.code === 'precondition');
+      assert.equal(speedCalls, 1, 'R14-P1-05: immediate setSpeedMode(high) after cleared profile must emit 0 extra RPCs');
+    } finally {
+      f.session.dispose();
+    }
+  }
+
+  // 1b. R14-P1-05: Forced profile readback returning fresh activeModeId:'recovery' immediately blocks canAcquire and high speed!
+  {
+    const f = fixture({ current: 'flat', available: ['flat'], descriptions: ['Flat'], currentDescription: 'Flat', activeModeId: 'flat' });
+    let speedCalls = 0;
+    f.transport.getSpeedMode = async () => 'normal';
+    f.transport.setSpeedMode = async () => {
+      speedCalls += 1;
+      throw Object.assign(new Error('precondition'), { code: 'precondition' });
+    };
+    f.transport.read = async (_id, opts) => {
+      const freshProfile = opts?.refreshProfile
+        ? { current: 'flat', available: ['flat'], descriptions: ['Flat'], currentDescription: 'Flat', activeModeId: 'recovery' }
+        : undefined;
+      return f.reply({ leaseActive: false, leaseOwnerMatched: false, ...(freshProfile ? { profile: freshProfile } : {}) });
+    };
+    try {
+      await f.session.connect(endpoint, 'doso-g20@robot');
+      await f.session.refreshSpeedMode();
+      f.set({ fsmKind: 'standing', motorOutputEnabled: true, owner: 'none', grpcLeaseActive: false });
+      await f.session.refresh();
+      await assert.rejects(() => f.session.setSpeedMode('high'), err => err.code === 'precondition');
+      assert.equal(f.session.state.profile?.activeModeId, 'recovery');
+      assert.equal(f.session.canAcquire, false);
+      await assert.rejects(() => f.session.setSpeedMode('high'), err => err.code === 'precondition');
+      assert.equal(speedCalls, 1);
+    } finally {
+      f.session.dispose();
+    }
+  }
+
+  // 2. R14-P2-01: Queued cross-mode setSpeedMode('normal') behind an in-flight scaleOnly setSpeedMode('high', 0.7) that rejects
+  //    MUST wait for scaleOnly's recovery, keep the session alive, and then execute cleanly!
+  {
+    const f = fixture({ current: 'flat', available: ['flat'], descriptions: ['Flat'], currentDescription: 'Flat', activeModeId: 'flat' });
+    let rejectScaleOnly = null;
+    const wire = [];
+    f.transport.getSpeedMode = async () => ({
+      speedMode: 'high', speedScale: 1, serverScaleSupported: true,
+      maxLinearSpeedMps: 2.0, maxLateralSpeedMps: 1.0, maxAngularSpeedRps: 2.0,
+    });
+    f.transport.setSpeedMode = (_id, mode, scale) => {
+      wire.push(`setSpeedMode:${mode}:${scale ?? 'none'}`);
+      if (mode === 'high') {
+        return new Promise((_res, rej) => {
+          rejectScaleOnly = () => rej(Object.assign(new Error('precondition'), { code: 'precondition' }));
+        });
+      }
+      return Promise.resolve({
+        ...f.reply({ leaseActive: false, leaseOwnerMatched: false }),
+        speedMode: mode, speedScale: scale ?? 1, serverScaleSupported: true,
+        maxLinearSpeedMps: 1.0, maxLateralSpeedMps: 0.6, maxAngularSpeedRps: 1.0,
+      });
+    };
+    const origInterrupt = f.transport.interrupt;
+    f.transport.interrupt = async (id) => {
+      wire.push('interrupt');
+      await origInterrupt(id);
+      return f.reply({ leaseActive: false, leaseOwnerMatched: false });
+    };
+    f.transport.read = async () => {
+      wire.push('read');
+      return f.reply({
+        leaseActive: false, leaseOwnerMatched: false,
+        profile: { current: 'flat', available: ['flat'], descriptions: ['Flat'], currentDescription: 'Flat', activeModeId: 'flat' },
+      });
+    };
+    f.transport.close = async () => { wire.push('close'); };
+    try {
+      await f.session.connect(endpoint, 'doso-g20@robot');
+      await f.session.refreshSpeedMode();
+      f.set({ fsmKind: 'standing', motorOutputEnabled: true, owner: 'none', grpcLeaseActive: false });
+      await f.session.refresh();
+      wire.length = 0;
+
+      const scaleP = f.session.setSpeedMode('high', 0.7);
+      await Promise.resolve();
+      assert.equal(typeof rejectScaleOnly, 'function');
+      // Queue cross-mode switch while scaleOnly is in-flight!
+      const crossP = f.session.setSpeedMode('normal');
+      rejectScaleOnly();
+      await assert.rejects(() => scaleP, err => err.code === 'precondition');
+      await crossP;
+      assert.equal(f.session.state.phase, 'ready', 'R14-P2-01: session must stay ready, not error');
+      assert.equal(f.session.speedMode, 'normal', 'R14-P2-01: queued cross-mode switch must complete cleanly after recovery');
+      assert.equal(wire.includes('close'), false, 'R14-P2-01: must emit 0 close calls');
+      assert.deepEqual(wire, ['setSpeedMode:high:0.7', 'interrupt', 'read', 'setSpeedMode:normal:none']);
+    } finally {
+      f.session.dispose();
+    }
+  }
+
+  // 3. R14-P2-02: Synchronous subscriber calling disconnect() during scaleOnly recovery's publish('operating')
+  //    MUST NOT emit a duplicate transport.interrupt() or latch bogus stop_unconfirmed!
+  {
+    const f = fixture();
+    let rejectScaleOnly = null;
+    let interruptCalls = 0;
+    let disconnectPromise = null;
+    f.transport.getSpeedMode = async () => ({
+      speedMode: 'high', speedScale: 1, serverScaleSupported: true,
+      maxLinearSpeedMps: 2.0, maxLateralSpeedMps: 1.0, maxAngularSpeedRps: 2.0,
+    });
+    f.transport.setSpeedMode = () => new Promise((_res, rej) => {
+      rejectScaleOnly = () => rej(Object.assign(new Error('precondition'), { code: 'precondition' }));
+    });
+    const origInterrupt = f.transport.interrupt;
+    f.transport.interrupt = async (id) => {
+      interruptCalls += 1;
+      if (interruptCalls === 1) {
+        await origInterrupt(id);
+        return f.reply({ leaseActive: false, leaseOwnerMatched: false });
+      }
+      throw Object.assign(new Error('cancelled'), { code: 'cancelled' });
+    };
+    try {
+      await f.session.connect(endpoint, 'doso-g20@robot');
+      await f.session.refreshSpeedMode();
+      f.set({ fsmKind: 'standing', motorOutputEnabled: true, owner: 'none', grpcLeaseActive: false });
+      await f.session.refresh();
+      const scaleP = f.session.setSpeedMode('high', 0.7);
+      await Promise.resolve();
+      let fired = false;
+      const unsub = f.session.subscribe(() => {
+        if (!fired && f.session.state.phase === 'operating') {
+          fired = true;
+          disconnectPromise = f.session.disconnect();
+        }
+      });
+      rejectScaleOnly();
+      await assert.rejects(() => scaleP, err => err.code === 'precondition');
+      unsub();
+      assert.equal(fired, true);
+      await disconnectPromise;
+      assert.equal(interruptCalls, 1, 'R14-P2-02: preempted scaleOnly recovery must NOT emit a 2nd interrupt');
+      assert.equal(f.session.state.phase, 'disconnected');
+      assert.equal(f.session.state.failureCode, null);
+      assert.deepEqual(f.session.unconfirmedStopTargets, []);
+      assert.equal(f.session.canReconnectAfterFailure, true);
+    } finally {
+      f.session.dispose();
+    }
+  }
+});
+
+test('R15-P1-01 / R15-P1-02 / R15-P2-02: >=5s armed profile invariant across setSpeedMode/action/setBodyHeight, refreshed heldOwnLease on remote takeover & scaleOnly recovery, and post-wait speedMode re-checks', async () => {
+  // 1. R15-P1-01 (setSpeedMode('high'), action, setBodyHeight after >= 5s of continuous driving):
+  //    (a) setSpeedMode('high') after 6s armed driving releases lease, forces read({ refreshProfile: true }), and succeeds when profile is non-recovery.
+  {
+    const flatProfile = {
+      current: 'flat_v1',
+      available: ['flat_v1', 'stairs_v1'],
+      descriptions: ['平地', '楼梯'],
+      modeCapabilities: [
+        { id: 'flat', kind: 'locomotion', available: true, availability: 'available', profileId: 'flat_v1' },
+        { id: 'stairs', kind: 'locomotion', available: true, availability: 'available', profileId: 'stairs_v1' },
+      ],
+      activeModeId: 'flat',
+    };
+    const f = fixture(flatProfile);
+    const readOpts = [];
+    const speedCalls = [];
+    const origRead = f.transport.read;
+    f.transport.read = async (id, opts) => {
+      readOpts.push(opts ?? null);
+      const base = await origRead(id, opts);
+      return opts?.refreshProfile ? { ...base, profile: flatProfile } : base;
+    };
+    const origInterrupt = f.transport.interrupt;
+    f.transport.interrupt = async (id) => {
+      await origInterrupt(id);
+      // Native ReleaseControl returns status WITHOUT profile (exactly as in ControlSession.kt).
+      const base = f.reply({ leaseActive: false, leaseOwnerMatched: false });
+      const { profile: _omitted, ...withoutProfile } = base;
+      return withoutProfile;
+    };
+    f.transport.getSpeedMode = async () => ({
+      speedMode: 'normal', speedScale: 1, serverScaleSupported: true,
+      maxLinearSpeedMps: 1.0, maxLateralSpeedMps: 0.5, maxAngularSpeedRps: 1.0,
+    });
+    f.transport.setSpeedMode = async (_id, mode, scale) => {
+      speedCalls.push([mode, scale ?? null]);
+      return {
+        ...f.reply({ leaseActive: false, leaseOwnerMatched: false }),
+        speedMode: mode, speedScale: scale ?? 1, serverScaleSupported: true,
+        maxLinearSpeedMps: mode === 'high' ? 3.8 : 1.0,
+        maxLateralSpeedMps: mode === 'high' ? 1.5 : 0.5,
+        maxAngularSpeedRps: mode === 'high' ? 2.0 : 1.0,
+      };
+    };
+    try {
+      await f.session.connect(endpoint, 'doso-g20@robot');
+      f.set({ fsmKind: 'standing', motorOutputEnabled: true, owner: 'none', grpcLeaseActive: false });
+      await f.session.refresh();
+      await f.session.refreshSpeedMode();
+      await f.session.acquire();
+      // Drive continuously for 6000ms (> PROFILE_FRESH_MS=5000ms) with WalkChecked ACKs omitting profile.
+      const origInput = f.transport.input;
+      f.transport.input = async (id, d, t) => {
+        const ack = await origInput(id, d, t);
+        const { profile: _omit, ...noProf } = ack;
+        return noProf;
+      };
+      for (let i = 0; i < 6; i += 1) {
+        f.advance(1000);
+        await f.session.sticks({ x: 0, y: 0 }, { x: 0, y: 0 });
+      }
+      assert.equal(f.session.state.leaseActive, true);
+      assert.ok(f.session.state.observedAt - f.session.state.profileObservedAt >= 5000, 'test precondition: profile must be >=5s old while lease & status stay fresh');
+      readOpts.length = 0;
+
+      // Cross-mode setSpeedMode('high') after 6s driving MUST force refreshProfile:true after release and succeed!
+      await f.session.setSpeedMode('high');
+      assert.deepEqual(speedCalls, [['high', null]], 'R15-P1-01: setSpeedMode(high) after >=5s driving must succeed');
+      assert.equal(readOpts.some(o => o?.refreshProfile === true), true, 'R15-P1-01: must refresh profile after release when profile aged >=5s');
+    } finally {
+      f.session.dispose();
+    }
+  }
+
+  //    (b) Same >=5s driving, but forced post-release read returns activeModeId:'recovery' -> MUST block setSpeedMode('high') with 0 wire calls!
+  {
+    const f = fixture({
+      current: 'flat_v1',
+      available: ['flat_v1'],
+      descriptions: ['平地'],
+      modeCapabilities: [
+        { id: 'flat', kind: 'locomotion', available: true, availability: 'available', profileId: 'flat_v1' },
+      ],
+      activeModeId: 'flat',
+    });
+    const speedCalls = [];
+    const origInterrupt = f.transport.interrupt;
+    f.transport.interrupt = async (id) => {
+      await origInterrupt(id);
+      const { profile: _omit, ...withoutProfile } = f.reply({ leaseActive: false, leaseOwnerMatched: false });
+      return withoutProfile;
+    };
+    let returnRecoveryOnRead = false;
+    const readOpts1b = [];
+    const origRead = f.transport.read;
+    f.transport.read = async (id, opts) => {
+      if (!returnRecoveryOnRead) return origRead(id, opts);
+      readOpts1b.push(opts ?? null);
+      return f.reply({
+        leaseActive: false,
+        leaseOwnerMatched: false,
+        profile: {
+          current: 'recovery_v1',
+          available: ['flat_v1'],
+          descriptions: ['平地'],
+          activeModeId: 'recovery',
+          modeCapabilities: [{ id: 'flat', kind: 'locomotion', available: true, availability: 'available', profileId: 'flat_v1' }],
+        },
+      });
+    };
+    f.transport.setSpeedMode = async (_id, mode) => { speedCalls.push(mode); return f.reply(); };
+    try {
+      await f.session.connect(endpoint, 'doso-g20@robot');
+      f.set({ fsmKind: 'standing', motorOutputEnabled: true, owner: 'none', grpcLeaseActive: false });
+      await f.session.refresh();
+      await f.session.acquire();
+      assert.equal(f.session.state.leaseActive, true);
+      returnRecoveryOnRead = true;
+      const origInput = f.transport.input;
+      f.transport.input = async (id, d, t) => {
+        const { profile: _omit, ...noProf } = await origInput(id, d, t);
+        return noProf;
+      };
+      for (let i = 0; i < 6; i += 1) {
+        f.advance(1000);
+        await f.session.sticks({ x: 0, y: 0 }, { x: 0, y: 0 });
+      }
+      assert.ok(f.session.state.observedAt - f.session.state.profileObservedAt >= 5000);
+      await assert.rejects(() => f.session.setSpeedMode('high'), err => err.code === 'precondition');
+      assert.equal(readOpts1b.some(o => o?.refreshProfile === true), true, 'R16-P2-03: sub-test 1(b) must prove forced refreshProfile:true readback ran');
+      assert.equal(f.session.state.profile?.activeModeId, 'recovery', 'R16-P2-03: post-release readback must apply recovery profile');
+      assert.deepEqual(speedCalls, [], 'R15-P1-01: recovery profile on forced post-release readback must block setSpeedMode(high)');
+    } finally {
+      f.session.dispose();
+    }
+  }
+
+  //    (c) action('sit-down') and setBodyHeight(0.32) after >=5s armed driving MUST NOT self-reject on publish(leaseActive:false)!
+  {
+    const f = fixture({
+      current: 'height_v2',
+      available: ['flat_v1', 'height_v2'],
+      descriptions: ['平地', '升降'],
+      modeCapabilities: [
+        { id: 'flat', kind: 'locomotion', available: true, availability: 'available', profileId: 'flat_v1' },
+        { id: 'height', kind: 'body-height', available: true, availability: 'available', profileId: 'height_v2',
+          bodyHeight: { defaultHeightM: 0.375, minHeightM: 0.25, maxHeightM: 0.50, rateMps: 0.05 } },
+      ],
+      activeModeId: 'height',
+    });
+    const bhCalls = [];
+    f.transport.getBodyHeightStatus = async () => ({
+      supported: true, currentHeightM: 0.375, targetHeightM: 0.375, minHeightM: 0.25, maxHeightM: 0.50, rateMps: 0.05,
+    });
+    f.transport.setBodyHeight = async (_id, h) => {
+      bhCalls.push(h);
+      return {
+        ...f.reply({ leaseActive: false, leaseOwnerMatched: false }),
+        bodyHeight: { supported: true, currentHeightM: h, targetHeightM: h, minHeightM: 0.25, maxHeightM: 0.50, rateMps: 0.05 },
+      };
+    };
+    try {
+      await f.session.connect(endpoint, 'doso-g20@robot');
+      await f.session.refreshBodyHeight();
+      f.set({ fsmKind: 'standing', motorOutputEnabled: true, owner: 'none', grpcLeaseActive: false });
+      await f.session.refresh();
+      await f.session.acquire();
+      assert.equal(f.session.state.leaseActive, true);
+      const origInput = f.transport.input;
+      f.transport.input = async (id, d, t) => {
+        const { profile: _omit, ...noProf } = await origInput(id, d, t);
+        return noProf;
+      };
+      for (let i = 0; i < 6; i += 1) {
+        f.advance(1000);
+        await f.session.sticks({ x: 0, y: 0 }, { x: 0, y: 0 });
+      }
+      assert.ok(f.session.state.observedAt - f.session.state.profileObservedAt >= 5000);
+      await f.session.setBodyHeight(0.32);
+      assert.deepEqual(bhCalls, [0.32], 'R15-P1-01: setBodyHeight after >=5s driving must succeed');
+
+      // Re-acquire, drive 6s, and call action('sit-down') -> MUST dispatch without self-rejecting!
+      f.set({ fsmKind: 'standing', motorOutputEnabled: true, owner: 'none', grpcLeaseActive: false });
+      const origRead2 = f.transport.read;
+      f.transport.read = async () => ({
+        ...f.reply({ leaseActive: false, leaseOwnerMatched: false }),
+        profile: {
+          current: 'height_v2',
+          available: ['flat_v1', 'height_v2'],
+          descriptions: ['平地', '升降'],
+          modeCapabilities: [
+            { id: 'flat', kind: 'locomotion', available: true, availability: 'available', profileId: 'flat_v1' },
+            { id: 'height', kind: 'body-height', available: true, availability: 'available', profileId: 'height_v2',
+              bodyHeight: { defaultHeightM: 0.375, minHeightM: 0.25, maxHeightM: 0.50, rateMps: 0.05 } },
+          ],
+          activeModeId: 'height',
+        },
+      });
+      await f.session.refresh();
+      f.transport.read = origRead2;
+      await f.session.acquire();
+      for (let i = 0; i < 6; i += 1) {
+        f.advance(1000);
+        await f.session.sticks({ x: 0, y: 0 }, { x: 0, y: 0 });
+      }
+      assert.ok(f.session.state.observedAt - f.session.state.profileObservedAt >= 5000);
+      const actionsBefore = f.calls.filter(c => c[0] === 'action').length;
+      await f.session.action('sit-down');
+      assert.equal(f.calls.filter(c => c[0] === 'action').length, actionsBefore + 1, 'R15-P1-01: action(sit-down) after >=5s driving must succeed');
+    } finally {
+      f.session.dispose();
+    }
+  }
+
+  // 2. R15-P1-02:
+  //    (a) setBodyHeight queued behind in-flight read() that observes remote gRPC takeover MUST reject locally
+  //        with 0 SetBodyHeight calls, 0 interrupt() calls, and NO stop_unconfirmed!
+  {
+    const f = fixture({
+      current: 'height_v2',
+      available: ['height_v2'],
+      descriptions: ['升降'],
+      modeCapabilities: [
+        { id: 'height', kind: 'body-height', available: true, availability: 'available', profileId: 'height_v2',
+          bodyHeight: { defaultHeightM: 0.375, minHeightM: 0.25, maxHeightM: 0.50, rateMps: 0.05 } },
+      ],
+      activeModeId: 'height',
+    });
+    let resolveRemoteRead = null;
+    let bhCalls = 0;
+    let interruptCalls = 0;
+    f.transport.getBodyHeightStatus = async () => ({
+      supported: true, currentHeightM: 0.375, targetHeightM: 0.375, minHeightM: 0.25, maxHeightM: 0.50, rateMps: 0.05,
+    });
+    f.transport.setBodyHeight = async () => { bhCalls += 1; return f.reply(); };
+    f.transport.interrupt = async () => { interruptCalls += 1; return null; };
+    try {
+      await f.session.connect(endpoint, 'doso-g20@robot');
+      await f.session.refreshBodyHeight();
+      f.set({ fsmKind: 'standing', motorOutputEnabled: true, owner: 'none', grpcLeaseActive: false });
+      await f.session.refresh();
+      await f.session.acquire();
+      assert.equal(f.session.state.leaseActive, true);
+      const origRead = f.transport.read;
+      f.transport.read = () => new Promise(resolve => {
+        resolveRemoteRead = () => {
+          f.set({ owner: 'grpc', grpcLeaseActive: true });
+          resolve(f.reply({ leaseActive: false, leaseOwnerMatched: false }));
+        };
+      });
+      const refreshP = f.session.refresh();
+      await Promise.resolve();
+      const bhP = f.session.setBodyHeight(0.32);
+      resolveRemoteRead();
+      await refreshP;
+      await assert.rejects(() => bhP, err => err.code === 'precondition');
+      assert.equal(bhCalls, 0, 'R15-P1-02: setBodyHeight must NOT dispatch onto remote gRPC lease');
+      assert.equal(interruptCalls, 0, 'R15-P1-02: setBodyHeight must NOT call interrupt after lease already yielded to remote');
+      assert.equal(f.session.state.phase, 'ready');
+      assert.equal(f.session.state.failureCode, null);
+      assert.deepEqual(f.session.unconfirmedStopTargets, []);
+      f.transport.read = origRead;
+    } finally {
+      f.session.dispose();
+    }
+  }
+
+  //    (b) Cross-mode setSpeedMode('normal') queued behind read() observing remote takeover MUST NOT call interrupt() or latch stop_unconfirmed!
+  {
+    const f = fixture();
+    let resolveRemoteRead = null;
+    let interruptCalls = 0;
+    f.transport.getSpeedMode = async () => ({
+      speedMode: 'high', speedScale: 1, serverScaleSupported: true,
+      maxLinearSpeedMps: 2.0, maxLateralSpeedMps: 1.0, maxAngularSpeedRps: 2.0,
+    });
+    f.transport.interrupt = async () => { interruptCalls += 1; return null; };
+    f.transport.setSpeedMode = async (_id, mode) => ({
+      ...f.reply({ leaseActive: false, leaseOwnerMatched: false }),
+      speedMode: mode, speedScale: 1, serverScaleSupported: true,
+      maxLinearSpeedMps: 1.0, maxLateralSpeedMps: 0.5, maxAngularSpeedRps: 1.0,
+    });
+    try {
+      await f.session.connect(endpoint, 'doso-g20@robot');
+      f.set({ fsmKind: 'standing', motorOutputEnabled: true, owner: 'none', grpcLeaseActive: false });
+      await f.session.refresh();
+      await f.session.refreshSpeedMode();
+      await f.session.acquire();
+      assert.equal(f.session.state.leaseActive, true);
+      f.transport.read = () => new Promise(resolve => {
+        resolveRemoteRead = () => {
+          f.set({ owner: 'grpc', grpcLeaseActive: true });
+          resolve(f.reply({ leaseActive: false, leaseOwnerMatched: false }));
+        };
+      });
+      const refreshP = f.session.refresh();
+      await Promise.resolve();
+      const crossP = f.session.setSpeedMode('normal');
+      resolveRemoteRead();
+      await refreshP;
+      await crossP;
+      assert.equal(interruptCalls, 0, 'R15-P1-02: cross-mode setSpeedMode must NOT call interrupt/latch stop_unconfirmed after remote takeover');
+      assert.equal(f.session.state.failureCode, null);
+      assert.deepEqual(f.session.unconfirmedStopTargets, []);
+    } finally {
+      f.session.dispose();
+    }
+  }
+
+  //    (c) setBodyHeight queued behind rejecting scaleOnly (which already recovered & released lease)
+  //        MUST NOT send a duplicate interrupt() when setBodyHeight fails precondition!
+  {
+    const f = fixture({
+      current: 'height_v2',
+      available: ['height_v2'],
+      descriptions: ['升降'],
+      modeCapabilities: [
+        { id: 'height', kind: 'body-height', available: true, availability: 'available', profileId: 'height_v2',
+          bodyHeight: { defaultHeightM: 0.375, minHeightM: 0.25, maxHeightM: 0.50, rateMps: 0.05 } },
+      ],
+      activeModeId: 'height',
+    });
+    let rejectScale = null;
+    let interruptCalls = 0;
+    let bhCalls = 0;
+    f.transport.getBodyHeightStatus = async () => ({
+      supported: true, currentHeightM: 0.375, targetHeightM: 0.375, minHeightM: 0.25, maxHeightM: 0.50, rateMps: 0.05,
+    });
+    f.transport.getSpeedMode = async () => ({
+      speedMode: 'high', speedScale: 1, serverScaleSupported: true,
+      maxLinearSpeedMps: 2.0, maxLateralSpeedMps: 1.0, maxAngularSpeedRps: 2.0,
+    });
+    f.transport.setSpeedMode = () => new Promise((_res, rej) => {
+      rejectScale = () => {
+        f.set({ fsmKind: 'damping', owner: 'none', grpcLeaseActive: false });
+        rej(Object.assign(new Error('precondition'), { code: 'precondition' }));
+      };
+    });
+    const origInterrupt = f.transport.interrupt;
+    f.transport.interrupt = async (id) => {
+      interruptCalls += 1;
+      await origInterrupt(id);
+      return f.reply({ leaseActive: false, leaseOwnerMatched: false });
+    };
+    f.transport.setBodyHeight = async () => { bhCalls += 1; return f.reply(); };
+    try {
+      await f.session.connect(endpoint, 'doso-g20@robot');
+      await f.session.refreshBodyHeight();
+      f.set({ fsmKind: 'standing', motorOutputEnabled: true, owner: 'none', grpcLeaseActive: false });
+      await f.session.refresh();
+      await f.session.refreshSpeedMode();
+      await f.session.acquire();
+      assert.equal(f.session.state.leaseActive, true);
+      const scaleP = f.session.setSpeedMode('high', 0.7);
+      await Promise.resolve();
+      const bhP = f.session.setBodyHeight(0.32);
+      rejectScale();
+      await assert.rejects(() => scaleP, err => err.code === 'precondition');
+      await assert.rejects(() => bhP, err => err.code === 'precondition');
+      assert.equal(bhCalls, 0);
+      assert.equal(interruptCalls, 1, 'R15-P1-02: setBodyHeight waking after scaleOnly recovery must NOT emit a duplicate interrupt()');
+      assert.equal(f.session.state.phase, 'ready');
+    } finally {
+      f.session.dispose();
+    }
+  }
+
+  // 3. R15-P2-02: Post-waitForAuxReads() currentSpeedMode re-checks in scaleOnly and cross-mode!
+  {
+    const f = fixture();
+    let resolveRefreshMode = null;
+    const speedCalls = [];
+    f.transport.getSpeedMode = async () => {
+      if (resolveRefreshMode === null) {
+        resolveRefreshMode = 'ready';
+        return { speedMode: 'high', speedScale: 1, serverScaleSupported: true, maxLinearSpeedMps: 2.0, maxLateralSpeedMps: 1.0, maxAngularSpeedRps: 2.0 };
+      }
+      return await new Promise(resolve => {
+        resolveRefreshMode = () => resolve({
+          speedMode: 'normal', speedScale: 1, serverScaleSupported: true,
+          maxLinearSpeedMps: 1.0, maxLateralSpeedMps: 0.5, maxAngularSpeedRps: 1.0,
+        });
+      });
+    };
+    f.transport.setSpeedMode = async (_id, mode, scale) => {
+      speedCalls.push([mode, scale ?? null]);
+      return f.reply();
+    };
+    try {
+      await f.session.connect(endpoint, 'doso-g20@robot');
+      await f.session.refreshSpeedMode();
+      assert.equal(f.session.speedMode, 'high');
+      const refreshP = f.session.refreshSpeedMode();
+      await Promise.resolve();
+      // Slider drag captured mode='high' while refreshSpeedMode() is flipping speedMode to 'normal'!
+      const scaleP = f.session.setSpeedMode('high', 0.7);
+      resolveRefreshMode();
+      await refreshP;
+      await assert.rejects(() => scaleP, err => err.code === 'precondition');
+      assert.deepEqual(speedCalls, [], 'R15-P2-02: scaleOnly slider drag must NOT silently re-enable high speed after refreshSpeedMode flipped to normal');
+    } finally {
+      f.session.dispose();
+    }
+
+    // 3b. R16-P2-04: Cross-mode setSpeedMode('high') queued behind refreshSpeedMode() that commits 'unimplemented' inside trackAux
+    //     MUST reject locally with code='unimplemented' and 0 transport.setSpeedMode calls!
+    {
+      const f = fixture();
+      let rejectRefreshUnimpl = null;
+      let speedCalls = 0;
+      f.transport.getSpeedMode = () => new Promise((_res, rej) => {
+        rejectRefreshUnimpl = () => rej(Object.assign(new Error('unimplemented'), { code: 'unimplemented' }));
+      });
+      f.transport.setSpeedMode = async () => { speedCalls += 1; return f.reply(); };
+      try {
+        await f.session.connect(endpoint, 'doso-g20@robot');
+        f.set({ fsmKind: 'standing', motorOutputEnabled: true, owner: 'none', grpcLeaseActive: false });
+        await f.session.refresh();
+        const refreshP = f.session.refreshSpeedMode();
+        await Promise.resolve();
+        const crossP = f.session.setSpeedMode('high');
+        rejectRefreshUnimpl();
+        await refreshP;
+        await assert.rejects(() => crossP, err => err.code === 'unimplemented');
+        assert.equal(speedCalls, 0, 'R16-P2-04: cross-mode setSpeedMode must not hit wire after refreshSpeedMode committed unimplemented');
+      } finally {
+        f.session.dispose();
+      }
+    }
+
+    // 3c. R16-P2-04: setBodyHeight(0.32) queued behind refreshBodyHeight() that commits 'unimplemented' inside trackAux
+    //     MUST reject locally with code='unimplemented' and 0 transport.setBodyHeight calls!
+    {
+      const f = fixture({
+        current: 'height_v2',
+        available: ['height_v2'],
+        descriptions: ['升降'],
+        modeCapabilities: [
+          { id: 'height', kind: 'body-height', available: true, availability: 'available', profileId: 'height_v2',
+            bodyHeight: { defaultHeightM: 0.375, minHeightM: 0.25, maxHeightM: 0.50, rateMps: 0.05 } },
+        ],
+        activeModeId: 'height',
+      });
+      let rejectHeightUnimpl = null;
+      let bhCalls = 0;
+      f.transport.getBodyHeightStatus = () => new Promise((_res, rej) => {
+        rejectHeightUnimpl = () => rej(Object.assign(new Error('unimplemented'), { code: 'unimplemented' }));
+      });
+      f.transport.setBodyHeight = async () => { bhCalls += 1; return f.reply(); };
+      try {
+        await f.session.connect(endpoint, 'doso-g20@robot');
+        // Note: connect() already auto-queues refreshBodyHeight() on microtask for active height mode.
+        await Promise.resolve();
+        assert.equal(typeof rejectHeightUnimpl, 'function');
+        const bhP = f.session.setBodyHeight(0.32);
+        rejectHeightUnimpl();
+        await assert.rejects(() => bhP, err => err.code === 'unimplemented');
+        assert.equal(bhCalls, 0, 'R16-P2-04: setBodyHeight must not hit wire after refreshBodyHeight committed unimplemented');
+      } finally {
+        f.session.dispose();
+      }
+    }
+  }
+
+  // 4. R16-P1-01: yieldToPhysicalRemote() while action('disable') is waiting on inputDone MUST keep busy=true & phase='operating',
+  //    blocking overlapping refresh() so the native bridge never rejects with 'busy' and tears down the session mid-Disable!
+  {
+    const f = fixture();
+    let rejectInputPreempted = null;
+    let resolveDisable = null;
+    let overlappingReads = 0;
+    let disableInFlight = false;
+    try {
+      await f.session.connect(endpoint, 'doso-g20@robot');
+      f.set({ fsmKind: 'standing', motorOutputEnabled: true, owner: 'none', grpcLeaseActive: false });
+      await f.session.refresh();
+      await f.session.acquire();
+      assert.equal(f.session.state.leaseActive, true);
+
+      f.transport.input = () => new Promise((_res, rej) => {
+        rejectInputPreempted = () => rej(Object.assign(new Error('preempted'), { code: 'preempted' }));
+      });
+      const origRead = f.transport.read;
+      f.transport.read = async (id, opts) => {
+        if (disableInFlight) {
+          overlappingReads += 1;
+          throw Object.assign(new Error('busy'), { code: 'busy' });
+        }
+        return origRead(id, opts);
+      };
+      f.transport.action = () => new Promise(resolve => {
+        disableInFlight = true;
+        resolveDisable = () => {
+          disableInFlight = false;
+          f.set({ motorOutputEnabled: false, owner: 'yunzhuo', grpcLeaseActive: false });
+          resolve(f.reply({ leaseActive: false, leaseOwnerMatched: false }));
+        };
+      });
+
+      const driveP = f.session.sticks({ x: 0.2, y: 0 }, { x: 0, y: 0 });
+      await Promise.resolve();
+      assert.equal(typeof rejectInputPreempted, 'function');
+      const disableP = f.session.action('disable');
+
+      // YunZhuo preempts in-flight input -> yieldToPhysicalRemote() runs while Disable is still queued!
+      rejectInputPreempted();
+      await driveP;
+      await Promise.resolve();
+      assert.equal(disableInFlight, true, 'R16-P1-01: Disable must dispatch after yieldToPhysicalRemote');
+      assert.equal(f.session.state.phase, 'operating', 'R16-P1-01: yieldToPhysicalRemote must preserve operating phase for queued pendingAction');
+
+      // Concurrent 500ms refresh() tick while Disable is in flight MUST be skipped (0 overlapping reads)!
+      await f.session.refresh();
+      assert.equal(overlappingReads, 0, 'R16-P1-01: refresh() must NOT overlap in-flight Disable after yieldToPhysicalRemote');
+      resolveDisable();
+      await disableP;
+      assert.equal(f.session.state.phase, 'ready');
+      assert.equal(f.session.state.connected, true);
+      assert.equal(f.session.state.status?.motorOutputEnabled, false);
+    } finally {
+      f.session.dispose();
+    }
   }
 });

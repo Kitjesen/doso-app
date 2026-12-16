@@ -894,3 +894,33 @@ test('glass variant omits numeric percentage label and illuminates pushed direct
   assert.equal(runtime.find('turn-yaw-left-chevron').props.style.at(-1).borderColor, 'rgba(255,255,255,0.26)');
   runtime.unmount();
 });
+
+test('R3-P1-07: same-millisecond recenter and touch-loss MOVE events are never dropped by content-based deduplication', () => {
+  const runtime = createRuntime({
+    layout: configuredLayout(),
+    floating: false,
+    touchAreaWidth: 600,
+    touchAreaHeight: 300,
+  }, 'pair');
+  const pair = runtime.find('control-joystick-pair');
+  // Center of left disc in configuredLayout() is (100, 150), radius 50.
+  pair.props.onResponderGrant({ nativeEvent: { timestamp: 1000, touches: [touch(901, 100, 150, 100, 150)], changedTouches: [touch(901, 100, 150, 100, 150)] } });
+  runtime.render();
+  // Move 1 at timestamp=1000: full right (150, 150) -> x = 1.
+  runtime.find('control-joystick-pair').props.onResponderMove({ nativeEvent: { timestamp: 1000, touches: [touch(901, 150, 150, 150, 150)], changedTouches: [] } });
+  assert.deepEqual(plain(runtime.leftChanges.at(-1)), { x: 1, y: 0 });
+  const countAfterPush = runtime.leftChanges.length;
+  // Exact duplicate replay at timestamp=1000 with same coordinates -> skipped cleanly.
+  runtime.find('control-joystick-pair').props.onResponderMove({ nativeEvent: { timestamp: 1000, touches: [touch(901, 150, 150, 150, 150)], changedTouches: [] } });
+  assert.equal(runtime.leftChanges.length, countAfterPush);
+  // Move 2 at the EXACT SAME timestamp=1000: finger snaps back to center (100, 150) -> MUST emit { x: 0, y: 0 }!
+  runtime.find('control-joystick-pair').props.onResponderMove({ nativeEvent: { timestamp: 1000, touches: [touch(901, 100, 150, 100, 150)], changedTouches: [] } });
+  assert.deepEqual(plain(runtime.leftChanges.at(-1)), { x: 0, y: 0 }, 'R3-P1-07: same-ms recenter must never be dropped');
+  // Push again at timestamp=1000 then lose touch at same timestamp=1000 -> MUST release cleanly!
+  runtime.find('control-joystick-pair').props.onResponderMove({ nativeEvent: { timestamp: 1000, touches: [touch(901, 150, 150, 150, 150)], changedTouches: [] } });
+  assert.deepEqual(plain(runtime.leftChanges.at(-1)), { x: 1, y: 0 });
+  runtime.find('control-joystick-pair').props.onResponderMove({ nativeEvent: { timestamp: 1000, touches: [], changedTouches: [] } });
+  assert.deepEqual(plain(runtime.leftChanges.at(-1)), { x: 0, y: 0 }, 'R3-P1-07: same-ms touch loss must release immediately');
+  assert.equal(runtime.leftActiveChanges.at(-1), false);
+  runtime.unmount();
+});

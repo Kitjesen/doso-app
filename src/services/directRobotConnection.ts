@@ -153,7 +153,7 @@ function validModeCapability(value: unknown): value is RobotModeCapability {
 function validMotorState(value: unknown): value is BrainstemGrpcMotorState {
   if (!value || typeof value !== 'object') return false;
   const motor = value as Record<string, unknown>;
-  return Number.isInteger(motor.id) && Number(motor.id) >= 0 && Number(motor.id) < 32
+  return Number.isInteger(motor.id) && Number(motor.id) >= 0 && Number(motor.id) <= 255
     && typeof motor.online === 'boolean'
     && Number.isInteger(motor.statusCode) && Number(motor.statusCode) >= 0
     && ['temperatureC', 'voltageV', 'positionRad', 'velocityRps', 'torqueNm'].every(key => typeof motor[key] === 'number' && Number.isFinite(motor[key]))
@@ -161,9 +161,40 @@ function validMotorState(value: unknown): value is BrainstemGrpcMotorState {
     && Array.isArray(motor.errors) && motor.errors.every(error => Number.isInteger(error) && error >= 0);
 }
 
-function jointStatesFromMotors(motors: readonly BrainstemGrpcMotorState[] | undefined, voltages?: readonly number[]): readonly ControlJointState[] {
-  if (!motors?.length || !motors.every(validMotorState)) return [];
-  return motors.slice().sort((a, b) => a.id - b.id).map(motor => ({
+export function projectMotorJointStates(
+  motors: readonly BrainstemGrpcMotorState[] | undefined,
+  voltages?: readonly number[],
+  observedAt?: string,
+): readonly ControlJointState[] {
+  return jointStatesFromMotors(motors, voltages, observedAt);
+}
+
+function jointStatesFromMotors(
+  motors: readonly BrainstemGrpcMotorState[] | undefined,
+  voltages?: readonly number[],
+  observedAt?: string,
+): readonly ControlJointState[] {
+  if (!motors?.length) return [];
+  const validMotors = motors.filter(validMotorState);
+  if (!validMotors.length) return [];
+  // Conservatively merge duplicate motor IDs so a later healthy record can never overwrite
+  // an earlier dangerous record on the same joint within one frame.
+  const mergedById = new Map<number, BrainstemGrpcMotorState>();
+  for (const motor of validMotors) {
+    const prev = mergedById.get(motor.id);
+    if (prev) {
+      mergedById.set(motor.id, {
+        ...prev,
+        online: prev.online && motor.online,
+        statusCode: Math.max(prev.statusCode, motor.statusCode),
+        temperatureC: Math.max(prev.temperatureC, motor.temperatureC),
+        errors: Array.from(new Set([...prev.errors, ...motor.errors])),
+      });
+    } else {
+      mergedById.set(motor.id, motor);
+    }
+  }
+  return Array.from(mergedById.values()).sort((a, b) => a.id - b.id).map(motor => ({
     id: String(motor.id),
     label: JOINT_LABELS[motor.id] ?? `关节 ${motor.id + 1}`,
     online: motor.online,
@@ -178,6 +209,7 @@ function jointStatesFromMotors(motors: readonly BrainstemGrpcMotorState[] | unde
     errors: motor.errors,
     fault: motor.errors.length > 0 ? 'active' : motor.online && motor.statusCode <= 2 ? 'clear' : 'unknown',
     source: 'device' as const,
+    ...(observedAt ? { updatedAt: observedAt } : {}),
   }));
 }
 
@@ -272,7 +304,10 @@ function runtimeFromObservation(observation: BrainstemGrpcObservation, fresh: bo
     policyOptions: policy,
     recoveryMode: recoveryModeFromProfile(fresh ? profile : null),
     ...(observation.voltage ? { battery: { percent: null, voltageV: busVoltages.length ? Math.min(...busVoltages) : null, source: 'device' as const, updatedAt: observation.observedAt } } : {}),
-    ...(observation.motors ? { joints: jointStatesFromMotors(observation.motors, observation.voltage?.values) } : {}),
+    ...(observation.motors ? {
+      joints: jointStatesFromMotors(observation.motors, observation.voltage?.values, observation.observedAt),
+      motorTelemetryObservedAt: observation.observedAt,
+    } : {}),
     ...(terrain ? { terrainMode: { current: terrain.current, options: terrain.options, catalogStatus: 'synced' as const, source: 'device' as const, updatedAt: observation.observedAt } } : {}),
   };
 }

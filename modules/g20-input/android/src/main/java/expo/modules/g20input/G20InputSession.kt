@@ -20,7 +20,8 @@ internal class G20InputSession(
   private val trace: (Map<String, Any>) -> Unit = {}
 ) {
   companion object {
-    // Target 20 ms between request starts; five serial GETs may lower the actual input rate.
+    // Target 20 ms between request starts; five serial GETs bracket each guarded frame so stale
+    // controller configuration can never authorize control.
     const val POLL_INTERVAL_MS = 20L
     const val READ_TIMEOUT_MS = 300L
     const val INITIAL_SETTINGS_TIMEOUT_MS = 2300L
@@ -142,14 +143,25 @@ internal class G20InputSession(
     retire("stopped", "destroyed")
   }
 
-  /** Reject queued JS events using the native monotonic clock and current session ownership. */
-  @Synchronized fun isSampleFresh(sampleGeneration: Long, sequence: Long): Boolean {
-    val run = active ?: return false
-    val requestedAt = run.sampleRequestedAt ?: return false
+  /** Distinguish fresh, superseded (JS lagged behind a newer fresh native sample), and stale/invalidated samples. */
+  @Synchronized fun checkSampleFreshness(sampleGeneration: Long, sequence: Long): String {
+    val run = active ?: return "stale"
+    val requestedAt = run.sampleRequestedAt ?: return "stale"
     val current = now()
-    return run.generation == sampleGeneration && run.sequence == sequence && sequence > 0
-      && state["status"] == "reading" && current >= requestedAt && current - requestedAt <= MAX_SAMPLE_AGE_MS
+    if (run.generation != sampleGeneration || sequence <= 0 || state["status"] != "reading"
+      || current < requestedAt || current - requestedAt > MAX_SAMPLE_AGE_MS) {
+      return "stale"
+    }
+    return when {
+      run.sequence == sequence -> "fresh"
+      sequence < run.sequence -> "superseded"
+      else -> "stale"
+    }
   }
+
+  /** Reject queued JS events using the native monotonic clock and current session ownership. */
+  @Synchronized fun isSampleFresh(sampleGeneration: Long, sequence: Long): Boolean =
+    checkSampleFreshness(sampleGeneration, sequence) == "fresh"
 
   private fun owns(run: Run, ticket: Any) = !destroyed && active === run && run.pending === ticket
 
@@ -242,7 +254,7 @@ internal class G20InputSession(
               run.lastSampleAt = sampledAt
               if (active !== run || destroyed) return
               val ready = !run.observationOnly && run.settings != null && run.mode != null
-              publish(run, run.id, "reading", if (run.observationOnly) "observation_only" else if (ready) null else "configuration_unavailable")
+              publish(run, run.id, "reading", if (run.observationOnly) "observation_only" else if (ready) null else "configuration_unavailable", emitIfUnchanged = false)
               val sample = mapOf(
                 "requestId" to run.id, "generation" to run.generation, "sequence" to run.sequence,
                 "receivedAtMonotonicMs" to now(), "requestStartedAtMonotonicMs" to requestedAt,
@@ -290,7 +302,7 @@ internal class G20InputSession(
     generation++
     previous?.timer?.cancel()
     previous?.pending = null
-    // Five GETs plus one sample for eight frames, summary and terminal: at most 50 records per run.
+    // Bounded trace records for the first eight frames plus timing summary and terminal event.
     if (previous != null) {
       recordTrace(mapOf(
         "event" to "timing_summary", "sampleCount" to previous.sequence, "pollIntervalMs" to POLL_INTERVAL_MS,
@@ -308,14 +320,30 @@ internal class G20InputSession(
     publish(null, previous?.id ?: state["requestId"] as? String, status, reason)
   }
 
-  private fun publish(run: Run?, id: String?, status: String, reason: String?): Map<String, Any?> {
+  private fun publish(
+    run: Run?,
+    id: String?,
+    status: String,
+    reason: String?,
+    emitIfUnchanged: Boolean = true,
+  ): Map<String, Any?> {
+    val nextReady = run != null && !run.observationOnly && run.settings != null && run.mode != null
+    val nextInputMode = run?.let { if (it.observationOnly) "observation" else "guarded" }
+    val nextGeneration = run?.generation ?: generation
+    val changed = emitIfUnchanged
+      || state["requestId"] != id
+      || state["generation"] != nextGeneration
+      || state["status"] != status
+      || state["reason"] != reason
+      || state["configurationReady"] != nextReady
+      || state["inputMode"] != nextInputMode
     state = mapOf(
-      "requestId" to id, "generation" to (run?.generation ?: generation),
+      "requestId" to id, "generation" to nextGeneration,
       "status" to status, "reason" to reason, "sequence" to (run?.sequence ?: 0L),
-      "configurationReady" to (run != null && !run.observationOnly && run.settings != null && run.mode != null),
-      "inputMode" to run?.let { if (it.observationOnly) "observation" else "guarded" }
+      "configurationReady" to nextReady,
+      "inputMode" to nextInputMode
     )
-    emitState(state.toMap())
+    if (changed) emitState(state.toMap())
     return state.toMap()
   }
 }

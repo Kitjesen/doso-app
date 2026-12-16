@@ -70,8 +70,8 @@ class BrainstemGrpcModule : Module() {
     Thread(runnable, "doso-grpc-close").apply { isDaemon = true }
   }
   private val timer = Executors.newSingleThreadScheduledExecutor()
-  private var destroyed = false
-  private var paused = false
+  @Volatile private var destroyed = false
+  @Volatile private var paused = false
   private var hideControlNavigation = false
   private var keepScreenOn = false
   private var previousNavigationBehavior: Int? = null
@@ -84,6 +84,8 @@ class BrainstemGrpcModule : Module() {
   private var controlOpening: Promise? = null
   private var openingCandidate: ControlSession? = null
   private var controlOperation: Any? = null
+  private val pendingEmergencyStopsBySession = mutableMapOf<ControlSession, Int>()
+  private val deferredCloseSessions = mutableSetOf<ControlSession>()
   private var controlGeneration = 0L
   private var controlWifiLock: WifiManager.WifiLock? = null
   // Session-only approval: JS cannot supply an arbitrary installed credential alias.
@@ -130,7 +132,7 @@ class BrainstemGrpcModule : Module() {
     AsyncFunction("readWifiRssi") {
       runCatching {
         val context = appContext.reactContext ?: return@runCatching null
-        if (paused || destroyed || !isForeground()) return@runCatching null
+        if (synchronized(lock) { paused || destroyed || !isForeground() }) return@runCatching null
         val manager = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
         val network = findWifiNetwork(manager) ?: return@runCatching null
         val capabilities = manager.getNetworkCapabilities(network) ?: return@runCatching null
@@ -139,7 +141,7 @@ class BrainstemGrpcModule : Module() {
         val rssi = (info ?: (context.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager).connectionInfo).rssi
         rssi.takeIf { it in -126..-1 }
       }.getOrNull()
-    }.runOnQueue(Queues.MAIN)
+    }
 
     AsyncFunction("setControlNavigationHidden") { hidden: Boolean ->
       hideControlNavigation = hidden
@@ -270,22 +272,36 @@ class BrainstemGrpcModule : Module() {
       if (pct <= 0) return@AsyncFunction false
       var tone: ToneGenerator? = null
       runCatching {
-        synchronized(lock) {
-          if (destroyed || paused) return@AsyncFunction false
-          tone = ToneGenerator(AudioManager.STREAM_MUSIC, pct)
-          activeToneGenerators.add(tone!!)
-          val started = tone!!.startTone(ToneGenerator.TONE_PROP_BEEP, 140)
-          val ref = tone!!
-          timer.schedule({
-            if (activeToneGenerators.remove(ref)) {
-              runCatching { ref.release() }
-            }
-          }, 260, TimeUnit.MILLISECONDS)
-          started
+        if (synchronized(lock) { destroyed || paused }) return@AsyncFunction false
+        val stale: ToneGenerator? = synchronized(activeToneGenerators) {
+          if (activeToneGenerators.size >= 2) {
+            activeToneGenerators.firstOrNull()?.also { activeToneGenerators.remove(it) }
+          } else null
         }
+        stale?.let { runCatching { it.release() } }
+        val created = ToneGenerator(AudioManager.STREAM_MUSIC, pct)
+        tone = created
+        val added = synchronized(lock) {
+          if (destroyed || paused) false
+          else {
+            synchronized(activeToneGenerators) { activeToneGenerators.add(created) }
+            true
+          }
+        }
+        if (!added) {
+          runCatching { created.release() }
+          return@AsyncFunction false
+        }
+        val started = created.startTone(ToneGenerator.TONE_PROP_BEEP, 140)
+        timer.schedule({
+          val removed = synchronized(activeToneGenerators) { activeToneGenerators.remove(created) }
+          if (removed) runCatching { created.release() }
+        }, 260, TimeUnit.MILLISECONDS)
+        started
       }.getOrElse {
         tone?.let { ref ->
-          if (activeToneGenerators.remove(ref)) runCatching { ref.release() }
+          val removed = synchronized(activeToneGenerators) { activeToneGenerators.remove(ref) }
+          if (removed) runCatching { ref.release() }
         }
         false
       }
@@ -375,71 +391,77 @@ class BrainstemGrpcModule : Module() {
       synchronized(lock) { active?.takeIf { it.id == requestId }?.let { finish(it, "cancelled") } }
     }
 
+    // All control lifecycle, motion, action, stop, and close entrypoints share Expo's single serial
+    // DEFAULT queue (HandlerThread) so commands never block Android's UI thread and strictly preserve
+    // bridge-submission order (e.g. a queued Enable can never run after a subsequent EmergencyStop).
     AsyncFunction("openControl") { host: String, port: Int, alias: String, principal: String, requestId: String, promise: Promise ->
       openControl(host, port, alias, principal, requestId, promise)
-    }.runOnQueue(Queues.MAIN)
+    }
     AsyncFunction("openLanControl") { host: String, port: Int, requestId: String, promise: Promise ->
       openControl(host, port, null, "lan-${UUID.randomUUID().toString().replace("-", "")}@dev", requestId, promise, true)
-    }.runOnQueue(Queues.MAIN)
+    }
     AsyncFunction("readControlStatus") { sessionId: String, promise: Promise ->
       runControl(sessionId, promise) { session, epoch -> session.status(epoch = epoch) }
-    }.runOnQueue(Queues.MAIN)
+    }
+    AsyncFunction("readControlStatusWithProfile") { sessionId: String, promise: Promise ->
+      runControl(sessionId, promise) { session, epoch -> session.status(refreshProfile = true, epoch = epoch) }
+    }
     AsyncFunction("controlAction") { sessionId: String, action: String, profileName: String?, promise: Promise ->
       runControl(sessionId, promise) { session, epoch -> session.action(action, profileName, epoch) }
-    }.runOnQueue(Queues.MAIN)
+    }
     AsyncFunction("listGestures") { sessionId: String, promise: Promise ->
       runControl(sessionId, promise) { session, _ -> session.listGestures() }
-    }.runOnQueue(Queues.MAIN)
+    }
     AsyncFunction("playGesture") { sessionId: String, gestureName: String, promise: Promise ->
       runControl(sessionId, promise) { session, epoch -> session.playGesture(gestureName, epoch) }
-    }.runOnQueue(Queues.MAIN)
+    }
     AsyncFunction("setZero") { sessionId: String, promise: Promise ->
       runControl(sessionId, promise) { session, epoch -> session.setZero(epoch) }
-    }.runOnQueue(Queues.MAIN)
+    }
     AsyncFunction("clearMotorFault") { sessionId: String, jointIds: List<Int>?, promise: Promise ->
       runControl(sessionId, promise) { session, epoch -> session.clearMotorFault(jointIds, epoch) }
-    }.runOnQueue(Queues.MAIN)
+    }
     AsyncFunction("getSpeedMode") { sessionId: String, promise: Promise ->
       runControl(sessionId, promise) { session, _ -> session.getSpeedMode() }
-    }.runOnQueue(Queues.MAIN)
+    }
     AsyncFunction("setSpeedMode") { sessionId: String, mode: String, promise: Promise ->
       runControl(sessionId, promise) { session, epoch -> session.setSpeedMode(mode, epoch) }
-    }.runOnQueue(Queues.MAIN)
+    }
     AsyncFunction("setSpeedLimit") { sessionId: String, mode: String, speedScale: Double?, promise: Promise ->
       runControl(sessionId, promise) { session, epoch -> session.setSpeedLimit(mode, speedScale, epoch) }
-    }.runOnQueue(Queues.MAIN)
+    }
     AsyncFunction("getBodyHeightStatus") { sessionId: String, promise: Promise ->
       runControl(sessionId, promise) { session, _ -> session.getBodyHeightStatus() }
-    }.runOnQueue(Queues.MAIN)
+    }
     AsyncFunction("setBodyHeight") { sessionId: String, heightM: Double, promise: Promise ->
       runControl(sessionId, promise) { session, epoch -> session.setBodyHeight(heightM, epoch) }
-    }.runOnQueue(Queues.MAIN)
+    }
     AsyncFunction("acquireControl") { sessionId: String, promise: Promise ->
       runControl(sessionId, promise) { session, epoch -> session.acquire(epoch) }
-    }.runOnQueue(Queues.MAIN)
+    }
     AsyncFunction("sendControlInput") { sessionId: String, x: Double, y: Double, yaw: Double, promise: Promise ->
       val receivedAt = SystemClock.elapsedRealtime()
       runControl(sessionId, promise) { session, epoch -> session.input(x, y, yaw, receivedAt, epoch) }
-    }.runOnQueue(Queues.MAIN)
+    }
     AsyncFunction("sendControlInputAt") { sessionId: String, x: Double, y: Double, yaw: Double, sampledAt: Long, promise: Promise ->
       // G20's original Android monotonic timestamp survives both bridge queues.
       runControl(sessionId, promise) { session, epoch -> session.input(x, y, yaw, sampledAt, epoch) }
-    }.runOnQueue(Queues.MAIN)
+    }
     AsyncFunction("interruptControl") { sessionId: String, promise: Promise ->
       val selected = synchronized(lock) { control?.takeIf { it.id == sessionId } }
       selected?.haltImmediately()
       // An interrupt is queued even when a normal RPC is in flight; authority is already retired.
       runControl(sessionId, promise, allowBusy = true) { session, _ -> session.interrupt() }
-    }.runOnQueue(Queues.MAIN)
+    }
     AsyncFunction("emergencyStopControl") { sessionId: String, promise: Promise ->
       val selected = synchronized(lock) { control?.takeIf { it.id == sessionId } }
       selected?.haltImmediately()
-      runControl(sessionId, promise, allowBusy = true) { session, _ -> session.emergencyStop() }
-    }.runOnQueue(Queues.MAIN)
+      runControl(sessionId, promise, allowBusy = true, isEmergencyStop = true) { session, _ -> session.emergencyStop() }
+    }
     AsyncFunction("readRecoveryStatus") { sessionId: String, promise: Promise ->
       val recoveryEpoch = synchronized(lock) { control?.takeIf { it.id == sessionId }?.captureRecoveryEpoch() }
       runControl(sessionId, promise) { session, epoch -> session.recovery("status", epoch, recoveryEpoch) }
-    }.runOnQueue(Queues.MAIN)
+    }
     AsyncFunction("recoveryCommand") { sessionId: String, command: String, promise: Promise ->
       if (command == "cancel") {
         val selected = synchronized(lock) { control?.takeIf { it.id == sessionId } }
@@ -451,10 +473,10 @@ class BrainstemGrpcModule : Module() {
         val recoveryEpoch = synchronized(lock) { control?.takeIf { it.id == sessionId }?.captureRecoveryEpoch() }
         runControl(sessionId, promise) { session, epoch -> session.recovery(command, epoch, recoveryEpoch) }
       }
-    }.runOnQueue(Queues.MAIN)
+    }
     AsyncFunction("setRecoveryHeartbeat") { sessionId: String, enabled: Boolean ->
       synchronized(lock) { control?.takeIf { it.id == sessionId }?.setRecoveryHeartbeat(enabled) }
-    }.runOnQueue(Queues.MAIN)
+    }
     AsyncFunction("startListenImu") { sessionId: String, promise: Promise ->
       val selected = synchronized(lock) {
         control?.takeIf { it.id == sessionId && !destroyed && !paused && isForeground() }
@@ -469,10 +491,10 @@ class BrainstemGrpcModule : Module() {
       } catch (error: Exception) {
         reject(promise, (error as? ControlSession.Failure)?.code ?: "unavailable")
       }
-    }.runOnQueue(Queues.MAIN)
+    }
     AsyncFunction("stopListenImu") { sessionId: String ->
       synchronized(lock) { control?.takeIf { it.id == sessionId }?.stopImu() }
-    }.runOnQueue(Queues.MAIN)
+    }
     AsyncFunction("startListenHistory") { sessionId: String, promise: Promise ->
       val selected = synchronized(lock) {
         control?.takeIf { it.id == sessionId && !destroyed && !paused && isForeground() }
@@ -487,18 +509,23 @@ class BrainstemGrpcModule : Module() {
       } catch (error: Exception) {
         reject(promise, (error as? ControlSession.Failure)?.code ?: "unavailable")
       }
-    }.runOnQueue(Queues.MAIN)
+    }
     AsyncFunction("stopListenHistory") { sessionId: String ->
       synchronized(lock) { control?.takeIf { it.id == sessionId }?.stopHistory() }
-    }.runOnQueue(Queues.MAIN)
+    }
     AsyncFunction("closeControl") { sessionId: String ->
       synchronized(lock) {
         control?.takeIf { it.id == sessionId }?.let {
           active?.let { read -> finish(read, "cancelled") }
-          control = null; controlPeer = null; controlGeneration++; it.haltImmediately(); closeRetiredControl(it)
+          control = null; controlPeer = null; controlGeneration++; it.haltImmediately()
+          if ((pendingEmergencyStopsBySession[it] ?: 0) > 0) {
+            deferredCloseSessions.add(it)
+          } else {
+            closeRetiredControl(it)
+          }
         }
       }
-    }.runOnQueue(Queues.MAIN)
+    }
 
     OnActivityEntersForeground {
       synchronized(lock) {
@@ -902,14 +929,21 @@ class BrainstemGrpcModule : Module() {
 
   private fun closeRetiredControl(session: ControlSession) {
     // Keep the radio awake until the final stop/release attempt has completed, without blocking worker/timer.
-    if (closeWorker.isShutdown) {
-      runCatching { session.close() }
-      synchronized(lock) { if (control == null && controlOpening == null) releaseControlWifiLock() }
-      return
-    }
-    closeWorker.execute {
+    // Catch RejectedExecutionException so an OnDestroy closeWorker.shutdown() race never throws or leaks.
+    val cleanup = Runnable {
       try { session.close() }
-      finally { synchronized(lock) { if (control == null && controlOpening == null) releaseControlWifiLock() } }
+      finally {
+        synchronized(lock) {
+          if (control == null && controlOpening == null && deferredCloseSessions.isEmpty()) {
+            releaseControlWifiLock()
+          }
+        }
+      }
+    }
+    try {
+      closeWorker.execute(cleanup)
+    } catch (_: java.util.concurrent.RejectedExecutionException) {
+      cleanup.run()
     }
   }
 
@@ -937,8 +971,11 @@ class BrainstemGrpcModule : Module() {
           } else null
         }
         if (staleCandidate != null) {
-          if (!closeWorker.isShutdown) closeWorker.execute { runCatching { staleCandidate.close() } }
-          else runCatching { staleCandidate.close() }
+          try {
+            closeWorker.execute { runCatching { staleCandidate.close() } }
+          } catch (_: java.util.concurrent.RejectedExecutionException) {
+            runCatching { staleCandidate.close() }
+          }
         }
       }, OPEN_DEADLINE_MS, TimeUnit.MILLISECONDS)
       worker.execute {
@@ -1001,6 +1038,7 @@ class BrainstemGrpcModule : Module() {
     promise: Promise,
     allowBusy: Boolean = false,
     enforceEpoch: Boolean = !allowBusy,
+    isEmergencyStop: Boolean = false,
     operation: (ControlSession, Long) -> Map<String, Any>,
   ) {
     synchronized(lock) {
@@ -1013,24 +1051,53 @@ class BrainstemGrpcModule : Module() {
       val expectedEpoch = selected.captureEpoch()
       val owner = Any()
       controlOperation = owner
+      if (isEmergencyStop) {
+        pendingEmergencyStopsBySession[selected] = (pendingEmergencyStopsBySession[selected] ?: 0) + 1
+      }
       worker.execute {
         var value: Map<String, Any>? = null
         var failure: String? = null
         try {
-          synchronized(lock) { if (control !== selected || paused || destroyed) throw ControlSession.Failure("cancelled") }
+          synchronized(lock) {
+            if (isEmergencyStop) {
+              // Once an emergency stop has been accepted on a live session, let it finish sending
+              // EmergencyStop on the wire even if the Activity subsequently backgrounds or destroys.
+              val activeOrDeferred = control === selected || deferredCloseSessions.contains(selected)
+              if (!activeOrDeferred) throw ControlSession.Failure("cancelled")
+            } else {
+              if (control !== selected || paused || destroyed) throw ControlSession.Failure("cancelled")
+            }
+          }
           if (enforceEpoch) selected.requireEpoch(expectedEpoch)
           value = operation(selected, expectedEpoch)
         } catch (error: Exception) {
           failure = (error as? ControlSession.Failure)?.code ?: "invalid_response"
         } finally {
           // Retire only this work before Promise continuations can submit the next request.
-          synchronized(lock) { if (controlOperation === owner) controlOperation = null }
-        }
-        synchronized(lock) {
-          if (failure != null) reject(promise, failure)
-          else if (control === selected && !paused && !destroyed && isForeground()
-              && (!enforceEpoch || selected.captureEpoch() == expectedEpoch)) promise.resolve(value)
-          else reject(promise, "cancelled")
+          var toCloseAfterStop: ControlSession? = null
+          synchronized(lock) {
+            if (controlOperation === owner) controlOperation = null
+            if (isEmergencyStop) {
+              val remaining = ((pendingEmergencyStopsBySession[selected] ?: 1) - 1).coerceAtLeast(0)
+              if (remaining == 0) {
+                pendingEmergencyStopsBySession.remove(selected)
+                if (deferredCloseSessions.remove(selected)) {
+                  toCloseAfterStop = selected
+                }
+              } else {
+                pendingEmergencyStopsBySession[selected] = remaining
+              }
+            }
+          }
+          synchronized(lock) {
+            val stillValid = control === selected || (isEmergencyStop && (deferredCloseSessions.contains(selected) || toCloseAfterStop === selected))
+            if (failure != null) reject(promise, failure)
+            else if (isEmergencyStop && stillValid) promise.resolve(value)
+            else if (stillValid && !paused && !destroyed && isForeground()
+                && (!enforceEpoch || selected.captureEpoch() == expectedEpoch)) promise.resolve(value)
+            else reject(promise, "cancelled")
+          }
+          if (toCloseAfterStop != null) closeRetiredControl(toCloseAfterStop!!)
         }
       }
     }
@@ -1049,7 +1116,15 @@ class BrainstemGrpcModule : Module() {
     controlPeer = null
     controlOperation = null
     if (pendingOpen != null) closeRetiredControl(pendingOpen)
-    if (selected != null) closeRetiredControl(selected) else releaseControlWifiLock()
+    if (selected != null) {
+      if ((pendingEmergencyStopsBySession[selected] ?: 0) > 0) {
+        deferredCloseSessions.add(selected)
+      } else {
+        closeRetiredControl(selected)
+      }
+    } else if (deferredCloseSessions.isEmpty()) {
+      releaseControlWifiLock()
+    }
   }
 
   /** Trust an explicitly selected complete private chain only in this channel, never globally. */
@@ -1095,13 +1170,14 @@ class BrainstemGrpcModule : Module() {
   private fun performRead(read: Read, host: String, port: Int, alias: String?, lanDev: Boolean = false) {
     try {
       if (read.finished.get()) return
-      // Reuse active plaintext LAN control channel (mTLS reads always validate KeyChain fresh).
+      // Reuse active plaintext LAN control channel only; mTLS reads always validate KeyChain and
+      // server client-certificate request fresh on their own TLS handshake.
       val sharedChannel = if (lanDev) {
         synchronized(lock) {
           control?.takeIf { !destroyed && !paused && controlPeer == IdentityChoice(host, port, null, true) }?.channel
         }
       } else null
-      val selectedTls = if (sharedChannel == null) alias?.let { selectedIdentityTls(host, port, it) } else null
+      val selectedTls = alias?.let { selectedIdentityTls(host, port, it) }
       val channel = if (sharedChannel != null) {
         read.ownsChannel = false
         sharedChannel

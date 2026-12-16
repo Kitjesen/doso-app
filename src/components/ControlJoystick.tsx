@@ -593,24 +593,48 @@ export function ControlJoystickPair({
 
   const claimNewTouches = useCallback((event: GestureResponderEvent) => claimTouches(event, false), [claimTouches]);
 
+  const lastMoveSignatureRef = useRef<string | null>(null);
   const handleSideMove = useCallback((scopedSide: 'left' | 'right' | null, event: GestureResponderEvent) => {
     if (!geometryCurrent()) return;
-    if (inputDisabled) return releaseBoth();
+    if (inputDisabled) {
+      lastMoveSignatureRef.current = null;
+      return releaseBoth();
+    }
     const touches = responderTouches(event);
-    const leftTouch = selectTouchByIdentifier(touches, left.ownerRef.current) as TouchWithLocalPosition | undefined;
-    const rightTouch = selectTouchByIdentifier(touches, right.ownerRef.current) as TouchWithLocalPosition | undefined;
+    const leftOwner = left.ownerRef.current;
+    const rightOwner = right.ownerRef.current;
+    const leftTouch = selectTouchByIdentifier(touches, leftOwner) as TouchWithLocalPosition | undefined;
+    const rightTouch = selectTouchByIdentifier(touches, rightOwner) as TouchWithLocalPosition | undefined;
+    const eventTs = event?.nativeEvent?.timestamp;
+    const missingOwnedTouch = (leftOwner !== null && !leftTouch) || (rightOwner !== null && !rightTouch);
+    if (!missingOwnedTouch && typeof eventTs === 'number' && Number.isFinite(eventTs) && eventTs > 0) {
+      const touchKey = (owner: number | null, touch: TouchWithLocalPosition | undefined) => (
+        owner === null || !touch
+          ? '-'
+          : `${owner}:${touch.pageX ?? ''},${touch.pageY ?? ''},${touch.locationX ?? ''},${touch.locationY ?? ''}`
+      );
+      const signature = `${scopedSide ?? 'both'}|${eventTs}|${touchKey(leftOwner, leftTouch)}|${touchKey(rightOwner, rightTouch)}`;
+      if (lastMoveSignatureRef.current === signature) {
+        return;
+      }
+      lastMoveSignatureRef.current = signature;
+    } else {
+      lastMoveSignatureRef.current = null;
+    }
     if (leftTouch) updateChannel(left, leftDefinition, leftTouch, left.anchorRef.current ?? { x: radius, y: radius }, leftRadius);
-    else if (left.ownerRef.current !== null && (scopedSide === null || scopedSide === 'left')) left.release();
+    else if (leftOwner !== null && (scopedSide === null || scopedSide === 'left')) left.release();
     if (rightTouch) updateChannel(right, rightDefinition, rightTouch, right.anchorRef.current ?? { x: rightStart + radius, y: radius }, rightRadius);
-    else if (right.ownerRef.current !== null && (scopedSide === null || scopedSide === 'right')) right.release();
+    else if (rightOwner !== null && (scopedSide === null || scopedSide === 'right')) right.release();
     if (left.ownerRef.current === null && right.ownerRef.current === null) {
       pairPageOriginRef.current = null;
+      lastMoveSignatureRef.current = null;
     }
   }, [geometryCurrent, inputDisabled, left, leftDefinition, leftRadius, radius, releaseBoth, right, rightDefinition, rightRadius, rightStart, updateChannel]);
 
   const handleMove = useCallback((event: GestureResponderEvent) => handleSideMove(null, event), [handleSideMove]);
 
   const handleSideEnd = useCallback((scopedSide: 'left' | 'right' | null, event: GestureResponderEvent) => {
+    lastMoveSignatureRef.current = null;
     const changed = changedResponderTouches(event);
     const remaining = responderTouches(event);
     for (const owner of retiredOwners.current) {

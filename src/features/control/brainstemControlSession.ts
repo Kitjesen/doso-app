@@ -81,6 +81,56 @@ const failureMessage = (error: unknown) => error && typeof error === 'object' &&
     ? '请求超时，已断开'
   : '控制已断开，请重新连接';
 
+// Pure zero-dependency host/port canonicalization matching validateBrainstemEndpoint so equivalent
+// host representations (uppercase DNS, bracketed/uncompressed IPv6) share one unconfirmed-stop key.
+function canonicalizeTargetHost(rawHost: string): string {
+  let host = rawHost.trim().toLowerCase();
+  if (!host) return '';
+  if (host.startsWith('[') && host.endsWith(']')) host = host.slice(1, -1);
+  if (host.includes(':')) {
+    try {
+      host = new URL(`https://[${host}]/`).hostname.replace(/^\[|\]$/g, '');
+    } catch {
+      // Keep trimmed lowercased text if not parseable as an IPv6 literal.
+    }
+  }
+  return host;
+}
+
+function formatCanonicalTargetKey(host: string, port: number): string {
+  return host.includes(':') ? `[${host}]:${port}` : `${host}:${port}`;
+}
+
+function canonicalizeTargetKeyFromString(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith('[')) {
+    const close = trimmed.indexOf(']');
+    if (close > 1) {
+      const host = canonicalizeTargetHost(trimmed.slice(1, close));
+      if (!host) return null;
+      const rest = trimmed.slice(close + 1);
+      const port = rest.startsWith(':') && /^\d+$/.test(rest.slice(1)) ? Number(rest.slice(1)) : 13145;
+      return formatCanonicalTargetKey(host, port);
+    }
+  }
+  const firstColon = trimmed.indexOf(':');
+  const lastColon = trimmed.lastIndexOf(':');
+  if (lastColon > 0 && lastColon === firstColon && /^\d+$/.test(trimmed.slice(lastColon + 1))) {
+    const host = canonicalizeTargetHost(trimmed.slice(0, lastColon));
+    if (!host) return null;
+    return formatCanonicalTargetKey(host, Number(trimmed.slice(lastColon + 1)));
+  }
+  const host = canonicalizeTargetHost(trimmed);
+  return host ? formatCanonicalTargetKey(host, 13145) : null;
+}
+
+const VALID_ALL_FSM_KINDS = new Set<string>(['zero', 'grounded', 'standing', 'walking', 'transitioning', 'damping']);
+const VALID_STOP_SAFE_FSM_KINDS = new Set<string>(['zero', 'grounded', 'standing', 'damping']);
+const VALID_TRANSITIONS = new Set<string>(['none', 'stand_up', 'sit_down', 'gesture']);
+const VALID_ALL_OWNERS = new Set<string>(['none', 'grpc', 'yunzhuo']);
+const VALID_NON_GRPC_OWNERS = new Set<string>(['none', 'yunzhuo']);
+
 /** Owns one foreground connection. No credentials, lease tokens or input replay in JS. */
 export class BrainstemControlSession {
   state: BrainstemControlState = initial();
@@ -89,7 +139,17 @@ export class BrainstemControlSession {
   private sessionId: string | null = null;
   private retired = false;
   private stopUnconfirmed = false;
+  private stopUnconfirmedRecord: { connection: number; targetKey: string | null; stopSeq: number } | null = null;
+  private currentTargetKey: string | null = null;
+  private readonly unconfirmedStopTargetsMap = new Map<string, number>();
+  private readonly targetLatestConnectionSeq = new Map<string, number>();
+  private readonly targetLastConfirmedStopSeq = new Map<string, number>();
+  private stopEventSeq = 0;
+  private interruptOpSeq = 0;
   private pendingForceStopConnection: number | null = null;
+  private pendingForceStopSeq: number | null = null;
+  private pendingForceStopDispatched = false;
+  private pendingForceStopHadConfirmedLease = false;
   private authorityTouched = false;
   private settling = 0;
   private verifiedConnection = 0;
@@ -97,7 +157,19 @@ export class BrainstemControlSession {
   private pendingAction: object | null = null;
   private reading = false;
   private readDone: Promise<void> | null = null;
-  private interrupting: { id: string | null; epoch: number; force: boolean; promise: Promise<void> } | null = null;
+  private interrupting: {
+    id: string | null;
+    epoch: number;
+    connection: number;
+    force: boolean;
+    active: boolean;
+    promise: Promise<void>;
+    retry: {
+      promise: Promise<void>;
+      resolve: () => void;
+      reject: (error: unknown) => void;
+    } | null;
+  } | null = null;
   private inputBusy = false;
   private inputDone: Promise<void> | null = null;
   private lastInputSentAt: number | null = null;
@@ -149,14 +221,80 @@ export class BrainstemControlSession {
   }
 
   subscribe(listener: () => void) { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; }
+  get connectionSequence(): number { return this.verifiedConnection; }
+  get unconfirmedStopTargets(): readonly string[] { return [...this.unconfirmedStopTargetsMap.keys()]; }
+  hasUnconfirmedStopForTarget(endpoint: BrainstemGrpcEndpoint | string | null | undefined): boolean {
+    const key = typeof endpoint === 'string' ? canonicalizeTargetKeyFromString(endpoint) : this.endpointKey(endpoint);
+    return Boolean(key && this.unconfirmedStopTargetsMap.has(key));
+  }
+  private endpointKey(endpoint: BrainstemGrpcEndpoint | null | undefined): string | null {
+    const host = endpoint?.host ? canonicalizeTargetHost(endpoint.host) : '';
+    if (!host) return null;
+    const port = Number.isInteger(endpoint?.port) ? endpoint!.port : 13145;
+    return formatCanonicalTargetKey(host, port);
+  }
+  private markUnconfirmedStopTarget(targetKey: string | null, seq?: number): number {
+    const eventSeq = seq ?? ++this.stopEventSeq;
+    if (targetKey) {
+      const lastConfirmed = this.targetLastConfirmedStopSeq.get(targetKey) ?? 0;
+      if (eventSeq <= lastConfirmed) return eventSeq;
+      const prev = this.unconfirmedStopTargetsMap.get(targetKey) ?? 0;
+      if (eventSeq > prev) this.unconfirmedStopTargetsMap.set(targetKey, eventSeq);
+    }
+    return eventSeq;
+  }
+  private latchCurrentStopUnconfirmed(connection: number, targetKey: string | null, stopSeq: number): void {
+    this.stopUnconfirmed = true;
+    const prev = this.stopUnconfirmedRecord;
+    if (!prev || prev.connection !== connection || prev.targetKey !== targetKey || stopSeq > prev.stopSeq) {
+      this.stopUnconfirmedRecord = { connection, targetKey, stopSeq };
+    }
+  }
+  private clearCurrentStopUnconfirmedIfCovered(targetKey: string | null, proofSeq: number): void {
+    if (!this.stopUnconfirmed) return;
+    const rec = this.stopUnconfirmedRecord;
+    if (!rec) return;
+    const sameTarget = rec.targetKey === null || (targetKey !== null && rec.targetKey === targetKey);
+    if (sameTarget && proofSeq >= rec.stopSeq) {
+      this.stopUnconfirmed = false;
+      this.stopUnconfirmedRecord = null;
+      if (
+        !this.retired
+        && this.sessionId === null
+        && this.verifiedConnection === rec.connection
+        && this.state.phase === 'error'
+        && this.state.failureCode === 'stop_unconfirmed'
+      ) {
+        this.publish({ phase: 'disconnected', failureCode: null, error: null });
+      }
+    }
+  }
+  private clearUnconfirmedStopTarget(targetKey: string | null, proofSeq: number): void {
+    if (!targetKey) return;
+    const latestConnSeq = this.targetLatestConnectionSeq.get(targetKey) ?? 0;
+    if (proofSeq < latestConnSeq) return;
+    const prevConfirmed = this.targetLastConfirmedStopSeq.get(targetKey) ?? 0;
+    if (proofSeq > prevConfirmed) {
+      this.targetLastConfirmedStopSeq.set(targetKey, proofSeq);
+    }
+    const requiredSeq = this.unconfirmedStopTargetsMap.get(targetKey);
+    if (requiredSeq !== undefined && proofSeq >= requiredSeq) {
+      this.unconfirmedStopTargetsMap.delete(targetKey);
+    }
+    this.clearCurrentStopUnconfirmedIfCovered(targetKey, proofSeq);
+  }
   get recoveryStatus() { return this.recovery; }
   get latencyMs(): number | null { return this.fresh() ? this.measuredLatencyMs : null; }
   get speedMode(): 'normal' | 'high' | 'unsupported' | null { return this.state.connected ? this.currentSpeedMode : null; }
+  private liveSpeedMode(): 'normal' | 'high' | 'unsupported' | null { return this.currentSpeedMode; }
   get speedLimit(): ControlSpeedLimitState | null { return this.state.connected ? this.currentSpeedLimit : null; }
   get bodyHeightStatusSynced(): boolean { return this.bodyHeightUnsupported || this.bodyHeightStatus !== null; }
   get bodyHeight(): ControlBodyHeightState {
+    return this.bodyHeightState();
+  }
+  private bodyHeightState(ownedLease?: boolean): ControlBodyHeightState {
     const fresh = this.fresh();
-    const profile = fresh ? this.currentProfile() : null;
+    const profile = fresh ? this.currentProfile(ownedLease) : null;
     const cap = profile ? this.bodyHeightCapability(profile) : null;
     const live = fresh && !this.bodyHeightUnsupported ? this.bodyHeightStatus : null;
     const capRangeValid = Boolean(cap?.bodyHeight && cap.bodyHeight.minHeightM > 0 && cap.bodyHeight.maxHeightM >= cap.bodyHeight.minHeightM);
@@ -275,6 +413,30 @@ export class BrainstemControlSession {
     if (this.delegatedAvoid === next) return;
     this.delegatedAvoid = next;
     this.notify();
+  }
+  private externalFatalMotorFaultGate: (() => boolean) | null = null;
+  private externalClearFaultGate: ((jointIds?: readonly number[]) => boolean) | null = null;
+  setExternalFatalMotorFaultGate(gate: (() => boolean) | null) {
+    this.externalFatalMotorFaultGate = gate;
+  }
+  setExternalClearFaultGate(gate: ((jointIds?: readonly number[]) => boolean) | null) {
+    this.externalClearFaultGate = gate;
+  }
+  private isExternalFatalMotorFault(): boolean {
+    if (!this.externalFatalMotorFaultGate) return false;
+    try {
+      return Boolean(this.externalFatalMotorFaultGate());
+    } catch {
+      return true;
+    }
+  }
+  private isExternalClearFaultAllowed(jointIds?: readonly number[]): boolean {
+    if (!this.externalClearFaultGate) return true;
+    try {
+      return Boolean(this.externalClearFaultGate(jointIds));
+    } catch {
+      return false;
+    }
   }
   private get remoteLeaseLabel(): string {
     return this.delegatedAvoid ? '遥控避障中' : '其他设备操控中';
@@ -408,11 +570,26 @@ export class BrainstemControlSession {
           continue;
         }
         try {
-          const snap = await this.trackAux(this.transport.getSpeedMode!(id));
-          if (!this.valid(epoch) || this.sessionId !== id) return;
-          if (this.applySpeedLimitSnapshot(snap)) {
-            this.notify();
-          }
+          await this.trackAux(
+            this.transport.getSpeedMode!(id).then(
+              snap => {
+                if (!this.valid(epoch) || this.sessionId !== id) return;
+                if (this.applySpeedLimitSnapshot(snap)) {
+                  this.notify();
+                }
+              },
+              error => {
+                if (!this.valid(epoch) || this.sessionId !== id) return;
+                const code = error && typeof error === 'object' && 'code' in error ? String((error as { code: unknown }).code) : '';
+                if (code === 'unimplemented') {
+                  this.currentSpeedMode = 'unsupported';
+                  this.currentSpeedLimit = null;
+                  this.notify();
+                }
+                throw error;
+              },
+            ),
+          );
           return;
         } catch (error) {
           if (!this.valid(epoch) || this.sessionId !== id) return;
@@ -423,11 +600,6 @@ export class BrainstemControlSession {
               continue;
             }
             return;
-          }
-          if (code === 'unimplemented') {
-            this.currentSpeedMode = 'unsupported';
-            this.currentSpeedLimit = null;
-            this.notify();
           }
           return;
         }
@@ -446,12 +618,22 @@ export class BrainstemControlSession {
     if (this.busy || this.pendingAction) {
       throw Object.assign(new Error('上一项操作尚未结束，请等待设备响应。'), { code: 'busy' });
     }
-    const scaleOnly = speedScale !== undefined && (this.currentSpeedMode === mode || this.currentSpeedMode === null);
+    const scaleOnly = speedScale !== undefined && this.currentSpeedMode === mode;
     if (scaleOnly) {
       // Scale-only updates run as a serialized aux call so an active walking lease keeps its
       // 20ms watchdog healthy (`canUseManualControl` stays true) while never overlapping native RPCs.
       let releaseGate: () => void = () => {};
       const gate = new Promise<void>(resolve => { releaseGate = resolve; });
+      let gateReleased = false;
+      const releaseAuxGate = () => {
+        if (gateReleased) return;
+        gateReleased = true;
+        this.auxPending.delete(gate);
+        releaseGate();
+      };
+      let dispatched = false;
+      const connection = this.verifiedConnection;
+      const targetKey = this.currentTargetKey;
       try {
         while (this.readDone || this.inputDone || this.auxPending.size > 0) {
           if (this.readDone) await this.readDone;
@@ -462,15 +644,25 @@ export class BrainstemControlSession {
             throw Object.assign(new Error('上一项操作尚未结束，请等待设备响应。'), { code: 'busy' });
           }
         }
+        const latestSpeedMode = this.liveSpeedMode();
+        if (latestSpeedMode === 'unsupported') {
+          throw Object.assign(new Error('机器人服务未开放此操作。'), { code: 'unimplemented' });
+        }
+        if (latestSpeedMode !== mode) {
+          throw Object.assign(new Error('机器人当前状态不允许此操作。'), { code: 'precondition' });
+        }
         const s = this.fresh() ? this.state.status : null;
         if (!s) {
           throw Object.assign(new Error('机器人当前状态不允许此操作。'), { code: 'precondition' });
         }
-        if (mode === 'high' && (s.criticalMotorFault || s.fsmKind === 'damping'
-          || this.currentProfile()?.activeModeId === 'recovery')) {
+        const profile = this.currentProfile();
+        if (mode === 'high' && (s.criticalMotorFault || this.isExternalFatalMotorFault() || s.fsmKind === 'damping'
+          || !profile || profile.activeModeId === 'recovery')) {
           throw Object.assign(new Error('机器人当前状态不允许此操作。'), { code: 'precondition' });
         }
         this.auxPending.add(gate);
+        dispatched = true;
+        this.authorityTouched = true;
         const reply = await this.transport.setSpeedMode(id, mode, speedScale);
         if (!this.valid(epoch) || this.sessionId !== id) throw new Error('控制连接已变化，请重新操作。');
         this.applySpeedLimitSnapshot(reply);
@@ -479,27 +671,96 @@ export class BrainstemControlSession {
         return;
       } catch (error) {
         const code = error && typeof error === 'object' && 'code' in error ? String((error as { code: unknown }).code) : '';
-        if (code === 'busy' || code === 'precondition' || code === 'unimplemented') {
-          if (code === 'unimplemented' && this.valid(epoch) && this.sessionId === id) {
-            this.currentSpeedMode = 'unsupported';
-            this.currentSpeedLimit = null;
-            this.notify();
+        if (
+          dispatched
+          && (code === 'precondition' || code === 'unimplemented')
+          && this.valid(epoch)
+          && this.sessionId === id
+          && !this.interrupting
+        ) {
+          // Keep `gate` inside `this.auxPending` while recovery runs so any queued cross-mode
+          // operation stays strictly parked behind `waitForAuxReads()` until recovery refreshes
+          // live status & profile (preventing premature fail/close and stale-state dispatch).
+          const queuedWaiter = this.pendingAction;
+          const ownRecovery = queuedWaiter === null && !this.busy;
+          if (ownRecovery || queuedWaiter !== null) {
+            const recoveryToken = ownRecovery ? {} : queuedWaiter!;
+            if (ownRecovery) {
+              this.pendingAction = recoveryToken;
+              this.busy = true;
+              this.resetInput();
+              this.publish({ phase: 'operating', leaseActive: false, manualPrepared: false });
+            } else {
+              this.resetInput();
+            }
+            // Re-check ownership AFTER synchronous publish() in case a subscriber disconnected or stopped.
+            if (!this.valid(epoch) || this.sessionId !== id || this.pendingAction !== recoveryToken || this.interrupting) {
+              if (ownRecovery && this.pendingAction === recoveryToken) {
+                this.pendingAction = null;
+                if (this.valid(epoch)) {
+                  this.busy = false;
+                  this.publish({ phase: this.state.leaseActive ? 'armed' : 'ready' });
+                }
+              }
+              throw Object.assign(new Error(failureMessage(error)), { code: failureCodes.has(code) ? code : 'unknown' });
+            }
+            try {
+              const failure = await this.recoverDispatchedBusinessRejection(
+                epoch,
+                id,
+                recoveryToken,
+                connection,
+                targetKey,
+                error,
+                () => {
+                  if (code === 'unimplemented') {
+                    this.currentSpeedMode = 'unsupported';
+                    this.currentSpeedLimit = null;
+                  }
+                },
+                { preservePendingAction: !ownRecovery },
+              );
+              const failCode = failure && typeof failure === 'object' && 'code' in failure
+                && typeof (failure as { code: unknown }).code === 'string' && failureCodes.has((failure as { code: string }).code)
+                ? (failure as { code: string }).code
+                : 'unknown';
+              throw Object.assign(new Error(failureMessage(failure)), { code: failCode });
+            } finally {
+              if (ownRecovery && this.pendingAction === recoveryToken) {
+                this.pendingAction = null;
+                if (this.valid(epoch)) {
+                  this.busy = false;
+                  this.publish({ phase: this.state.leaseActive ? 'armed' : 'ready' });
+                }
+              }
+            }
           }
-          throw Object.assign(new Error(failureMessage(error)), { code });
+        }
+        releaseAuxGate();
+        if (
+          !this.valid(epoch)
+          || this.sessionId !== id
+          || this.interrupting
+          || code === 'busy'
+          || (!dispatched && (code === 'precondition' || code === 'unimplemented'))
+        ) {
+          throw Object.assign(new Error(failureMessage(error)), { code: failureCodes.has(code) ? code : 'unknown' });
         }
         await this.fail(epoch, error);
         throw Object.assign(new Error(failureMessage(error)), { code: failureCodes.has(code) ? code : 'unknown' });
       } finally {
-        this.auxPending.delete(gate);
-        releaseGate();
+        releaseAuxGate();
       }
     }
     const request = {};
-    const heldOwnLease = this.state.leaseActive;
+    let heldOwnLease = this.state.leaseActive;
+    const connection = this.verifiedConnection;
+    const targetKey = this.currentTargetKey;
     this.pendingAction = request;
     this.busy = true;
     this.resetInput();
-    this.publish({ phase: 'operating', leaseActive: false, manualPrepared: false });
+    this.publish({ phase: 'operating', manualPrepared: false });
+    let leaseReleased = !heldOwnLease;
     let dispatched = false;
     try {
       while (this.readDone || this.inputDone || this.auxPending.size > 0) {
@@ -508,13 +769,71 @@ export class BrainstemControlSession {
         if (this.auxPending.size > 0) await this.waitForAuxReads();
       }
       if (!this.valid(epoch) || this.sessionId !== id || this.pendingAction !== request) throw new Error('控制连接已变化，请重新操作。');
+      heldOwnLease = this.state.leaseActive;
+      leaseReleased = !heldOwnLease;
+      if (this.liveSpeedMode() === 'unsupported') {
+        throw Object.assign(new Error('机器人服务未开放此操作。'), { code: 'unimplemented' });
+      }
       const s = this.fresh() ? this.state.status : null;
       if (!s) {
         throw Object.assign(new Error('机器人当前状态不允许此操作。'), { code: 'precondition' });
       }
-      if (mode === 'high' && (s.criticalMotorFault || s.fsmKind === 'damping'
-        || this.currentProfile()?.activeModeId === 'recovery')) {
+      if (!this.state.leaseActive && !s.grpcLeaseActive) {
+        leaseReleased = true;
+      }
+      const profile = this.currentProfile(heldOwnLease);
+      if (mode === 'high' && (s.criticalMotorFault || this.isExternalFatalMotorFault() || s.fsmKind === 'damping'
+        || !profile || profile.activeModeId === 'recovery')) {
         throw Object.assign(new Error('机器人当前状态不允许此操作。'), { code: 'precondition' });
+      }
+      if (heldOwnLease && !leaseReleased) {
+        // Cross-mode or unknown-mode switch while holding a local lease must positively verify
+        // lease release BEFORE dispatching SetSpeedMode (even when speedScale is provided).
+        this.publish({ phase: 'operating', leaseActive: false, manualPrepared: false });
+        if (!this.valid(epoch) || this.sessionId !== id || this.pendingAction !== request) {
+          throw new Error('控制连接已变化，请重新操作。');
+        }
+        const preRelease = await this.releaseHeldLeaseOrFail(epoch, id, request, connection, targetKey);
+        if (preRelease.outcome === 'stop_unconfirmed') {
+          throw Object.assign(new Error(STOP_UNCONFIRMED_MESSAGE), { code: 'stop_unconfirmed' });
+        }
+        if (preRelease.outcome === 'preempted') {
+          throw new Error('控制连接已变化，请重新操作。');
+        }
+        leaseReleased = true;
+        // Re-verify session ownership BEFORE syncing release reply so a preempted release can never
+        // overwrite newer state, then apply the full verified release reply (status + profile + lease)
+        // before evaluating cross-mode high-speed preconditions.
+        if (!this.applyVerifiedLeaseRelease(epoch, id, request, preRelease.reply, false)) {
+          throw new Error('控制连接已变化，请重新操作。');
+        }
+        if (mode === 'high' && !this.currentProfile()) {
+          // After >= 5s of continuous driving (when GetProfile is skipped while armed),
+          // ReleaseControl returns status without profile; force a fresh profile readback before high-speed dispatch.
+          const refreshed = await this.transport.read(id, { refreshProfile: true });
+          if (!this.valid(epoch) || this.sessionId !== id || this.pendingAction !== request || this.interrupting) {
+            throw new Error('控制连接已变化，请重新操作。');
+          }
+          const normalizedRefreshed: BrainstemControlReply = refreshed.profile && !refreshed.profileUnavailable
+            ? refreshed
+            : { ...refreshed, profile: undefined, profileUnavailable: true };
+          if (!this.applyVerifiedLeaseRelease(epoch, id, request, normalizedRefreshed, false)) {
+            throw new Error('控制连接已变化，请重新操作。');
+          }
+        }
+        const sAfterRelease = this.fresh() ? this.state.status : null;
+        if (!sAfterRelease) {
+          throw Object.assign(new Error('机器人当前状态不允许此操作。'), { code: 'precondition' });
+        }
+        const profileAfterRelease = this.currentProfile();
+        if (
+          mode === 'high'
+          && (sAfterRelease.criticalMotorFault || this.isExternalFatalMotorFault() || sAfterRelease.fsmKind === 'damping'
+            || sAfterRelease.owner === 'yunzhuo' || sAfterRelease.grpcLeaseActive
+            || !profileAfterRelease || profileAfterRelease.activeModeId === 'recovery')
+        ) {
+          throw Object.assign(new Error('机器人当前状态不允许此操作。'), { code: 'precondition' });
+        }
       }
       dispatched = true;
       this.authorityTouched = true;
@@ -529,8 +848,46 @@ export class BrainstemControlSession {
       this.notify();
     } catch (error) {
       const code = error && typeof error === 'object' && 'code' in error ? String((error as { code: unknown }).code) : '';
-      if (!dispatched && heldOwnLease && this.valid(epoch) && this.sessionId === id) {
-        await this.transport.interrupt(id).catch(() => undefined);
+      if (dispatched) {
+        let failure: unknown = error;
+        const recoverable = code === 'precondition' || code === 'unimplemented';
+        if (recoverable && this.valid(epoch) && this.sessionId === id && this.pendingAction === request) {
+          failure = await this.recoverDispatchedBusinessRejection(
+            epoch,
+            id,
+            request,
+            connection,
+            targetKey,
+            error,
+            () => {
+              if (code === 'unimplemented') {
+                this.currentSpeedMode = 'unsupported';
+                this.currentSpeedLimit = null;
+              }
+            },
+            { skipInterrupt: leaseReleased },
+          );
+        } else {
+          await this.fail(epoch, error);
+        }
+        const failCode = failure && typeof failure === 'object' && 'code' in failure
+          && typeof (failure as { code: unknown }).code === 'string' && failureCodes.has((failure as { code: string }).code)
+          ? (failure as { code: string }).code
+          : 'unknown';
+        throw Object.assign(new Error(failureMessage(failure)), { code: failCode });
+      }
+      if (heldOwnLease && !leaseReleased && this.valid(epoch) && this.sessionId === id && this.pendingAction === request) {
+        const releaseOutcome = await this.releaseHeldLeaseOrFail(epoch, id, request, connection, targetKey);
+        if (releaseOutcome.outcome === 'stop_unconfirmed') {
+          throw Object.assign(new Error(STOP_UNCONFIRMED_MESSAGE), { code: 'stop_unconfirmed' });
+        }
+        if (releaseOutcome.outcome === 'preempted') {
+          throw Object.assign(new Error(failureMessage(error)), { code: failureCodes.has(code) ? code : 'unknown' });
+        }
+        if (releaseOutcome.outcome === 'released') {
+          leaseReleased = true;
+          this.applyVerifiedLeaseRelease(epoch, id, request, releaseOutcome.reply, true);
+        }
       }
       if ((code === 'precondition' || code === 'unimplemented') && this.valid(epoch) && this.sessionId === id && this.pendingAction === request) {
         if (code === 'unimplemented') {
@@ -539,7 +896,12 @@ export class BrainstemControlSession {
         }
         this.pendingAction = null;
         this.busy = false;
-        this.publish({ phase: this.state.leaseActive ? 'armed' : 'ready', error: failureMessage(error), failureCode: null });
+        this.publish({
+          phase: this.state.leaseActive ? 'armed' : 'ready',
+          ...(leaseReleased ? { leaseActive: false, leaseOwnerMatched: false, manualPrepared: false } : {}),
+          error: failureMessage(error),
+          failureCode: null,
+        });
         throw Object.assign(new Error(failureMessage(error)), { code });
       }
       await this.fail(epoch, error);
@@ -574,11 +936,27 @@ export class BrainstemControlSession {
           continue;
         }
         try {
-          const next = await this.trackAux(this.transport.getBodyHeightStatus!(id));
-          if (!this.valid(epoch) || this.sessionId !== id) return;
-          const changed = !this.sameBodyHeightStatus(this.bodyHeightStatus, next);
-          this.bodyHeightStatus = next;
-          if (changed) this.notify();
+          await this.trackAux(
+            this.transport.getBodyHeightStatus!(id).then(
+              next => {
+                if (!this.valid(epoch) || this.sessionId !== id) return;
+                const changed = !this.sameBodyHeightStatus(this.bodyHeightStatus, next);
+                this.bodyHeightStatus = next;
+                if (changed) this.notify();
+              },
+              error => {
+                if (!this.valid(epoch) || this.sessionId !== id) return;
+                const code = error && typeof error === 'object' && 'code' in error ? String((error as { code: unknown }).code) : '';
+                if (code === 'unimplemented') {
+                  const changed = !this.bodyHeightUnsupported || this.bodyHeightStatus !== null;
+                  this.bodyHeightUnsupported = true;
+                  this.bodyHeightStatus = null;
+                  if (changed) this.notify();
+                }
+                throw error;
+              },
+            ),
+          );
           return;
         } catch (error) {
           if (!this.valid(epoch) || this.sessionId !== id) return;
@@ -589,12 +967,6 @@ export class BrainstemControlSession {
               continue;
             }
             return;
-          }
-          if (code === 'unimplemented') {
-            const changed = !this.bodyHeightUnsupported || this.bodyHeightStatus !== null;
-            this.bodyHeightUnsupported = true;
-            this.bodyHeightStatus = null;
-            if (changed) this.notify();
           }
           return;
         }
@@ -655,11 +1027,13 @@ export class BrainstemControlSession {
       throw Object.assign(new Error('上一项操作尚未结束，请等待设备响应。'), { code: 'busy' });
     }
     const request = {};
-    const heldOwnLease = this.state.leaseActive;
+    let heldOwnLease = this.state.leaseActive;
+    const connection = this.verifiedConnection;
+    const targetKey = this.currentTargetKey;
     this.pendingAction = request;
     this.busy = true;
     this.resetInput();
-    this.publish({ phase: 'operating', leaseActive: false, manualPrepared: false });
+    this.publish({ phase: 'operating', manualPrepared: false });
     let dispatched = false;
     try {
       while (this.readDone || this.inputDone || this.bodyHeightReading || this.auxPending.size > 0) {
@@ -671,13 +1045,28 @@ export class BrainstemControlSession {
       if (!this.valid(epoch) || this.sessionId !== id || this.pendingAction !== request) {
         throw Object.assign(new Error('控制连接已变化，请重新操作。'), { code: 'cancelled' });
       }
-      const s = this.fresh() ? this.state.status : null;
-      const bh = this.bodyHeight;
-      const remoteLease = Boolean(s?.grpcLeaseActive && !heldOwnLease);
-      if (!s || !bh.active || s.owner === 'yunzhuo' || s.criticalMotorFault
-        || s.fsmKind === 'transitioning' || s.fsmKind === 'damping' || remoteLease || this.currentProfile()?.activeModeId === 'recovery') {
-        throw Object.assign(new Error('机器人当前状态不允许此操作。'), { code: 'precondition' });
+      heldOwnLease = this.state.leaseActive;
+      if (this.bodyHeightUnsupported) {
+        throw Object.assign(new Error('机器人服务未开放此操作。'), { code: 'unimplemented' });
       }
+      const checkBodyHeightReady = () => {
+        const s = this.fresh() ? this.state.status : null;
+        const bh = this.bodyHeightState(heldOwnLease);
+        const profile = this.currentProfile(heldOwnLease);
+        const remoteLease = Boolean(s?.grpcLeaseActive && !heldOwnLease);
+        if (!s || !bh.active || s.owner === 'yunzhuo' || s.criticalMotorFault || this.isExternalFatalMotorFault()
+          || s.fsmKind === 'transitioning' || s.fsmKind === 'damping' || remoteLease
+          || !profile || profile.activeModeId === 'recovery') {
+          throw Object.assign(new Error('机器人当前状态不允许此操作。'), { code: 'precondition' });
+        }
+        return bh;
+      };
+      checkBodyHeightReady();
+      this.publish({ phase: 'operating', leaseActive: false, manualPrepared: false });
+      if (!this.valid(epoch) || this.sessionId !== id || this.pendingAction !== request) {
+        throw Object.assign(new Error('控制连接已变化，请重新操作。'), { code: 'cancelled' });
+      }
+      const bh = checkBodyHeightReady();
       const clamped = heightM <= bh.minHeightM
         ? bh.minHeightM
         : heightM >= bh.maxHeightM
@@ -695,8 +1084,44 @@ export class BrainstemControlSession {
       this.apply(reply);
     } catch (error) {
       const code = error && typeof error === 'object' && 'code' in error ? String((error as { code: unknown }).code) : '';
-      if (!dispatched && heldOwnLease && this.valid(epoch) && this.sessionId === id) {
-        await this.transport.interrupt(id).catch(() => undefined);
+      if (dispatched) {
+        let failure: unknown = error;
+        const recoverable = code === 'precondition' || code === 'unimplemented' || code === 'config';
+        if (recoverable && this.valid(epoch) && this.sessionId === id && this.pendingAction === request) {
+          failure = await this.recoverDispatchedBusinessRejection(
+            epoch,
+            id,
+            request,
+            connection,
+            targetKey,
+            error,
+            () => {
+              if (code === 'unimplemented') {
+                this.bodyHeightUnsupported = true;
+                this.bodyHeightStatus = null;
+              }
+            },
+          );
+        } else {
+          await this.fail(epoch, error);
+        }
+        const failCode = failure && typeof failure === 'object' && 'code' in failure
+          && typeof (failure as { code: unknown }).code === 'string' && failureCodes.has((failure as { code: string }).code)
+          ? (failure as { code: string }).code
+          : 'unknown';
+        throw Object.assign(new Error(failureMessage(failure)), { code: failCode });
+      }
+      if (heldOwnLease && this.valid(epoch) && this.sessionId === id && this.pendingAction === request) {
+        const releaseOutcome = await this.releaseHeldLeaseOrFail(epoch, id, request, connection, targetKey);
+        if (releaseOutcome.outcome === 'stop_unconfirmed') {
+          throw Object.assign(new Error(STOP_UNCONFIRMED_MESSAGE), { code: 'stop_unconfirmed' });
+        }
+        if (releaseOutcome.outcome === 'preempted') {
+          throw Object.assign(new Error(failureMessage(error)), { code: failureCodes.has(code) ? code : 'unknown' });
+        }
+        if (releaseOutcome.outcome === 'released') {
+          this.applyVerifiedLeaseRelease(epoch, id, request, releaseOutcome.reply, true);
+        }
       }
       if ((code === 'precondition' || code === 'unimplemented' || code === 'config') && this.valid(epoch) && this.sessionId === id && this.pendingAction === request) {
         if (code === 'unimplemented') {
@@ -743,6 +1168,9 @@ export class BrainstemControlSession {
     const recoveryGen = this.recoveryGeneration;
     let attempt = 0;
     while (true) {
+      if (this.isExternalFatalMotorFault() || this.state.status?.criticalMotorFault) {
+        throw Object.assign(new Error('存在严重电机故障，禁止恢复操作。'), { code: 'precondition' });
+      }
       while (this.readDone || this.inputDone || this.auxPending.size > 0) {
         if (this.readDone) await this.readDone;
         if (this.inputDone) await this.inputDone;
@@ -750,6 +1178,9 @@ export class BrainstemControlSession {
       }
       if (this.recoveryGeneration !== recoveryGen) throw new Error('已取消摔倒恢复');
       if (!this.valid(epoch) || this.sessionId !== id) throw new Error('控制连接已变化，请重新操作。');
+      if (this.isExternalFatalMotorFault() || this.state.status?.criticalMotorFault) {
+        throw Object.assign(new Error('存在严重电机故障，禁止恢复操作。'), { code: 'precondition' });
+      }
       try {
         const status = await this.trackAux(this.transport.recoveryCommand(id, command));
         if (this.recoveryGeneration !== recoveryGen) throw new Error('已取消摔倒恢复');
@@ -793,6 +1224,14 @@ export class BrainstemControlSession {
     this.historyObservedAt = 0;
     this.lastNotifiedHistorySpeed = null;
   }
+  private isDeviceSpeedMoving(): boolean {
+    if (!this.historySpeed) return false;
+    const age = this.now() - this.historyObservedAt;
+    if (age < 0 || age >= 1000) return false;
+    return Math.abs(this.historySpeed.linearMps) > 0.05
+      || Math.abs(this.historySpeed.lateralMps) > 0.05
+      || Math.abs(this.historySpeed.yawRps) > 0.05;
+  }
   private armHistory(sessionId: string) {
     this.releaseHistory();
     const listen = this.transport.listenHistory;
@@ -808,8 +1247,16 @@ export class BrainstemControlSession {
         const nextMag = Math.hypot(sample.linearMps, sample.lateralMps);
         const prevMag = prev ? Math.hypot(prev.linearMps, prev.lateralMps) : null;
         const zeroCross = prev !== null && ((prevMag === 0) !== (nextMag === 0));
+        const prevAboveGate = prev !== null && (
+          Math.abs(prev.linearMps) > 0.05 || Math.abs(prev.lateralMps) > 0.05 || Math.abs(prev.yawRps) > 0.05
+        );
+        const nextAboveGate = Math.abs(sample.linearMps) > 0.05
+          || Math.abs(sample.lateralMps) > 0.05
+          || Math.abs(sample.yawRps) > 0.05;
+        const thresholdCross = prev !== null && prevAboveGate !== nextAboveGate;
         const changed = !prev
           || zeroCross
+          || thresholdCross
           || Math.abs(sample.linearMps - prev.linearMps) >= 0.02
           || Math.abs(sample.lateralMps - prev.lateralMps) >= 0.02
           || Math.abs(sample.yawRps - prev.yawRps) >= 0.05;
@@ -848,16 +1295,240 @@ export class BrainstemControlSession {
       this.watchdog = null;
     }
   }
-  private currentProfile() {
+  private currentProfile(ownedLease?: boolean) {
     // Active motion lease holds the locomotion profile invariant while GetProfile skips during driving.
-    if (this.state.profile && this.state.leaseActive && this.fresh()) return this.state.profile;
+    if (this.state.profile && (ownedLease ?? this.state.leaseActive) && this.fresh()) return this.state.profile;
     const age = this.state.profileObservedAt === null ? Infinity : this.now() - this.state.profileObservedAt;
     return Number.isFinite(age) && age >= 0 && age < PROFILE_FRESH_MS ? this.state.profile : null;
   }
-  private recordStopFailure(connection: number) {
+  private recordStopFailure(connection: number, targetKey: string | null = this.currentTargetKey, stopSeq?: number) {
+    const lastConfirmed = targetKey ? (this.targetLastConfirmedStopSeq.get(targetKey) ?? 0) : 0;
+    if (stopSeq !== undefined && stopSeq <= lastConfirmed) return;
+    const eventSeq = this.markUnconfirmedStopTarget(targetKey, stopSeq);
     if (this.retired || connection !== this.verifiedConnection) return;
-    this.stopUnconfirmed = true;
+    this.latchCurrentStopUnconfirmed(connection, targetKey, eventSeq);
     this.publish({ error: STOP_UNCONFIRMED_MESSAGE, failureCode: 'stop_unconfirmed', ...(this.state.phase === 'connecting' ? {} : { phase: 'error' as const }) });
+  }
+  private applyVerifiedLeaseRelease(
+    epoch: number,
+    id: string,
+    request: object,
+    reply: BrainstemControlReply,
+    publishReady: boolean,
+  ): boolean {
+    if (!this.valid(epoch) || this.sessionId !== id || this.pendingAction !== request) {
+      return false;
+    }
+    this.apply(reply);
+    if (!this.valid(epoch) || this.sessionId !== id || this.pendingAction !== request) {
+      return false;
+    }
+    if (publishReady) {
+      this.publish({ leaseActive: false, leaseOwnerMatched: false, manualPrepared: false, phase: 'ready' });
+    }
+    return true;
+  }
+  private isValidStatusEnums(status: BrainstemGrpcStatus | null | undefined): status is BrainstemGrpcStatus {
+    if (!status || typeof status !== 'object') return false;
+    if (typeof status.fsmKind !== 'string' || !VALID_ALL_FSM_KINDS.has(status.fsmKind)) return false;
+    if (typeof status.transition !== 'string' || !VALID_TRANSITIONS.has(status.transition)) return false;
+    if (typeof status.owner !== 'string' || !VALID_ALL_OWNERS.has(status.owner)) return false;
+    if (
+      typeof status.motorOutputEnabled !== 'boolean'
+      || typeof status.criticalMotorFault !== 'boolean'
+      || typeof status.grpcLeaseActive !== 'boolean'
+      || typeof status.readyForWalk !== 'boolean'
+    ) {
+      return false;
+    }
+    return true;
+  }
+  private async recoverDispatchedBusinessRejection(
+    epoch: number,
+    id: string,
+    request: object,
+    connection: number,
+    targetKey: string | null,
+    originalError: unknown,
+    onRecovered?: () => void,
+    options?: { skipInterrupt?: boolean; preservePendingAction?: boolean },
+  ): Promise<unknown> {
+    const ownsRequest = () => (
+      this.valid(epoch)
+      && this.sessionId === id
+      && this.pendingAction === request
+      && !this.interrupting
+    );
+    // Re-check ownership BEFORE any transport RPC so a synchronous subscriber disconnect/stop
+    // during publish({ phase: 'operating' }) never triggers a duplicate interrupt or false latch.
+    if (!ownsRequest()) return originalError;
+    const startRecoveryInterruptSeq = this.interruptOpSeq;
+    const cleanupStopSeq = ++this.stopEventSeq;
+    let releaseConfirmed = Boolean(options?.skipInterrupt);
+    let readbackVerified = false;
+    try {
+      // A business rejection on a dispatched RPC keeps the channel only after native authority
+      // is positively retired AND latest robot status + fresh profile is re-read and synchronized.
+      if (!options?.skipInterrupt) {
+        const stopped = await this.transport.interrupt(id);
+        if (!ownsRequest()) return originalError;
+        if (stopped != null && !this.isLeaseReleasedReply(stopped)) {
+          throw { code: 'stop_unconfirmed' };
+        }
+        if (this.isLeaseReleasedReply(stopped)) releaseConfirmed = true;
+      }
+      if (!ownsRequest()) return originalError;
+      const reply = await this.transport.read(id, { refreshProfile: true });
+      if (!ownsRequest()) return originalError;
+      if (!this.isLeaseReleasedReply(reply)) {
+        throw { code: 'stop_unconfirmed' };
+      }
+      releaseConfirmed = true;
+      readbackVerified = true;
+      // Never retain a stale pre-rejection cached profile if the forced readback omitted profile:
+      // lease release is already confirmed, while profile-gated actions stay closed until resynced.
+      const normalizedReply: BrainstemControlReply = reply.profile && !reply.profileUnavailable
+        ? reply
+        : { ...reply, profile: undefined, profileUnavailable: true };
+      this.apply(normalizedReply);
+      if (ownsRequest()) {
+        onRecovered?.();
+        this.authorityTouched = false;
+        if (!options?.preservePendingAction) {
+          this.pendingAction = null;
+          this.busy = false;
+          this.publish({
+            phase: 'ready',
+            leaseActive: false,
+            leaseOwnerMatched: false,
+            manualPrepared: false,
+            sequence: 0,
+            failureCode: null,
+            error: failureMessage(originalError),
+          });
+        }
+      }
+      return originalError;
+    } catch (recoveryError) {
+      const preemptedOnSameConnection = !ownsRequest()
+        && this.verifiedConnection === connection
+        && (this.pendingForceStopConnection === connection || this.interruptOpSeq > startRecoveryInterruptSeq);
+      const recoveryComplete = releaseConfirmed && readbackVerified;
+      const escalated = !recoveryComplete ? { code: 'stop_unconfirmed' } : recoveryError;
+      if (!recoveryComplete && !preemptedOnSameConnection && this.valid(epoch)) {
+        this.recordStopFailure(connection, targetKey, cleanupStopSeq);
+      }
+      await this.fail(epoch, escalated);
+      return escalated;
+    }
+  }
+  private isLeaseReleasedReply(reply: BrainstemControlReply | null | undefined): reply is BrainstemControlReply {
+    if (!reply || !this.isValidStatusEnums(reply.status)) return false;
+    if (reply.leaseActive !== false || (reply.leaseOwnerMatched !== undefined && reply.leaseOwnerMatched !== false)) return false;
+    if (reply.status.grpcLeaseActive !== false) return false;
+    if (!VALID_NON_GRPC_OWNERS.has(reply.status.owner)) return false;
+    return true;
+  }
+  private isForceStopReplyConfirmed(
+    reply: BrainstemControlReply | null | undefined,
+    hadConfirmedLocalLease: boolean,
+  ): boolean {
+    if (!this.isLeaseReleasedReply(reply)) return false;
+    const status = reply.status;
+    if (!VALID_STOP_SAFE_FSM_KINDS.has(status.fsmKind)) return false;
+    if (!VALID_NON_GRPC_OWNERS.has(status.owner)) return false;
+    if (!status.motorOutputEnabled || status.fsmKind === 'damping' || status.fsmKind === 'grounded') {
+      return true;
+    }
+    if (hadConfirmedLocalLease) {
+      // Releasing our own gRPC lease confirms stop ONLY when no external controller owns
+      // active motion and the robot is stationary (never while yunzhuo/remote is walking).
+      return !status.grpcLeaseActive && status.owner === 'none' && status.fsmKind === 'standing';
+    }
+    return false;
+  }
+  private isStopProofReply(reply: BrainstemControlReply | null | undefined): boolean {
+    if (!this.isLeaseReleasedReply(reply)) return false;
+    const s = reply.status;
+    if (!VALID_STOP_SAFE_FSM_KINDS.has(s.fsmKind)) return false;
+    return !s.motorOutputEnabled || s.fsmKind === 'damping' || s.fsmKind === 'grounded';
+  }
+  private async interruptAndVerifyCleanup(
+    id: string,
+    connection: number,
+    targetKey: string | null,
+    cleanupStopSeq: number,
+  ): Promise<void> {
+    try {
+      const stopped = await this.transport.interrupt(id);
+      let released = this.isLeaseReleasedReply(stopped);
+      if (!released && stopped == null) {
+        const verified = await this.transport.read(id).catch(() => null);
+        released = this.isLeaseReleasedReply(verified);
+      }
+      if (!released) {
+        this.recordStopFailure(connection, targetKey, cleanupStopSeq);
+      }
+    } catch {
+      this.recordStopFailure(connection, targetKey, cleanupStopSeq);
+    }
+  }
+  private async releaseHeldLeaseOrFail(
+    epoch: number,
+    id: string,
+    request: object,
+    connection: number,
+    targetKey: string | null,
+  ): Promise<
+    | { outcome: 'released'; reply: BrainstemControlReply }
+    | { outcome: 'preempted' }
+    | { outcome: 'stop_unconfirmed' }
+  > {
+    const startInterruptOpSeq = this.interruptOpSeq;
+    const cleanupStopSeq = ++this.stopEventSeq;
+    const wasPreemptedBySameConnectionStop = (): boolean => (
+      this.verifiedConnection === connection
+      && (this.pendingForceStopConnection === connection || this.interruptOpSeq > startInterruptOpSeq)
+    );
+    try {
+      const stopped = await this.transport.interrupt(id);
+      let releaseReply: BrainstemControlReply | null | undefined = stopped;
+      let releaseVerified = this.isLeaseReleasedReply(stopped);
+      if (!releaseVerified && stopped == null) {
+        if (!this.valid(epoch) || this.sessionId !== id || this.pendingAction !== request) {
+          return { outcome: 'preempted' };
+        }
+        const verified = await this.transport.read(id);
+        releaseReply = verified;
+        releaseVerified = this.isLeaseReleasedReply(verified);
+      }
+      if (!releaseVerified || !releaseReply) {
+        const stillOwns = this.valid(epoch) && this.sessionId === id && this.pendingAction === request;
+        if (!stillOwns && wasPreemptedBySameConnectionStop()) {
+          return { outcome: 'preempted' };
+        }
+        this.recordStopFailure(connection, targetKey, cleanupStopSeq);
+        if (stillOwns) {
+          await this.fail(epoch, { code: 'stop_unconfirmed' });
+        }
+        return { outcome: 'stop_unconfirmed' };
+      }
+      if (!this.valid(epoch) || this.sessionId !== id || this.pendingAction !== request) {
+        return { outcome: 'preempted' };
+      }
+      this.authorityTouched = false;
+      return { outcome: 'released', reply: releaseReply };
+    } catch {
+      const stillOwns = this.valid(epoch) && this.sessionId === id && this.pendingAction === request;
+      if (!stillOwns && wasPreemptedBySameConnectionStop()) {
+        return { outcome: 'preempted' };
+      }
+      this.recordStopFailure(connection, targetKey, cleanupStopSeq);
+      if (stillOwns) {
+        await this.fail(epoch, { code: 'stop_unconfirmed' });
+      }
+      return { outcome: 'stop_unconfirmed' };
+    }
   }
   private sameStatus(a: BrainstemGrpcStatus | null, b: BrainstemGrpcStatus | null): boolean {
     if (a === b) return true;
@@ -898,6 +1569,9 @@ export class BrainstemControlSession {
     if (this.state.transport === 'grpc-lan' && (reply.principalVerified || typeof reply.leaseOwnerMatched !== 'boolean')) throw new Error('Invalid LAN authority');
     if (this.state.transport !== 'grpc-lan' && reply.leaseActive && !reply.principalVerified) throw new Error('Invalid TLS authority');
     if (reply.leaseActive || reply.leaseOwnerMatched) this.authorityTouched = true;
+    if (this.currentTargetKey && this.isStopProofReply(reply)) {
+      this.clearUnconfirmedStopTarget(this.currentTargetKey, ++this.stopEventSeq);
+    }
     const loseIntent = !reply.leaseActive && this.state.leaseActive || reply.status.owner === 'yunzhuo'
       || !reply.status.motorOutputEnabled || reply.status.criticalMotorFault
       || !['standing', 'walking'].includes(reply.status.fsmKind);
@@ -988,6 +1662,13 @@ export class BrainstemControlSession {
       });
     }
   }
+  private finishSettling() {
+    const prevReconnectable = this.canReconnectAfterFailure;
+    this.settling = Math.max(0, this.settling - 1);
+    if (!this.retired && this.settling === 0 && this.canReconnectAfterFailure !== prevReconnectable) {
+      this.notify();
+    }
+  }
   private async fail(epoch: number, error: unknown) {
     if (!this.valid(epoch)) return;
     const authorityTouched = this.authorityTouched;
@@ -998,7 +1679,12 @@ export class BrainstemControlSession {
       const age = Math.round(this.now() - this.inputAt);
       console.info(`DOSO_CONTROL_FAILURE code=${code} phase=${this.state.phase} seq=${this.state.sequence} inputAgeMs=${Number.isSafeInteger(age) && age >= 0 ? age : 'unknown'}`);
     } catch { /* Diagnostics cannot prevent authority cleanup. */ }
-    if (error && typeof error === 'object' && 'code' in error && error.code === 'stop_unconfirmed') this.stopUnconfirmed = true;
+    const targetKey = this.currentTargetKey;
+    const cleanupStopSeq = ++this.stopEventSeq;
+    if (error && typeof error === 'object' && 'code' in error && error.code === 'stop_unconfirmed') {
+      this.latchCurrentStopUnconfirmed(this.verifiedConnection, targetKey, cleanupStopSeq);
+      this.markUnconfirmedStopTarget(targetKey, cleanupStopSeq);
+    }
     const id = this.sessionId;
     const connection = this.verifiedConnection;
     this.stopRecoveryHeartbeat();
@@ -1021,19 +1707,28 @@ export class BrainstemControlSession {
     try {
       if (id) {
         if (authorityTouched && !(error && typeof error === 'object' && 'code' in error && error.code === 'stop_unconfirmed')) {
-          await this.transport.interrupt(id).catch(() => this.recordStopFailure(connection));
+          await this.interruptAndVerifyCleanup(id, connection, targetKey, cleanupStopSeq);
         }
         await this.transport.close(id).catch(() => undefined);
       }
-    } finally { this.settling--; }
+    } finally { this.finishSettling(); }
   }
 
   get canReconnectAfterFailure(): boolean { return !this.retired && this.allowed() && !this.busy && !this.settling && !this.stopUnconfirmed; }
 
   async connect(endpoint: BrainstemGrpcEndpoint, principal: string, automatic = false): Promise<boolean> {
-    if (this.retired || !this.allowed() || this.busy || automatic && !this.canReconnectAfterFailure) return false;
+    const nextTargetKey = this.endpointKey(endpoint);
+    if (
+      this.retired
+      || !this.allowed()
+      || this.busy
+      || (automatic && (!this.canReconnectAfterFailure || Boolean(nextTargetKey && this.unconfirmedStopTargetsMap.has(nextTargetKey))))
+    ) {
+      return false;
+    }
     const previousId = this.sessionId;
     const previousConnection = this.verifiedConnection;
+    const previousTargetKey = this.currentTargetKey;
     this.stopRecoveryHeartbeat();
     this.releaseImu();
     this.releaseHistory();
@@ -1047,12 +1742,15 @@ export class BrainstemControlSession {
     this.auxPending = new Set();
     this.acquirePending = null;
     const previousAuthorityTouched = this.authorityTouched;
+    const previousCleanupStopSeq = previousId && previousAuthorityTouched ? ++this.stopEventSeq : 0;
     this.sessionId = null; this.resetInput();
     const epoch = ++this.epoch;
     this.busy = true; this.publish({ ...initial(), phase: 'connecting', error: this.stopUnconfirmed ? STOP_UNCONFIRMED_MESSAGE : null });
     try {
       if (previousId) {
-        if (previousAuthorityTouched) await this.transport.interrupt(previousId).catch(() => this.recordStopFailure(previousConnection));
+        if (previousAuthorityTouched) {
+          await this.interruptAndVerifyCleanup(previousId, previousConnection, previousTargetKey, previousCleanupStopSeq);
+        }
         await this.transport.close(previousId).catch(() => undefined);
       }
       if (!this.valid(epoch)) return false;
@@ -1066,7 +1764,11 @@ export class BrainstemControlSession {
         : reply.transport !== 'grpc-mtls' || reply.mutualTlsVerified !== true) || reply.leaseActive || reply.principalVerified || reply.leaseOwnerMatched) {
         await this.transport.close(reply.sessionId).catch(() => undefined); throw new Error('Invalid open');
       }
-      this.sessionId = reply.sessionId; this.verifiedConnection++; this.stopUnconfirmed = false; this.authorityTouched = false; this.busy = false;
+      this.sessionId = reply.sessionId; this.verifiedConnection++; this.currentTargetKey = nextTargetKey;
+      if (nextTargetKey) {
+        this.targetLatestConnectionSeq.set(nextTargetKey, ++this.stopEventSeq);
+      }
+      this.stopUnconfirmed = false; this.stopUnconfirmedRecord = null; this.authorityTouched = false; this.busy = false;
       this.armImu(reply.sessionId);
       this.armHistory(reply.sessionId);
       this.publish({ transport: reply.transport, mutualTlsVerified: reply.mutualTlsVerified, clientIdentitySelected: !lanDev }); this.apply(reply); return true;
@@ -1096,7 +1798,7 @@ export class BrainstemControlSession {
       this.publish({ status: null, profile: null, observedAt: null, manualPrepared: false });
     }
     // WalkChecked ACKs already carry status; polling this serial channel can starve live input.
-    if (!this.sessionId || !this.allowed() || this.retired || this.busy || this.reading || this.inputBusy || this.moving
+    if (!this.sessionId || !this.allowed() || this.retired || this.busy || this.pendingAction !== null || this.reading || this.inputBusy || this.moving
       || this.auxPending.size > 0 || this.acquirePending !== null) return;
     const epoch = this.epoch; const id = this.sessionId; this.reading = true;
     const readGen = ++this.readGeneration;
@@ -1113,6 +1815,8 @@ export class BrainstemControlSession {
       }
     }
     catch (error) {
+      // Native ControlSession already owns the bounded 3-attempt idle status retry budget;
+      // do not double the disconnect detection window with a second JS-layer retry.
       if (this.readGeneration === readGen) {
         await this.fail(epoch, error);
       }
@@ -1131,7 +1835,8 @@ export class BrainstemControlSession {
     const s = this.state.status;
     return !this.retired && this.allowed() && this.fresh() && !this.busy && !this.state.leaseActive
       && !!this.currentProfile() && this.currentProfile()?.activeModeId !== 'recovery'
-      && !!s && !s.grpcLeaseActive && s.owner !== 'yunzhuo' && s.motorOutputEnabled && !s.criticalMotorFault
+      && !!s && !s.grpcLeaseActive && s.owner !== 'yunzhuo' && s.motorOutputEnabled
+      && !s.criticalMotorFault && !this.isExternalFatalMotorFault()
       && (s.fsmKind === 'standing' || s.fsmKind === 'walking' || this.isGesturePlaying(s));
   }
   get canUseManualControl(): boolean {
@@ -1139,7 +1844,7 @@ export class BrainstemControlSession {
     return !this.retired && this.allowed() && this.fresh() && !this.busy && this.state.leaseActive
       && this.state.profile?.activeModeId !== 'recovery'
       && this.state.leaseOwnerMatched && (this.state.transport === 'grpc-lan' || this.state.principalVerified) && !!s && s.grpcLeaseActive && s.owner === 'grpc'
-      && s.motorOutputEnabled && !s.criticalMotorFault && s.readyForWalk;
+      && s.motorOutputEnabled && !s.criticalMotorFault && !this.isExternalFatalMotorFault() && s.readyForWalk;
   }
   get canBeginManualControl(): boolean {
     return this.canUseManualControl || this.state.manualPrepared && this.fresh() && this.allowed() && !this.retired
@@ -1183,53 +1888,79 @@ export class BrainstemControlSession {
     const status = this.state.status;
     const base = !this.retired && this.allowed() && this.fresh()
       && (!this.busy || ownedAction !== undefined && this.pendingAction === ownedAction) && !!status;
-    const safeBase = base && !!this.currentProfile() && this.currentProfile()?.activeModeId !== 'recovery' && status.owner !== 'yunzhuo' && !status.criticalMotorFault;
+    const activeProfile = this.currentProfile(ownedLease);
+    const fatalMotorFault = Boolean(status?.criticalMotorFault) || this.isExternalFatalMotorFault();
+    const safeBase = base && !!activeProfile && activeProfile.activeModeId !== 'recovery' && status.owner !== 'yunzhuo' && !fatalMotorFault;
     const safe = safeBase && status.fsmKind !== 'transitioning' && status.fsmKind !== 'damping';
     const gestureInterruptible = !!safeBase && this.isGesturePlaying(status);
     const remoteLease = Boolean(status?.grpcLeaseActive && !(ownedLease ?? this.state.leaseActive));
     const result = (ready: boolean, reason: string): ControlActionReadiness => ({ ready, ...(ready ? {} : { blockedReason: reason }) });
-    const switchBlockedReason = status?.owner === 'yunzhuo'
-      ? '遥控器使用中'
-      : remoteLease
-        ? this.remoteLeaseLabel
-        : this.moving
-          ? '行走中不可切换'
-          : '当前不可切换模式';
-    const standBlockedReason = !status?.motorOutputEnabled
-      ? '请先使能电机'
+    const damping = status?.fsmKind === 'damping';
+    const switchBlockedReason = damping
+      ? '软停中，请先解除'
       : status?.owner === 'yunzhuo'
         ? '遥控器使用中'
         : remoteLease
           ? this.remoteLeaseLabel
-          : '当前不可站立';
+          : this.moving
+            ? '行走中不可切换'
+            : '当前不可切换模式';
+    const standBlockedReason = damping
+      ? '软停中，请先解除'
+      : !status?.motorOutputEnabled
+        ? '请先使能电机'
+        : status?.owner === 'yunzhuo'
+          ? '遥控器使用中'
+          : remoteLease
+            ? this.remoteLeaseLabel
+            : '当前不可站立';
+    const enableBlockedReason = damping
+      ? '软停中，请先解除'
+      : status?.motorOutputEnabled
+        ? '电机已使能'
+        : '请先连接机器狗并确认电机状态';
+    const sitBlockedReason = damping
+      ? '软停中，请先解除'
+      : remoteLease
+        ? this.remoteLeaseLabel
+        : '请先站立';
+    const clearFaultBlockedReason = damping
+      ? '软停中，请先解除'
+      : status?.owner === 'yunzhuo'
+        ? '遥控器使用中'
+        : status?.fsmKind === 'transitioning'
+          ? '姿态切换中'
+          : '请先连接机器狗';
     return {
       stop: result(this.state.connected, '未连接机器狗'),
-      enableMotor: result(!!safe && !status?.motorOutputEnabled, '请先连接机器狗并确认电机状态'),
+      enableMotor: result(!!safe && !status?.motorOutputEnabled, enableBlockedReason),
       disableMotor: result(!!base && status?.motorOutputEnabled === true, '请先连接机器狗并确认电机状态'),
       stand: result(!!status?.motorOutputEnabled && (!!safe && (status.fsmKind === 'grounded' || status.fsmKind === 'zero'
         || status.fsmKind === 'walking' && !remoteLease)
         || gestureInterruptible), standBlockedReason),
       sit: result(!!status?.motorOutputEnabled && (!!safe && (status.fsmKind === 'standing' || status.fsmKind === 'walking')
-        || gestureInterruptible) && !remoteLease, remoteLease ? this.remoteLeaseLabel : '请先站立'),
+        || gestureInterruptible) && !remoteLease, sitBlockedReason),
       switchPolicy: result(
         !!safe
+        && !this.isDeviceSpeedMoving()
         && (status?.fsmKind === 'grounded' || status?.fsmKind === 'standing' || (status?.fsmKind === 'walking' && !this.moving))
         && !remoteLease
-        && !!this.currentProfile()
-        && (profileOptions(this.currentProfile()!).length > 0
-          || this.bodyHeightCapabilitiesByStance(this.currentProfile()).valid.some(cap => cap.available && cap.availability === 'available')),
-        switchBlockedReason,
+        && !!activeProfile
+        && (profileOptions(activeProfile).length > 0
+          || this.bodyHeightCapabilitiesByStance(activeProfile).valid.some(cap => cap.available && cap.availability === 'available')),
+        this.isDeviceSpeedMoving() ? '行走中不可切换' : switchBlockedReason,
       ),
       setZero: result(
         !!base
+        && !fatalMotorFault
         && status?.owner !== 'yunzhuo'
         && status?.fsmKind === 'grounded'
         && status.motorOutputEnabled === false
         && !status.grpcLeaseActive,
-        status?.motorOutputEnabled ? '需先失能电机' : '请先坐下',
+        fatalMotorFault ? '存在致命电机故障' : status?.motorOutputEnabled ? '需先失能电机' : '请先坐下',
       ),
-      clearMotorFault: result(!!base && status?.owner !== 'yunzhuo' && status?.fsmKind !== 'transitioning' && status?.fsmKind !== 'damping', '请先连接机器狗'),
-      playGesture: result(!!safe && status?.motorOutputEnabled === true && status.fsmKind === 'standing' && !remoteLease, '请先站立'),
+      clearMotorFault: result(!!base && status?.owner !== 'yunzhuo' && status?.fsmKind !== 'transitioning' && status?.fsmKind !== 'damping', clearFaultBlockedReason),
+      playGesture: result(!!safe && status?.motorOutputEnabled === true && status.fsmKind === 'standing' && !remoteLease, damping ? '软停中，请先解除' : '请先站立'),
     };
   }
 
@@ -1274,18 +2005,47 @@ export class BrainstemControlSession {
     }
   }
 
-  async action(action: BrainstemControlAction, profileId?: string): Promise<void> {
+  async action(
+    action: BrainstemControlAction,
+    profileId?: string,
+    jointIds?: readonly number[],
+    options?: {
+      blockOnExternalFatal?: boolean;
+      authorizeBeforeDispatch?: () => boolean;
+      onBeforeDispatch?: () => void;
+    },
+  ): Promise<void> {
     // Bind the intent before yielding: an old read must not retarget this action after reconnect.
     const epoch = this.epoch; const id = this.sessionId;
     if (!id || !this.valid(epoch) || this.sessionId !== id) throw new Error('控制连接已变化，请重新操作。');
     if (this.busy || this.pendingAction) throw new Error('上一项操作尚未结束，请等待设备响应。');
     const names = { enable: 'enableMotor', disable: 'disableMotor', 'stand-up': 'stand', 'sit-down': 'sit', 'switch-profile': 'switchPolicy',
       'set-zero': 'setZero', 'clear-motor-fault': 'clearMotorFault', 'play-gesture': 'playGesture' } as const;
+    const assertActionAuthorized = () => {
+      if (action === 'clear-motor-fault') {
+        if (!this.isExternalClearFaultAllowed(jointIds)) {
+          throw Object.assign(new Error('clear_motor_fault_blocked'), { code: 'precondition' });
+        }
+      } else if (action !== 'disable' || options?.blockOnExternalFatal) {
+        if (this.isExternalFatalMotorFault() || (options?.blockOnExternalFatal && this.state.status?.criticalMotorFault)) {
+          throw Object.assign(new Error('critical_motor_fault'), { code: 'precondition' });
+        }
+      }
+      if (options?.authorizeBeforeDispatch) {
+        let allowed = false;
+        try { allowed = Boolean(options.authorizeBeforeDispatch()); } catch { allowed = false; }
+        if (!allowed) {
+          throw Object.assign(new Error('Operation authorization changed'), { code: 'precondition' });
+        }
+      }
+    };
     const profileAllowed = () => action === 'play-gesture' ? !!profileId && profileId.length <= 64
-      : action !== 'switch-profile' || !!profileId && !!this.currentProfile()
-      && this.isSwitchableProfile(this.currentProfile()!, profileId);
+      : action !== 'switch-profile' || !!profileId && !!this.currentProfile(heldOwnLease)
+      && this.isSwitchableProfile(this.currentProfile(heldOwnLease)!, profileId);
     const request = {};
-    const heldOwnLease = this.state.leaseActive;
+    let heldOwnLease = this.state.leaseActive;
+    const connection = this.verifiedConnection;
+    const targetKey = this.currentTargetKey;
     this.pendingAction = request;
     this.busy = true; this.resetInput();
     this.publish({ phase: 'operating', manualPrepared: false });
@@ -1297,17 +2057,25 @@ export class BrainstemControlSession {
         if (this.auxPending.size > 0) await this.waitForAuxReads();
       }
       if (!this.valid(epoch) || this.sessionId !== id || this.pendingAction !== request) throw new Error('控制连接已变化，请重新操作。');
+      heldOwnLease = this.state.leaseActive;
+      assertActionAuthorized();
       if (this.readiness(request, heldOwnLease)[names[action]]?.ready !== true) throw new Error('机器狗当前状态不允许此操作。');
       if (!profileAllowed()) throw new Error('所选策略已不可用，请刷新状态。');
       const slotRequest = action === 'switch-profile' && this.hasModernModeCapabilities(this.state.profile);
       // Native action sends zero/release before posture, power or profile changes.
       this.publish({ phase: 'operating', leaseActive: false, manualPrepared: false });
       if (!this.valid(epoch) || this.sessionId !== id || this.pendingAction !== request) throw new Error('控制连接已变化，请重新操作。');
+      assertActionAuthorized();
+      if (this.readiness(request, heldOwnLease)[names[action]]?.ready !== true) throw new Error('机器狗当前状态不允许此操作。');
+      if (!profileAllowed()) throw new Error('所选策略已不可用，请刷新状态。');
+      options?.onBeforeDispatch?.();
+      if (!this.valid(epoch) || this.sessionId !== id || this.pendingAction !== request) throw new Error('控制连接已变化，请重新操作。');
+      assertActionAuthorized();
       if (this.readiness(request, heldOwnLease)[names[action]]?.ready !== true) throw new Error('机器狗当前状态不允许此操作。');
       if (!profileAllowed()) throw new Error('所选策略已不可用，请刷新状态。');
       dispatched = true;
       this.authorityTouched = true;
-      const reply = await this.transport.action(id, action, profileId);
+      const reply = await this.transport.action(id, action, profileId, jointIds);
       if (!this.valid(epoch) || this.pendingAction !== request) throw new Error('控制连接已变化，请重新操作。');
       if (slotRequest && reply.profile?.activeModeId !== profileId && reply.status.fsmKind !== 'transitioning') {
         throw new Error('策略切换结果未确认，请刷新机器狗状态。');
@@ -1321,35 +2089,56 @@ export class BrainstemControlSession {
         let failure = error;
         const rejected = error && typeof error === 'object' && 'code' in error
           && (error.code === 'precondition' || error.code === 'unimplemented');
-        const ownsAction = () => this.valid(epoch) && this.sessionId === id && this.pendingAction === request;
+        const ownsAction = () => this.valid(epoch) && this.sessionId === id && this.pendingAction === request && !this.interrupting;
         if (rejected && ownsAction()) {
+          const startRecoveryInterruptSeq = this.interruptOpSeq;
+          const cleanupStopSeq = ++this.stopEventSeq;
+          let interruptProvedRelease = false;
           try {
-            // A business rejection keeps the channel only after native authority is retired and state is re-read.
+            // A business rejection keeps the channel only after native authority is positively retired and state is re-read.
             const stopped = await this.transport.interrupt(id);
             if (ownsAction()) {
-              if (stopped?.leaseActive || stopped?.leaseOwnerMatched) throw { code: 'stop_unconfirmed' };
-              const reply = await this.transport.read(id);
+              if (stopped != null && !this.isLeaseReleasedReply(stopped)) throw { code: 'stop_unconfirmed' };
+              if (this.isLeaseReleasedReply(stopped)) interruptProvedRelease = true;
+              const reply = await this.transport.read(id, { refreshProfile: true });
               if (ownsAction()) {
-                if (reply.leaseActive || reply.leaseOwnerMatched) throw { code: 'stop_unconfirmed' };
-                this.apply(reply);
+                if (!this.isLeaseReleasedReply(reply)) throw { code: 'stop_unconfirmed' };
+                interruptProvedRelease = true;
+                const normalizedReply: BrainstemControlReply = reply.profile && !reply.profileUnavailable
+                  ? reply
+                  : { ...reply, profile: undefined, profileUnavailable: true };
+                this.apply(normalizedReply);
                 if (ownsAction()) {
                   this.authorityTouched = false;
                   this.pendingAction = null; this.busy = false;
                   this.publish({ phase: 'ready', manualPrepared: false, sequence: 0, failureCode: null, error: failureMessage(error),
-                    ...(action === 'switch-profile' && !reply.profile ? { profile: null, profileObservedAt: null } : {}) });
+                    ...(!reply.profile || reply.profileUnavailable ? { profile: null, profileObservedAt: null } : {}) });
                 }
               }
             }
-          } catch (recoveryError) { failure = recoveryError; await this.fail(epoch, recoveryError); }
+          } catch (recoveryError) {
+            const preemptedOnSameConnection = !ownsAction()
+              && this.verifiedConnection === connection
+              && (this.pendingForceStopConnection === connection || this.interruptOpSeq > startRecoveryInterruptSeq);
+            const escalated = !interruptProvedRelease ? { code: 'stop_unconfirmed' } : recoveryError;
+            if (!interruptProvedRelease && !preemptedOnSameConnection && this.valid(epoch)) {
+              this.recordStopFailure(connection, targetKey, cleanupStopSeq);
+            }
+            failure = escalated;
+            await this.fail(epoch, escalated);
+          }
         } else await this.fail(epoch, error);
         const code = failure && typeof failure === 'object' && 'code' in failure
           && typeof failure.code === 'string' && failureCodes.has(failure.code) ? failure.code : 'unknown';
         throw Object.assign(new Error(failureMessage(failure)), { code });
       }
       if (heldOwnLease && this.valid(epoch) && this.sessionId === id && this.pendingAction === request) {
-        await this.transport.interrupt(id).catch(() => undefined);
-        if (this.valid(epoch) && this.pendingAction === request) {
-          this.publish({ leaseActive: false, leaseOwnerMatched: false, phase: 'ready' });
+        const releaseOutcome = await this.releaseHeldLeaseOrFail(epoch, id, request, connection, targetKey);
+        if (releaseOutcome.outcome === 'stop_unconfirmed') {
+          throw Object.assign(new Error(STOP_UNCONFIRMED_MESSAGE), { code: 'stop_unconfirmed' });
+        }
+        if (releaseOutcome.outcome === 'released') {
+          this.applyVerifiedLeaseRelease(epoch, id, request, releaseOutcome.reply, true);
         }
       }
       throw error;
@@ -1365,14 +2154,16 @@ export class BrainstemControlSession {
     if (!this.valid(epoch) || this.sessionId !== id) return;
     this.resetInput();
     this.authorityTouched = false;
-    this.busy = false;
+    if (this.pendingAction === null) {
+      this.busy = false;
+    }
     this.acquiring = false;
     this.inputBusy = false;
     const nextStatus = this.state.status
       ? { ...this.state.status, owner: 'yunzhuo' as const, grpcLeaseActive: false }
       : null;
     this.publish({
-      phase: 'ready',
+      phase: this.pendingAction ? 'operating' : 'ready',
       leaseActive: false,
       leaseOwnerMatched: false,
       manualPrepared: false,
@@ -1382,14 +2173,14 @@ export class BrainstemControlSession {
       failureCode: null,
     });
     queueMicrotask(() => {
-      if (this.valid(epoch) && this.sessionId === id) {
+      if (this.valid(epoch) && this.sessionId === id && this.pendingAction === null) {
         void this.refresh();
       }
     });
   }
 
   async acquire(): Promise<void> {
-    if (this.busy || this.acquirePending !== null) return;
+    if (this.busy || this.pendingAction !== null || this.acquirePending !== null) return;
     const epoch = this.epoch; const id = this.sessionId;
     const pendingToken = {};
     this.acquirePending = pendingToken;
@@ -1398,16 +2189,28 @@ export class BrainstemControlSession {
         if (this.readDone) await this.readDone;
         if (this.inputDone) await this.inputDone;
         if (this.auxPending.size > 0) await this.waitForAuxReads();
-        if (!id || !this.valid(epoch) || this.sessionId !== id || this.busy) return;
+        if (!id || !this.valid(epoch) || this.sessionId !== id || this.busy || this.pendingAction !== null) return;
       }
     } finally {
       if (this.acquirePending === pendingToken) this.acquirePending = null;
     }
-    if (!id || !this.valid(epoch) || this.sessionId !== id || this.busy || !this.canAcquire) return;
+    if (!id || !this.valid(epoch) || this.sessionId !== id || this.busy || this.pendingAction !== null || !this.canAcquire) return;
     this.busy = true; this.acquiring = true;
     this.publish({ phase: 'operating' });
     try {
-      if (!this.valid(epoch) || this.sessionId !== id) return;
+      // If a synchronous subscriber preempted this acquire (e.g. emergencyStop/disconnect),
+      // never overwrite the newer operation's busy flag or publish stale ready state.
+      if (!this.valid(epoch) || this.sessionId !== id || !this.acquiring) {
+        return;
+      }
+      // Re-verify fatal/session gates after synchronous publish subscribers run.
+      if (!this.allowed() || !this.fresh()
+        || this.state.status?.criticalMotorFault || this.isExternalFatalMotorFault()) {
+        this.busy = false;
+        this.acquiring = false;
+        this.publish({ phase: 'ready', manualPrepared: false });
+        return;
+      }
       this.authorityTouched = true;
       const reply = await this.transport.acquire(id);
       if (!this.valid(epoch)) return;
@@ -1566,68 +2369,336 @@ export class BrainstemControlSession {
 
   interrupt(force = false): Promise<void> {
     const pending = this.interrupting;
-    if (pending && pending.id === this.sessionId && pending.epoch === this.epoch && (!force || pending.force)) return pending.promise;
-    const promise = this.performInterrupt(force);
-    const request = { id: this.sessionId, epoch: this.epoch, force, promise };
-    this.interrupting = request;
-    const clear = () => { if (this.interrupting === request) this.interrupting = null; };
-    void promise.then(clear, clear);
-    return promise;
+    if (
+      pending
+      && pending.active
+      && pending.id === this.sessionId
+      && pending.epoch === this.epoch
+      && pending.connection === this.verifiedConnection
+    ) {
+      if (!force) return pending.promise;
+      if (pending.force) {
+        // Bind a follow-up emergency-stop press strictly to the original (id, epoch, connection)
+        // so it executes before retiring a failed attempt on the same session and can NEVER fire
+        // on a replacement session after disconnect/reconnect.
+        if (pending.retry) return pending.retry.promise;
+        let resolveRetry: () => void = () => {};
+        let rejectRetry: (error: unknown) => void = () => {};
+        const retryPromise = new Promise<void>((resolve, reject) => {
+          resolveRetry = resolve;
+          rejectRetry = reject;
+        });
+        pending.retry = { promise: retryPromise, resolve: resolveRetry, reject: rejectRetry };
+        return retryPromise;
+      }
+    }
+    let resolveOuter: () => void = () => {};
+    let rejectOuter: (error: unknown) => void = () => {};
+    const outerPromise = new Promise<void>((resolve, reject) => {
+      resolveOuter = resolve;
+      rejectOuter = reject;
+    });
+    const request: NonNullable<BrainstemControlSession['interrupting']> = {
+      id: this.sessionId,
+      epoch: this.epoch,
+      connection: this.verifiedConnection,
+      force,
+      active: false,
+      promise: outerPromise,
+      retry: null,
+    };
+    const promise = this.performInterrupt(force, request);
+    void promise.then(resolveOuter, rejectOuter);
+    if (request.active) {
+      this.interrupting = request;
+      const clear = () => { if (this.interrupting === request) this.interrupting = null; };
+      void outerPromise.then(clear, clear);
+    } else if (this.interrupting === request) {
+      this.interrupting = null;
+    }
+    return outerPromise;
   }
 
-  private async performInterrupt(force = false): Promise<void> {
+  private async performInterrupt(
+    force = false,
+    request?: NonNullable<BrainstemControlSession['interrupting']>,
+  ): Promise<void> {
     const id = this.sessionId;
     if (this.retired) return;
     if (!id) {
       if (this.state.error) throw new Error(this.state.error);
       return;
     }
-    const nativeMayHoldLease = force || this.state.leaseActive || this.acquiring || this.inputBusy || this.moving || this.pendingAction !== null;
+    const hadConfirmedLocalLease = this.state.leaseActive && this.state.leaseOwnerMatched
+      && (this.state.status?.owner === 'grpc' || this.state.status?.grpcLeaseActive === true);
+    const hadLocalHold = hadConfirmedLocalLease || this.state.leaseActive || this.state.leaseOwnerMatched
+      || this.acquiring || this.inputBusy || this.moving;
+    const nativeMayHoldLease = force || hadLocalHold || this.pendingAction !== null;
     if (!nativeMayHoldLease && !this.state.manualPrepared) return;
     const connection = this.verifiedConnection;
+    const targetKey = this.currentTargetKey;
     // Rotate before cancellation so a late Acquire/ACK or queued recovery command can never re-arm UI.
     const epoch = ++this.epoch; this.recoveryGeneration += 1; this.busy = true; this.pendingAction = null; this.reading = false; this.inputBusy = false;
-    this.resetInput(); this.acquiring = false; this.publish({ leaseActive: false, manualPrepared: false, phase: 'operating' });
-    if (!nativeMayHoldLease) { this.busy = false; this.publish({ phase: 'ready' }); return; }
-    if (force) this.pendingForceStopConnection = connection;
-    try {
-      const reply = await (force && this.transport.emergencyStop
-        ? this.transport.emergencyStop(id)
-        : this.transport.interrupt(id));
-      if (force && this.pendingForceStopConnection === connection) {
-        this.pendingForceStopConnection = null;
+    this.resetInput(); this.acquiring = false;
+    const myInterruptSeq = ++this.interruptOpSeq;
+    const preAllocatedStopSeq = ++this.stopEventSeq;
+    if (nativeMayHoldLease && request) {
+      request.id = id;
+      request.epoch = epoch;
+      request.connection = connection;
+      request.active = true;
+      this.interrupting = request;
+    }
+    if (force) {
+      // Register in-flight forced E-Stop BEFORE publish('operating') so a re-entrant synchronous
+      // subscriber calling disconnect() latches stop_unconfirmed and dispatches stop before close().
+      this.pendingForceStopConnection = connection;
+      this.pendingForceStopSeq = preAllocatedStopSeq;
+      this.pendingForceStopDispatched = false;
+      this.pendingForceStopHadConfirmedLease = hadConfirmedLocalLease;
+    }
+    const closeRegistration = () => {
+      if (request) {
+        request.active = false;
+        if (this.interrupting === request) this.interrupting = null;
       }
-      if (this.valid(epoch)) {
-        if (reply?.leaseActive || reply?.leaseOwnerMatched) throw { code: 'stop_unconfirmed' };
-        this.authorityTouched = false;
+    };
+    this.publish({ leaseActive: false, manualPrepared: false, phase: 'operating' });
+    if (!nativeMayHoldLease) {
+      if (this.valid(epoch) && this.sessionId === id && this.verifiedConnection === connection) {
         this.busy = false;
-        if (reply) this.apply({ ...reply, leaseActive: false });
-        else if (this.fresh() && this.state.status && !this.state.status.grpcLeaseActive) {
-          this.publish({ phase: 'ready', leaseActive: false, leaseOwnerMatched: false, manualPrepared: false });
-        } else {
-          this.publish({ phase: 'ready', status: null, observedAt: null });
-        }
-      } else if (force && (reply?.leaseActive || reply?.leaseOwnerMatched)) {
-        this.recordStopFailure(connection);
+        this.publish({ phase: 'ready' });
       }
-    } catch (error) {
-      if (force && this.pendingForceStopConnection === connection) {
+      return;
+    }
+    if (!this.valid(epoch) || this.sessionId !== id || this.verifiedConnection !== connection) {
+      if (force && this.pendingForceStopConnection === connection && this.pendingForceStopSeq === preAllocatedStopSeq) {
         this.pendingForceStopConnection = null;
+        this.pendingForceStopSeq = null;
+        this.pendingForceStopDispatched = false;
+        this.pendingForceStopHadConfirmedLease = false;
       }
-      if (force && !this.valid(epoch)) {
-        // Lifecycle disconnect/backgrounding advanced epoch before emergencyStop rejected:
-        // preserve the unconfirmed-stop latch so foreground recovery cannot auto-reconnect.
-        this.recordStopFailure(connection);
-      } else {
-        await this.fail(epoch, error);
+      closeRegistration();
+      const abortErr = new Error(failureMessage({ code: 'stop_unconfirmed' }));
+      if (request?.retry) {
+        const staleRetry = request.retry;
+        request.retry = null;
+        staleRetry.reject(abortErr);
       }
-      throw new Error(failureMessage(error));
+      if (force) {
+        this.recordStopFailure(connection, targetKey, preAllocatedStopSeq);
+        throw abortErr;
+      }
+      return;
+    }
+
+    let attemptNumber = 0;
+    let activeDeferred: { resolve: () => void; reject: (error: unknown) => void } | null = null;
+    let firstAttemptError: Error | null = null;
+    let finalUnconfirmed = false;
+    let finalReply: BrainstemControlReply | null | undefined;
+    let lastAttemptError: unknown = null;
+    let lastAttemptStopSeq = 0;
+
+    try {
+      while (true) {
+        attemptNumber += 1;
+        const attemptStopSeq = attemptNumber === 1 && preAllocatedStopSeq > 0 ? preAllocatedStopSeq : ++this.stopEventSeq;
+        lastAttemptStopSeq = attemptStopSeq;
+        let attemptConfirmed = false;
+        let attemptReply: BrainstemControlReply | null | undefined;
+        let attemptError: unknown = null;
+        let transportThrew = false;
+        if (force) {
+          this.pendingForceStopConnection = connection;
+          this.pendingForceStopSeq = attemptStopSeq;
+          this.pendingForceStopDispatched = true;
+          this.pendingForceStopHadConfirmedLease = hadConfirmedLocalLease;
+        }
+        try {
+          const reply = await (force && this.transport.emergencyStop
+            ? this.transport.emergencyStop(id)
+            : this.transport.interrupt(id));
+          attemptReply = reply;
+          if (force) {
+            const forceReplyConfirmed = this.isForceStopReplyConfirmed(reply, hadConfirmedLocalLease);
+            if (!forceReplyConfirmed) {
+              attemptError = { code: 'stop_unconfirmed' };
+            } else {
+              attemptConfirmed = true;
+            }
+          } else {
+            // Normal interrupt on a potentially-leased session requires positive release proof;
+            // a null (status-less) reply must re-read live status to prove release.
+            let released = this.isLeaseReleasedReply(reply);
+            if (!released && reply == null) {
+              if (this.valid(epoch) && this.sessionId === id && this.verifiedConnection === connection) {
+                const verified = await this.transport.read(id);
+                attemptReply = verified;
+                released = this.isLeaseReleasedReply(verified);
+              }
+            }
+            if (!released) {
+              attemptError = { code: 'stop_unconfirmed' };
+            } else {
+              attemptConfirmed = true;
+            }
+          }
+        } catch (error) {
+          transportThrew = true;
+          attemptError = error;
+        } finally {
+          if (force && this.pendingForceStopConnection === connection && this.pendingForceStopSeq === attemptStopSeq) {
+            this.pendingForceStopConnection = null;
+            this.pendingForceStopSeq = null;
+            this.pendingForceStopDispatched = false;
+            this.pendingForceStopHadConfirmedLease = false;
+          }
+        }
+
+        const stillSameConnection = this.valid(epoch) && this.sessionId === id && this.verifiedConnection === connection;
+        if (!stillSameConnection) {
+          closeRegistration();
+          if (!force) {
+            // A normal release superseded by a newer emergencyStop() or interrupt() on the same
+            // connection must NEVER overwrite the newer stop's state or poison stop_unconfirmed.
+            const supersededOnSameConnection = this.verifiedConnection === connection && this.interruptOpSeq > myInterruptSeq;
+            if (!supersededOnSameConnection && !attemptConfirmed && (hadLocalHold || this.authorityTouched)) {
+              this.recordStopFailure(connection, targetKey, attemptStopSeq);
+            }
+            if (transportThrew) throw new Error(failureMessage(attemptError));
+            return;
+          }
+          if (!attemptConfirmed) {
+            this.recordStopFailure(connection, targetKey, attemptStopSeq);
+          } else if (targetKey) {
+            this.clearUnconfirmedStopTarget(targetKey, attemptStopSeq);
+          } else {
+            this.clearCurrentStopUnconfirmedIfCovered(null, attemptStopSeq);
+          }
+          const abortErr = new Error(failureMessage({ code: 'stop_unconfirmed' }));
+          if (activeDeferred) {
+            const pendingDef = activeDeferred;
+            activeDeferred = null;
+            pendingDef.reject(abortErr);
+          }
+          if (request?.retry) {
+            const staleRetry = request.retry;
+            request.retry = null;
+            staleRetry.reject(abortErr);
+          }
+          if (attemptNumber === 1) {
+            if (!attemptConfirmed) throw abortErr;
+            return;
+          }
+          if (firstAttemptError) throw firstAttemptError;
+          return;
+        }
+
+        if (attemptConfirmed) {
+          finalUnconfirmed = false;
+          finalReply = attemptReply;
+          lastAttemptError = null;
+          if (force) {
+            if (targetKey) {
+              this.clearUnconfirmedStopTarget(targetKey, attemptStopSeq);
+            } else {
+              this.clearCurrentStopUnconfirmedIfCovered(null, attemptStopSeq);
+            }
+          }
+          if (activeDeferred) {
+            const pendingDef = activeDeferred;
+            activeDeferred = null;
+            pendingDef.resolve();
+          }
+        } else {
+          finalUnconfirmed = true;
+          finalReply = undefined;
+          lastAttemptError = attemptError;
+          const errObj = force
+            ? new Error(failureMessage({ code: 'stop_unconfirmed' }))
+            : new Error(failureMessage(attemptError));
+          if (attemptNumber === 1) firstAttemptError = errObj;
+          if (activeDeferred) {
+            const pendingDef = activeDeferred;
+            activeDeferred = null;
+            pendingDef.reject(errObj);
+          }
+        }
+
+        // If another explicit emergencyStop() arrived while this RPC was in-flight on the SAME
+        // session/connection, execute it independently BEFORE failing/retiring this session.
+        if (force && request?.retry) {
+          const nextRetry = request.retry;
+          request.retry = null;
+          activeDeferred = nextRetry;
+          continue;
+        }
+
+        // Synchronously close the retry entry BEFORE apply()/publish()/fail() notifies subscribers
+        // so re-entrant emergencyStop() calls start a fresh request instead of hanging as orphans.
+        closeRegistration();
+
+        if (!finalUnconfirmed) {
+          this.authorityTouched = false;
+          this.busy = false;
+          if (finalReply) this.apply({ ...finalReply, leaseActive: false });
+          else if (this.fresh() && this.state.status && !this.state.status.grpcLeaseActive) {
+            this.publish({ phase: 'ready', leaseActive: false, leaseOwnerMatched: false, manualPrepared: false });
+          } else {
+            this.publish({ phase: 'ready', status: null, observedAt: null });
+          }
+          if (firstAttemptError) throw firstAttemptError;
+          return;
+        }
+
+        if (force || (lastAttemptError && typeof lastAttemptError === 'object' && 'code' in lastAttemptError && lastAttemptError.code === 'stop_unconfirmed')) {
+          // Any failed/unconfirmed stop or unverified release leaves stop_unconfirmed latched.
+          this.recordStopFailure(connection, targetKey, lastAttemptStopSeq);
+          await this.fail(epoch, { code: 'stop_unconfirmed' });
+          throw firstAttemptError ?? new Error(failureMessage({ code: 'stop_unconfirmed' }));
+        }
+        await this.fail(epoch, lastAttemptError);
+        throw firstAttemptError ?? new Error(failureMessage(lastAttemptError));
+      }
+    } finally {
+      closeRegistration();
+      const orphanErr = new Error(failureMessage({ code: 'stop_unconfirmed' }));
+      if (activeDeferred) {
+        const pendingDef = activeDeferred;
+        activeDeferred = null;
+        pendingDef.reject(orphanErr);
+      }
+      if (request?.retry) {
+        const staleRetry = request.retry;
+        request.retry = null;
+        staleRetry.reject(orphanErr);
+      }
     }
   }
 
   async disconnect(): Promise<void> {
     const id = this.sessionId; const connection = this.verifiedConnection;
+    const targetKey = this.currentTargetKey;
     const forceStopInFlight = this.pendingForceStopConnection === connection;
+    const forceStopSeq = forceStopInFlight ? this.pendingForceStopSeq : null;
+    const forceStopNeedsDispatch = forceStopInFlight && !this.pendingForceStopDispatched;
+    const forceStopHadConfirmedLease = forceStopInFlight && this.pendingForceStopHadConfirmedLease;
+    if (forceStopInFlight) {
+      this.pendingForceStopConnection = null;
+      this.pendingForceStopSeq = null;
+      this.pendingForceStopDispatched = false;
+      this.pendingForceStopHadConfirmedLease = false;
+    }
+    if (this.interrupting && this.interrupting.connection === connection) {
+      this.interrupting.active = false;
+      if (this.interrupting.retry) {
+        const staleRetry = this.interrupting.retry;
+        this.interrupting.retry = null;
+        staleRetry.reject(new Error(failureMessage({ code: 'stop_unconfirmed' })));
+      }
+      this.interrupting = null;
+    }
     this.stopRecoveryHeartbeat();
     this.measuredLatencyMs = null;
     this.currentSpeedMode = null;
@@ -1643,19 +2714,38 @@ export class BrainstemControlSession {
     this.releaseImu();
     this.releaseHistory();
     const authorityTouched = this.authorityTouched;
+    const cleanupStopSeq = id && authorityTouched && !forceStopInFlight ? ++this.stopEventSeq : 0;
+    const forceStopSeqForCleanup = forceStopInFlight ? (forceStopSeq ?? ++this.stopEventSeq) : 0;
     if (forceStopInFlight) {
-      this.stopUnconfirmed = true;
+      this.latchCurrentStopUnconfirmed(connection, targetKey, forceStopSeqForCleanup);
+      this.markUnconfirmedStopTarget(targetKey, forceStopSeqForCleanup);
     }
     this.busy = false; this.pendingAction = null; this.reading = false; this.inputBusy = false; this.acquiring = false; this.resetInput();
     this.settling++;
     this.publish({ ...initial(), ...(this.stopUnconfirmed ? { phase: 'error' as const, failureCode: 'stop_unconfirmed', error: STOP_UNCONFIRMED_MESSAGE } : {}) });
     try {
       if (id) {
-        // Native lifecycle already retires untouched status channels; only mutations need a stop receipt.
-        if (authorityTouched && !forceStopInFlight) await this.transport.interrupt(id).catch(() => this.recordStopFailure(connection));
+        // Registered forced stop that had not yet hit the wire gets dispatched BEFORE close(id);
+        // otherwise retire touched sessions with positive release verification before close(id).
+        if (forceStopNeedsDispatch) {
+          const stopReply = await (this.transport.emergencyStop
+            ? this.transport.emergencyStop(id)
+            : this.transport.interrupt(id)).catch(() => undefined);
+          if (this.isForceStopReplyConfirmed(stopReply, forceStopHadConfirmedLease)) {
+            if (targetKey) {
+              this.clearUnconfirmedStopTarget(targetKey, forceStopSeqForCleanup);
+            } else {
+              this.clearCurrentStopUnconfirmedIfCovered(null, forceStopSeqForCleanup);
+            }
+          }
+        } else if (authorityTouched && !forceStopInFlight) {
+          await this.interruptAndVerifyCleanup(id, connection, targetKey, cleanupStopSeq);
+        }
         await this.transport.close(id).catch(() => undefined);
       }
-    } finally { this.settling--; }
+    } finally {
+      this.finishSettling();
+    }
   }
   dispose() { this.retired = true; this.listeners.clear(); void this.disconnect(); }
 

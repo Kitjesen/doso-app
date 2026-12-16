@@ -13,6 +13,7 @@ type NativeInput = {
   getStatus(): G20NativeState;
   getLatestObservation?(requestId: string): unknown;
   isSampleFresh(generation: number, sequence: number): boolean;
+  checkSampleFreshness?(generation: number, sequence: number): 'fresh' | 'superseded' | 'stale';
   captureInputFence(): number | null;
   addListener(event: string, listener: (event: unknown) => void): Subscription;
 };
@@ -37,6 +38,19 @@ export const g20Input = {
   stop() { return native?.stop().catch(() => undefined); },
   isFresh(generation: number, sequence: number) {
     try { return this.available && native!.isSampleFresh(generation, sequence) === true; } catch { return false; }
+  },
+  checkFreshness(generation: number, sequence: number): 'fresh' | 'superseded' | 'stale' {
+    try {
+      if (!this.available) return 'stale';
+      if (typeof native?.checkSampleFreshness === 'function') {
+        const res = native.checkSampleFreshness(generation, sequence);
+        if (res === 'fresh' || res === 'superseded' || res === 'stale') return res;
+        return 'stale';
+      }
+      return native!.isSampleFresh(generation, sequence) === true ? 'fresh' : 'stale';
+    } catch {
+      return 'stale';
+    }
   },
   captureFence(): number | null {
     try {

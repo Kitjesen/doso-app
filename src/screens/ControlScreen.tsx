@@ -19,6 +19,10 @@ import { useLingtuControl, type LingtuEstopOutcome } from '../features/control/u
 import { useLingtuNavigation } from '../features/control/useLingtuNavigation';
 import { useRobotVoiceChat } from '../features/control/useRobotVoiceChat';
 import { clampBodyHeightM, clampSpeedLimitPercent, collectHudFaults, DEFAULT_THUNDER_GESTURES, projectHudGestures, scaleControlVector, type HudBodyHeightState, type HudCameraPosition, type HudForwardDirection, type HudGestureCategoryId, type HudGestureInput, type HudHeadlightMode, type HudJointModuleKind, type HudLeftCategory, type HudLegId } from '../components/controlHudModel';
+import { computeObservedDeviceJointMask, extractComponentIndices, FaultDismissTracker, hasFatalRobotFault, JointFaultLatch, parseEncodableJointIndex } from '../features/control/robotFaultDictionary';
+import type { LiveBrainstemMotorTelemetryState } from '../features/control/useBrainstemTelemetry';
+import { matchRobotHotspot } from '../features/robot-lifecycle/robotHotspotRules';
+import { deriveRobotControlCapabilities, type DerivedControlCapabilities } from '../features/control/robotControlReadiness';
 import { triggerControlHaptic } from '../utils/haptics';
 import { Ionicons } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
@@ -47,13 +51,8 @@ import { type ReactNode, type RefObject, useCallback, useEffect, useMemo, useRef
 import { Alert, AppState, type ImageSourcePropType, type LayoutChangeEvent, LayoutAnimation, Platform, Pressable, ScrollView, StyleSheet, useWindowDimensions, View } from 'react-native';
 
 function animateHudFold() {
-  try {
-    if (Platform?.OS !== 'web' && typeof LayoutAnimation?.configureNext === 'function' && LayoutAnimation?.Presets?.easeInEaseOut) {
-      LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
-    }
-  } catch {
-    // Headless test stub without native LayoutAnimation presets.
-  }
+  // Global LayoutAnimation.configureNext animates unrelated overlays/modals on Android Fabric
+  // (causing Settings & Firmware cards to jump during telemetry ticks); keep dock fold instantaneous.
 }
 import { SafeAreaView } from 'react-native-safe-area-context';
 
@@ -69,12 +68,12 @@ import { createDefaultJoystickLayoutPreferences, loadJoystickLayoutPreferences, 
 import { G20InputPanel } from '../components/G20InputPanel';
 import { FirmwareHeaderSteps, FirmwareUpdateScreen, type FirmwareWizardStep } from './FirmwareUpdateScreen';
 import type { SafePrepStep } from '../services/directFirmwareOta';
-import { G20IntentGate } from '../features/control/g20InputModel';
+import { G20IntentGate, isG20ButtonMappingReachable, isG20ButtonMappingValid } from '../features/control/g20InputModel';
 import type { G20InputController } from '../features/control/useG20Input';
 import { Text } from '../components/AppText';
 import { getProductAppearance } from '../appearance';
 import type { RobotDiagnosticsDeviceClass, RobotDiagnosticsGateway } from '../features/robot-lifecycle/robotDiagnosticsGateway';
-import { controlTerrainMotionBlock, controlTerrainSwitchBlock, CONTROL_STANCE_OPTIONS, CONTROL_TERRAIN_MODE_OPTIONS, controlOperationLabels, controlOperationStatusLabels, getActiveStance, getAvailableStances, getControlOperationReadiness, getControlPolicyOptions, getControlTerrainModeOptions, getControlTerrainPolicies, getPolicyStance, resolveStanceSwitchTarget, transitionControlOperationState, type ControlActionReadiness, type ControlInputSource, type ControlOperation, type ControlOperationCallbacks, type ControlOperationState, type ControlRuntimeState, type ControlStanceId, type ControlTerrainModeId } from '../features/control/controlOperations';
+import { controlTerrainMotionBlock, controlTerrainSwitchBlock, CONTROL_STANCE_OPTIONS, CONTROL_TERRAIN_MODE_OPTIONS, controlOperationLabels, controlOperationStatusLabels, getActiveStance, getAvailableStances, getControlOperationReadiness, getControlPolicyOptions, getControlTerrainModeOptions, getControlTerrainPolicies, getPolicyStance, resolveStanceSwitchTarget, transitionControlOperationState, type ControlActionReadiness, type ControlInputSource, type ControlJointState, type ControlOperation, type ControlOperationCallbacks, type ControlOperationState, type ControlRuntimeState, type ControlStanceId, type ControlTerrainModeId } from '../features/control/controlOperations';
 import { getBrainstemIntegrationReadiness, type BrainstemIntegrationReadiness } from '../services/brainstemIntegrationReadiness';
 import { playNativeFeedbackTone, setControlNavigationHidden, speakNativeVoiceText } from '../services/brainstemGrpc';
 import { useAppTheme } from '../theme';
@@ -118,6 +117,7 @@ type Props = {
   inputSource?: ControlInputSource;
   physicalInputAvailable?: boolean;
   g20Controller?: G20InputController;
+  autoSelectPhysical?: boolean;
   connected: boolean;
   directConnection?: Readonly<{ endpointLabel: string; fresh: boolean; summary: string }>;
   diagnosticsDeviceClass: RobotDiagnosticsDeviceClass;
@@ -134,7 +134,13 @@ type Props = {
   onOpenWorkspaceSettings?: () => void;
   onOpenFirmwareUpdate?: () => void;
   firmwareUpdateHost?: string | null;
-  onEnterFirmwareSafeState?: (onStep?: (step: SafePrepStep) => void, expectedHost?: string | null) => Promise<void>;
+  firmwareConnectionEpoch?: number | null;
+  onEnterFirmwareSafeState?: (
+    onStep?: (step: SafePrepStep) => void,
+    expectedHost?: string | null,
+    expectedDeviceId?: string | null,
+    expectedConnectionEpoch?: number | null,
+  ) => Promise<void>;
   firmwareUpdateBadge?: string | null;
   mapContent?: ReactNode;
   video?: ControlVideoPresentation;
@@ -178,6 +184,12 @@ type Props = {
   onListGestures?: () => Promise<readonly Readonly<{ name: string; description: string; durationMs: number }>[]>;
   operationStates?: Partial<Record<ControlOperation, ControlOperationState>>;
   operationTargetKey?: string;
+  /** Stable hardware identity (deviceId / hotspot SSID) for scoping fault dismissals across shared IPs. */
+  faultDeviceKey?: string;
+  /** Shared per-joint fatal/non-clearable fault latch owned by App connection session. */
+  jointFaultLatch?: JointFaultLatch;
+  /** Synchronous live motor-telemetry state getter for pre-commit dispatch boundaries. */
+  getLiveMotorTelemetryState?: () => LiveBrainstemMotorTelemetryState;
   onInputSourceChange?: (source: ControlInputSource) => void;
   onDelegatedAvoidChange?: (active: boolean) => void;
   onNotifications?: () => void;
@@ -244,11 +256,19 @@ type OperationConfirmation = Readonly<{ action: ControlOperation; policyId?: str
 
 type RecoveryProp = NonNullable<Props['recovery']> | null | undefined;
 
+function parseMotorObservedAtMs(value: string | null | undefined): number | null {
+  if (!value) return null;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? ms : null;
+}
+
 function useRecoveryOperator(
   recovery: RecoveryProp,
   runtimeState: ControlRuntimeState | undefined,
   blockedReason: string | null,
   onNotice?: (message: string) => void,
+  fatalBlocked = false,
+  isLiveFatal?: () => boolean,
 ) {
   const [pending, setPending] = useState(false);
   const [starting, setStarting] = useState(false);
@@ -258,6 +278,10 @@ function useRecoveryOperator(
   const autoExitedRef = useRef(false);
   const onNoticeRef = useRef(onNotice);
   onNoticeRef.current = onNotice;
+  const fatalBlockedRef = useRef(fatalBlocked);
+  fatalBlockedRef.current = fatalBlocked;
+  const isLiveFatalRef = useRef(isLiveFatal);
+  isLiveFatalRef.current = isLiveFatal;
   const clearError = useCallback(() => { setError(null); }, []);
   useEffect(() => {
     if (runtimeState?.controlLink !== 'connected') {
@@ -275,13 +299,15 @@ function useRecoveryOperator(
     return () => { clearTimeout(timer); };
   }, [error]);
   const view = presentRobotRecovery({ status: recovery?.status ?? null, profile: recovery?.profile, runtimeState });
-  const beginEnabled = Boolean(recovery) && view.actions.begin.enabled && !blockedReason && !pending && !cancelPending;
+  const effectiveBlockedReason = fatalBlocked ? '存在致命故障' : blockedReason;
+  const beginEnabled = Boolean(recovery) && view.actions.begin.enabled && !effectiveBlockedReason && !pending && !cancelPending;
   const displayReason = !recovery ? null
-    : view.sessionActive ? view.reason
-      : blockedReason && view.actions.begin.enabled ? blockedReason
-        : view.reason;
+    : fatalBlocked ? '存在致命故障'
+      : view.sessionActive ? view.reason
+        : effectiveBlockedReason && view.actions.begin.enabled ? effectiveBlockedReason
+          : view.reason;
   const startRecovery = () => {
-    if (!recovery || pending || cancelPending || !view.actions.begin.enabled || blockedReason) return;
+    if (!recovery || pending || cancelPending || !view.actions.begin.enabled || effectiveBlockedReason || fatalBlockedRef.current || isLiveFatalRef.current?.()) return;
     triggerControlHaptic('confirm');
     const seq = ++startSeqRef.current;
     autoExitedRef.current = false;
@@ -292,6 +318,9 @@ function useRecoveryOperator(
     void beginRobotRecovery(command => {
       if (startSeqRef.current !== seq) {
         return Promise.reject(new Error('已取消摔倒恢复'));
+      }
+      if (fatalBlockedRef.current || isLiveFatalRef.current?.()) {
+        return Promise.reject(new Error('存在致命故障'));
       }
       return recovery.onCommand(command);
     }).catch(caught => {
@@ -328,7 +357,7 @@ function useRecoveryOperator(
       }).finally(() => { setCancelPending(false); });
       return;
     }
-    if (pending || !view.actions[action].enabled) return;
+    if (pending || fatalBlockedRef.current || isLiveFatalRef.current?.() || !view.actions[action].enabled) return;
     triggerControlHaptic('confirm');
     setPending(true);
     setError(null);
@@ -342,16 +371,17 @@ function useRecoveryOperator(
   }, [recovery, cancelPending, starting, pending, view.actions]);
   // Automatically return to normal standing/locomotion as soon as recovery reaches stable-stand.
   useEffect(() => {
-    if (!view.sessionActive || !view.actions.exit.enabled) {
+    if (fatalBlocked || !view.sessionActive || !view.actions.exit.enabled) {
       autoExitedRef.current = false;
       return;
     }
     if (pending || cancelPending || autoExitedRef.current) return;
     autoExitedRef.current = true;
     followUp('exit');
-  }, [view.sessionActive, view.actions.exit.enabled, pending, cancelPending, followUp]);
+  }, [fatalBlocked, view.sessionActive, view.actions.exit.enabled, pending, cancelPending, followUp]);
   return {
     view,
+    fatalBlocked,
     confirming: false,
     pending,
     starting,
@@ -367,16 +397,43 @@ function useRecoveryOperator(
   };
 }
 
+function computeLiveTargetedJointSignature(
+  joints: readonly ControlJointState[] | undefined,
+  jointIds: readonly number[] | undefined,
+): string | null {
+  if (!jointIds || jointIds.length === 0) return null;
+  const deviceJoints = joints?.filter(j => j.source === 'device') ?? [];
+  if (deviceJoints.length === 0) return null;
+  const byIdx = new Map<number, ControlJointState>();
+  for (const j of deviceJoints) {
+    const idx = parseEncodableJointIndex(j.id);
+    if (idx !== null) byIdx.set(idx, j);
+  }
+  const uniqueSorted = [...new Set(jointIds)].sort((a, b) => a - b);
+  const parts: string[] = [];
+  for (const id of uniqueSorted) {
+    const j = byIdx.get(id);
+    if (!j || j.online !== true) return null;
+    const codes = Array.isArray(j.errors)
+      ? [...new Set(j.errors.filter(c => Number.isInteger(c) && c > 0))].sort((a, b) => a - b)
+      : [];
+    if (codes.length === 0) return null;
+    const overtemp = typeof j.temperatureC === 'number' && Number.isFinite(j.temperatureC) && j.temperatureC >= 75;
+    parts.push(`${id}:${codes.join(',')}${overtemp ? ':ot' : ''}`);
+  }
+  return parts.join('|');
+}
+
 export function ControlScreen({
   allowInteractionPreview = false, showPlanning = true, prepareWorkspaceLeaveRef, dismissWorkspaceOverlayRef,
   developmentInput, productionInput, controlSession, onBack,
   batteryPercent, connected, directConnection, robotName, robotType, canUseManualControl,
   canUseRouteMode, canUseTaskMode, manualControlBlockedReason: rawManualControlBlockedReason,
   routeModeBlockedReason, taskModeBlockedReason, mapContent, video, videoSurface, videoPipSurface, videoStream, videoRotation, rearVideo, rearVideoSurface, rearVideoMainSurface, rearVideoStream, rearVideoRotation, mediaCaptureAdapter, onRearCameraActiveChange, defaultDualCameraEnabled = false, settingsSnapshot, safetyLock, videoProbeHost, landscapeDocksExpanded, previewSafeInsets, previewSafeAreaGuides, recovery,
-  onOpenMap, onOpenTasks, onOpenRoutes, onOpenJointStatus, onStatusCardOpenChange, openSettingsSignal, onOpenWorkspaceSettings, onOpenFirmwareUpdate, firmwareUpdateHost, onEnterFirmwareSafeState, firmwareUpdateBadge, onOpenConnection, onOpenConnectionDiagnostics,
+  onOpenMap, onOpenTasks, onOpenRoutes, onOpenJointStatus, onStatusCardOpenChange, openSettingsSignal, onOpenWorkspaceSettings, onOpenFirmwareUpdate, firmwareUpdateHost, firmwareConnectionEpoch, onEnterFirmwareSafeState, firmwareUpdateBadge, onOpenConnection, onOpenConnectionDiagnostics,
   canRecall, recallBlockedReason, onRecall,
-  runtimeState: rawRuntimeState, operationReadiness: rawOperationReadiness, operationCallbacks, onListGestures, operationStates, operationTargetKey, brainstemIntegration,
-  inputSource, physicalInputAvailable = false, g20Controller, onInputSourceChange, onDelegatedAvoidChange, onNotifications,
+  runtimeState: rawRuntimeState, operationReadiness: rawOperationReadiness, operationCallbacks, onListGestures, operationStates, operationTargetKey, faultDeviceKey, jointFaultLatch, getLiveMotorTelemetryState, brainstemIntegration,
+  inputSource, physicalInputAvailable = false, g20Controller, autoSelectPhysical = false, onInputSourceChange, onDelegatedAvoidChange, onNotifications,
   stageDimensions, webStageMode, onToggleWebStageMode, speedMode = null, speedLimit = null, onChangeSpeedMode, onChangeSpeedLimitScale,
   bodyHeight = null, onSetBodyHeightMode, onSetBodyHeight, onRefreshBodyHeight,
   onReconnect, reconnecting = false, hasDedicatedRearCamera, workspaceSettings,
@@ -414,7 +471,8 @@ export function ControlScreen({
   speedLimitRef.current = speedLimitPercent;
   const speedLimitSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const speedLimitSyncInFlightRef = useRef(false);
-  const pendingSpeedLimitScaleRef = useRef<number | null>(null);
+  const speedLimitIntentEpochRef = useRef(0);
+  const pendingSpeedLimitIntentRef = useRef<{ scale: number; epoch: number; targetKey: string } | null>(null);
   const speedLimitRetryCountRef = useRef(0);
   const didSyncSpeedLimitOnConnectRef = useRef(false);
   const initialSpeedSyncTargetPctRef = useRef<number | null>(null);
@@ -422,33 +480,66 @@ export function ControlScreen({
   onChangeSpeedLimitScaleRef.current = onChangeSpeedLimitScale;
   const speedModeRef = useRef(speedMode);
   speedModeRef.current = speedMode;
+  const controlLinkConnectedRef = useRef(controlLinkConnected);
+  controlLinkConnectedRef.current = controlLinkConnected;
+  const speedLimitTargetKey = `${controlLinkConnected ? '1' : '0'}|${operationTargetKey ?? ''}|${firmwareUpdateHost ?? ''}`;
+  const speedLimitTargetKeyRef = useRef(speedLimitTargetKey);
+  if (speedLimitTargetKeyRef.current !== speedLimitTargetKey) {
+    // Synchronously invalidate any queued/retrying speed-limit intent on disconnect or robot switch
+    // so an older robot's retry timer can never push its speed limit onto a newly connected robot.
+    speedLimitTargetKeyRef.current = speedLimitTargetKey;
+    speedLimitIntentEpochRef.current += 1;
+    pendingSpeedLimitIntentRef.current = null;
+    speedLimitRetryCountRef.current = 0;
+    didSyncSpeedLimitOnConnectRef.current = false;
+    initialSpeedSyncTargetPctRef.current = null;
+    if (speedLimitSyncTimerRef.current) {
+      clearTimeout(speedLimitSyncTimerRef.current);
+      speedLimitSyncTimerRef.current = null;
+    }
+  }
   const [controlPrefsLoaded, setControlPrefsLoaded] = useState(false);
-  const flushSpeedLimitScaleSync = useCallback((targetScale: number) => {
+  const flushSpeedLimitScaleSync = useCallback((targetScale: number, intentEpoch: number, targetKey: string) => {
+    const isIntentCurrent = (ep: number, tk: string) => (
+      mountedRef.current
+      && controlLinkConnectedRef.current
+      && speedLimitIntentEpochRef.current === ep
+      && speedLimitTargetKeyRef.current === tk
+      && speedModeRef.current !== 'unsupported'
+    );
     const syncFn = onChangeSpeedLimitScaleRef.current;
-    if (!syncFn || !mountedRef.current || speedModeRef.current === 'unsupported') return;
-    pendingSpeedLimitScaleRef.current = targetScale;
+    if (!syncFn || !isIntentCurrent(intentEpoch, targetKey)) return;
+    pendingSpeedLimitIntentRef.current = { scale: targetScale, epoch: intentEpoch, targetKey };
     if (speedLimitSyncInFlightRef.current) return;
     speedLimitSyncInFlightRef.current = true;
     const drain = async () => {
-      let retryScale: number | null = null;
+      let retryIntent: { scale: number; epoch: number; targetKey: string } | null = null;
       try {
-        while (mountedRef.current && pendingSpeedLimitScaleRef.current !== null) {
-          const nextScale = pendingSpeedLimitScaleRef.current;
-          pendingSpeedLimitScaleRef.current = null;
+        while (mountedRef.current && pendingSpeedLimitIntentRef.current !== null) {
+          const next = pendingSpeedLimitIntentRef.current;
+          pendingSpeedLimitIntentRef.current = null;
+          if (!isIntentCurrent(next.epoch, next.targetKey)) break;
           const fn = onChangeSpeedLimitScaleRef.current;
-          if (!fn || speedModeRef.current === 'unsupported') break;
+          if (!fn) break;
           try {
-            await fn(nextScale);
+            await fn(next.scale);
+            if (!isIntentCurrent(next.epoch, next.targetKey)) break;
             speedLimitRetryCountRef.current = 0;
             if (initialSpeedSyncTargetPctRef.current !== null
-              && Math.abs(nextScale * 100 - initialSpeedSyncTargetPctRef.current) < 1) {
+              && Math.abs(next.scale * 100 - initialSpeedSyncTargetPctRef.current) < 1) {
               initialSpeedSyncTargetPctRef.current = null;
             }
           } catch (caught) {
+            if (!isIntentCurrent(next.epoch, next.targetKey)) break;
             const code = caught && typeof caught === 'object' && 'code' in caught ? String((caught as { code: unknown }).code) : '';
-            if ((code === 'busy' || code === 'precondition') && speedLimitRetryCountRef.current < 8 && pendingSpeedLimitScaleRef.current === null) {
+            if (
+              (code === 'busy' || code === 'precondition')
+              && speedLimitRetryCountRef.current < 8
+              && pendingSpeedLimitIntentRef.current === null
+              && speedLimitSyncTimerRef.current === null
+            ) {
               speedLimitRetryCountRef.current += 1;
-              retryScale = nextScale;
+              retryIntent = next;
               break;
             }
             speedLimitRetryCountRef.current = 0;
@@ -456,12 +547,21 @@ export function ControlScreen({
         }
       } finally {
         speedLimitSyncInFlightRef.current = false;
-        if (retryScale !== null && mountedRef.current && pendingSpeedLimitScaleRef.current === null) {
-          const scaleToRetry = retryScale;
-          if (speedLimitSyncTimerRef.current) clearTimeout(speedLimitSyncTimerRef.current);
+        const newerPending = pendingSpeedLimitIntentRef.current;
+        if (newerPending && isIntentCurrent(newerPending.epoch, newerPending.targetKey)) {
+          flushSpeedLimitScaleSync(newerPending.scale, newerPending.epoch, newerPending.targetKey);
+        } else if (
+          retryIntent !== null
+          && isIntentCurrent(retryIntent.epoch, retryIntent.targetKey)
+          && pendingSpeedLimitIntentRef.current === null
+          && speedLimitSyncTimerRef.current === null
+        ) {
+          const toRetry = retryIntent;
           speedLimitSyncTimerRef.current = setTimeout(() => {
             speedLimitSyncTimerRef.current = null;
-            flushSpeedLimitScaleSync(scaleToRetry);
+            if (isIntentCurrent(toRetry.epoch, toRetry.targetKey)) {
+              flushSpeedLimitScaleSync(toRetry.scale, toRetry.epoch, toRetry.targetKey);
+            }
           }, 250);
         }
       }
@@ -472,14 +572,19 @@ export function ControlScreen({
     initialSpeedSyncTargetPctRef.current = null;
     if (!controlLinkConnected || !onChangeSpeedLimitScaleRef.current || speedModeRef.current === 'unsupported') return;
     const targetScale = clampSpeedLimitPercent(percent) / 100;
+    const intentEpoch = ++speedLimitIntentEpochRef.current;
+    const targetKey = speedLimitTargetKeyRef.current;
+    pendingSpeedLimitIntentRef.current = null;
     speedLimitRetryCountRef.current = 0;
     if (speedLimitSyncTimerRef.current) clearTimeout(speedLimitSyncTimerRef.current);
     speedLimitSyncTimerRef.current = setTimeout(() => {
       speedLimitSyncTimerRef.current = null;
-      flushSpeedLimitScaleSync(targetScale);
+      flushSpeedLimitScaleSync(targetScale, intentEpoch, targetKey);
     }, 80);
   }, [controlLinkConnected, flushSpeedLimitScaleSync]);
   useEffect(() => () => {
+    speedLimitIntentEpochRef.current += 1;
+    pendingSpeedLimitIntentRef.current = null;
     if (speedLimitSyncTimerRef.current) {
       clearTimeout(speedLimitSyncTimerRef.current);
       speedLimitSyncTimerRef.current = null;
@@ -489,8 +594,12 @@ export function ControlScreen({
     if (!controlLinkConnected) {
       didSyncSpeedLimitOnConnectRef.current = false;
       initialSpeedSyncTargetPctRef.current = null;
-      pendingSpeedLimitScaleRef.current = null;
+      pendingSpeedLimitIntentRef.current = null;
       speedLimitRetryCountRef.current = 0;
+      if (speedLimitSyncTimerRef.current) {
+        clearTimeout(speedLimitSyncTimerRef.current);
+        speedLimitSyncTimerRef.current = null;
+      }
       return;
     }
     if (!controlPrefsLoaded || !speedLimit?.serverScaleSupported) return;
@@ -500,7 +609,8 @@ export function ControlScreen({
       didSyncSpeedLimitOnConnectRef.current = true;
       if (localPct < robotPct) {
         initialSpeedSyncTargetPctRef.current = localPct;
-        flushSpeedLimitScaleSync(localPct / 100);
+        const initEpoch = ++speedLimitIntentEpochRef.current;
+        flushSpeedLimitScaleSync(localPct / 100, initEpoch, speedLimitTargetKeyRef.current);
       } else if (robotPct < localPct) {
         setSpeedLimitPercent(robotPct);
         updateControlPrefs({ speedLimitPercent: robotPct });
@@ -511,7 +621,8 @@ export function ControlScreen({
       if (robotPct <= initialSpeedSyncTargetPctRef.current) {
         initialSpeedSyncTargetPctRef.current = null;
       } else if (!speedLimitSyncInFlightRef.current && speedLimitSyncTimerRef.current === null) {
-        flushSpeedLimitScaleSync(initialSpeedSyncTargetPctRef.current / 100);
+        const initEpoch = ++speedLimitIntentEpochRef.current;
+        flushSpeedLimitScaleSync(initialSpeedSyncTargetPctRef.current / 100, initEpoch, speedLimitTargetKeyRef.current);
         return;
       } else {
         return;
@@ -521,7 +632,7 @@ export function ControlScreen({
       setSpeedLimitPercent(robotPct);
       updateControlPrefs({ speedLimitPercent: robotPct });
     }
-  }, [controlLinkConnected, controlPrefsLoaded, speedLimit?.serverScaleSupported, speedLimit?.scale, flushSpeedLimitScaleSync]);
+  }, [controlLinkConnected, speedLimitTargetKey, controlPrefsLoaded, speedLimit?.serverScaleSupported, speedLimit?.scale, flushSpeedLimitScaleSync]);
   const [sensitivityPercent, setSensitivityPercent] = useState(100);
   const sensitivityRef = useRef(100);
   sensitivityRef.current = sensitivityPercent;
@@ -559,6 +670,13 @@ export function ControlScreen({
   const [hudModesExpanded, setHudModesExpanded] = useState(false);
   const [primaryDockExpanded, setPrimaryDockExpanded] = useState(landscapeDocksExpanded !== false);
   const [cameraDockExpanded, setCameraDockExpanded] = useState(landscapeDocksExpanded !== false);
+  const prevLandscapeDocksPropRef = useRef(landscapeDocksExpanded);
+  useEffect(() => {
+    if (landscapeDocksExpanded === true && prevLandscapeDocksPropRef.current === false) {
+      setPrimaryDockExpanded(true);
+    }
+    prevLandscapeDocksPropRef.current = landscapeDocksExpanded;
+  }, [landscapeDocksExpanded]);
   const [confirmingHighSpeed, setConfirmingHighSpeed] = useState(false);
   const [speedModePending, setSpeedModePending] = useState(false);
   const [jointParamsOpen, setJointParamsOpen] = useState(false);
@@ -566,13 +684,20 @@ export function ControlScreen({
   const [jointTempOpen, setJointTempOpen] = useState(false);
   const [tempModuleKind, setTempModuleKind] = useState<HudJointModuleKind>('motor');
   const [faultPanelOpen, setFaultPanelOpen] = useState(false);
+  const [faultDismissRevision, setFaultDismissRevision] = useState(0);
   const [clearFaultConfirming, setClearFaultConfirming] = useState(false);
   const clearFaultConfirmTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const clearFaultConfirmSnapshotRef = useRef<Readonly<{
+    signature: string;
+    jointIds: readonly number[] | undefined;
+    liveJointSignature: string | null;
+  }> | null>(null);
   const resetClearFaultConfirm = useCallback(() => {
     if (clearFaultConfirmTimerRef.current) {
       clearTimeout(clearFaultConfirmTimerRef.current);
       clearFaultConfirmTimerRef.current = null;
     }
+    clearFaultConfirmSnapshotRef.current = null;
     setClearFaultConfirming(false);
   }, []);
   const [statusCardOpen, setStatusCardOpen] = useState(false);
@@ -903,15 +1028,22 @@ export function ControlScreen({
   const [confirmation, setConfirmation] = useState<OperationConfirmation | null>(null);
   const confirmationRef = useRef<OperationConfirmation | null>(null);
   const operationGeneration = useRef(0);
+  const stopRepeatBaseGenRef = useRef<number | null>(null);
+  const stopRepeatHeadGenRef = useRef<number | null>(null);
   const [policySelection, setPolicySelection] = useState<number | null>(null);
   const policySelectionRef = useRef<number | null>(null);
   const submittedPolicyRef = useRef<string | null>(null);
   const inFlightRef = useRef<object | null>(null);
+  const inFlightActionRef = useRef<ControlOperation | 'recall' | null>(null);
+  const getLiveMotorTelemetryStateRef = useRef(getLiveMotorTelemetryState);
+  getLiveMotorTelemetryStateRef.current = getLiveMotorTelemetryState;
   const pendingResultsRef = useRef(new Map<ControlOperation | 'recall', { cancel: () => void; expire: () => void }>());
   const cancelPendingResults = useCallback(() => {
     for (const pending of [...pendingResultsRef.current.values()]) pending.cancel();
   }, []);
   const retireOperationResults = useCallback(() => {
+    clearFaultTargetJointIdsRef.current = undefined;
+    clearFaultTargetMetaRef.current = null;
     for (const pending of [...pendingResultsRef.current.values()]) pending.expire();
   }, []);
   const mountedRef = useRef(true);
@@ -981,11 +1113,25 @@ export function ControlScreen({
   const physicalAvailable = physicalInputAvailable || !!(g20Controller?.state.reading
     && g20Controller.state.sample?.configurationReady === true
     && g20Controller.state.calibrated && !g20Controller.state.calibrating);
+  const stopButtonSetting = g20Controller?.state.buttons.stop
+    ? g20Controller.state.sample?.channelSettings?.find(item => item.channelIndex === g20Controller.state.buttons.stop?.channel)
+    : undefined;
+  const stopButtonReachable = g20Controller?.state.sample?.channelSettings
+    ? isG20ButtonMappingReachable(g20Controller.state.buttons.stop, stopButtonSetting)
+    : isG20ButtonMappingValid(g20Controller?.state.buttons.stop);
+  const physicalAutoEligible = physicalAvailable && (g20Controller
+    ? (typeof g20Controller.state.autoControllable === 'boolean'
+      ? g20Controller.state.autoControllable
+      : stopButtonReachable)
+    : true);
+  const userSelectedTouchRef = useRef(false);
   const setInputSource = useCallback((next: ControlInputSource, options?: { preservePhysicalRestore?: boolean }) => {
     if (next === 'physical' && !physicalAvailable) return;
     if (next === 'physical') {
-      restorePhysicalOnResumeRef.current = true;
+      userSelectedTouchRef.current = false;
+      restorePhysicalOnResumeRef.current = physicalAutoEligible;
     } else if (!options?.preservePhysicalRestore) {
+      userSelectedTouchRef.current = true;
       restorePhysicalOnResumeRef.current = false;
     }
     if (next === selectedSourceRef.current) return;
@@ -1000,7 +1146,7 @@ export function ControlScreen({
     onInputSourceChange?.(next);
     retireOperationResults();
     revokeOperationIntentRef.current?.();
-  }, [onInputSourceChange, physicalAvailable, interruptInput, retireOperationResults]);
+  }, [onInputSourceChange, physicalAvailable, physicalAutoEligible, interruptInput, retireOperationResults]);
   const integration = brainstemIntegration ?? getBrainstemIntegrationReadiness({
     nativeModuleAvailable: false,
     endpointConfigured: Boolean(directConnection?.endpointLabel && directConnection.endpointLabel !== '未连接'),
@@ -1030,6 +1176,8 @@ export function ControlScreen({
     // Revocation is synchronous: an old confirmation/press cannot be resurrected
     // by a later grant, callback replacement or changed device policy catalogue.
     operationGeneration.current++;
+    stopRepeatBaseGenRef.current = null;
+    stopRepeatHeadGenRef.current = null;
     confirmationRef.current = null;
     policySelectionRef.current = null;
   }
@@ -1090,6 +1238,8 @@ export function ControlScreen({
     setPostureMenuOpen(false);
     setConfirmingHighSpeed(false);
     operationGeneration.current++;
+    stopRepeatBaseGenRef.current = null;
+    stopRepeatHeadGenRef.current = null;
     confirmationRef.current = null;
     policySelectionRef.current = null;
     setConfirmation(null);
@@ -1123,18 +1273,16 @@ export function ControlScreen({
         || (bodyHeight?.modeId === submittedPolicyRef.current && bodyHeight.active)
       ),
     );
-    const brainstemStopConfirmed = stopStartedHeldLeaseRef.current
-      ? runtimeState.controlAuthority === 'not-held' && runtimeState.controlOwner !== 'this-device'
-      : (
-        runtimeState.motorState === 'disabled'
-        || runtimeState.fsmState === 'damping'
-        || runtimeState.fsmState === 'grounded'
-        || (
-          runtimeState.controlOwner === 'none'
-          && runtimeState.fsmState !== 'walking'
-          && runtimeState.fsmState !== 'transitioning'
-        )
-      );
+    const brainstemMovingOrTransitioning = runtimeState.fsmState === 'walking' || runtimeState.fsmState === 'transitioning';
+    const brainstemStopConfirmed = !brainstemMovingOrTransitioning && (
+      runtimeState.motorState === 'disabled'
+      || runtimeState.fsmState === 'damping'
+      || runtimeState.fsmState === 'grounded'
+      || (
+        (runtimeState.controlOwner === 'none' || (stopStartedHeldLeaseRef.current && runtimeState.controlOwner === undefined))
+        && (!stopStartedHeldLeaseRef.current || runtimeState.controlAuthority === 'not-held')
+      )
+    );
     const observed: Partial<Record<ControlOperation, boolean>> = {
       stop: brainstemStopConfirmed
         && !lingtuStopPendingRef.current
@@ -1143,7 +1291,80 @@ export function ControlScreen({
       stand: runtimeState.posture === 'standing' || (!standStartedFromWalkingRef.current && runtimeState.fsmState === 'walking'),
       sit: runtimeState.posture === 'sitting',
       enableMotor: runtimeState.motorState === 'enabled', disableMotor: runtimeState.motorState === 'disabled',
-      clearMotorFault: runtimeState.faultStatus === 'clear',
+      clearMotorFault: (() => {
+        const meta = clearFaultTargetMetaRef.current;
+        if (meta) {
+          if (!meta.dispatched || !meta.rpcSettled) return false;
+          if (meta.targetBaseKey !== faultBaseKey) return false;
+          const sameDevice = meta.deviceKey === effectiveFaultDeviceKey
+            || (meta.deviceKeyWasAlias && !faultIdentityIsAliasOrEmpty);
+          if (!sameDevice) return false;
+        }
+        const targeted = meta?.jointIds ?? clearFaultTargetJointIdsRef.current;
+        if (targeted && targeted.length > 0) {
+          // Consume ONLY the producer-accepted, monotonically accepted motor telemetry sample and
+          // verify no subsequent invalid/danger live motor event superseded it.
+          const accepted = acceptedMotorSampleRef.current;
+          if (!meta || !accepted || accepted.version <= meta.submittedMotorVersion) return false;
+          if (runtimeState.motorTelemetryFresh === false || runtimeState.motorTelemetryAccepted === false) return false;
+          const liveLatchNow = activeJointFaultLatchRef.current.snapshot();
+          if (liveLatchNow.hasReceivedDeviceMotorTelemetry && !liveLatchNow.hasCurrentOnlineDeviceMotorTelemetry) {
+            return false;
+          }
+          const isTargetedJointHealthy = (joint: ControlJointState | undefined, jointId: number): boolean => {
+            if (!joint || joint.online !== true) return false;
+            if (joint.fault !== 'clear') return false;
+            if (!Array.isArray(joint.errors) || joint.errors.length > 0) return false;
+            if (typeof joint.temperatureC === 'number' && Number.isFinite(joint.temperatureC) && joint.temperatureC >= 75) {
+              return false;
+            }
+            const idStr = String(jointId);
+            if (liveLatchNow.fatalJointIds.includes(idStr) || liveLatchNow.nonClearableJointIds.includes(idStr)) {
+              return false;
+            }
+            return true;
+          };
+          const liveMotor = getLiveMotorTelemetryStateRef.current?.();
+          if (liveMotor && liveMotor.eventSeq > 0) {
+            if (liveMotor.motorFresh === false || liveMotor.motorAccepted === false) return false;
+            if (liveMotor.commitSeq > (accepted.commitSeq ?? 0)) {
+              const liveDeviceJoints = liveMotor.joints?.filter(j => j.source === 'device') ?? [];
+              if (liveDeviceJoints.length === 0) return false;
+              const liveByIdx = new Map<number, ControlJointState>();
+              for (const j of liveDeviceJoints) {
+                const idx = parseEncodableJointIndex(j.id);
+                if (idx !== null) liveByIdx.set(idx, j);
+              }
+              const liveStillHealthy = targeted.every(jointId => isTargetedJointHealthy(liveByIdx.get(jointId), jointId));
+              if (!liveStillHealthy) return false;
+            }
+          }
+          if (meta.dispatchedStartSeq !== null) {
+            if (accepted.startSeq === null || accepted.startSeq <= meta.dispatchedStartSeq) return false;
+          }
+          if (meta.dispatchedCommitSeq !== null) {
+            if (accepted.commitSeq === null || accepted.commitSeq <= meta.dispatchedCommitSeq) return false;
+          }
+          if (meta.dispatchedObservedAtMs !== null && Number.isFinite(meta.dispatchedObservedAtMs)) {
+            if (accepted.observedAtMs === null) return false;
+            if (meta.dispatchedStartSeq === null && meta.dispatchedCommitSeq === null) {
+              if (accepted.observedAtMs <= meta.dispatchedObservedAtMs) return false;
+            } else if (accepted.observedAtMs < meta.dispatchedObservedAtMs) {
+              return false;
+            }
+          }
+          const deviceJoints = accepted.joints.filter(j => j.source === 'device');
+          if (deviceJoints.length === 0) return false;
+          const byIndex = new Map<number, ControlJointState>();
+          for (const joint of deviceJoints) {
+            const idx = parseEncodableJointIndex(joint.id);
+            if (idx !== null) byIndex.set(idx, joint);
+          }
+          return targeted.every(jointId => isTargetedJointHealthy(byIndex.get(jointId), jointId));
+        }
+        if (meta && motorTelemetryVersionRef.current < meta.submittedMotorVersion) return false;
+        return runtimeState.faultStatus === 'clear';
+      })(),
       switchPolicy: Boolean(policyMatched
         && (runtimeState.posture === 'standing' || runtimeState.posture === 'sitting' || runtimeState.fsmState === 'walking')),
     };
@@ -1226,6 +1447,8 @@ export function ControlScreen({
       }
       cancelPendingResults();
       operationGeneration.current++;
+      stopRepeatBaseGenRef.current = null;
+      stopRepeatHeadGenRef.current = null;
       confirmationRef.current = null;
       policySelectionRef.current = null;
       interruptInput();
@@ -1300,8 +1523,206 @@ export function ControlScreen({
   }, [fullScreenOverlayBlockingMotion, interruptInput, resetControls]);
   const previewControlsEnabled = __DEV__ && allowInteractionPreview && appActive && !leaving;
   const offlinePreview = !connected && runtimeState?.controlLink !== 'connected' && !(__DEV__ && developmentInput?.ready && !productionInput);
+  const faultBaseKey = operationTargetKey || 'default';
+  const faultIdentity = faultDeviceKey?.trim() || '';
+  const faultIdentityIsAliasOrEmpty = !faultIdentity || matchRobotHotspot(faultIdentity) !== null;
+  const effectiveFaultDeviceKey = faultIdentity || faultBaseKey;
+  const faultBaseKeyRef = useRef(faultBaseKey);
+  faultBaseKeyRef.current = faultBaseKey;
+  const effectiveFaultDeviceKeyRef = useRef(effectiveFaultDeviceKey);
+  effectiveFaultDeviceKeyRef.current = effectiveFaultDeviceKey;
+  const faultIdentityIsAliasOrEmptyRef = useRef(faultIdentityIsAliasOrEmpty);
+  faultIdentityIsAliasOrEmptyRef.current = faultIdentityIsAliasOrEmpty;
+  const hasDeviceJointTelemetry = Boolean(runtimeState?.joints?.some(j => j.source === 'device'));
+  const observedDeviceJointMask = useMemo(
+    () => computeObservedDeviceJointMask(runtimeState?.joints),
+    [runtimeState?.joints],
+  );
+  const motorTelemetryVersionRef = useRef(0);
+  const prevMotorBaseKeyRef = useRef(faultBaseKey);
+  const maxObservedMotorSeqRef = useRef(0);
+  const maxObservedMotorStartSeqRef = useRef(0);
+  const maxObservedMotorAtMsRef = useRef(Number.NEGATIVE_INFINITY);
+  const prevDeviceJointsRef = useRef<readonly ControlJointState[] | undefined>(undefined);
+  const prevMotorObservedKeyRef = useRef<string | null>(null);
+  const acceptedMotorSampleRef = useRef<{
+    version: number;
+    startSeq: number | null;
+    commitSeq: number | null;
+    observedAtMs: number | null;
+    joints: readonly ControlJointState[];
+  } | null>(null);
+  if (prevMotorBaseKeyRef.current !== faultBaseKey) {
+    prevMotorBaseKeyRef.current = faultBaseKey;
+    maxObservedMotorSeqRef.current = 0;
+    maxObservedMotorStartSeqRef.current = 0;
+    maxObservedMotorAtMsRef.current = Number.NEGATIVE_INFINITY;
+    prevMotorObservedKeyRef.current = null;
+    prevDeviceJointsRef.current = undefined;
+    acceptedMotorSampleRef.current = null;
+  }
+  const renderMotorSeq = typeof runtimeState?.motorTelemetrySeq === 'number' && Number.isFinite(runtimeState.motorTelemetrySeq)
+    ? runtimeState.motorTelemetrySeq
+    : null;
+  const renderMotorStartSeq = typeof runtimeState?.motorTelemetryStartSeq === 'number' && Number.isFinite(runtimeState.motorTelemetryStartSeq)
+    ? runtimeState.motorTelemetryStartSeq
+    : null;
+  const renderMotorEventSeq = typeof runtimeState?.motorTelemetryEventSeq === 'number' && Number.isFinite(runtimeState.motorTelemetryEventSeq)
+    ? runtimeState.motorTelemetryEventSeq
+    : renderMotorSeq;
+  const renderMotorObservedAt = runtimeState?.motorTelemetryObservedAt
+    ?? runtimeState?.joints?.find(j => j.source === 'device' && j.updatedAt)?.updatedAt
+    ?? null;
+  const renderMotorObservedAtMs = parseMotorObservedAtMs(renderMotorObservedAt);
+  const controlJointFaultLatchRef = useRef(new JointFaultLatch());
+  const activeJointFaultLatch = jointFaultLatch ?? controlJointFaultLatchRef.current;
+  const activeJointFaultLatchRef = useRef(activeJointFaultLatch);
+  activeJointFaultLatchRef.current = activeJointFaultLatch;
+  if (!jointFaultLatch) {
+    // Bind session lifetime to the real control connection (`connected`), NOT 1500ms telemetry
+    // staleness (`runtimeState.controlLink`), so transient status expiry never clears a latched
+    // fatal joint fault on the same open session.
+    activeJointFaultLatch.syncSession(
+      Boolean(connected),
+      {
+        baseKey: faultBaseKey,
+        deviceIdentity: faultIdentity,
+        isAliasOrEmpty: faultIdentityIsAliasOrEmpty,
+      },
+    );
+  }
+  const renderLiveMotorState = getLiveMotorTelemetryStateRef.current?.();
+  // Sync render high-water timestamp with producer/latch high-water marks so samples skipped by
+  // React batching cannot let a subsequent time-regressed healthy sample look monotonic.
+  if (
+    typeof renderLiveMotorState?.maxAcceptedObservedAtMs === 'number'
+    && Number.isFinite(renderLiveMotorState.maxAcceptedObservedAtMs)
+    && renderLiveMotorState.maxAcceptedObservedAtMs > maxObservedMotorAtMsRef.current
+  ) {
+    maxObservedMotorAtMsRef.current = renderLiveMotorState.maxAcceptedObservedAtMs;
+  }
+  if (
+    Number.isFinite(activeJointFaultLatch.maxObservedTimestampMs)
+    && activeJointFaultLatch.maxObservedTimestampMs > maxObservedMotorAtMsRef.current
+  ) {
+    maxObservedMotorAtMsRef.current = activeJointFaultLatch.maxObservedTimestampMs;
+  }
+  const liveMotorUntrusted = Boolean(
+    renderLiveMotorState
+    && renderLiveMotorState.eventSeq > 0
+    && (renderLiveMotorState.motorFresh === false || renderLiveMotorState.motorAccepted === false)
+    && (renderMotorSeq === null || renderLiveMotorState.commitSeq >= renderMotorSeq),
+  );
+  const renderMotorTrustOk = runtimeState?.motorTelemetryFresh !== false
+    && runtimeState?.motorTelemetryAccepted !== false
+    && !liveMotorUntrusted;
+  if (hasDeviceJointTelemetry && renderMotorTrustOk) {
+    if (renderMotorSeq !== null) {
+      const startNonRegressed = renderMotorStartSeq !== null
+        ? renderMotorStartSeq >= maxObservedMotorStartSeqRef.current
+        : maxObservedMotorStartSeqRef.current === 0;
+      const timeNonRegressed = renderMotorObservedAtMs !== null
+        ? renderMotorObservedAtMs >= maxObservedMotorAtMsRef.current
+        : !Number.isFinite(maxObservedMotorAtMsRef.current);
+      if (renderMotorSeq > maxObservedMotorSeqRef.current && startNonRegressed && timeNonRegressed) {
+        maxObservedMotorSeqRef.current = renderMotorSeq;
+        if (renderMotorStartSeq !== null) maxObservedMotorStartSeqRef.current = renderMotorStartSeq;
+        if (renderMotorObservedAtMs !== null) maxObservedMotorAtMsRef.current = renderMotorObservedAtMs;
+        prevMotorObservedKeyRef.current = `seq:${renderMotorSeq}`;
+        prevDeviceJointsRef.current = runtimeState?.joints;
+        motorTelemetryVersionRef.current += 1;
+        acceptedMotorSampleRef.current = {
+          version: motorTelemetryVersionRef.current,
+          startSeq: renderMotorStartSeq,
+          commitSeq: renderMotorSeq,
+          observedAtMs: renderMotorObservedAtMs,
+          joints: runtimeState!.joints!,
+        };
+      }
+    } else if (renderMotorObservedAtMs !== null) {
+      if (renderMotorObservedAtMs > maxObservedMotorAtMsRef.current) {
+        maxObservedMotorAtMsRef.current = renderMotorObservedAtMs;
+        prevMotorObservedKeyRef.current = `obs:${renderMotorObservedAt}`;
+        prevDeviceJointsRef.current = runtimeState?.joints;
+        motorTelemetryVersionRef.current += 1;
+        acceptedMotorSampleRef.current = {
+          version: motorTelemetryVersionRef.current,
+          startSeq: renderMotorStartSeq,
+          commitSeq: null,
+          observedAtMs: renderMotorObservedAtMs,
+          joints: runtimeState!.joints!,
+        };
+      }
+    } else if (renderMotorObservedAt !== null) {
+      if (renderMotorObservedAt !== prevMotorObservedKeyRef.current) {
+        prevMotorObservedKeyRef.current = renderMotorObservedAt;
+        prevDeviceJointsRef.current = runtimeState?.joints;
+        motorTelemetryVersionRef.current += 1;
+        acceptedMotorSampleRef.current = {
+          version: motorTelemetryVersionRef.current,
+          startSeq: renderMotorStartSeq,
+          commitSeq: null,
+          observedAtMs: null,
+          joints: runtimeState!.joints!,
+        };
+      }
+    } else if (runtimeState?.joints !== prevDeviceJointsRef.current) {
+      prevMotorObservedKeyRef.current = null;
+      prevDeviceJointsRef.current = runtimeState?.joints;
+      motorTelemetryVersionRef.current += 1;
+      acceptedMotorSampleRef.current = {
+        version: motorTelemetryVersionRef.current,
+        startSeq: renderMotorStartSeq,
+        commitSeq: null,
+        observedAtMs: null,
+        joints: runtimeState!.joints!,
+      };
+    }
+  } else if (!hasDeviceJointTelemetry) {
+    acceptedMotorSampleRef.current = null;
+    if (runtimeState?.joints !== prevDeviceJointsRef.current) {
+      prevDeviceJointsRef.current = runtimeState?.joints;
+    }
+  }
+  const renderLatchOptions = {
+    observedAtMs: renderMotorObservedAtMs,
+    allowHealthyClear: renderMotorTrustOk,
+    allowCurrentOnline: renderMotorTrustOk,
+  };
+  const effectiveControlLatchSeq = renderMotorEventSeq !== null
+    ? renderMotorEventSeq
+    : (!renderMotorTrustOk && renderLiveMotorState && renderLiveMotorState.eventSeq > 0
+      ? renderLiveMotorState.eventSeq
+      : null);
+  const jointFaultLatchState = jointFaultLatch
+    ? (effectiveControlLatchSeq !== null
+      ? activeJointFaultLatch.observe(runtimeState?.joints, effectiveControlLatchSeq, renderLatchOptions)
+      : activeJointFaultLatch.observe(runtimeState?.joints, undefined, renderLatchOptions))
+    : activeJointFaultLatch.observe(runtimeState?.joints, undefined, renderLatchOptions);
+  const rawFatalDecodedJointFault = useMemo(
+    () => hasFatalRobotFault(collectHudFaults({ runtimeState, sessionError: null, recoveryError: null })),
+    [runtimeState],
+  );
+  const hasFatalDecodedJointFault = rawFatalDecodedJointFault || jointFaultLatchState.hasFatal;
+  const hasLatchedNonClearableJointFault = jointFaultLatchState.hasNonClearable;
+  const hasFatalDecodedJointFaultRef = useRef(hasFatalDecodedJointFault);
+  hasFatalDecodedJointFaultRef.current = hasFatalDecodedJointFault;
+  const hasLatchedNonClearableJointFaultRef = useRef(hasLatchedNonClearableJointFault);
+  hasLatchedNonClearableJointFaultRef.current = hasLatchedNonClearableJointFault;
+  const prevFatalFaultRef = useRef(false);
+  useEffect(() => {
+    const wasFatal = prevFatalFaultRef.current;
+    prevFatalFaultRef.current = hasFatalDecodedJointFault;
+    if (!wasFatal && hasFatalDecodedJointFault) {
+      setConfirmingHighSpeed(false);
+      g20MotionGate.current.reset();
+      physicalStickActiveRef.current = false;
+      interruptInput();
+      resetControls();
+    }
+  }, [hasFatalDecodedJointFault, interruptInput, resetControls]);
   const controlsEnabled = !offlinePreview && !fullScreenOverlayBlockingMotion && !settingsMenuOpen && !statusCardOpen && !postureMenuOpen && !joystickSettingsOpen && !inputSettingsOpen && !operationInFlight && !visibleConfirmation && !selectingPolicy && (productionInput
-    ? connected && runtimeState?.controlLink !== 'disconnected' && (productionInput.touchReady ?? (canUseManualControl && productionInput.ready)) && appActive && !leaving
+    ? connected && runtimeState?.controlLink !== 'disconnected' && !hasFatalDecodedJointFault && (productionInput.touchReady ?? (canUseManualControl && productionInput.ready)) && appActive && !leaving
     : developmentInput
       ? __DEV__ && developmentInput.ready && appActive && !leaving
       : previewControlsEnabled);
@@ -1310,6 +1731,7 @@ export function ControlScreen({
   const canRequestAutonomousTakeover = Boolean(
     connected
     && runtimeState?.controlLink === 'connected'
+    && !hasFatalDecodedJointFault
     && appActive
     && !leaving
     && !fullScreenOverlayBlockingMotion
@@ -1721,8 +2143,21 @@ export function ControlScreen({
       hudFeedbackTimerRef.current = null;
     }
     const request = {};
+    const prevGeneration = operationGeneration.current;
     const requestGeneration = ++operationGeneration.current;
+    if (action === 'stop') {
+      if (stopRepeatHeadGenRef.current === prevGeneration && stopRepeatBaseGenRef.current !== null) {
+        stopRepeatHeadGenRef.current = requestGeneration;
+      } else {
+        stopRepeatBaseGenRef.current = prevGeneration;
+        stopRepeatHeadGenRef.current = requestGeneration;
+      }
+    } else {
+      stopRepeatBaseGenRef.current = null;
+      stopRepeatHeadGenRef.current = null;
+    }
     inFlightRef.current = request;
+    inFlightActionRef.current = action;
     lastOperationRef.current = action;
     if (action === 'stand') {
       standStartedFromWalkingRef.current = operationContextRef.current.runtimeState?.fsmState === 'walking';
@@ -1742,7 +2177,14 @@ export function ControlScreen({
         if (pendingResultsRef.current.get(action) !== pending) return;
         pending.cancel();
         if (!mountedRef.current) return;
-        if (inFlightRef.current === request) { inFlightRef.current = null; setOperationInFlight(null); }
+        if (inFlightRef.current === request) {
+          inFlightRef.current = null;
+          inFlightActionRef.current = null;
+          setOperationInFlight(null);
+        }
+        if (action === 'clearMotorFault') {
+          clearFaultTargetMetaRef.current = null;
+        }
         setHudFeedbackDismissed(false);
         if (action !== 'recall') setLocalOperationState(action, 'timeout', '结果未确认');
         if (lastOperationRef.current === action) setOperationMessage('结果未确认');
@@ -1753,6 +2195,7 @@ export function ControlScreen({
     const settle = (ok: boolean, error?: unknown) => {
       if (inFlightRef.current !== request || pendingResultsRef.current.get(action) !== pending) return;
       inFlightRef.current = null;
+      inFlightActionRef.current = null;
       if (!mountedRef.current) return;
       setOperationInFlight(null);
       const completesOnAck = action === 'playGesture' || action === 'setZero';
@@ -1789,20 +2232,64 @@ export function ControlScreen({
       settle(false, error);
     }
   }, [resetControls, setLocalOperationState]);
-  const runOperation = useCallback((action: ControlOperation, expectedGeneration: number, policyId?: string, confirmedIntent?: OperationConfirmation, options?: { skipConfirm?: boolean; allowInSettings?: boolean }) => {
-    if (!mountedRef.current || expectedGeneration !== operationGeneration.current) return;
+  const derivedRobotCapabilitiesRef = useRef<DerivedControlCapabilities | null>(null);
+  const clearFaultEligibleForSelfRef = useRef<boolean>(false);
+  const aggregatedHudFaultsRef = useRef<readonly import('../components/controlHudModel').HudFaultItem[]>([]);
+  const clearableFaultJointIdsRef = useRef<readonly number[] | undefined>(undefined);
+  const clearFaultTargetSignatureRef = useRef<string>('');
+  const clearFaultTargetJointIdsRef = useRef<readonly number[] | undefined>(undefined);
+  const clearDispatchTokenSeqRef = useRef(0);
+  const clearFaultTargetMetaRef = useRef<Readonly<{
+    tokenId: number;
+    jointIds: readonly number[] | undefined;
+    submittedMotorVersion: number;
+    dispatchedStartSeq: number | null;
+    dispatchedCommitSeq: number | null;
+    dispatchedObservedAtMs: number | null;
+    dispatched: boolean;
+    rpcSettled: boolean;
+    targetBaseKey: string;
+    deviceKey: string;
+    deviceKeyWasAlias: boolean;
+  }> | null>(null);
+  const runOperation = useCallback((action: ControlOperation, expectedGeneration: number, policyId?: string, confirmedIntent?: OperationConfirmation, options?: { skipConfirm?: boolean; allowInSettings?: boolean; clearFaultJointIds?: readonly number[]; clearFaultSignature?: string; clearFaultLiveJointSignature?: string | null }): boolean => {
+    const validStopRepeat = action === 'stop'
+      && stopRepeatBaseGenRef.current !== null
+      && stopRepeatHeadGenRef.current === operationGeneration.current
+      && expectedGeneration >= stopRepeatBaseGenRef.current
+      && expectedGeneration <= stopRepeatHeadGenRef.current;
+    if (!mountedRef.current || (expectedGeneration !== operationGeneration.current && !validStopRepeat)) return false;
     if (settingsMenuRef.current && !options?.allowInSettings) {
-      if (action !== 'stop') return;
+      if (action !== 'stop') return false;
       closeSettingsMenu();
     }
-    if (action !== 'stop' && (confirmedIntent ? confirmationRef.current !== confirmedIntent : confirmationRef.current !== null)) return;
+    if (action !== 'stop' && (confirmedIntent ? confirmationRef.current !== confirmedIntent : confirmationRef.current !== null)) return false;
     const current = operationContextRef.current;
+    const derivedCaps = derivedRobotCapabilitiesRef.current;
+    const liveLatchSnap = activeJointFaultLatchRef.current.snapshot();
+    const fatalFaultActive = Boolean(derivedCaps?.hasFatalFault || liveLatchSnap.hasFatal);
+    if (
+      fatalFaultActive
+      && (action === 'enableMotor' || action === 'stand' || action === 'sit' || action === 'switchPolicy' || action === 'playGesture')
+    ) {
+      return false;
+    }
+    if (action === 'switchPolicy' && controlTerrainMotionBlock(current.runtimeState) !== null) {
+      return false;
+    }
+    if (
+      action === 'clearMotorFault'
+      && derivedCaps
+      && !derivedCaps.clearFaultAllowed
+    ) {
+      return false;
+    }
     const readiness = getControlOperationReadiness({
       action, readiness: current.operationReadiness, callbacks: current.operationCallbacks,
       runtimeState: current.runtimeState, foreground: current.appActive, leaving: current.leaving,
       inFlight: action === 'stop' ? false : inFlightRef.current !== null, policyId,
     });
-    if (!readiness.ready) return;
+    if (!readiness.ready) return false;
     // Emergency stop preempts a pending confirmation or in-flight posture change.
     // The native interrupt is allowed while another RPC is busy.
     if (action === 'stop' && !confirmedIntent) {
@@ -1813,6 +2300,7 @@ export function ControlScreen({
       for (const pending of [...pendingResultsRef.current.values()]) pending.cancel();
       if (inFlightRef.current !== null) {
         inFlightRef.current = null;
+        inFlightActionRef.current = null;
         setOperationInFlight(null);
       }
     }
@@ -1824,16 +2312,16 @@ export function ControlScreen({
         action, readiness: latest.operationReadiness, callbacks: latest.operationCallbacks,
         runtimeState: latest.runtimeState, foreground: latest.appActive, leaving: latest.leaving, inFlight: inFlightRef.current !== null, policyId
       });
-      if (expectedGeneration !== operationGeneration.current || !recheck.ready) return;
+      if (expectedGeneration !== operationGeneration.current || !recheck.ready) return false;
     }
-    if (policySelectionRef.current !== null && (action !== 'switchPolicy' || policyId === undefined)) return;
+    if (policySelectionRef.current !== null && (action !== 'switchPolicy' || policyId === undefined)) return false;
     if (action === 'switchPolicy' && !confirmedIntent) {
       if (policyId === undefined) {
         policySelectionRef.current = expectedGeneration;
         setPolicySelection(expectedGeneration);
-        return;
+        return true;
       }
-      if (policySelectionRef.current !== null && policySelectionRef.current !== expectedGeneration) return;
+      if (policySelectionRef.current !== null && policySelectionRef.current !== expectedGeneration) return false;
       policySelectionRef.current = null;
       setPolicySelection(null);
     }
@@ -1850,7 +2338,7 @@ export function ControlScreen({
         };
         confirmationRef.current = intent;
         setConfirmation(intent);
-        return;
+        return true;
       }
       confirmationRef.current = null;
       setConfirmation(null);
@@ -1904,6 +2392,52 @@ export function ControlScreen({
     ) {
       triggerControlHaptic('confirm');
     }
+    const capturedClearJointIds = action === 'clearMotorFault'
+      ? (options && 'clearFaultJointIds' in options ? options.clearFaultJointIds : clearableFaultJointIdsRef.current)
+      : undefined;
+    const expectedClearSignature = action === 'clearMotorFault'
+      ? (options?.clearFaultSignature ?? clearFaultTargetSignatureRef.current)
+      : '';
+    const expectedLiveJointSignature = action === 'clearMotorFault'
+      ? (options && 'clearFaultLiveJointSignature' in options
+        ? (options.clearFaultLiveJointSignature ?? null)
+        : computeLiveTargetedJointSignature(current.runtimeState?.joints, capturedClearJointIds))
+      : null;
+    const clearTokenId = action === 'clearMotorFault' ? ++clearDispatchTokenSeqRef.current : 0;
+    const clearDispatchToken = action === 'clearMotorFault' ? {
+      tokenId: clearTokenId,
+      jointIds: capturedClearJointIds,
+      submittedMotorVersion: Number.POSITIVE_INFINITY,
+      dispatchedStartSeq: null as number | null,
+      dispatchedCommitSeq: null as number | null,
+      dispatchedObservedAtMs: null as number | null,
+      dispatched: false,
+      rpcSettled: false,
+      targetBaseKey: faultBaseKeyRef.current,
+      deviceKey: effectiveFaultDeviceKeyRef.current,
+      deviceKeyWasAlias: faultIdentityIsAliasOrEmptyRef.current,
+    } : null;
+    if (action === 'clearMotorFault' && clearDispatchToken) {
+      if (capturedClearJointIds === undefined && (clearableFaultJointIdsRef.current !== undefined
+        || hasFatalDecodedJointFaultRef.current || hasLatchedNonClearableJointFaultRef.current
+        || liveLatchSnap.hasFatal || liveLatchSnap.hasNonClearable)) {
+        return false;
+      }
+      if (capturedClearJointIds !== undefined) {
+        if (expectedLiveJointSignature === null) return false;
+        const blockedIds = new Set([...liveLatchSnap.fatalJointIds, ...liveLatchSnap.nonClearableJointIds]);
+        if (capturedClearJointIds.some(id => blockedIds.has(String(id)))) {
+          return false;
+        }
+        const liveMotorNow = getLiveMotorTelemetryStateRef.current?.();
+        if (liveMotorNow && liveMotorNow.eventSeq > 0) {
+          const currentLiveSig = computeLiveTargetedJointSignature(liveMotorNow.joints, capturedClearJointIds);
+          if (currentLiveSig !== expectedLiveJointSignature) return false;
+        }
+      }
+      clearFaultTargetJointIdsRef.current = capturedClearJointIds;
+      clearFaultTargetMetaRef.current = clearDispatchToken;
+    }
     startOperation(action, () => {
       const latest = operationContextRef.current;
       const recheck = getControlOperationReadiness({
@@ -1911,12 +2445,214 @@ export function ControlScreen({
         runtimeState: latest.runtimeState, foreground: latest.appActive, leaving: latest.leaving, inFlight: false, policyId
       });
       if (!recheck.ready || latest.operationCallbacks?.[action] !== expectedCallback) throw Error('Operation authorization changed');
+      if (action === 'clearMotorFault') {
+        const authorizeBeforeDispatch = (): boolean => {
+          const live = operationContextRef.current;
+          if (!mountedRef.current || !live.appActive || live.leaving) return false;
+          // Refuse dispatch once this operation has timed out, been retired, or been superseded.
+          if (inFlightActionRef.current !== 'clearMotorFault') return false;
+          if (!pendingResultsRef.current.has('clearMotorFault')) return false;
+          if (!clearDispatchToken || clearFaultTargetMetaRef.current?.tokenId !== clearTokenId) return false;
+          if (derivedRobotCapabilitiesRef.current && !clearFaultEligibleForSelfRef.current) return false;
+          const liveSnap = activeJointFaultLatchRef.current.snapshot();
+          const liveMotor = getLiveMotorTelemetryStateRef.current?.();
+          if (capturedClearJointIds === undefined) {
+            if (clearableFaultJointIdsRef.current !== undefined) return false;
+            if (hasFatalDecodedJointFaultRef.current || hasLatchedNonClearableJointFaultRef.current
+              || liveSnap.hasFatal || liveSnap.hasNonClearable) {
+              return false;
+            }
+            if (liveMotor?.joints && liveMotor.joints.length > 0) {
+              const liveFaults = collectHudFaults({
+                runtimeState: live.runtimeState ? { ...live.runtimeState, joints: liveMotor.joints } : { joints: liveMotor.joints },
+                sessionError: null,
+                recoveryError: null,
+              });
+              if (hasFatalRobotFault(liveFaults)) return false;
+              const hasAnySpecificOrNonClearable = liveFaults.some(item =>
+                (item.componentMask ?? 0) > 0 || (!item.clearable && (item.level === 'fatal' || item.level === 'critical')),
+              );
+              if (hasAnySpecificOrNonClearable) return false;
+              const hasUnencodableFault = liveMotor.joints.some(j =>
+                j.source === 'device'
+                && parseEncodableJointIndex(j.id) === null
+                && (j.online === false || j.fault === 'active' || (j.errors?.some(c => Number.isInteger(c) && c > 0) ?? false)),
+              );
+              if (hasUnencodableFault) return false;
+            }
+          } else {
+            const blockedIds = new Set([...liveSnap.fatalJointIds, ...liveSnap.nonClearableJointIds]);
+            if (capturedClearJointIds.some(id => blockedIds.has(String(id)))) return false;
+            const liveJoints = clearableFaultJointIdsRef.current;
+            if (!liveJoints || !capturedClearJointIds.every(id => liveJoints.includes(id))) return false;
+            if (liveMotor && liveMotor.eventSeq > 0) {
+              if (liveMotor.motorFresh === false || liveMotor.motorAccepted === false) return false;
+              if (liveSnap.hasReceivedDeviceMotorTelemetry && !liveSnap.hasCurrentOnlineDeviceMotorTelemetry) return false;
+              const liveObsMs = typeof liveMotor.motorObservedAtMs === 'number' && Number.isFinite(liveMotor.motorObservedAtMs)
+                ? liveMotor.motorObservedAtMs
+                : parseMotorObservedAtMs(liveMotor.motorObservedAt);
+              const floorObsMs = Math.max(
+                maxObservedMotorAtMsRef.current,
+                typeof liveMotor.maxAcceptedObservedAtMs === 'number' && Number.isFinite(liveMotor.maxAcceptedObservedAtMs)
+                  ? liveMotor.maxAcceptedObservedAtMs
+                  : Number.NEGATIVE_INFINITY,
+                activeJointFaultLatchRef.current.maxObservedTimestampMs,
+              );
+              if (Number.isFinite(floorObsMs) && (liveObsMs === null || liveObsMs < floorObsMs)) {
+                return false;
+              }
+              const liveDeviceJoints = liveMotor.joints?.filter(j => j.source === 'device') ?? [];
+              if (liveDeviceJoints.length === 0) return false;
+              const liveByIndex = new Map<number, ControlJointState>();
+              for (const joint of liveDeviceJoints) {
+                const idx = parseEncodableJointIndex(joint.id);
+                if (idx !== null) liveByIndex.set(idx, joint);
+              }
+              if (!capturedClearJointIds.every(id => liveByIndex.get(id)?.online === true)) return false;
+              const liveFaults = collectHudFaults({
+                runtimeState: live.runtimeState ? { ...live.runtimeState, joints: liveMotor.joints } : { joints: liveMotor.joints },
+                sessionError: null,
+                recoveryError: null,
+              });
+              let liveClearableMask = 0;
+              let liveNonClearableMask = 0;
+              for (const item of liveFaults) {
+                const mask = item.componentMask ?? 0;
+                if (mask === 0) continue;
+                if (item.clearable) {
+                  liveClearableMask |= mask;
+                } else {
+                  liveNonClearableMask |= mask;
+                }
+              }
+              const liveSafeJointIds = extractComponentIndices(liveClearableMask & ~liveNonClearableMask);
+              if (!capturedClearJointIds.every(id => liveSafeJointIds.includes(id))) return false;
+            }
+            if (expectedLiveJointSignature === null) return false;
+            const liveSigJoints = liveMotor && liveMotor.eventSeq > 0 ? liveMotor.joints : live.runtimeState?.joints;
+            const currentLiveJointSig = computeLiveTargetedJointSignature(liveSigJoints, capturedClearJointIds);
+            if (currentLiveJointSig !== expectedLiveJointSignature) return false;
+          }
+          if (expectedClearSignature && clearFaultTargetSignatureRef.current !== expectedClearSignature) {
+            return false;
+          }
+          if (clearDispatchToken) {
+            const sameTarget = faultBaseKeyRef.current === clearDispatchToken.targetBaseKey;
+            const sameDev = effectiveFaultDeviceKeyRef.current === clearDispatchToken.deviceKey
+              || (clearDispatchToken.deviceKeyWasAlias && !faultIdentityIsAliasOrEmptyRef.current);
+            if (!sameTarget || !sameDev) return false;
+          }
+          return true;
+        };
+        if (!authorizeBeforeDispatch()) throw Error('Operation authorization changed');
+        const snapshotClearWatermarks = (prev: NonNullable<typeof clearFaultTargetMetaRef.current>, rpcSettled: boolean) => {
+          const liveMotor = getLiveMotorTelemetryStateRef.current?.();
+          const liveRuntime = operationContextRef.current.runtimeState;
+          const liveRuntimeStartSeq = typeof liveRuntime?.motorTelemetryStartSeq === 'number' && Number.isFinite(liveRuntime.motorTelemetryStartSeq)
+            ? liveRuntime.motorTelemetryStartSeq
+            : null;
+          const liveRuntimeCommitSeq = typeof liveRuntime?.motorTelemetrySeq === 'number' && Number.isFinite(liveRuntime.motorTelemetrySeq)
+            ? liveRuntime.motorTelemetrySeq
+            : null;
+          const liveRuntimeObsMs = parseMotorObservedAtMs(
+            liveRuntime?.motorTelemetryObservedAt
+            ?? liveRuntime?.joints?.find(j => j.source === 'device' && j.updatedAt)?.updatedAt
+            ?? null,
+          );
+          const liveStateObsMs = parseMotorObservedAtMs(liveMotor?.motorObservedAt ?? null);
+          const nextStartSeq = liveMotor
+            ? Math.max(prev.dispatchedStartSeq ?? 0, liveMotor.startSeq, liveRuntimeStartSeq ?? 0, maxObservedMotorStartSeqRef.current)
+            : (liveRuntimeStartSeq !== null
+              ? Math.max(prev.dispatchedStartSeq ?? 0, liveRuntimeStartSeq, maxObservedMotorStartSeqRef.current)
+              : prev.dispatchedStartSeq);
+          const nextCommitSeq = liveMotor
+            ? Math.max(prev.dispatchedCommitSeq ?? 0, liveMotor.commitSeq, liveRuntimeCommitSeq ?? 0, maxObservedMotorSeqRef.current)
+            : (liveRuntimeCommitSeq !== null
+              ? Math.max(prev.dispatchedCommitSeq ?? 0, liveRuntimeCommitSeq, maxObservedMotorSeqRef.current)
+              : prev.dispatchedCommitSeq);
+          const candidateObsMs = Math.max(
+            prev.dispatchedObservedAtMs ?? Number.NEGATIVE_INFINITY,
+            liveStateObsMs ?? Number.NEGATIVE_INFINITY,
+            liveRuntimeObsMs ?? Number.NEGATIVE_INFINITY,
+            maxObservedMotorAtMsRef.current,
+          );
+          return {
+            ...prev,
+            dispatched: true,
+            rpcSettled,
+            submittedMotorVersion: motorTelemetryVersionRef.current,
+            dispatchedStartSeq: nextStartSeq,
+            dispatchedCommitSeq: nextCommitSeq,
+            dispatchedObservedAtMs: Number.isFinite(candidateObsMs) ? candidateObsMs : null,
+            deviceKey: effectiveFaultDeviceKeyRef.current,
+            deviceKeyWasAlias: faultIdentityIsAliasOrEmptyRef.current,
+          };
+        };
+        const stampDispatched = () => {
+          const cur = clearFaultTargetMetaRef.current;
+          if (cur && cur.tokenId === clearTokenId) {
+            clearFaultTargetMetaRef.current = snapshotClearWatermarks(cur, false);
+          }
+        };
+        const stampSettled = () => {
+          const cur = clearFaultTargetMetaRef.current;
+          if (cur && cur.tokenId === clearTokenId) {
+            clearFaultTargetMetaRef.current = snapshotClearWatermarks(cur, true);
+          }
+        };
+        const result = latest.operationCallbacks?.clearMotorFault?.(capturedClearJointIds, {
+          authorizeBeforeDispatch,
+          onBeforeDispatch: stampDispatched,
+        });
+        return Promise.resolve(result).then(() => {
+          stampSettled();
+        });
+      }
       return action === 'switchPolicy' ? latest.operationCallbacks?.switchPolicy?.(policyId!)
         : action === 'playGesture' ? latest.operationCallbacks?.playGesture?.(policyId!)
           : latest.operationCallbacks?.[action]?.();
     });
+    return true;
   }, [closeSettingsMenu, revokeOperationIntent, startOperation, resetControls]);
   const physicalContext = useRef({ observingStop: false, observing: false, allowed: false, motion: false, offlinePreview: false, controlOwner: runtimeState?.controlOwner, generation: renderGeneration, runOperation, productionInput });
+  const lastPhysicalBlockedNoticeAtRef = useRef(0);
+  const physicalBlockedReasonRef = useRef<string | null>(null);
+  const physicalPolicyContextRef = useRef<Readonly<{
+    candidates: readonly Readonly<{ id: string; label: string; selected?: boolean; disabled?: boolean; hint?: string }>[];
+    blockedReason: string | null;
+    bodyHeightActive: boolean;
+  }>>({ candidates: [], blockedReason: null, bodyHeightActive: false });
+  const notifyPhysicalBlocked = useCallback((reason: string | null) => {
+    if (!reason) return;
+    const now = Date.now();
+    if (now - lastPhysicalBlockedNoticeAtRef.current < 1600) return;
+    lastPhysicalBlockedNoticeAtRef.current = now;
+    showHudNotice(reason);
+  }, [showHudNotice]);
+  physicalBlockedReasonRef.current = runtimeState?.controlLink !== 'connected'
+    ? '未连接'
+    : runtimeState?.controlOwner === 'robot-remote'
+      ? '遥控器控权中'
+      : runtimeState?.controlOwner === 'robot-remote-avoid'
+        ? '遥控避障中'
+        : runtimeState?.controlOwner === 'remote'
+          ? '其他设备控权中'
+          : runtimeState?.fsmState === 'damping'
+            ? '软停中，请先解除'
+            : runtimeState?.motorState === 'disabled'
+              ? '请先使能'
+              : runtimeState?.posture === 'sitting'
+                ? '请先站立'
+                : (rawManualControlBlockedReason ?? null);
+  useEffect(() => {
+    g20Controller?.setLiveUiSync?.(inputSettingsOpen);
+  }, [g20Controller, inputSettingsOpen]);
+  useEffect(() => {
+    if (autoSelectPhysical && physicalAutoEligible && selectedInputSource === 'touch'
+      && !userSelectedTouchRef.current && appActive && !leaving) {
+      setInputSource('physical');
+    }
+  }, [autoSelectPhysical, physicalAutoEligible, selectedInputSource, appActive, leaving, setInputSource]);
   const observingPhysicalStop = physicalAvailable && appActive && !leaving;
   const observingPhysical = selectedInputSource === 'physical' && physicalAvailable && !inputSettingsOpen && !joystickSettingsOpen && appActive && !leaving;
   physicalContext.current = {
@@ -1933,22 +2669,36 @@ export function ControlScreen({
   g20MotionGate.current.setEnabled(physicalContext.current.allowed && (controlsEnabled || canRequestAutonomousTakeover), g20Controller?.captureFence);
   useEffect(() => {
     if (!g20Controller) return;
-    return g20Controller.subscribe(({ sample, frame }) => {
+    return g20Controller.subscribe(({ sample, frame, supersededStop }) => {
       const context = physicalContext.current;
       if (!sample || !frame) {
         physicalStickActiveRef.current = false;
-        g20StopGate.current.reset();
-        g20Gate.current.reset();
+        // Keep the STOP gate enabled across transient ambiguous non-stop button frames (`sample`
+        // present, `frame` null) so a subsequent STOP press or release in the same batch is never lost.
+        g20StopGate.current.reset(Boolean(sample && context.observingStop));
+        g20Gate.current.reset(Boolean(sample && context.observing));
         g20MotionGate.current.reset();
         if (selectedSourceRef.current === 'physical') interruptInput();
         return;
       }
       if (!mountedRef.current || !operationContextRef.current.appActive || operationContextRef.current.leaving) return;
-      const fresh = g20Controller.isFresh(sample.generation, sample.sequence);
-      // Calibrated fresh G20 physical stop key remains active even in touch input mode,
-      // layout editor, map picker, or media gallery.
-      const stopIntent = g20StopGate.current.accept(sample, frame, fresh);
-      if (fresh && context.observingStop && stopIntent.action === 'stop') {
+      const hasCheckFreshness = typeof g20Controller.checkFreshness === 'function';
+      const freshness = hasCheckFreshness
+        ? g20Controller.checkFreshness(sample.generation, sample.sequence)
+        : (g20Controller.isFresh(sample.generation, sample.sequence) ? 'fresh' : 'stale');
+      const fresh = freshness === 'fresh';
+      // Calibrated fresh or superseded G20 physical STOP press/release edges stay active across
+      // touch mode, layout editor, map picker, or media gallery, while motion strictly requires fresh.
+      const stopEligibleFresh = freshness === 'fresh'
+        || freshness === 'superseded'
+        || (!hasCheckFreshness && supersededStop === true);
+      const stopOnlyFrame = {
+        vector: { leftX: 0, leftY: 0, rightX: 0, rightY: 0 },
+        pressed: frame.pressed.includes('stop') ? (['stop'] as import('../features/control/g20InputModel').G20ButtonAction[]) : ([] as import('../features/control/g20InputModel').G20ButtonAction[]),
+        neutral: false,
+      };
+      const stopIntent = g20StopGate.current.accept(sample, stopOnlyFrame, stopEligibleFresh);
+      if (stopEligibleFresh && context.observingStop && stopIntent.action === 'stop') {
         physicalStickActiveRef.current = false;
         triggerControlHaptic('estop');
         voiceChatEstopRef.current?.();
@@ -1977,6 +2727,7 @@ export function ControlScreen({
         interruptInput();
         return;
       }
+      if (supersededStop || freshness === 'superseded') return;
       if (layoutEditingRef.current || !context.observing || selectedSourceRef.current !== 'physical') return;
       const intent = g20Gate.current.accept(sample, frame, fresh);
       const motion = g20MotionGate.current.accept(sample, frame, fresh);
@@ -1998,14 +2749,47 @@ export function ControlScreen({
         return;
       }
       if (!context.allowed) return;
+      if (intent.action === 'switchPolicy') {
+        const policyCtx = physicalPolicyContextRef.current;
+        if (policyCtx.bodyHeightActive) {
+          notifyPhysicalBlocked('请先退出升降模式');
+          return;
+        }
+        if (policyCtx.blockedReason) {
+          notifyPhysicalBlocked(policyCtx.blockedReason);
+          return;
+        }
+        const candidates = policyCtx.candidates.filter(item => !item.disabled);
+        if (candidates.length > 1) {
+          const curIdx = candidates.findIndex(item => item.selected);
+          const nextPolicy = candidates[(curIdx + 1 + candidates.length) % candidates.length];
+          if (nextPolicy) {
+            const accepted = context.runOperation('switchPolicy', context.generation, nextPolicy.id, undefined, { skipConfirm: true });
+            if (accepted) {
+              showHudNotice(`切换${nextPolicy.label.replace(/模式$/, '')}`);
+            } else {
+              notifyPhysicalBlocked(nextPolicy.hint ?? '当前不可切换');
+            }
+            return;
+          }
+        }
+        const accepted = context.runOperation('switchPolicy', context.generation);
+        if (!accepted) {
+          notifyPhysicalBlocked(policyCtx.candidates[0]?.hint ?? '当前不可切换');
+        }
+        return;
+      }
       if (intent.action && intent.action !== 'stop') { context.runOperation(intent.action, context.generation); return; }
       const prod = context.productionInput;
-      const canSendSticks = Boolean(prod?.onSticks && (prod.ready || prod.touchReady));
+      const fatalFaultActive = derivedRobotCapabilitiesRef.current?.hasFatalFault === true;
+      const canSendSticks = Boolean(prod?.onSticks && (prod.ready || prod.touchReady) && !fatalFaultActive);
       const physicalRemoteOwnsRobot = context.controlOwner === 'robot-remote' || context.controlOwner === 'robot-remote-avoid';
       const lingtuAutonomyActive = lingtuAutonomousRef.current;
       const remoteOwnsRobot = physicalRemoteOwnsRobot || (context.controlOwner === 'remote' && !lingtuAutonomyActive);
+      const rawStickPushed = frame.vector.leftX !== 0 || frame.vector.leftY !== 0 || frame.vector.rightX !== 0;
       if (remoteOwnsRobot) {
         physicalStickActiveRef.current = false;
+        if (rawStickPushed) notifyPhysicalBlocked(physicalBlockedReasonRef.current);
       } else if (lingtuAutonomyActive || lingtuTakeoverPendingRef.current) {
         physicalStickActiveRef.current = false;
         const limit = speedLimitRef.current;
@@ -2060,6 +2844,8 @@ export function ControlScreen({
         );
         offlineStandbyDriveRef.current = { driveX: rawDrive.x, driveY: rawDrive.y, turnX: rawTurn.x };
         publishStandbyDriveInput(rawDrive.x, rawDrive.y, rawTurn.x);
+      } else if (rawStickPushed && fresh) {
+        notifyPhysicalBlocked(physicalBlockedReasonRef.current);
       }
     });
   }, [g20Controller?.subscribe, interruptInput, revokeOperationIntent, resetControls]);
@@ -2070,22 +2856,26 @@ export function ControlScreen({
     const prevReading = prevG20ReadingRef.current;
     prevG20ReadingRef.current = isReading;
     const appStateForeground = !AppState?.currentState || AppState.currentState === 'active';
+    const g20BackgroundPaused = Boolean(g20Controller?.state.backgroundPaused);
     if (appActive) {
       if (!prevReading && isReading) {
         g20ExplicitlyStoppedRef.current = false;
         g20ActiveBeforeSuspendRef.current = true;
       } else if (isReading && !g20ExplicitlyStoppedRef.current) {
         g20ActiveBeforeSuspendRef.current = true;
-      } else if (prevActive && !isReading && g20Controller?.state.status === 'stopped' && appStateForeground) {
+      } else if (prevActive && !isReading && g20Controller?.state.status === 'stopped' && appStateForeground && !g20BackgroundPaused) {
         g20ActiveBeforeSuspendRef.current = false;
       }
     }
-    if (selectedInputSource === 'physical' && appActive && !g20ExplicitlyStoppedRef.current) {
-      restorePhysicalOnResumeRef.current = true;
+    if (g20Controller?.state.calibrating) {
+      restorePhysicalOnResumeRef.current = false;
+    }
+    if (selectedInputSource === 'physical' && appActive && !g20ExplicitlyStoppedRef.current && !g20BackgroundPaused) {
+      restorePhysicalOnResumeRef.current = physicalAutoEligible;
     }
     if (selectedInputSource === 'physical' && !physicalAvailable) {
       setInputSource('touch', {
-        preservePhysicalRestore: (!appActive || restorePhysicalOnResumeRef.current) && !g20ExplicitlyStoppedRef.current,
+        preservePhysicalRestore: (!appActive || g20BackgroundPaused || (restorePhysicalOnResumeRef.current && !g20Controller?.state.calibrating)) && !g20ExplicitlyStoppedRef.current,
       });
     }
     if (!prevActive && appActive && !leaving && g20Controller?.state.available
@@ -2094,10 +2884,10 @@ export function ControlScreen({
       && (g20ActiveBeforeSuspendRef.current || restorePhysicalOnResumeRef.current)) {
       g20Controller.start();
     }
-    if (appActive && restorePhysicalOnResumeRef.current && !g20ExplicitlyStoppedRef.current && physicalAvailable && selectedInputSource !== 'physical') {
+    if (appActive && restorePhysicalOnResumeRef.current && !g20ExplicitlyStoppedRef.current && physicalAutoEligible && selectedInputSource !== 'physical') {
       setInputSource('physical');
     }
-  }, [appActive, leaving, selectedInputSource, physicalAvailable, setInputSource, g20Controller]);
+  }, [appActive, leaving, selectedInputSource, physicalAvailable, physicalAutoEligible, setInputSource, g20Controller]);
   const handleStartG20 = useCallback((cancelControl = false) => {
     g20ExplicitlyStoppedRef.current = false;
     if (cancelControl) handleCancel();
@@ -2421,18 +3211,20 @@ export function ControlScreen({
         <Pressable
           accessibilityRole="button"
           accessibilityLabel="确认切换高速档位"
-          disabled={speedModePending}
+          disabled={speedModePending || hasFatalDecodedJointFault}
           testID="control-high-speed-confirm"
           style={({ pressed }) => [styles.immersiveIntentBtn, styles.immersiveIntentConfirmBtn, pressed && styles.pressed]}
           onPress={() => {
-            if (!onChangeSpeedMode || speedModePending) return;
+            if (!onChangeSpeedMode || speedModePending || hasFatalDecodedJointFault) return;
             setConfirmingHighSpeed(false);
             setSpeedModePending(true);
             if (speedLimitSyncTimerRef.current) {
               clearTimeout(speedLimitSyncTimerRef.current);
               speedLimitSyncTimerRef.current = null;
             }
-            pendingSpeedLimitScaleRef.current = null;
+            speedLimitIntentEpochRef.current += 1;
+            pendingSpeedLimitIntentRef.current = null;
+            speedLimitRetryCountRef.current = 0;
             const atomicScale = speedLimit?.serverScaleSupported ? speedLimitRef.current / 100 : undefined;
             void onChangeSpeedMode('high', atomicScale)
               .then(() => { showHudNotice('已切高速档'); })
@@ -2570,7 +3362,124 @@ export function ControlScreen({
     runtimeState,
     visibleConfirmation || selectingPolicy ? '请先确认或取消当前操作。' : null,
     showHudNotice,
+    hasFatalDecodedJointFault,
+    () => hasFatalDecodedJointFaultRef.current || activeJointFaultLatchRef.current.snapshot().hasFatal,
   );
+  const hudAlertsEnabled = workspaceSettings?.alertsEnabled !== false;
+  const faultDismissTrackerRef = useRef(new FaultDismissTracker());
+  const prevFaultDismissIdentityRef = useRef<{ baseKey: string; deviceKey: string; wasAliasOrEmpty: boolean }>({
+    baseKey: '',
+    deviceKey: '',
+    wasAliasOrEmpty: true,
+  });
+  if (
+    prevFaultDismissIdentityRef.current.baseKey === faultBaseKey
+    && prevFaultDismissIdentityRef.current.deviceKey
+    && prevFaultDismissIdentityRef.current.deviceKey !== effectiveFaultDeviceKey
+    && prevFaultDismissIdentityRef.current.wasAliasOrEmpty
+  ) {
+    faultDismissTrackerRef.current.migrateDeviceKey(
+      prevFaultDismissIdentityRef.current.deviceKey,
+      effectiveFaultDeviceKey,
+    );
+  }
+  prevFaultDismissIdentityRef.current = {
+    baseKey: faultBaseKey,
+    deviceKey: effectiveFaultDeviceKey,
+    wasAliasOrEmpty: faultIdentityIsAliasOrEmpty,
+  };
+  const aggregatedHudFaults = useMemo(
+    () => collectHudFaults({ runtimeState, sessionError: null, recoveryError: recoveryOperator.error }),
+    [runtimeState, recoveryOperator.error],
+  );
+  const derivedRobotCapabilities = useMemo(() => {
+    const baseCaps = deriveRobotControlCapabilities({
+      connected: connected || runtimeState?.controlLink === 'connected',
+      runtimeState: runtimeState
+        ? { ...runtimeState, controlLink: runtimeState.controlLink ?? (connected ? 'connected' : 'disconnected') }
+        : runtimeState,
+      faults: aggregatedHudFaults,
+      moving: driveActive || turnActive,
+      busy: operationInFlight !== null,
+    });
+    let clearableMask = 0;
+    let nonClearableMask = 0;
+    let hasCriticalOrFatalNonClearable = false;
+    let hasGenericClearable = false;
+    for (const item of aggregatedHudFaults) {
+      const mask = item.componentMask ?? 0;
+      if (item.clearable) {
+        if (mask > 0) clearableMask |= mask;
+        else hasGenericClearable = true;
+      } else {
+        if (mask > 0) nonClearableMask |= mask;
+        if (item.level === 'fatal' || item.level === 'critical') {
+          hasCriticalOrFatalNonClearable = true;
+        }
+      }
+    }
+    const safeClearMask = clearableMask & ~nonClearableMask;
+    const clearableJointIds = safeClearMask > 0
+      ? extractComponentIndices(safeClearMask)
+      : undefined;
+    // Never degrade a blocked per-joint clear, a critical/fatal non-clearable fault, an unencodable
+    // joint fault (any severity), or a latched non-clearable/fatal joint fault into Clear-All.
+    const hasActiveUnencodableJointFault = Boolean(runtimeState?.joints?.some(j =>
+      j.source === 'device'
+      && parseEncodableJointIndex(j.id) === null
+      && (j.online === false || j.fault === 'active' || (j.errors?.some(c => Number.isInteger(c) && c > 0) ?? false)),
+    ));
+    const fatalActive = baseCaps.hasFatalFault || hasFatalDecodedJointFault;
+    const allowGenericClearAll = clearableMask === 0
+      && hasGenericClearable
+      && !hasCriticalOrFatalNonClearable
+      && !fatalActive
+      && !hasLatchedNonClearableJointFault
+      && !hasActiveUnencodableJointFault;
+    const clearableStillExists = safeClearMask > 0 || allowGenericClearAll;
+    const baseCapsForSelfClear = operationInFlight === 'clearMotorFault'
+      ? deriveRobotControlCapabilities({
+        connected: connected || runtimeState?.controlLink === 'connected',
+        runtimeState: runtimeState
+          ? { ...runtimeState, controlLink: runtimeState.controlLink ?? (connected ? 'connected' : 'disconnected') }
+          : runtimeState,
+        faults: aggregatedHudFaults,
+        moving: driveActive || turnActive,
+        busy: false,
+      })
+      : baseCaps;
+    const clearFaultEligibleForSelf = baseCapsForSelfClear.clearFaultAllowed && clearableStillExists;
+    return {
+      caps: {
+        ...baseCaps,
+        hasFatalFault: fatalActive,
+        controlAllowed: baseCaps.controlAllowed && !fatalActive,
+        controlBlockedReason: baseCaps.controlBlockedReason ?? (fatalActive ? '存在致命故障' : null),
+        modeSwitchAllowed: baseCaps.modeSwitchAllowed && !fatalActive,
+        modeSwitchBlockedReason: baseCaps.modeSwitchBlockedReason ?? (fatalActive ? '存在致命故障' : null),
+        clearFaultAllowed: baseCaps.clearFaultAllowed && clearableStillExists,
+      },
+      clearFaultEligibleForSelf,
+      clearableJointIds,
+    };
+  }, [connected, runtimeState, aggregatedHudFaults, driveActive, turnActive, operationInFlight, hasFatalDecodedJointFault, hasLatchedNonClearableJointFault]);
+  const clearFaultTargetSignature = useMemo(() => {
+    const jointsKey = derivedRobotCapabilities.clearableJointIds
+      ? derivedRobotCapabilities.clearableJointIds.join(',')
+      : (derivedRobotCapabilities.clearFaultEligibleForSelf ? 'ALL' : 'NONE');
+    const faultsKey = aggregatedHudFaults
+      .map(item => `${item.id}:${item.componentMask ?? 0}:${item.level}:${item.clearable ? 1 : 0}`)
+      .join('|');
+    return `${faultBaseKey}::${effectiveFaultDeviceKey}::${jointsKey}::${faultsKey}`;
+  }, [faultBaseKey, effectiveFaultDeviceKey, derivedRobotCapabilities, aggregatedHudFaults]);
+  aggregatedHudFaultsRef.current = aggregatedHudFaults;
+  derivedRobotCapabilitiesRef.current = derivedRobotCapabilities.caps;
+  clearFaultEligibleForSelfRef.current = derivedRobotCapabilities.clearFaultEligibleForSelf;
+  clearableFaultJointIdsRef.current = derivedRobotCapabilities.clearableJointIds;
+  clearFaultTargetSignatureRef.current = clearFaultTargetSignature;
+  if (derivedRobotCapabilities.caps.hasFatalFault) {
+    physicalBlockedReasonRef.current = '存在致命故障';
+  }
   const voiceChatHost = workspaceSettings?.connection?.host ?? videoProbeHost ?? null;
   const voiceChatConnected = immersiveConnectionReady
     || Boolean(workspaceSettings?.connection?.readonlyConnected)
@@ -2594,6 +3503,7 @@ export function ControlScreen({
     connected: voiceChatConnected,
     endpoint: voiceEndpoint,
     host: voiceChatHost,
+    deviceSessionKey: `${faultBaseKey}|${effectiveFaultDeviceKey}`,
     viewerToken: voiceViewerToken,
     allowLocalHttp: allowLocalVoiceHttp ?? true,
     volumePercent: soundVolumePercent,
@@ -2669,6 +3579,35 @@ export function ControlScreen({
             hint: blocked ? terrainSwitchBlock ?? modeReadiness.blockedReason ?? terrainModeBlockedReason : undefined,
           };
         });
+  physicalPolicyContextRef.current = {
+    bodyHeightActive: Boolean(bodyHeight?.active),
+    blockedReason: customPolicyCatalog
+      ? (customMotionBlock ?? (!modeReadiness.ready ? (modeReadiness.blockedReason ?? '当前不可切换') : null))
+      : (terrainSwitchBlock ?? (!modeReadiness.ready ? (modeReadiness.blockedReason ?? terrainModeBlockedReason) : null)),
+    candidates: customPolicyCatalog
+      ? activeStancePolicyOptions.map(option => ({
+        id: option.id,
+        label: option.label,
+        selected: !bodyHeight?.active && runtimeState?.currentPolicy?.id === option.id,
+        disabled: !modeReadiness.ready || customMotionBlock !== null,
+        hint: !modeReadiness.ready ? modeReadiness.blockedReason : customMotionBlock ?? undefined,
+      }))
+      : activeStanceTerrainPolicies
+        .filter(option => {
+          const available = terrainModeOptions.some(candidate => candidate.id === option.id);
+          return Boolean(option.profileId) && available && terrainModeCatalogReady;
+        })
+        .map(option => {
+          const blocked = terrainSwitchBlock !== null || !modeReadiness.ready;
+          return {
+            id: option.profileId!,
+            label: option.label,
+            selected: !bodyHeight?.active && terrainModeCurrent === option.id,
+            disabled: blocked,
+            hint: blocked ? (terrainSwitchBlock ?? modeReadiness.blockedReason ?? terrainModeBlockedReason) : undefined,
+          };
+        }),
+  };
   const handleSelectHudPolicy = (id: string) => {
     setBodyHeightPanelOpen(false);
     if (customPolicyCatalog) {
@@ -2708,9 +3647,18 @@ export function ControlScreen({
       && observedMotorState !== (action === 'enableMotor' ? 'enabled' : 'disabled');
   });
   const hudMotorDisabled = !motorTarget || !hudMotorReadiness.ready || hudMotorBusy || Boolean(visibleConfirmation || selectingPolicy || settingsMenuOpen);
-  const maintenanceReadiness = (action: 'setZero' | 'clearMotorFault' | 'playGesture') => visibleConfirmation || selectingPolicy
-    ? { ready: false, blockedReason: '请先确认或取消当前操作。' }
-    : getControlOperationReadiness({ action, readiness: operationReadiness, callbacks: operationCallbacks, runtimeState, foreground: appActive, leaving, inFlight: operationInFlight !== null });
+  const maintenanceReadiness = (action: 'setZero' | 'clearMotorFault' | 'playGesture') => {
+    if (visibleConfirmation || selectingPolicy) {
+      return { ready: false, blockedReason: '请先确认或取消当前操作。' };
+    }
+    if (action === 'clearMotorFault' && !derivedRobotCapabilities.caps.clearFaultAllowed) {
+      return { ready: false, blockedReason: aggregatedHudFaults.length > 0 ? '存在不可清除故障' : '当前无故障' };
+    }
+    if (action === 'playGesture' && derivedRobotCapabilities.caps.hasFatalFault) {
+      return { ready: false, blockedReason: '存在致命故障' };
+    }
+    return getControlOperationReadiness({ action, readiness: operationReadiness, callbacks: operationCallbacks, runtimeState, foreground: appActive, leaving, inFlight: operationInFlight !== null });
+  };
   const gestureReadiness = maintenanceReadiness('playGesture');
   const projectedGestureSelection = useMemo(
     () => projectHudGestures(displayedGestures, gestureCategory, selectedGestureName),
@@ -2758,11 +3706,12 @@ export function ControlScreen({
   const bodyHeightLeased = Boolean(anyJoystickActive);
   const bodyHeightMoving = customMotionBlock !== null;
   const bodyHeightStanding = runtimeState?.posture === 'standing' || runtimeState?.fsmState === 'walking';
+  const bodyHeightFatalBlocked = derivedRobotCapabilities.caps.hasFatalFault || runtimeState?.faultStatus === 'active';
   const canAutoEnterBodyHeight = Boolean(
     immersiveConnectionReady
     && bodyHeight?.available
     && !bodyHeight?.active
-    && runtimeState?.faultStatus !== 'active'
+    && !bodyHeightFatalBlocked
     && !bodyHeightRemoteBlocked
     && !bodyHeightLeased
     && !bodyHeightMoving
@@ -2770,6 +3719,10 @@ export function ControlScreen({
   );
   const handleSetBodyHeightMode = (enabled: boolean) => {
     if (!onSetBodyHeightMode || bodyHeightBusyRef.current || !appActive || leaving) return;
+    if (derivedRobotCapabilitiesRef.current?.hasFatalFault || operationContextRef.current.runtimeState?.faultStatus === 'active') {
+      showHudNotice(derivedRobotCapabilitiesRef.current?.hasFatalFault ? '存在致命故障' : '存在本体故障');
+      return;
+    }
     triggerControlHaptic('confirm');
     // Production action serializes zero/release + profile switch natively; an independent interrupt here would race it.
     if (__DEV__) developmentInputRef.current?.onInterrupt();
@@ -2797,7 +3750,7 @@ export function ControlScreen({
   const canAutoExitBodyHeight = Boolean(
     immersiveConnectionReady
     && bodyHeight?.active
-    && runtimeState?.faultStatus !== 'active'
+    && !bodyHeightFatalBlocked
     && !bodyHeightRemoteBlocked
     && !bodyHeightLeased
     && !bodyHeightMoving
@@ -2819,7 +3772,8 @@ export function ControlScreen({
       if (canAutoEnterBodyHeight) {
         handleSetBodyHeightMode(true);
       } else if (immersiveConnectionReady) {
-        if (runtimeState?.faultStatus === 'active') showHudNotice('存在本体故障');
+        if (derivedRobotCapabilities.caps.hasFatalFault) showHudNotice('存在致命故障');
+        else if (runtimeState?.faultStatus === 'active') showHudNotice('存在本体故障');
         else if (runtimeState?.controlOwner === 'robot-remote-avoid') showHudNotice('遥控避障中');
         else if (runtimeState?.controlOwner === 'robot-remote') showHudNotice('遥控器使用中');
         else if (runtimeState?.controlOwner === 'remote') showHudNotice('其他设备操控中');
@@ -2837,6 +3791,10 @@ export function ControlScreen({
   };
   const handleCommitBodyHeight = (heightM: number) => {
     if (!onSetBodyHeight || bodyHeightBusyRef.current || !appActive || leaving) return;
+    if (derivedRobotCapabilitiesRef.current?.hasFatalFault || operationContextRef.current.runtimeState?.faultStatus === 'active') {
+      showHudNotice(derivedRobotCapabilitiesRef.current?.hasFatalFault ? '存在致命故障' : '存在本体故障');
+      return;
+    }
     triggerControlHaptic('step');
     if (__DEV__) developmentInputRef.current?.onInterrupt();
     resetControls();
@@ -2863,11 +3821,6 @@ export function ControlScreen({
   };
   const zeroReadiness = maintenanceReadiness('setZero');
   const clearFaultReadiness = maintenanceReadiness('clearMotorFault');
-  useEffect(() => {
-    if (!faultPanelOpen || !clearFaultReadiness.ready || !immersiveConnectionReady) {
-      resetClearFaultConfirm();
-    }
-  }, [faultPanelOpen, clearFaultReadiness.ready, immersiveConnectionReady, resetClearFaultConfirm]);
   useEffect(() => () => {
     if (clearFaultConfirmTimerRef.current) {
       clearTimeout(clearFaultConfirmTimerRef.current);
@@ -2877,16 +3830,65 @@ export function ControlScreen({
   const handleFaultPanelClear = () => {
     if (!clearFaultReadiness.ready) return;
     if (!clearFaultConfirming) {
+      const candidateJointIds = derivedRobotCapabilities.clearableJointIds
+        ? [...derivedRobotCapabilities.clearableJointIds]
+        : undefined;
+      const frozenLiveJointSignature = candidateJointIds !== undefined
+        ? computeLiveTargetedJointSignature(runtimeState?.joints, candidateJointIds)
+        : null;
+      if (candidateJointIds !== undefined) {
+        if (frozenLiveJointSignature === null) return;
+        const liveMotor = getLiveMotorTelemetryStateRef.current?.();
+        if (liveMotor && liveMotor.eventSeq > 0) {
+          const currentLiveSig = computeLiveTargetedJointSignature(liveMotor.joints, candidateJointIds);
+          if (currentLiveSig !== frozenLiveJointSignature) return;
+        }
+      }
       if (clearFaultConfirmTimerRef.current) clearTimeout(clearFaultConfirmTimerRef.current);
+      clearFaultConfirmSnapshotRef.current = {
+        signature: clearFaultTargetSignature,
+        jointIds: candidateJointIds,
+        liveJointSignature: frozenLiveJointSignature,
+      };
       setClearFaultConfirming(true);
       clearFaultConfirmTimerRef.current = setTimeout(() => {
         clearFaultConfirmTimerRef.current = null;
+        clearFaultConfirmSnapshotRef.current = null;
         if (mountedRef.current) setClearFaultConfirming(false);
       }, 3500);
       return;
     }
+    const frozen = clearFaultConfirmSnapshotRef.current;
+    if (!frozen || frozen.signature !== clearFaultTargetSignature) {
+      resetClearFaultConfirm();
+      return;
+    }
+    if (frozen.jointIds !== undefined) {
+      if (frozen.liveJointSignature === null) {
+        resetClearFaultConfirm();
+        return;
+      }
+      const renderedSig = computeLiveTargetedJointSignature(runtimeState?.joints, frozen.jointIds);
+      if (renderedSig !== frozen.liveJointSignature) {
+        resetClearFaultConfirm();
+        return;
+      }
+      const liveMotor = getLiveMotorTelemetryStateRef.current?.();
+      if (liveMotor && liveMotor.eventSeq > 0) {
+        const currentLiveSig = computeLiveTargetedJointSignature(liveMotor.joints, frozen.jointIds);
+        if (currentLiveSig !== frozen.liveJointSignature) {
+          resetClearFaultConfirm();
+          return;
+        }
+      }
+    }
     resetClearFaultConfirm();
-    runOperation('clearMotorFault', renderGeneration);
+    runOperation('clearMotorFault', renderGeneration, undefined, undefined, {
+      allowInSettings: settingsMenuRef.current,
+      clearFaultJointIds: frozen.jointIds,
+      clearFaultSignature: frozen.signature,
+      clearFaultLiveJointSignature: frozen.liveJointSignature,
+    });
   };
   const sitReadiness = visibleConfirmation || selectingPolicy
     ? { ready: false, blockedReason: '请先确认或取消当前操作。' }
@@ -2909,7 +3911,7 @@ export function ControlScreen({
     const label = id === 'stand' ? '站立' : id === 'sit' ? '坐下' : '摔倒恢复';
     const action = id === 'stand' ? 'stand' as const : id === 'sit' ? 'sit' as const : null;
     if (id === 'recover') {
-      const followUp = recoveryOperator.view.actions.exit.enabled
+      const followUp = !hasFatalDecodedJointFault && recoveryOperator.view.actions.exit.enabled
         ? 'exit' as const
         : (recoveryOperator.view.actions.cancel.enabled || recoveryOperator.starting)
           ? 'cancel' as const
@@ -3132,6 +4134,25 @@ export function ControlScreen({
   );
   const driveStickSpec = { axis: 'xy' as const, label: '速度', onActiveChange: offlinePreview ? (active: boolean) => previewTouchActive('drive', active) : (active: boolean) => touchActive('drive', active), onChange: offlinePreview ? handleOfflinePreviewDrive : productionInput || developmentInput ? handleDrive : ignoreLocalInput, onSample: !offlinePreview && productionInput ? handleDrive : undefined, testID: 'control-drive-stick' };
   const turnStickSpec = { axis: 'x' as const, label: '转向', onActiveChange: offlinePreview ? (active: boolean) => previewTouchActive('turn', active) : (active: boolean) => touchActive('turn', active), onChange: offlinePreview ? handleOfflinePreviewTurn : productionInput || developmentInput ? handleTurn : ignoreLocalInput, onSample: !offlinePreview && productionInput ? handleTurn : undefined, testID: 'control-turn-stick' };
+  const workspaceConnectionConnectRef = useRef(workspaceSettings?.connection?.onConnectControl);
+  workspaceConnectionConnectRef.current = workspaceSettings?.connection?.onConnectControl;
+  const handleQuickConnectFirmwareRobot = useCallback(async (
+    nextHost: string,
+    nextPort = 13145,
+    meta?: { id?: string; idVerified?: boolean; name?: string; model?: string; channel?: 'wifi' | 'hotspot'; hotspotSsid?: string | null; firmwareVersion?: string | null },
+  ) => {
+    const cleanHost = nextHost.trim();
+    if (!cleanHost) return false;
+    setHostDraft(cleanHost);
+    setPortDraft(String(nextPort));
+    const connectFn = workspaceConnectionConnectRef.current;
+    if (!connectFn) return false;
+    return await connectFn(cleanHost, nextPort, meta);
+  }, []);
+  const handleFirmwareBack = useCallback(() => {
+    setFirmwareWizardStep('firmware');
+    setSettingsSubview('tabs');
+  }, []);
   const hudSettingsVisible = settingsMenuOpen || joystickSettingsOpen || Boolean(inputSettingsOpen && g20Controller);
   const activeHudSubview: ControlSettingsSubview = joystickSettingsOpen ? 'layout' : inputSettingsOpen && g20Controller ? 'input' : settingsSubview;
   const lastOpenSettingsSignalRef = useRef(0);
@@ -3154,21 +4175,59 @@ export function ControlScreen({
     setSettingsMenuOpen(true);
   }, [openSettingsSignal, handleCancel]);
 
-  const hudAlertsEnabled = workspaceSettings?.alertsEnabled !== false;
+  const undismissedHudFaults = useMemo(() => {
+    void faultDismissRevision;
+    return aggregatedHudFaults.filter(
+      item => !faultDismissTrackerRef.current.isDismissed(item, effectiveFaultDeviceKey),
+    );
+  }, [aggregatedHudFaults, effectiveFaultDeviceKey, faultDismissRevision]);
+
   const activeHudAlert = useMemo(() => (hudAlertsEnabled ? deriveHudAlertBanner({
-    faults: collectHudFaults({ runtimeState, sessionError: null, recoveryError: recoveryOperator.error }),
+    faults: undismissedHudFaults,
     joints: runtimeState?.joints,
     voltageV: runtimeState?.battery?.voltageV ?? null,
     batteryPercent: resolvedBatteryPercent,
-  }) : null), [hudAlertsEnabled, runtimeState, recoveryOperator.error, resolvedBatteryPercent]);
+    respectFaultOvertemp: true,
+  }) : null), [hudAlertsEnabled, undismissedHudFaults, runtimeState?.joints, runtimeState?.battery?.voltageV, resolvedBatteryPercent]);
+  useEffect(() => {
+    const confirmedSig = clearFaultConfirmSnapshotRef.current?.signature ?? null;
+    if (
+      (!faultPanelOpen && !activeHudAlert?.canClearFault && !settingsMenuOpen)
+      || !clearFaultReadiness.ready
+      || !immersiveConnectionReady
+      || (confirmedSig !== null && confirmedSig !== clearFaultTargetSignature)
+    ) {
+      resetClearFaultConfirm();
+    }
+  }, [
+    faultPanelOpen,
+    activeHudAlert?.canClearFault,
+    settingsMenuOpen,
+    clearFaultReadiness.ready,
+    immersiveConnectionReady,
+    clearFaultTargetSignature,
+    resetClearFaultConfirm,
+  ]);
   const prevHudAlertKeyRef = useRef<string | null>(null);
   useEffect(() => {
-    const nextKey = activeHudAlert?.key ?? null;
-    if (hudAlertsEnabled && nextKey && nextKey !== prevHudAlertKeyRef.current) {
+    const tracker = faultDismissTrackerRef.current;
+    const telemetryValid = runtimeState?.controlLink === 'connected';
+    const jointTelemetryValid = telemetryValid && hasDeviceJointTelemetry;
+    const evicted = tracker.sync(aggregatedHudFaults, {
+      telemetryValid,
+      jointTelemetryValid,
+      observedJointMask: observedDeviceJointMask,
+      deviceKey: effectiveFaultDeviceKey,
+    });
+    if (evicted) {
+      setFaultDismissRevision(n => n + 1);
+    }
+    const nextHapticKey = activeHudAlert?.key ?? null;
+    if (hudAlertsEnabled && nextHapticKey && nextHapticKey !== prevHudAlertKeyRef.current) {
       triggerControlHaptic('alert');
     }
-    prevHudAlertKeyRef.current = nextKey;
-  }, [activeHudAlert?.key, hudAlertsEnabled]);
+    prevHudAlertKeyRef.current = nextHapticKey;
+  }, [activeHudAlert?.key, aggregatedHudFaults, effectiveFaultDeviceKey, hasDeviceJointTelemetry, hudAlertsEnabled, observedDeviceJointMask, runtimeState?.controlLink]);
 
   const batteryAlertMonitorRef = useRef<BatteryAlertMonitor | null>(null);
   const batteryVoltageV = runtimeState?.battery?.voltageV ?? null;
@@ -3246,6 +4305,12 @@ export function ControlScreen({
       ? `正在${operationInFlight === 'recall' ? '召回' : controlOperationLabels[operationInFlight]}`
       : visibleFailedFeedback ? operationMessage || feedbackState?.detail || '结果未确认'
         : feedbackPending ? operationMessage || '等待确认' : null));
+  const hadLiveVideoRef = useRef(false);
+  if (videoPresentation?.phase === 'receiving') {
+    hadLiveVideoRef.current = true;
+  } else if (!connected) {
+    hadLiveVideoRef.current = false;
+  }
   const renderCameraHud = () => <View style={[styles.immersiveSurface, { backgroundColor: 'transparent', height: immersiveCanvasHeight }]} testID="control-immersive-surface">
     {controlLandscapeHud({
       robotName: immersiveRobotName,
@@ -3276,7 +4341,8 @@ export function ControlScreen({
       clearFaultReady: clearFaultReadiness.ready,
       clearFaultConfirming,
       onFaultPanelClear: clearFaultReadiness.ready ? handleFaultPanelClear : undefined,
-      onClearFault: clearFaultReadiness.ready ? () => runOperation('clearMotorFault', renderGeneration) : undefined,
+      onClearFault: clearFaultReadiness.ready ? handleFaultPanelClear : undefined,
+      alertFaults: undismissedHudFaults,
       statusCardOverlay: statusCardOpen ? (
         <StatusBentoCard
           floating
@@ -3391,6 +4457,10 @@ export function ControlScreen({
       onSelectSpeedMode: onChangeSpeedMode ? mode => {
         if (speedModePending || !appActive || leaving) return;
         if (mode === 'high') {
+          if (hasFatalDecodedJointFault) {
+            showHudNotice('存在致命故障');
+            return;
+          }
           handleCancel();
           setSpeedLimitExpanded(false);
           setConfirmingHighSpeed(true);
@@ -3401,7 +4471,9 @@ export function ControlScreen({
           clearTimeout(speedLimitSyncTimerRef.current);
           speedLimitSyncTimerRef.current = null;
         }
-        pendingSpeedLimitScaleRef.current = null;
+        speedLimitIntentEpochRef.current += 1;
+        pendingSpeedLimitIntentRef.current = null;
+        speedLimitRetryCountRef.current = 0;
         const atomicScale = speedLimit?.serverScaleSupported ? speedLimitRef.current / 100 : undefined;
         void onChangeSpeedMode('normal', atomicScale)
           .then(() => { showHudNotice('已切标准档'); })
@@ -3410,6 +4482,11 @@ export function ControlScreen({
       } : undefined,
       onReconnect,
       hasDedicatedRearCamera,
+      showTelemetry,
+      dampingActive: runtimeState?.fsmState === 'damping',
+      onExitDamping: runtimeState?.fsmState === 'damping' && disableMotorReadiness.ready
+        ? () => runOperation('disableMotor', renderGeneration)
+        : undefined,
       batteryPercent: resolvedBatteryPercent,
       voltageV: runtimeState?.battery?.voltageV ?? null,
       remainingRangeKm: runtimeState?.remainingRangeKm ?? null,
@@ -3491,11 +4568,12 @@ export function ControlScreen({
               source={selectedInputSource}
               onStart={() => { handleStartG20(false); }}
               onStop={() => { handleStopG20(false); }}
-              onBeginCalibration={() => { g20Controller.beginCalibration(); }}
+              onBeginCalibration={() => { restorePhysicalOnResumeRef.current = false; g20Controller.beginCalibration(); }}
+              onApplyDefaultPreset={() => { g20Controller.applyDefaultPreset?.(); }}
               onLearnAxis={axis => { g20Controller.learnAxis(axis); }}
               onLearnButton={action => { g20Controller.learnButton(action); }}
               onFinishCalibration={() => { g20Controller.finishCalibration(); }}
-              onClearCalibration={() => { g20Controller.clearCalibration(); }}
+              onClearCalibration={() => { restorePhysicalOnResumeRef.current = false; g20Controller.clearCalibration(); }}
               onSourceChange={setInputSource}
               onClose={closeInputSettings}
             />
@@ -3504,20 +4582,14 @@ export function ControlScreen({
                 embedded
                 deviceName={robotName}
                 robotHost={firmwareUpdateHost ?? null}
+                connectionEpoch={firmwareConnectionEpoch ?? null}
                 wizardStep={firmwareWizardStep}
                 onWizardStepChange={setFirmwareWizardStep}
                 onStepOneReadyChange={setFirmwareStepOneReady}
                 onBusyChange={setFirmwareUpdateBusy}
                 onEnterSafeState={onEnterFirmwareSafeState}
-                onQuickConnectRobot={async (nextHost, nextPort = 13145, meta) => {
-                  const cleanHost = nextHost.trim();
-                  if (!cleanHost) return false;
-                  setHostDraft(cleanHost);
-                  setPortDraft(String(nextPort));
-                  if (!workspaceSettings?.connection) return false;
-                  return await workspaceSettings.connection.onConnectControl(cleanHost, nextPort, meta);
-                }}
-                onBack={() => { setFirmwareWizardStep('firmware'); setSettingsSubview('tabs'); }}
+                onQuickConnectRobot={handleQuickConnectFirmwareRobot}
+                onBack={handleFirmwareBack}
               />
               : null,
         snapshot: {
@@ -3539,9 +4611,9 @@ export function ControlScreen({
           closeAllHudSettings();
           setStatusCardOpen(true);
         },
-        onPostures: () => { closeAllHudSettings(); handleLeftCategoryChange('policy'); },
+        onPostures: () => { closeAllHudSettings(); setPrimaryDockExpanded(true); },
         onActions: hasGestureCatalogSupport ? () => { closeAllHudSettings(); handleLeftCategoryChange('action'); } : undefined,
-        onPolicy: () => { closeAllHudSettings(); handleLeftCategoryChange('policy'); },
+        onPolicy: () => { closeAllHudSettings(); setLeftCategory('policy'); setHudModesExpanded(true); },
         ownerLabel: controlOwnerLabel,
         lease: controlSession ? renderControlLease(true) : null,
         robotName,
@@ -3609,6 +4681,10 @@ export function ControlScreen({
           closeAllHudSettings();
           if (speedModePending || !appActive || leaving) return;
           if (mode === 'high') {
+            if (hasFatalDecodedJointFault) {
+              showHudNotice('存在致命故障');
+              return;
+            }
             handleCancel();
             setConfirmingHighSpeed(true);
             return;
@@ -3618,7 +4694,9 @@ export function ControlScreen({
             clearTimeout(speedLimitSyncTimerRef.current);
             speedLimitSyncTimerRef.current = null;
           }
-          pendingSpeedLimitScaleRef.current = null;
+          speedLimitIntentEpochRef.current += 1;
+          pendingSpeedLimitIntentRef.current = null;
+          speedLimitRetryCountRef.current = 0;
           const atomicScale = speedLimit?.serverScaleSupported ? speedLimitRef.current / 100 : undefined;
           void onChangeSpeedMode('normal', atomicScale)
             .then(() => { showHudNotice('已切标准档'); })
@@ -3632,12 +4710,12 @@ export function ControlScreen({
             : '当前设备无手柄')
           : '未检测到手柄',
         onSelectInputSource: setInputSource,
-        primaryCamera,
-        onSwapCamera: swapCamera,
-        dualCameraEnabled,
-        onToggleDualCamera: toggleDualCamera,
+        primaryCamera: hasDedicatedRearCamera === false ? undefined : primaryCamera,
+        onSwapCamera: hasDedicatedRearCamera === false ? undefined : swapCamera,
+        dualCameraEnabled: hasDedicatedRearCamera === false ? false : dualCameraEnabled,
+        onToggleDualCamera: hasDedicatedRearCamera === false ? undefined : toggleDualCamera,
         headlightMode,
-        onToggleHeadlight: toggleHeadlight,
+        onToggleHeadlight: undefined,
         videoQuality,
         onChangeVideoQuality: next => {
           setVideoQuality(next);
@@ -3961,7 +5039,8 @@ export function ControlScreen({
         controlLeaseActiveForZeroing: Boolean(controlSession?.leaseActive || runtimeState?.controlAuthority === 'held'),
         onReleaseControlForZeroing: controlSession?.leaseActive ? () => controlSession.onRelease() : undefined,
         clearFaultReady: clearFaultReadiness.ready,
-        onClearMotorFault: () => runFromSettings('clearMotorFault'),
+        clearFaultConfirming,
+        onClearMotorFault: handleFaultPanelClear,
         bodyHeightActive: Boolean(bodyHeight?.active),
         onOpenHudBodyHeight: () => {
           closeAllHudSettings();
@@ -4077,6 +5156,9 @@ export function ControlScreen({
           setLeftCategory('policy');
           setBodyHeightPanelOpen(false);
           voiceChat.setOpen(false);
+        } else {
+          faultDismissTrackerRef.current.dismissAll(aggregatedHudFaults, effectiveFaultDeviceKey);
+          setFaultDismissRevision(n => n + 1);
         }
         setFaultPanelOpen(next);
       },
@@ -4274,6 +5356,7 @@ export function ControlScreen({
       standbyScene,
       standbyPrefsReady: controlPrefsLoaded,
       standbyPaused: !appActive || leaving,
+      standbyDeferMountMs: hadLiveVideoRef.current ? 2500 : 0,
       accentTone,
       alertsEnabled: hudAlertsEnabled,
       onStickFrameLayout: handleStickArea,
@@ -4362,20 +5445,14 @@ export function ControlScreen({
           embedded
           deviceName={robotName}
           robotHost={firmwareUpdateHost ?? null}
+          connectionEpoch={firmwareConnectionEpoch ?? null}
           wizardStep={firmwareWizardStep}
           onWizardStepChange={setFirmwareWizardStep}
           onStepOneReadyChange={setFirmwareStepOneReady}
           onBusyChange={setFirmwareUpdateBusy}
           onEnterSafeState={onEnterFirmwareSafeState}
-          onQuickConnectRobot={async (nextHost, nextPort = 13145, meta) => {
-            const cleanHost = nextHost.trim();
-            if (!cleanHost) return false;
-            setHostDraft(cleanHost);
-            setPortDraft(String(nextPort));
-            if (!workspaceSettings?.connection) return false;
-            return await workspaceSettings.connection.onConnectControl(cleanHost, nextPort, meta);
-          }}
-          onBack={() => { setFirmwareWizardStep('firmware'); setSettingsSubview('tabs'); }}
+          onQuickConnectRobot={handleQuickConnectFirmwareRobot}
+          onBack={handleFirmwareBack}
         />
         : null,
       snapshot: settingsSnapshot, overlay: showTelemetry,
@@ -4504,11 +5581,12 @@ export function ControlScreen({
     state={g20Controller.state} source={selectedInputSource}
     onStart={() => { handleStartG20(true); }}
     onStop={() => { handleStopG20(true); }}
-    onBeginCalibration={() => { handleCancel(); g20Controller.beginCalibration(); }}
+    onBeginCalibration={() => { restorePhysicalOnResumeRef.current = false; handleCancel(); g20Controller.beginCalibration(); }}
+    onApplyDefaultPreset={() => { handleCancel(); g20Controller.applyDefaultPreset?.(); }}
     onLearnAxis={axis => { handleCancel(); g20Controller.learnAxis(axis); }}
     onLearnButton={action => { handleCancel(); g20Controller.learnButton(action); }}
     onFinishCalibration={() => { handleCancel(); g20Controller.finishCalibration(); }}
-    onClearCalibration={() => { handleCancel(); g20Controller.clearCalibration(); }}
+    onClearCalibration={() => { restorePhysicalOnResumeRef.current = false; handleCancel(); g20Controller.clearCalibration(); }}
     onSourceChange={setInputSource} onClose={closeInputSettings}
   />;
   return (
@@ -4844,7 +5922,7 @@ export function ControlScreen({
                         </Pressable>;
                       })}
                       {(() => {
-                        const portraitFollowUp = recoveryOperator.view.actions.exit.enabled
+                        const portraitFollowUp = !hasFatalDecodedJointFault && recoveryOperator.view.actions.exit.enabled
                           ? 'exit' as const
                           : (recoveryOperator.view.actions.cancel.enabled || recoveryOperator.starting)
                             ? 'cancel' as const
@@ -4853,7 +5931,7 @@ export function ControlScreen({
                           ? recoveryOperator.view.actions[portraitFollowUp].label
                           : '摔倒恢复';
                         const disabled = portraitFollowUp
-                          ? (portraitFollowUp === 'cancel' ? recoveryOperator.cancelPending : recoveryOperator.pending)
+                          ? (portraitFollowUp === 'cancel' ? recoveryOperator.cancelPending : (recoveryOperator.pending || recoveryOperator.fatalBlocked))
                           : !recoveryOperator.beginEnabled;
                         const active = Boolean(portraitFollowUp) || runtimeState?.recoveryMode?.selected === true;
                         const hint = portraitFollowUp

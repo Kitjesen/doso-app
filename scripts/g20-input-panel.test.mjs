@@ -215,3 +215,19 @@ test('panel keeps safe-area scrolling and delegates its title to the shared glas
   assert.ok(borders.length > 0 && borders.every(width => width === 0.5));
   assert.equal(resolve(safe.props.style).backgroundColor, colors.background);
 });
+
+test('1-click standard preset button invokes onApplyDefaultPreset only when configuration is ready', () => {
+  const calls = [];
+  const panel = renderPanel({
+    state: sampleState(),
+    onApplyDefaultPreset: () => calls.push('preset'),
+  });
+  const btn = panel.find('g20-calibration-preset');
+  assert.ok(btn);
+  assert.equal(btn.props.disabled, false);
+  panel.press('g20-calibration-preset');
+  assert.deepEqual(calls, ['preset']);
+
+  panel.render({ state: { ...panel.props.state, reading: false } });
+  assert.equal(panel.find('g20-calibration-preset').props.disabled, true);
+});

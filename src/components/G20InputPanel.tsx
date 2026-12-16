@@ -31,6 +31,7 @@ type Props = Readonly<{
   onStart: () => void;
   onStop: () => void;
   onBeginCalibration: () => void;
+  onApplyDefaultPreset?: () => void;
   onFinishCalibration: () => void;
   onLearnAxis: (axis: G20InputAxis) => void;
   onLearnButton: (operation: G20InputButton) => void;
@@ -50,11 +51,11 @@ const axes: readonly Readonly<{ id: G20InputAxis; label: string; instruction: st
 const buttons: readonly Readonly<{ id: G20InputButton; label: string }>[] = [
   { id: 'stand', label: '站立' },
   { id: 'sit', label: '坐下' },
-  { id: 'stop', label: '停止' },
+  { id: 'stop', label: '急停' },
   { id: 'enableMotor', label: '电机使能' },
   { id: 'disableMotor', label: '电机失能' },
-  { id: 'switchPolicy', label: '策略选择' },
-  { id: 'toggleJointParams', label: '关节参数' },
+  { id: 'switchPolicy', label: '切换模式' },
+  { id: 'toggleJointParams', label: '设备状态' },
 ];
 
 const statusLabels: Readonly<Record<string, string>> = {
@@ -62,8 +63,20 @@ const statusLabels: Readonly<Record<string, string>> = {
   unavailable: '不可用', error: '读取失败',
 };
 
+const G20_SILKSCREEN_NAMES: Readonly<Record<number, string>> = Object.freeze({
+  5: 'H挡',
+  6: 'L2',
+  7: 'LT',
+  10: 'L1',
+  12: 'STOP',
+  14: 'R1',
+  15: 'R2',
+});
+
 function channelLabel(channel: number | undefined) {
-  return Number.isInteger(channel) && channel! >= 0 && channel! < 16 ? `CH${channel! + 1}` : '未记录';
+  if (!Number.isInteger(channel) || channel! < 0 || channel! >= 16) return '未记录';
+  const silkscreen = G20_SILKSCREEN_NAMES[channel!];
+  return silkscreen ? `${silkscreen} · CH${channel! + 1}` : `CH${channel! + 1}`;
 }
 
 function rawValue(value: number | undefined) {
@@ -76,7 +89,7 @@ function axisValue(value: number | undefined) {
 
 /** Input setup is local: these callbacks never stand in for a robot action. */
 export function G20InputPanel({
-  embedded = false, state, onStart, onStop, onBeginCalibration, onFinishCalibration, onLearnAxis, onLearnButton,
+  embedded = false, state, onStart, onStop, onBeginCalibration, onApplyDefaultPreset, onFinishCalibration, onLearnAxis, onLearnButton,
   onClearCalibration, onClose, source, onSourceChange, media, header,
 }: Props) {
   const theme = useAppTheme();
@@ -137,7 +150,10 @@ export function G20InputPanel({
 
       <View style={styles.sectionHeader}>
         <Text style={[styles.sectionTitle, { color: colors.ink }]}>输入校验</Text>
-        {action('g20-calibration-begin', state.calibrating ? '重新开始' : state.calibrated ? '重新校验' : '开始校验', onBeginCalibration, !hasSample)}
+        {onApplyDefaultPreset && !state.calibrating
+          ? action('g20-calibration-preset', '标准预设', onApplyDefaultPreset, !configurationReady)
+          : null}
+        {action('g20-calibration-begin', state.calibrating ? '重新开始' : state.calibrated ? '重新校验' : '手动校验', onBeginCalibration, !hasSample)}
         {state.calibrating ? action('g20-calibration-finish', '完成校验', onFinishCalibration, !configurationReady || !state.calibrated) : null}
         {action('g20-calibration-clear', '清除', onClearCalibration, !state.calibrating && !state.calibrated)}
       </View>

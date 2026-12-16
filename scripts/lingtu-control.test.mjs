@@ -1921,6 +1921,21 @@ test('onEstop stays independent of /api/v1/mode timeouts, reports unconfirmed on
     () => ({ status: 405, body: '{}' }),
   );
   assert.equal(post405Get405.outcome, 'unconfirmed');
+
+  // 6. TCP ECONNREFUSED and mixed HTTP 405 + ECONNREFUSED MUST fail closed ('unconfirmed'), never skipped.
+  const refused = await runScenario(
+    () => { throw new Error('connect ECONNREFUSED 192.168.50.1:5050'); },
+    () => { throw new Error('Connection refused'); },
+  );
+  assert.equal(refused.outcome, 'unconfirmed');
+  assert.equal(refused.estopUnconfirmed, true);
+
+  const mixed405Refused = await runScenario(
+    () => ({ status: 405, body: '{}' }),
+    () => { throw new Error('connect ECONNREFUSED 192.168.50.1:5050'); },
+  );
+  assert.equal(mixed405Refused.outcome, 'unconfirmed');
+  assert.equal(mixed405Refused.estopUnconfirmed, true);
 });
 
 test('long-running map save (>60s) measures outage timeout from last successful poll, not tracking start', async () => {
@@ -2207,7 +2222,7 @@ test('LingtuModePanel keeps unconfirmed emergency-stop retry clickable even whil
     /const estopActive = state && state\.estopStateKnown !== false\s*\? state\.estopActive\s*: safetyEstopActive;/,
     'useLingtuControl must retain safetyEstopActive when estopStateKnown is false',
   );
-  assert.match(hookSrc, /const canResetEstop = Boolean\(origin && connected && appActive && !busy\);/);
+  assert.match(hookSrc, /const canResetEstop = Boolean\(origin && connected && appActive && !busy && !estopInFlight\);/);
 
   const controlSrc = readFileSync(new URL('../src/screens/ControlScreen.tsx', import.meta.url), 'utf8');
   assert.match(controlSrc, /lingtuPanel: \(lingtuControl\.available \|\| lingtuControl\.estopActive \|\| lingtuControl\.estopUnconfirmed\)/);
@@ -2827,4 +2842,382 @@ test('ensurePlainTeleopAfterStop requires confirmed ownership + E-STOP readback 
     assert.equal(g20.switchPosts, 0, 'G20-owned teleop_avoid must not attempt to disable obstacle avoidance');
     assert.equal(g20.finalMode, 'teleop_avoid');
   }
+});
+
+test('P1-R2-03: stale poll and superseded E-Stop response never overwrite a newer unconfirmed E-Stop', async () => {
+  const hookSource = readFileSync(resolve(rootDir, 'src/features/control/useLingtuControl.ts'), 'utf8');
+  const compiledHook = ts.transpileModule(hookSource, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+
+  const states = []; const refs = []; const memos = []; const callbacks = []; const effects = [];
+  let sIdx = 0; let rIdx = 0; let mIdx = 0; let cIdx = 0; let eIdx = 0;
+  const reactStub = {
+    useState(init) {
+      const i = sIdx++;
+      if (!(i in states)) states[i] = typeof init === 'function' ? init() : init;
+      return [states[i], next => { states[i] = typeof next === 'function' ? next(states[i]) : next; }];
+    },
+    useRef(init) { const i = rIdx++; if (!(i in refs)) refs[i] = { current: init }; return refs[i]; },
+    useMemo(factory, deps) {
+      const i = mIdx++; const prev = memos[i];
+      if (!prev || !deps || deps.some((d, idx) => !Object.is(d, prev.deps[idx]))) memos[i] = { deps, value: factory() };
+      return memos[i].value;
+    },
+    useCallback(fn, deps) {
+      const i = cIdx++; const prev = callbacks[i];
+      if (!prev || !deps || deps.some((d, idx) => !Object.is(d, prev.deps[idx]))) callbacks[i] = { deps, value: fn };
+      return callbacks[i].value;
+    },
+    useEffect(fn, deps) {
+      const i = eIdx++; const prev = effects[i];
+      if (!prev || !deps || deps.some((d, idx) => !Object.is(d, prev.deps[idx]))) {
+        prev?.cleanup?.();
+        const cleanup = fn();
+        effects[i] = { deps, cleanup: typeof cleanup === 'function' ? cleanup : null };
+      }
+    },
+  };
+  const hookMod = { exports: {} };
+  vm.runInNewContext(compiledHook, {
+    module: hookMod, exports: hookMod.exports, URL, Date, Set, Map, Promise, AbortController,
+    setTimeout, clearTimeout, setInterval: () => 1, clearInterval: () => {},
+    require(name) {
+      if (name === 'react') return reactStub;
+      if (name === 'expo-modules-core') return { requireOptionalNativeModule: () => null };
+      if (name === '../../services/directFirmwareOtaCore') return { isPrivateLanOrLoopbackHost: () => true };
+      if (name === '../../services/lingtuControl') return mod.exports;
+      throw new Error(`Unexpected hook dep: ${name}`);
+    },
+  });
+
+  // Scenario A: Old poll starts -> new E-Stop fails (estopUnconfirmed=true) -> old poll finishes with active=true.
+  let resolveOldPoll = null;
+  let estopGetCalls = 0;
+  let resolveEstopAGet = null;
+  let estopPostCalls = 0;
+  const transport = async (method, url) => {
+    if (url.endsWith('/api/v1/mode')) {
+      return new Promise(resolve => { resolveOldPoll = resolve; });
+    }
+    if (url.endsWith('/api/v1/localization/status')) {
+      return { status: 200, body: JSON.stringify({ state: 'idle' }) };
+    }
+    if (url.endsWith('/api/v1/safety/modes/estop') && method === 'POST') {
+      estopPostCalls += 1;
+      return { status: 200, body: JSON.stringify({ ok: true }) };
+    }
+    if (url.endsWith('/api/v1/safety/modes/estop') && method === 'GET') {
+      estopGetCalls += 1;
+      // Call 1: initial poll GET; Call 2: E-Stop A GET (held!); Call 3: E-Stop B GET (returns active:false -> unconfirmed!)
+      if (estopGetCalls === 1) return { status: 200, body: JSON.stringify({ active: true }) };
+      if (estopGetCalls === 2) return new Promise(resolve => { resolveEstopAGet = resolve; });
+      return { status: 200, body: JSON.stringify({ active: false }) };
+    }
+    return { status: 404, body: '{}' };
+  };
+  const render = () => {
+    sIdx = 0; rIdx = 0; mIdx = 0; cIdx = 0; eIdx = 0;
+    return hookMod.exports.useLingtuControl({ appActive: true, connected: true, host: '192.168.50.1', transport });
+  };
+  let ctrl = render(); // starts initial poll (blocked on /api/v1/mode)
+  const estopA = ctrl.onEstop();
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  // Now launch newer E-Stop B which returns active:false -> unconfirmed!
+  const estopB = ctrl.onEstop();
+  const outcomeB = await estopB;
+  ctrl = render();
+  assert.equal(outcomeB, 'unconfirmed');
+  assert.equal(ctrl.estopUnconfirmed, true);
+
+  // Now resolve the stale initial poll with estop_active:true AND stale E-Stop A with active:true!
+  resolveOldPoll?.({ status: 200, body: JSON.stringify({ mode: 'teleop', estop_active: true, switching: false, available_modes: ['teleop'] }) });
+  resolveEstopAGet?.({ status: 200, body: JSON.stringify({ active: true }) });
+  const outcomeA = await estopA;
+  await new Promise(resolve => setImmediate(resolve));
+  ctrl = render();
+  assert.equal(outcomeA, 'unconfirmed', 'superseded E-Stop A must NOT return confirmed');
+  assert.equal(ctrl.estopUnconfirmed, true, 'neither stale poll nor superseded E-Stop A may clear newer estopUnconfirmed');
+  assert.equal(ctrl.state?.estopActive ?? false, false, 'stale poll/E-Stop A must not mark estopActive=true over newer E-Stop B');
+  assert.equal(estopPostCalls, 2);
+  for (const eff of effects) eff?.cleanup?.();
+});
+
+test('R3-P1-01: delayed onManualTakeover/switchMode/stopMode replies after confirmed E-Stop cannot clear estopActive or switch to teleop', async () => {
+  const hookSource = readFileSync(new URL('../src/features/control/useLingtuControl.ts', import.meta.url), 'utf8');
+  const compiledHook = ts.transpileModule(hookSource, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+
+  const states = [], refs = [], memos = [], callbacks = [], effects = [];
+  let sIdx = 0, rIdx = 0, mIdx = 0, cIdx = 0, eIdx = 0;
+  const reactStub = {
+    useState(init) {
+      const i = sIdx++;
+      if (!(i in states)) states[i] = typeof init === 'function' ? init() : init;
+      return [states[i], v => { states[i] = typeof v === 'function' ? v(states[i]) : v; }];
+    },
+    useRef(init) { const i = rIdx++; if (!(i in refs)) refs[i] = { current: init }; return refs[i]; },
+    useMemo(factory, deps) {
+      const i = mIdx++; const prev = memos[i];
+      if (!prev || !deps || deps.some((d, idx) => !Object.is(d, prev.deps[idx]))) memos[i] = { deps, value: factory() };
+      return memos[i].value;
+    },
+    useCallback(fn, deps) {
+      const i = cIdx++; const prev = callbacks[i];
+      if (!prev || !deps || deps.some((d, idx) => !Object.is(d, prev.deps[idx]))) callbacks[i] = { deps, value: fn };
+      return callbacks[i].value;
+    },
+    useEffect(fn, deps) {
+      const i = eIdx++; const prev = effects[i];
+      if (!prev || !deps || deps.some((d, idx) => !Object.is(d, prev.deps[idx]))) {
+        prev?.cleanup?.();
+        const cleanup = fn();
+        effects[i] = { deps, cleanup: typeof cleanup === 'function' ? cleanup : null };
+      }
+    },
+  };
+  const hookMod = { exports: {} };
+  vm.runInNewContext(compiledHook, {
+    module: hookMod, exports: hookMod.exports, URL, Date, Set, Map, Promise, AbortController,
+    setTimeout, clearTimeout, setInterval: () => 1, clearInterval: () => {},
+    require(name) {
+      if (name === 'react') return reactStub;
+      if (name === 'expo-modules-core') return { requireOptionalNativeModule: () => null };
+      if (name === '../../services/directFirmwareOtaCore') return { isPrivateLanOrLoopbackHost: () => true };
+      if (name === '../../services/lingtuControl') return mod.exports;
+      throw new Error(`Unexpected hook dep: ${name}`);
+    },
+  });
+
+  let modeReadCount = 0;
+  let resolveTakeoverRead = null;
+  let switchCalls = 0;
+  const transport = async (method, url) => {
+    if (url.endsWith('/api/v1/mode') && method === 'GET') {
+      modeReadCount += 1;
+      if (modeReadCount === 1) {
+        // Initial poll: autonomous nav active, no estop yet.
+        return {
+          status: 200,
+          body: JSON.stringify({
+            mode: 'nav', estop_active: false, switching: false,
+            available_modes: ['teleop', 'teleop_avoid', 'nav'],
+            control_state: { owner: 'nav', avoid_active: false },
+          }),
+        };
+      }
+      // Second /api/v1/mode read is inside ensurePlainTeleopAfterStop -> hold until after onEstop confirms!
+      return new Promise(resolve => { resolveTakeoverRead = resolve; });
+    }
+    if (url.endsWith('/api/v1/localization/status')) {
+      return { status: 200, body: JSON.stringify({ state: 'idle' }) };
+    }
+    if (url.endsWith('/api/v1/mode/stop') && method === 'POST') {
+      // Minimal stop reply returning teleop_avoid without control_state -> triggers full state read.
+      return {
+        status: 200,
+        body: JSON.stringify({ ok: true, mode: 'teleop_avoid', switching: false, available_modes: ['teleop', 'teleop_avoid'] }),
+      };
+    }
+    if (url.endsWith('/api/v1/mode/switch') && method === 'POST') {
+      switchCalls += 1;
+      return { status: 200, body: JSON.stringify({ ok: true, mode: 'teleop', switching: false, estop_active: false }) };
+    }
+    if (url.endsWith('/api/v1/safety/modes/estop') && method === 'POST') {
+      return { status: 200, body: JSON.stringify({ ok: true }) };
+    }
+    if (url.endsWith('/api/v1/safety/modes/estop') && method === 'GET') {
+      return { status: 200, body: JSON.stringify({ active: true }) };
+    }
+    return { status: 404, body: '{}' };
+  };
+
+  const render = () => {
+    sIdx = 0; rIdx = 0; mIdx = 0; cIdx = 0; eIdx = 0;
+    return hookMod.exports.useLingtuControl({ appActive: true, connected: true, host: '192.168.50.1', transport });
+  };
+  let ctrl = render();
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  ctrl = render();
+  assert.equal(ctrl.state?.mode, 'nav');
+
+  // Start manual takeover (hits /mode/stop -> pauses on /api/v1/mode read in ensurePlainTeleopAfterStop).
+  const takeoverPromise = ctrl.onManualTakeover();
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+
+  // Operator triggers E-Stop while takeover read is in flight -> confirms estopActive=true!
+  const estopOutcome = await ctrl.onEstop();
+  ctrl = render();
+  assert.equal(estopOutcome, 'confirmed');
+  assert.equal(ctrl.estopActive, true);
+
+  // Delayed takeover read now resolves with stale estop_active=false, mode=teleop_avoid!
+  resolveTakeoverRead?.({
+    status: 200,
+    body: JSON.stringify({
+      mode: 'teleop_avoid', estop_active: false, switching: false,
+      available_modes: ['teleop', 'teleop_avoid'],
+      control_state: { owner: 'app', avoid_active: true },
+    }),
+  });
+  const takeoverOk = await takeoverPromise;
+  ctrl = render();
+  assert.equal(takeoverOk, false, 'superseded manual takeover must abort cleanly');
+  assert.equal(ctrl.estopActive, true, 'delayed takeover read MUST NOT clear confirmed estopActive=true');
+  assert.equal(switchCalls, 0, 'superseded takeover MUST NOT send POST /api/v1/mode/switch after E-Stop');
+  for (const eff of effects) eff?.cleanup?.();
+});
+
+test('R4-P0-06: while onEstop() POST is in-flight, stopMode/switchMode/onManualTakeover are synchronously blocked and cannot clear confirmed estopActive or issue /mode/switch', async () => {
+  const states = [];
+  const refs = [];
+  const memos = [];
+  const callbacks = [];
+  const effects = [];
+  let sIdx = 0, rIdx = 0, mIdx = 0, cIdx = 0, eIdx = 0;
+  const depsChanged = (prev, next) => (
+    !prev || !next || prev.length !== next.length || next.some((d, k) => !Object.is(d, prev[k]))
+  );
+  const reactStub = {
+    useState(init) {
+      const i = sIdx++;
+      if (!(i in states)) states[i] = typeof init === 'function' ? init() : init;
+      return [states[i], v => { states[i] = typeof v === 'function' ? v(states[i]) : v; }];
+    },
+    useRef(init) { const i = rIdx++; if (!(i in refs)) refs[i] = { current: init }; return refs[i]; },
+    useMemo(fn, deps) {
+      const i = mIdx++;
+      if (!(i in memos) || depsChanged(memos[i].deps, deps)) {
+        memos[i] = { deps, value: fn() };
+      }
+      return memos[i].value;
+    },
+    useCallback(fn, deps) {
+      const i = cIdx++;
+      if (!(i in callbacks) || depsChanged(callbacks[i].deps, deps)) {
+        callbacks[i] = { deps, value: fn };
+      }
+      return callbacks[i].value;
+    },
+    useEffect(fn, deps) {
+      const i = eIdx++;
+      const prev = effects[i];
+      if (!prev || depsChanged(prev.deps, deps)) {
+        prev?.cleanup?.();
+        effects[i] = { deps, cleanup: fn() };
+      }
+    },
+  };
+  const hookSource = readFileSync(new URL('../src/features/control/useLingtuControl.ts', import.meta.url), 'utf8');
+  const compiledHook = ts.transpileModule(hookSource, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  const hookMod = { exports: {} };
+  vm.runInNewContext(compiledHook, {
+    module: hookMod, exports: hookMod.exports, URL, Date, Set, Map, Promise, AbortController,
+    setTimeout, clearTimeout, setInterval: () => 1, clearInterval: () => {},
+    require(name) {
+      if (name === 'react') return reactStub;
+      if (name === 'expo-modules-core') return { requireOptionalNativeModule: () => null };
+      if (name === '../../services/directFirmwareOtaCore') return { isPrivateLanOrLoopbackHost: () => true };
+      if (name === '../../services/lingtuControl') return mod.exports;
+      throw new Error(`Unexpected hook dep: ${name}`);
+    },
+  });
+
+  let resolveEstopPost = null;
+  let switchCalls = 0;
+  let stopCalls = 0;
+  let resetCalls = 0;
+  let mapListCalls = 0;
+  let estopCurrentlyActive = true;
+  const transport = async (method, url) => {
+    if (url.endsWith('/api/v1/mode') && method === 'GET') {
+      return {
+        status: 200,
+        body: JSON.stringify({
+          mode: 'nav', estop_active: estopCurrentlyActive, switching: false,
+          available_modes: ['teleop', 'teleop_avoid', 'nav'],
+          control_state: { owner: 'nav', avoid_active: false },
+        }),
+      };
+    }
+    if (url.endsWith('/api/v1/slam/maps') && method === 'GET') {
+      mapListCalls += 1;
+      return { status: 200, body: JSON.stringify({ maps: ['m1'] }) };
+    }
+    if (url.endsWith('/api/v1/estop/reset') && method === 'POST') {
+      resetCalls += 1;
+      estopCurrentlyActive = false;
+      return { status: 200, body: JSON.stringify({ ok: true }) };
+    }
+    if (url.endsWith('/api/v1/mode/stop') && method === 'POST') {
+      stopCalls += 1;
+      return { status: 200, body: JSON.stringify({ ok: true, mode: 'teleop_avoid', switching: false, available_modes: ['teleop', 'teleop_avoid'] }) };
+    }
+    if (url.endsWith('/api/v1/mode/switch') && method === 'POST') {
+      switchCalls += 1;
+      return { status: 200, body: JSON.stringify({ ok: true, mode: 'teleop', switching: false, estop_active: false }) };
+    }
+    if (url.endsWith('/api/v1/safety/modes/estop') && method === 'POST') {
+      return await new Promise(resolve => { resolveEstopPost = resolve; });
+    }
+    if (url.endsWith('/api/v1/safety/modes/estop') && method === 'GET') {
+      return { status: 200, body: JSON.stringify({ active: true }) };
+    }
+    return { status: 404, body: '{}' };
+  };
+
+  const render = () => {
+    sIdx = 0; rIdx = 0; mIdx = 0; cIdx = 0; eIdx = 0;
+    return hookMod.exports.useLingtuControl({ appActive: true, connected: true, host: '192.168.50.1', transport });
+  };
+  let ctrl = render();
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  ctrl = render();
+  assert.equal(ctrl.state?.mode, 'nav');
+  assert.equal(ctrl.canResetEstop, true);
+
+  // Start E-Stop FIRST and hold its POST in flight!
+  const estopPromise = ctrl.onEstop();
+  await new Promise(resolve => setImmediate(resolve));
+  ctrl = render();
+  assert.equal(typeof resolveEstopPost, 'function');
+  assert.equal(ctrl.canResetEstop, false, 'R5-P0-05: canResetEstop must be false while E-Stop is in flight');
+
+  // Attempt stopMode(), switchMode('teleop'), switchMode('nav') without map, resetEstop(), and onManualTakeover() while E-Stop is in flight!
+  const [stopRes, switchRes, navPickRes, takeoverRes] = await Promise.all([
+    ctrl.stopMode(),
+    ctrl.switchMode('teleop'),
+    ctrl.switchMode('nav'),
+    ctrl.onManualTakeover(),
+  ]);
+  await ctrl.resetEstop();
+  ctrl = render();
+  assert.equal(stopRes, false, 'R4-P0-06: stopMode must reject while E-Stop is in flight');
+  assert.equal(switchRes, false, 'R4-P0-06: switchMode must reject while E-Stop is in flight');
+  assert.equal(navPickRes, false, 'R5-P0-05: switchMode(nav) without map must reject immediately while E-Stop is in flight');
+  assert.equal(ctrl.pickingMap, false, 'R5-P0-05: switchMode(nav) must NOT enter map picker during in-flight E-Stop');
+  assert.equal(takeoverRes, false, 'R4-P0-06: onManualTakeover must reject while E-Stop is in flight');
+  assert.equal(stopCalls, 0);
+  assert.equal(switchCalls, 0);
+  assert.equal(resetCalls, 0, 'R5-P0-05: resetEstop must NOT POST /api/v1/estop/reset while E-Stop is in flight');
+  assert.equal(mapListCalls, 0, 'R5-P0-05: switchMode(nav) must NOT fetch /api/v1/slam/maps while E-Stop is in flight');
+
+  // Release E-Stop POST -> confirms estopActive=true cleanly and re-enables canResetEstop!
+  resolveEstopPost({ status: 200, body: JSON.stringify({ ok: true }) });
+  const outcome = await estopPromise;
+  ctrl = render();
+  assert.equal(outcome, 'confirmed');
+  assert.equal(ctrl.estopActive, true);
+  assert.equal(ctrl.estopUnconfirmed, false);
+  assert.equal(ctrl.canResetEstop, true);
+  assert.equal(switchCalls, 0);
+  assert.equal(resetCalls, 0);
+  for (const eff of effects) eff?.cleanup?.();
 });

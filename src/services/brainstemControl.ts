@@ -37,8 +37,8 @@ export type BrainstemControlReply = Readonly<{
 export type BrainstemControlOpenReply = BrainstemControlReply & Readonly<{ sessionId: string; transport: 'grpc-mtls' | 'grpc-lan'; mutualTlsVerified: boolean; clientIdentitySelected?: boolean; sessionPrincipal?: string }>;
 export interface BrainstemControlTransport {
   open(endpoint: BrainstemGrpcEndpoint, principal: string): Promise<BrainstemControlOpenReply>;
-  read(sessionId: string): Promise<BrainstemControlReply>;
-  action(sessionId: string, action: BrainstemControlAction, profileName?: string): Promise<BrainstemControlReply>;
+  read(sessionId: string, options?: { refreshProfile?: boolean }): Promise<BrainstemControlReply>;
+  action(sessionId: string, action: BrainstemControlAction, profileName?: string, jointIds?: readonly number[]): Promise<BrainstemControlReply>;
   acquire(sessionId: string): Promise<BrainstemControlReply>;
   input(sessionId: string, forward: number, lateral: number, yaw: number, sampledAtMonotonicMs?: number): Promise<BrainstemControlReply>;
   interrupt(sessionId: string): Promise<BrainstemControlReply | null>;
@@ -124,7 +124,8 @@ function copyModeCapabilities(value: unknown): BrainstemGrpcProfile['modeCapabil
   for (const item of value) {
     if (!item || typeof item !== 'object') return undefined;
     const capability = item as Record<string, unknown>;
-    if (typeof capability.id !== 'string' || capability.id.length > 64 || capability.id.includes('\0') || !kinds.has(String(capability.kind))) return undefined;
+    if (typeof capability.id !== 'string' || capability.id.length > 64 || capability.id.includes('\0')
+      || typeof capability.kind !== 'string' || !kinds.has(capability.kind)) return undefined;
     if (typeof capability.unavailableReason !== 'string' || capability.unavailableReason.length > 200 || capability.unavailableReason.includes('\0')) return undefined;
     let availability: 'unknown' | 'unavailable' | 'available' | undefined;
     if (capability.availability !== undefined) {
@@ -168,14 +169,18 @@ function projectRecovery(value: unknown): RobotRecoveryStatus {
   if (!projected) throw new BrainstemControlError('invalid_response', errorMessages.invalid_response);
   return projected;
 }
+const VALID_FSM_KINDS = new Set<BrainstemGrpcStatus['fsmKind']>(['zero', 'grounded', 'standing', 'walking', 'transitioning', 'damping']);
+const VALID_TRANSITIONS = new Set<BrainstemGrpcStatus['transition']>(['none', 'stand_up', 'sit_down', 'gesture']);
+const VALID_OWNERS = new Set<BrainstemGrpcStatus['owner']>(['none', 'grpc', 'yunzhuo']);
+
 export function projectBrainstemControlReply(value: unknown): BrainstemControlReply {
   if (!value || typeof value !== 'object') invalid();
   const v = value as Record<string, unknown>;
   if (!v.status || typeof v.status !== 'object') invalid();
   const s = v.status as Record<string, unknown>;
-  if (!['zero', 'grounded', 'standing', 'walking', 'transitioning', 'damping'].includes(String(s.fsmKind))
-    || !['none', 'stand_up', 'sit_down', 'gesture'].includes(String(s.transition))
-    || !['none', 'grpc', 'yunzhuo'].includes(String(s.owner))
+  if (typeof s.fsmKind !== 'string' || !VALID_FSM_KINDS.has(s.fsmKind as BrainstemGrpcStatus['fsmKind'])
+    || typeof s.transition !== 'string' || !VALID_TRANSITIONS.has(s.transition as BrainstemGrpcStatus['transition'])
+    || typeof s.owner !== 'string' || !VALID_OWNERS.has(s.owner as BrainstemGrpcStatus['owner'])
     || ['motorOutputEnabled', 'criticalMotorFault', 'grpcLeaseActive', 'readyForWalk'].some(key => typeof s[key] !== 'boolean')
     || typeof v.leaseActive !== 'boolean' || typeof v.principalVerified !== 'boolean') invalid();
   if (v.leaseOwnerMatched !== undefined && typeof v.leaseOwnerMatched !== 'boolean') invalid();
@@ -218,7 +223,9 @@ type NativeControl = {
   openControl(host: string, port: number, alias: string, principal: string, requestId: string): Promise<unknown>;
   openLanControl?: (host: string, port: number, requestId: string) => Promise<unknown>;
   readControlStatus(sessionId: string): Promise<unknown>;
+  readControlStatusWithProfile?(sessionId: string): Promise<unknown>;
   controlAction(sessionId: string, action: string, profileName: string | null): Promise<unknown>;
+  clearMotorFault?(sessionId: string, jointIds: number[] | null): Promise<unknown>;
   acquireControl(sessionId: string): Promise<unknown>;
   sendControlInput(sessionId: string, forward: number, lateral: number, yaw: number): Promise<unknown>;
   sendControlInputAt?(sessionId: string, forward: number, lateral: number, yaw: number, sampledAtMonotonicMs: number): Promise<unknown>;
@@ -315,8 +322,23 @@ export const brainstemControlTransport: BrainstemControlTransport = {
       throw safeBrainstemControlError(error);
     }
   },
-  read: sessionId => reply(() => client().readControlStatus(sessionId)),
-  action: (sessionId, action, profileName) => reply(() => client().controlAction(sessionId, action, profileName ?? null)),
+  read: (sessionId, options) => reply(() => {
+    const bridge = client();
+    if (options?.refreshProfile && typeof bridge.readControlStatusWithProfile === 'function') {
+      return bridge.readControlStatusWithProfile(sessionId);
+    }
+    return bridge.readControlStatus(sessionId);
+  }),
+  action: (sessionId, action, profileName, jointIds) => reply(() => {
+    const bridge = client();
+    if (action === 'clear-motor-fault' && Array.isArray(jointIds) && jointIds.length > 0) {
+      if (typeof bridge.clearMotorFault !== 'function') {
+        throw new BrainstemControlError('unimplemented', errorMessages.unimplemented);
+      }
+      return bridge.clearMotorFault(sessionId, [...jointIds]);
+    }
+    return bridge.controlAction(sessionId, action, profileName ?? null);
+  }),
   acquire: sessionId => reply(() => client().acquireControl(sessionId)),
   input: (sessionId, forward, lateral, yaw, sampledAtMonotonicMs) => reply(() => {
     const selected = client();
@@ -328,7 +350,14 @@ export const brainstemControlTransport: BrainstemControlTransport = {
   async interrupt(sessionId) {
     try {
       const raw = await client().interruptControl(sessionId);
-      return raw && typeof raw === 'object' && 'status' in raw ? projectBrainstemControlReply(raw) : null;
+      if (raw && typeof raw === 'object') {
+        if ('status' in raw) return projectBrainstemControlReply(raw);
+        const v = raw as Record<string, unknown>;
+        if (v.leaseActive === true || v.leaseOwnerMatched === true) {
+          throw new BrainstemControlError('stop_unconfirmed', errorMessages.stop_unconfirmed);
+        }
+      }
+      return null;
     } catch (error) { throw safeBrainstemControlError(error); }
   },
   async emergencyStop(sessionId) {
@@ -337,7 +366,14 @@ export const brainstemControlTransport: BrainstemControlTransport = {
       const raw = typeof bridge.emergencyStopControl === 'function'
         ? await bridge.emergencyStopControl(sessionId)
         : await bridge.interruptControl(sessionId);
-      return raw && typeof raw === 'object' && 'status' in raw ? projectBrainstemControlReply(raw) : null;
+      if (raw && typeof raw === 'object') {
+        if ('status' in raw) return projectBrainstemControlReply(raw);
+        const v = raw as Record<string, unknown>;
+        if (v.leaseActive === true || v.leaseOwnerMatched === true) {
+          throw new BrainstemControlError('stop_unconfirmed', errorMessages.stop_unconfirmed);
+        }
+      }
+      return null;
     } catch (error) { throw safeBrainstemControlError(error); }
   },
   async close(sessionId) { try { await client().closeControl(sessionId); } catch (error) { throw safeBrainstemControlError(error); } },

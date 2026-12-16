@@ -168,3 +168,100 @@ test('LAN open rejects missing native method and forged authenticated evidence w
     assert.equal(tls, 0);
   }
 });
+
+test('targeted clear-motor-fault throws unimplemented instead of downgrading to Clear-All on old APKs lacking bridge.clearMotorFault', async () => {
+  let fallbackCalls = 0;
+  const api = await load(good({
+    clearMotorFault: undefined,
+    controlAction: async () => { fallbackCalls += 1; return opened(); },
+  }));
+  await assert.rejects(
+    () => api.brainstemControlTransport.action('fixture', 'clear-motor-fault', undefined, [1, 3]),
+    error => error.code === 'unimplemented',
+  );
+  assert.equal(fallbackCalls, 0, 'targeted clear-motor-fault must NEVER fall back to untargeted controlAction Clear-All');
+});
+
+test('R10-P0-01: projectBrainstemControlReply strictly requires string enums and rejects coerced 1-element arrays', async () => {
+  const api = await load(good());
+  const base = {
+    status: {
+      fsmKind: 'grounded',
+      transition: 'none',
+      owner: 'none',
+      motorOutputEnabled: false,
+      criticalMotorFault: false,
+      grpcLeaseActive: false,
+      readyForWalk: false,
+    },
+    leaseActive: false,
+    principalVerified: false,
+    leaseOwnerMatched: false,
+  };
+  for (const [label, patch] of [
+    ['fsmKind array', { fsmKind: ['walking'] }],
+    ['owner array', { owner: ['grpc'] }],
+    ['transition array', { transition: ['stand_up'] }],
+    ['fsmKind object', { fsmKind: { toString: () => 'grounded' } }],
+  ]) {
+    assert.throws(
+      () => api.projectBrainstemControlReply({ ...base, status: { ...base.status, ...patch } }),
+      err => err.code === 'invalid_response',
+      `R10-P0-01: ${label} must be rejected by projectBrainstemControlReply`,
+    );
+  }
+  const withBadCap = api.projectBrainstemControlReply({
+    ...base,
+    profile: {
+      current: 'flat',
+      available: ['flat'],
+      descriptions: ['Flat'],
+      currentDescription: 'Flat',
+      modeCapabilities: [{ id: 'flat', kind: ['locomotion'], available: true, unavailableReason: '' }],
+    },
+  });
+  assert.equal(withBadCap.profile?.modeCapabilities, undefined, 'R10-P0-01: non-string capability.kind array must be discarded');
+});
+
+test('R14-P1-05 (transport): brainstemControlTransport.read({ refreshProfile: true }) delegates to native readControlStatusWithProfile when available and falls back cleanly', async () => {
+  const calls = [];
+  const nativeWithProfile = {
+    ...good(),
+    async readControlStatus(id) {
+      calls.push(['readControlStatus', id]);
+      return {
+        status: { fsmKind: 'standing', transition: 'none', owner: 'none', motorOutputEnabled: true, criticalMotorFault: false, grpcLeaseActive: false, readyForWalk: false },
+        leaseActive: false, principalVerified: false, leaseOwnerMatched: false,
+      };
+    },
+    async readControlStatusWithProfile(id) {
+      calls.push(['readControlStatusWithProfile', id]);
+      return {
+        status: { fsmKind: 'standing', transition: 'none', owner: 'none', motorOutputEnabled: true, criticalMotorFault: false, grpcLeaseActive: false, readyForWalk: false },
+        leaseActive: false, principalVerified: false, leaseOwnerMatched: false,
+        profile: { current: 'flat', available: ['flat'], descriptions: ['Flat'], currentDescription: 'Flat', activeModeId: 'recovery' },
+      };
+    },
+  };
+  const api = await load(nativeWithProfile);
+  await api.brainstemControlTransport.read('s1');
+  const fresh = await api.brainstemControlTransport.read('s1', { refreshProfile: true });
+  assert.deepEqual(calls, [['readControlStatus', 's1'], ['readControlStatusWithProfile', 's1']]);
+  assert.equal(fresh.profile?.activeModeId, 'recovery');
+
+  // Older native bridge without readControlStatusWithProfile falls back to readControlStatus cleanly.
+  const fallbackCalls = [];
+  const legacyNative = {
+    ...good(),
+    async readControlStatus(id) {
+      fallbackCalls.push(['readControlStatus', id]);
+      return {
+        status: { fsmKind: 'standing', transition: 'none', owner: 'none', motorOutputEnabled: true, criticalMotorFault: false, grpcLeaseActive: false, readyForWalk: false },
+        leaseActive: false, principalVerified: false, leaseOwnerMatched: false,
+      };
+    },
+  };
+  const legacyApi = await load(legacyNative);
+  await legacyApi.brainstemControlTransport.read('s2', { refreshProfile: true });
+  assert.deepEqual(fallbackCalls, [['readControlStatus', 's2']]);
+});

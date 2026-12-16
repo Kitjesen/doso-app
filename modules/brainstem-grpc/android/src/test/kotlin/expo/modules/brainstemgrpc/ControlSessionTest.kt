@@ -56,10 +56,15 @@ private class FakeChannel(val expectedPrincipal: String = PRINCIPAL) : ManagedCh
   var failReleaseCount = 0
   var failStatusCount = 0
   var releaseKeepsLease = false
+  var preserveOwnerOnRelease = false
+  var disableKeepsWalking = false
   var delayRelease = false
   val releaseEntered = CountDownLatch(1)
   val releaseResume = CountDownLatch(1)
   var delayStatus = false
+  var delayProfile = false
+  val profileEntered = CountDownLatch(1)
+  val releaseProfile = CountDownLatch(1)
   var beforeWalkCall: (() -> Unit)? = null
   var beforeWalkAck: (() -> Unit)? = null
   val statusEntered = CountDownLatch(1)
@@ -86,6 +91,12 @@ private class FakeChannel(val expectedPrincipal: String = PRINCIPAL) : ManagedCh
     ControlWireTest.f(2, decision),
     ControlWireTest.f(3, phase),
   )
+  private fun applyReleaseState() {
+    if (!releaseKeepsLease) {
+      lease = false
+      if (!preserveOwnerOnRelease) owner = 0
+    }
+  }
   fun state() = ControlWireTest.join(ControlWireTest.b(1, ControlWireTest.f(1, kind.toLong())),
     ControlWireTest.f(2, if (enabled) 1 else 0), ControlWireTest.f(3, owner.toLong()),
     ControlWireTest.f(4, if (criticalFault) 1 else 0),
@@ -127,7 +138,7 @@ private class FakeChannel(val expectedPrincipal: String = PRINCIPAL) : ManagedCh
           releaseEntered.countDown()
           Thread {
             releaseResume.await(2, TimeUnit.SECONDS)
-            if (!releaseKeepsLease) { lease = false; owner = 0 }
+            applyReleaseState()
             complete(state())
           }.apply { isDaemon = true }.start()
           return
@@ -135,6 +146,18 @@ private class FakeChannel(val expectedPrincipal: String = PRINCIPAL) : ManagedCh
         if (name == "GetControlStatus" && failStatusCount > 0) {
           failStatusCount--
           if (done.compareAndSet(false, true)) listener.onClose(Status.UNAVAILABLE, Metadata())
+          return
+        }
+        if (name == "GetProfile" && delayProfile) {
+          profileEntered.countDown()
+          Thread {
+            releaseProfile.await(2, TimeUnit.SECONDS)
+            val fields = mutableListOf(ControlWireTest.text(1, profileCurrent))
+            profileAvailable.forEach { fields.add(ControlWireTest.text(2, it)) }
+            profileCapabilities.forEach { fields.add(ControlWireTest.b(5, it)) }
+            profileActiveModeId?.let { fields.add(ControlWireTest.text(6, it)) }
+            complete(ControlWireTest.join(*fields.toTypedArray()))
+          }.apply { isDaemon = true }.start()
           return
         }
         if (name == "GetControlStatus" && delayStatus) {
@@ -210,9 +233,26 @@ private class FakeChannel(val expectedPrincipal: String = PRINCIPAL) : ManagedCh
                 ControlWireTest.b(4, state()))
             }
           }
-          "ReleaseControl" -> { if (!releaseKeepsLease) { lease = false; owner = 0 }; state() }
+          "ReleaseControl" -> {
+            applyReleaseState()
+            state()
+          }
+          "Damp" -> {
+            kind = 5
+            lease = false
+            owner = 0
+            byteArrayOf()
+          }
           "Enable" -> { enabled = true; byteArrayOf() }
-          "Disable" -> { enabled = false; byteArrayOf() }
+          "Disable" -> {
+            enabled = false
+            if (!disableKeepsWalking && (kind == 3 || kind == 4)) {
+              kind = 5
+              lease = false
+              owner = 0
+            }
+            byteArrayOf()
+          }
           "StandUp" -> { kind = 4; onStandUp?.invoke(); byteArrayOf() }
           "SitDown" -> { kind = 4; byteArrayOf() }
           "SetZero" -> byteArrayOf()
@@ -1220,6 +1260,165 @@ fun main() {
     }
     check(v1RecChannel.requests.last().first == "Exit") { "cancelRecovery must follow up with Exit when Failed & disabled" }
   } finally { v1RecSession.close() }
+
+  // Regression R6-P0-03 & R7-P2-01 & R7-P0-05 (Native):
+  // 1) After attempt #1 emergencyStop() fails ReleaseControl + Damp (leaving stopUnconfirmed=true and token=""),
+  //    attempt #2 emergencyStop() on the SAME native session recovers via GetControlStatus -> Damp -> GetControlStatus -> verified damping!
+  val retryStopChannel = FakeChannel().apply { kind = 3; enabled = true }
+  val retryStopSession = ControlSession(retryStopChannel, PRINCIPAL) { it() }
+  try {
+    retryStopSession.acquire()
+    retryStopChannel.failWalk = true
+    retryStopChannel.failRelease = true
+    retryStopChannel.failStatusCount = 10
+    expectFailure("stop_unconfirmed") { retryStopSession.emergencyStop() }
+    // Network recovers on attempt #2: robot is still walking under external/uncertain control -> Damp confirms damping!
+    retryStopChannel.failWalk = false
+    retryStopChannel.failRelease = false
+    retryStopChannel.failStatusCount = 0
+    retryStopChannel.kind = 3
+    retryStopChannel.enabled = true
+    retryStopChannel.owner = 0
+    retryStopChannel.lease = false
+    retryStopChannel.requests.clear()
+    val recoveredStop = retryStopSession.emergencyStop()
+    check(retryStopChannel.requests.map { it.first } == listOf("GetControlStatus", "Damp", "GetControlStatus")) {
+      "R7-P2-01 native retry must execute exact GetControlStatus -> Damp -> GetControlStatus sequence: ${retryStopChannel.requests.map { it.first }}"
+    }
+    @Suppress("UNCHECKED_CAST") val stopSt = recoveredStop["status"] as Map<String, Any>
+    check(stopSt["fsmKind"] == "damping") {
+      "R7-P2-01 native retry after stopUnconfirmed must confirm physical damping via Damp+readback: $recoveredStop"
+    }
+  } finally { retryStopSession.close() }
+
+  // 2) Held local lease where ReleaseControl preserves owner=yunzhuo & fsmKind=walking MUST NOT confirm stop;
+  //    emergencyStop() must skip Damp, escalate straight to Disable, and confirm damping + motorOutputEnabled=false!
+  val yzAfterLeaseChannel = FakeChannel().apply { kind = 3; enabled = true; preserveOwnerOnRelease = true }
+  val yzAfterLeaseSession = ControlSession(yzAfterLeaseChannel, PRINCIPAL) { it() }
+  try {
+    yzAfterLeaseSession.acquire()
+    // Simulate YunZhuo taking over while local lease release executes (ReleaseControl preserves owner=2, kind=3, enabled=true)
+    yzAfterLeaseChannel.owner = 2
+    yzAfterLeaseChannel.kind = 3
+    yzAfterLeaseChannel.enabled = true
+    yzAfterLeaseChannel.requests.clear()
+    val stopRes = yzAfterLeaseSession.emergencyStop()
+    check(yzAfterLeaseChannel.requests.map { it.first } == listOf("WalkChecked", "ReleaseControl", "GetControlStatus", "Disable", "GetControlStatus")) {
+      "R7-P2-01 native yunzhuo takeover must execute exact WalkChecked -> ReleaseControl -> GetControlStatus -> Disable -> GetControlStatus: ${yzAfterLeaseChannel.requests.map { it.first }}"
+    }
+    @Suppress("UNCHECKED_CAST") val st = stopRes["status"] as Map<String, Any>
+    check(st["motorOutputEnabled"] == false && st["fsmKind"] == "damping") {
+      "R7-P2-01 native escalated Disable must confirm motorOutputEnabled=false & damping: $stopRes"
+    }
+  } finally { yzAfterLeaseSession.close() }
+
+  // 3) Regression R7-P0-05 (Native): contradictory { owner=yunzhuo, fsmKind=walking, motorOutputEnabled=false }
+  //    must NEVER confirm emergencyStop and must throw stop_unconfirmed!
+  val contradictoryChannel = FakeChannel().apply { kind = 3; enabled = true; owner = 2; lease = false; disableKeepsWalking = true }
+  val contradictorySession = ControlSession(contradictoryChannel, PRINCIPAL) { it() }
+  try {
+    contradictoryChannel.requests.clear()
+    expectFailure("stop_unconfirmed") { contradictorySession.emergencyStop() }
+    check(contradictoryChannel.requests.map { it.first } == listOf("GetControlStatus", "Disable", "GetControlStatus")) {
+      "R7-P0-05 contradictory walking+disabled must still attempt Disable + readback and reject: ${contradictoryChannel.requests.map { it.first }}"
+    }
+  } finally { contradictorySession.close() }
+
+  // 4) Regression R8-P0-04 (Native): cross-mode setSpeedLimit("normal", 0.7) from "high" while holding own lease
+  //    MUST execute WalkChecked -> ReleaseControl BEFORE SetSpeedMode!
+  val crossModeChannel = FakeChannel().apply { kind = 3; enabled = true }
+  val crossModeSession = ControlSession(crossModeChannel, PRINCIPAL) { it() }
+  try {
+    crossModeSession.setSpeedLimit("high", null)
+    crossModeSession.acquire()
+    crossModeChannel.requests.clear()
+    val res = crossModeSession.setSpeedLimit("normal", 0.7)
+    val methods = crossModeChannel.requests.map { it.first }
+    val releaseIdx = methods.indexOf("ReleaseControl")
+    val speedIdx = methods.indexOf("SetSpeedMode")
+    check(releaseIdx >= 0 && speedIdx > releaseIdx && methods.contains("WalkChecked")) {
+      "R8-P0-04 native cross-mode setSpeedLimit(normal, 0.7) from high must zero & release lease BEFORE SetSpeedMode: $methods"
+    }
+    check(res["leaseActive"] == false) { "R8-P0-04 cross-mode setSpeedLimit must leave leaseActive=false: $res" }
+  } finally { crossModeSession.close() }
+
+  // 5) Regression R8-P2-03 (Native): delayRelease=true + preserveOwnerOnRelease=true + YunZhuo takeover
+  //    MUST preserve owner=2 (not hardcode owner=0) and escalate emergencyStop to Disable!
+  val delayPreserveChannel = FakeChannel().apply {
+    kind = 3
+    enabled = true
+    delayRelease = true
+    preserveOwnerOnRelease = true
+  }
+  val delayPreserveSession = ControlSession(delayPreserveChannel, PRINCIPAL) { it() }
+  try {
+    delayPreserveSession.acquire()
+    delayPreserveChannel.owner = 2
+    delayPreserveChannel.kind = 3
+    delayPreserveChannel.enabled = true
+    delayPreserveChannel.requests.clear()
+    var stopOut: Map<String, Any>? = null
+    var stopErr: Throwable? = null
+    val stopDone = CountDownLatch(1)
+    Thread {
+      try { stopOut = delayPreserveSession.emergencyStop() } catch (t: Throwable) { stopErr = t } finally { stopDone.countDown() }
+    }.start()
+    check(delayPreserveChannel.releaseEntered.await(2, TimeUnit.SECONDS))
+    delayPreserveChannel.releaseResume.countDown()
+    check(stopDone.await(3, TimeUnit.SECONDS))
+    check(stopErr == null && stopOut != null) { "R8-P2-03 delayed preserveOwnerOnRelease stop failed: $stopErr" }
+    check(delayPreserveChannel.requests.map { it.first } == listOf("WalkChecked", "ReleaseControl", "GetControlStatus", "Disable", "GetControlStatus")) {
+      "R8-P2-03 delayed preserveOwnerOnRelease must preserve YunZhuo owner and escalate to Disable: ${delayPreserveChannel.requests.map { it.first }}"
+    }
+  } finally { delayPreserveSession.close() }
+
+  // 6) Regression R14-P1-05 & R15-P2-01 (Native):
+  //    (a) status(refreshProfile = true) forces GetProfile even within the 2000ms cache window.
+  //    (b) cancelled GetProfile does NOT stamp profileReadAt, so the very next status() retries GetProfile immediately.
+  val profileRefreshChannel = FakeChannel()
+  val profileRefreshSession = ControlSession(profileRefreshChannel, PRINCIPAL) { it() }
+  try {
+    SystemClock.setTestElapsedRealtime(10_000L)
+    val initial = profileRefreshSession.status(refreshProfile = false)
+    check(initial["profile"] is Map<*, *>) { "First status() must fetch profile" }
+    profileRefreshChannel.requests.clear()
+    SystemClock.setTestElapsedRealtime(10_500L)
+    val cached = profileRefreshSession.status(refreshProfile = false)
+    check(cached["profile"] == null && profileRefreshChannel.requests.none { it.first == "GetProfile" }) {
+      "Regular status() within 2000ms should skip GetProfile"
+    }
+    val forced = profileRefreshSession.status(refreshProfile = true)
+    check(forced["profile"] is Map<*, *> && profileRefreshChannel.requests.count { it.first == "GetProfile" } == 1) {
+      "R14-P1-05: status(refreshProfile = true) must force GetProfile within 2000ms window"
+    }
+    // Advance past 2000ms so next status() starts GetProfile, then cancel it via haltImmediately().
+    SystemClock.setTestElapsedRealtime(13_000L)
+    profileRefreshChannel.delayProfile = true
+    profileRefreshChannel.requests.clear()
+    var cancelErr: Throwable? = null
+    val cancelThread = Thread {
+      try { profileRefreshSession.status(refreshProfile = false) } catch (t: Throwable) { cancelErr = t }
+    }
+    cancelThread.start()
+    check(profileRefreshChannel.profileEntered.await(2, TimeUnit.SECONDS))
+    profileRefreshSession.haltImmediately()
+    profileRefreshChannel.releaseProfile.countDown()
+    cancelThread.join(2000)
+    check(cancelErr is ControlSession.Failure && (cancelErr as ControlSession.Failure).code == "cancelled") {
+      "Cancelled GetProfile must throw cancelled, got $cancelErr"
+    }
+    // 100ms later, status(refreshProfile = false) MUST immediately retry GetProfile (not locked out for 2000ms)!
+    profileRefreshChannel.delayProfile = false
+    profileRefreshChannel.requests.clear()
+    SystemClock.setTestElapsedRealtime(13_100L)
+    val retried = profileRefreshSession.status(refreshProfile = false)
+    check(retried["profile"] is Map<*, *> && profileRefreshChannel.requests.count { it.first == "GetProfile" } == 1) {
+      "R15-P2-01: cancelled GetProfile must not stamp profileReadAt or cause a 2s profile-sync lockout"
+    }
+  } finally {
+    SystemClock.setTestElapsedRealtime(-1L)
+    profileRefreshSession.close()
+  }
 
   println("PASS: native lease/ACK/cancellation/stop and grounded disabled profile gate")
 }

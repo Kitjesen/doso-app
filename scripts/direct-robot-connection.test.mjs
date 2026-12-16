@@ -491,3 +491,25 @@ test('simultaneous broadjump and runjump slots stay distinct without hiding jump
     terrainModeId: 'runjump',
   });
 });
+
+test('R7-P0-01: motor IDs 32..255 stay aligned with brainstemGrpc and never wipe peer fatal faults in the same frame', () => {
+  // Mixed frame with J1 fatal (0x08) and auxiliary motor ID 32 (within brainstemGrpc's 0..255 contract)
+  const mixed = [
+    motor(1, { online: true, statusCode: 1, errors: [0x08] }),
+    motor(32, { online: true, statusCode: 1, errors: [0x01] }),
+    motor(255, { online: true, statusCode: 0, errors: [] }),
+  ];
+  const state = runtime({ motors: mixed });
+  assert.deepEqual(state.joints.map(j => j.id), ['1', '32', '255']);
+  assert.deepEqual(state.joints[0].errors, [0x08], 'R7-P0-01: J1 fatal 0x08 must NOT be wiped by motor id 32');
+  assert.deepEqual(state.joints[1].errors, [0x01], 'R7-P0-01: motor id 32 fault must be preserved for unencodable blocking');
+  assert.equal(state.joints[2].fault, 'clear');
+
+  // Direct projection also preserves valid dangerous joints even if a rogue peer entry is malformed
+  const projected = api.projectMotorJointStates([
+    motor(1, { online: true, statusCode: 1, errors: [0x08] }),
+    motor(300, { online: true, statusCode: 1, errors: [0x01] }),
+  ], undefined, new Date(now).toISOString());
+  assert.deepEqual(projected.map(j => j.id), ['1']);
+  assert.deepEqual(projected[0].errors, [0x08], 'R7-P0-01: malformed peer entry must NOT wipe valid J1 fatal fault');
+});

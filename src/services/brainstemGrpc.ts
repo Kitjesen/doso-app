@@ -129,10 +129,19 @@ const messages: Record<BrainstemGrpcErrorCode, string> = {
 /** Only fixed messages cross the UI boundary; native/server exception details are discarded. */
 export class BrainstemGrpcError extends Error {
   readonly code: BrainstemGrpcErrorCode;
-  constructor(code: BrainstemGrpcErrorCode) {
+  readonly safetyMotors?: readonly BrainstemGrpcMotorState[];
+  constructor(code: BrainstemGrpcErrorCode, safetyMotors?: readonly BrainstemGrpcMotorState[]) {
     super(messages[code]);
     this.name = 'BrainstemGrpcError';
     this.code = code;
+    if (safetyMotors && safetyMotors.length > 0) {
+      Object.defineProperty(this, 'safetyMotors', {
+        value: safetyMotors,
+        enumerable: false,
+        configurable: false,
+        writable: false,
+      });
+    }
   }
 }
 
@@ -542,36 +551,128 @@ function projectedVoltage(value: unknown, requestId: string): BrainstemGrpcVolta
   return Object.freeze({ values: Object.freeze(values.map(item => finiteNumber(item, 0, 1000))) });
 }
 
+/**
+ * Best-effort, conservative danger-only extraction for malformed GetMotorStatus frames so a
+ * corrupt/duplicate/out-of-range peer motor never wipes a fatal fault on another joint in the
+ * same frame. Callers MUST treat extracted records as untrusted for healthy-clearing (`allowHealthyClear=false`).
+ */
+export function extractSafetyMotorsFromRaw(value: unknown, requestId: string): readonly BrainstemGrpcMotorState[] {
+  if (!value || typeof value !== 'object' || !('requestId' in value) || value.requestId !== requestId || !('motors' in value)) {
+    return Object.freeze([]);
+  }
+  const motors = (value as Record<string, unknown>).motors;
+  if (!Array.isArray(motors) || motors.length === 0) return Object.freeze([]);
+  const byId = new Map<number, BrainstemGrpcMotorState>();
+  const limit = Math.min(motors.length, 64);
+  for (let i = 0; i < limit; i++) {
+    const item = motors[i];
+    if (!item || typeof item !== 'object') continue;
+    const motor = item as Record<string, unknown>;
+    const rawId = motor.id;
+    if (typeof rawId !== 'number' || !Number.isInteger(rawId) || rawId < 0 || rawId > 255) continue;
+    const id = rawId;
+    const online = motor.online === true;
+    const rawStatus = motor.statusCode;
+    let statusCode = 3;
+    if (typeof rawStatus === 'number' && Number.isInteger(rawStatus)) {
+      if (rawStatus >= 0 && rawStatus <= 0xffffffff) statusCode = rawStatus;
+      else if (rawStatus >= -0x80000000 && rawStatus < 0) statusCode = rawStatus >>> 0;
+    }
+    const rawTemp = motor.temperatureC;
+    const temperatureC = typeof rawTemp === 'number' && Number.isFinite(rawTemp)
+      ? Math.max(-100, Math.min(300, rawTemp))
+      : 0;
+    const rawVolt = motor.voltageV;
+    const voltageV = typeof rawVolt === 'number' && Number.isFinite(rawVolt) && rawVolt >= 0 && rawVolt <= 1000 ? rawVolt : 0;
+    const finiteOrZero = (v: unknown, min: number, max: number) =>
+      typeof v === 'number' && Number.isFinite(v) ? Math.max(min, Math.min(max, v)) : 0;
+    const extractedErrors: number[] = [];
+    if (Array.isArray(motor.errors)) {
+      const errLimit = Math.min(motor.errors.length, 64);
+      for (let j = 0; j < errLimit; j++) {
+        const rawErr = motor.errors[j];
+        if (typeof rawErr === 'number' && Number.isInteger(rawErr)) {
+          if (rawErr > 0 && rawErr <= 0xffffffff) extractedErrors.push(rawErr);
+          else if (rawErr >= -0x80000000 && rawErr < 0) extractedErrors.push(rawErr >>> 0);
+          else if (rawErr !== 0) extractedErrors.push(0x10000);
+        } else {
+          extractedErrors.push(0x10000);
+        }
+      }
+      if (motor.errors.length > 64) extractedErrors.push(0x10000);
+    } else {
+      extractedErrors.push(0x10000);
+    }
+    const prev = byId.get(id);
+    if (prev) {
+      // Conservative merge: duplicate IDs never let a later healthy entry overwrite earlier danger.
+      const mergedErrors = Array.from(new Set([...prev.errors, ...extractedErrors]));
+      byId.set(id, Object.freeze({
+        id,
+        online: prev.online && online,
+        statusCode: Math.max(prev.statusCode, statusCode),
+        temperatureC: Math.max(prev.temperatureC, temperatureC),
+        voltageV: prev.voltageV,
+        positionRad: prev.positionRad,
+        velocityRps: prev.velocityRps,
+        torqueNm: prev.torqueNm,
+        errors: Object.freeze(mergedErrors),
+      }));
+    } else {
+      byId.set(id, Object.freeze({
+        id,
+        online,
+        statusCode,
+        temperatureC,
+        voltageV,
+        positionRad: finiteOrZero(motor.positionRad, -1000, 1000),
+        velocityRps: finiteOrZero(motor.velocityRps, -10000, 10000),
+        torqueNm: finiteOrZero(motor.torqueNm, -10000, 10000),
+        errors: Object.freeze(Array.from(new Set(extractedErrors))),
+      }));
+    }
+  }
+  return Object.freeze(Array.from(byId.values()).sort((a, b) => a.id - b.id));
+}
+
 function projectedMotorStatus(value: unknown, requestId: string): readonly BrainstemGrpcMotorState[] {
+  function throwWithSafety(): never {
+    const safetyMotors = extractSafetyMotorsFromRaw(value, requestId);
+    throw new BrainstemGrpcError('invalid_response', safetyMotors.length > 0 ? safetyMotors : undefined);
+  }
   if (!value || typeof value !== 'object' || !('requestId' in value) || value.requestId !== requestId || !('motors' in value)) {
     throw new BrainstemGrpcError('invalid_response');
   }
   const motors = value.motors;
-  if (!Array.isArray(motors) || motors.length > 32) throw new BrainstemGrpcError('invalid_response');
+  if (!Array.isArray(motors) || motors.length > 32) return throwWithSafety();
   const seen = new Set<number>();
-  return Object.freeze(motors.map(item => {
-    if (!item || typeof item !== 'object') throw new BrainstemGrpcError('invalid_response');
-    const motor = item as Record<string, unknown>;
-    const id = finiteNumber(motor.id, 0, 255);
-    if (!Number.isInteger(id) || seen.has(id)) throw new BrainstemGrpcError('invalid_response');
-    seen.add(id);
-    if (typeof motor.online !== 'boolean' || !Array.isArray(motor.errors) || motor.errors.length > 64) throw new BrainstemGrpcError('invalid_response');
-    return Object.freeze({
-      id,
-      online: motor.online,
-      statusCode: finiteNumber(motor.statusCode, 0, 0xffffffff),
-      temperatureC: finiteNumber(motor.temperatureC, -100, 300),
-      voltageV: finiteNumber(motor.voltageV, 0, 1000),
-      positionRad: finiteNumber(motor.positionRad, -1000, 1000),
-      velocityRps: finiteNumber(motor.velocityRps, -10000, 10000),
-      torqueNm: finiteNumber(motor.torqueNm, -10000, 10000),
-      errors: Object.freeze(motor.errors.map(error => {
-        const code = finiteNumber(error, 0, 0xffffffff);
-        if (!Number.isInteger(code)) throw new BrainstemGrpcError('invalid_response');
-        return code;
-      })),
-    });
-  }));
+  try {
+    return Object.freeze((motors as unknown[]).map(item => {
+      if (!item || typeof item !== 'object') throw new BrainstemGrpcError('invalid_response');
+      const motor = item as Record<string, unknown>;
+      const id = finiteNumber(motor.id, 0, 255);
+      if (!Number.isInteger(id) || seen.has(id)) throw new BrainstemGrpcError('invalid_response');
+      seen.add(id);
+      if (typeof motor.online !== 'boolean' || !Array.isArray(motor.errors) || motor.errors.length > 64) throw new BrainstemGrpcError('invalid_response');
+      return Object.freeze({
+        id,
+        online: motor.online,
+        statusCode: finiteNumber(motor.statusCode, 0, 0xffffffff),
+        temperatureC: finiteNumber(motor.temperatureC, -100, 300),
+        voltageV: finiteNumber(motor.voltageV, 0, 1000),
+        positionRad: finiteNumber(motor.positionRad, -1000, 1000),
+        velocityRps: finiteNumber(motor.velocityRps, -10000, 10000),
+        torqueNm: finiteNumber(motor.torqueNm, -10000, 10000),
+        errors: Object.freeze(motor.errors.map(error => {
+          const code = finiteNumber(error, 0, 0xffffffff);
+          if (!Number.isInteger(code)) throw new BrainstemGrpcError('invalid_response');
+          return code;
+        })),
+      });
+    }));
+  } catch {
+    return throwWithSafety();
+  }
 }
 
 function readNativeUnary<T>(options: {

@@ -154,6 +154,12 @@ private class Bridge {
     return result
   }
   @Suppress("UNCHECKED_CAST")
+  fun emergencyStop(): Result {
+    val result = Result()
+    (definition.functions.getValue("emergencyStopControl") as (String, Promise) -> Unit)(session.id, result)
+    return result
+  }
+  @Suppress("UNCHECKED_CAST")
   fun open(): Result {
     val result = Result()
     (definition.functions.getValue("openControl") as (String, Int, String, String, String, Promise) -> Unit)(HOST, PORT, ALIAS, "doso-g20@robot", "fixture-open", result)
@@ -694,6 +700,40 @@ private fun newControlAndDiagnosticFunctionsUseControlExecutor() {
   } finally { bridge.destroy() }
 }
 
+private fun acceptedEmergencyStopCompletesAcrossBackgroundAndDestroy() {
+  for (lifecycle in listOf("background", "destroy")) {
+    ModuleTestTransport.methods.clear()
+    val bridge = Bridge()
+    val readEntered = CountDownLatch(1)
+    val readRelease = CountDownLatch(1)
+    bridge.controlChannel.beforeReply = { method ->
+      if (method == "GetControlStatus" && readEntered.count > 0) {
+        readEntered.countDown()
+        readRelease.await(3, TimeUnit.SECONDS)
+      }
+    }
+    try {
+      bridge.session.javaClass.getDeclaredField("token").apply { isAccessible = true }.set(bridge.session, "held-lease-token")
+      val slowRead = bridge.controlRead()
+      check(readEntered.await(1, TimeUnit.SECONDS)) { "$lifecycle: slow read did not enter" }
+      val estop = bridge.emergencyStop()
+      if (lifecycle == "background") bridge.definition.background() else bridge.destroy()
+      check(bridge.field("control").get(bridge.module) == null) { "$lifecycle: control must retire immediately" }
+      check(!bridge.controlChannel.isShutdown) { "$lifecycle: channel must remain open until accepted E-Stop completes" }
+      readRelease.countDown()
+      slowRead.rejected("cancelled")
+      estop.success()
+      check(ModuleTestTransport.methods.contains("ReleaseControl")) { "$lifecycle: accepted E-Stop must complete ReleaseControl on wire" }
+      val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+      while (!bridge.controlChannel.isShutdown && System.nanoTime() < deadline) Thread.sleep(5)
+      check(bridge.controlChannel.isShutdown) { "$lifecycle: deferred channel must close after E-Stop finishes" }
+    } finally {
+      readRelease.countDown()
+      if (lifecycle != "destroy") bridge.destroy()
+    }
+  }
+}
+
 fun main(args: Array<String>) {
   val mapper = BrainstemGrpcModule::class.java.getDeclaredMethod("safeGrpcCode", Status::class.java).apply { isAccessible = true }
   val mappingModule = BrainstemGrpcModule()
@@ -716,7 +756,8 @@ fun main(args: Array<String>) {
     "failed-open-clears-peer-without-bypassing-mtls" to ::failedOpenDoesNotLeavePeer,
     "factory-permission-target-generation-and-cancellation" to ::factoryPermissionAndLifecycle,
     "new-control-and-diagnostic-functions-use-control-executor" to ::newControlAndDiagnosticFunctionsUseControlExecutor,
-    "retired-close-nonblocking-and-dscp-hotspot-only" to ::retiredCloseDoesNotBlockOpenAndDscpOnlyHotspot)
+    "retired-close-nonblocking-and-dscp-hotspot-only" to ::retiredCloseDoesNotBlockOpenAndDscpOnlyHotspot,
+    "accepted-emergency-stop-completes-across-background-and-destroy" to ::acceptedEmergencyStopCompletesAcrossBackgroundAndDestroy)
   var failures = 0
   for ((name, run) in cases) try { run(); println("PASS: $name") }
     catch (error: Throwable) { failures++; System.err.println("FAIL: $name: ${error.message}") }

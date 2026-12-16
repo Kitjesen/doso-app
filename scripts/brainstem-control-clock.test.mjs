@@ -16,7 +16,8 @@ function fixture(t, clock) {
     status: { fsmKind: 'standing', transition: 'none', motorOutputEnabled: true,
       owner: lease ? 'grpc' : 'none', criticalMotorFault: false,
       grpcLeaseActive: lease, readyForWalk: lease },
-    leaseActive: lease, principalVerified: lease, ...(sequence ? { sequence } : {}),
+    profile: { current: 'flat', available: ['flat'], descriptions: [], currentDescription: '', activeModeId: 'flat' },
+    leaseActive: lease, leaseOwnerMatched: lease, principalVerified: lease, ...(sequence ? { sequence } : {}),
   });
   const transport = {
     async open() { return { ...reply(), sessionId: 'clock', transport: 'grpc-mtls', mutualTlsVerified: true }; },

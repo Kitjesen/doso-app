@@ -2,10 +2,21 @@ import { requireOptionalNativeModule } from 'expo-modules-core';
 import {
   buildRobotOtaOrigin,
   cancelRobotLocalOtaJobWithFetch,
+  createPublicFirmwareCatalogClient,
   DEFAULT_ROBOT_OTA_PORT,
+  evaluateFreshSafetyForGatedOta,
   fetchPublicStableFirmwareWithFetch,
+  isCachedPackageExpired,
+  isCanonicalOtaId,
+  isKnownOtaPhase,
+  isMalformedDirectOtaError,
+  isPostInstallOtaPhase,
+  isTerminalDirectOtaPhase,
+  isUploadInProgressOtaPhase,
   makeArtifactCacheKey,
   makeBootstrapAgentCacheKey,
+  packagesRequireSafetyGate,
+  parseRobotLocalOtaJobReceipt,
   readRobotLocalOtaStatusWithFetch,
   startRobotLocalOtaJobWithFetch,
   totalPublicDownloadBytes,
@@ -207,14 +218,20 @@ function createInternetFetchImpl(timeoutMs = 8_000): typeof fetch | undefined {
       throw new Error('internet_timeout');
     }
     const pending = internetGet(url, timeoutMs);
+    type NativeInternetResult = {
+      status: number;
+      body: string;
+      headers?: Record<string, string | null | undefined>;
+      retryAfter?: string | null;
+    };
     const res = signal
-      ? await new Promise<{ status: number; body: string }>((resolve, reject) => {
+      ? await new Promise<NativeInternetResult>((resolve, reject) => {
           const onAbort = () => reject(new Error('internet_timeout'));
           signal.addEventListener('abort', onAbort, { once: true });
           pending.then(
             (value) => {
               signal.removeEventListener('abort', onAbort);
-              resolve(value);
+              resolve(value as NativeInternetResult);
             },
             (err) => {
               signal.removeEventListener('abort', onAbort);
@@ -222,28 +239,54 @@ function createInternetFetchImpl(timeoutMs = 8_000): typeof fetch | undefined {
             },
           );
         })
-      : await pending;
+      : ((await pending) as NativeInternetResult);
     const bodyText = typeof res?.body === 'string' ? res.body : '';
     const status = typeof res?.status === 'number' ? res.status : 0;
+    const headerMap = new Map<string, string>();
+    if (res?.headers && typeof res.headers === 'object') {
+      for (const [k, v] of Object.entries(res.headers)) {
+        if (typeof v === 'string' && v.trim()) {
+          headerMap.set(k.toLowerCase(), v.trim());
+        }
+      }
+    }
+    if (typeof res?.retryAfter === 'string' && res.retryAfter.trim() && !headerMap.has('retry-after')) {
+      headerMap.set('retry-after', res.retryAfter.trim());
+    }
     return {
       ok: status >= 200 && status < 300,
       status,
+      headers: {
+        get: (name: string) => headerMap.get(name.toLowerCase()) ?? null,
+      },
       text: async () => bodyText,
       json: async () => JSON.parse(bodyText),
     } as unknown as Response;
   }) as typeof fetch;
 }
 
+const publicFirmwareCatalogClient = createPublicFirmwareCatalogClient({
+  ttlMs: 60_000,
+  defaultRateLimitCooldownMs: 30_000,
+  fetcher: fetchPublicStableFirmwareWithFetch,
+});
+
+export function getPublicFirmwareRateLimitRemainingMs(): number {
+  return publicFirmwareCatalogClient.getCooldownRemainingMs();
+}
+
 export async function fetchPublicStableFirmware(options?: {
   model?: string | null;
   hardwareRevision?: string | null;
   releaseId?: string | null;
+  force?: boolean;
 }): Promise<PublicFirmwareLatestPayload | null> {
-  return await fetchPublicStableFirmwareWithFetch({
+  return await publicFirmwareCatalogClient.fetch({
     baseUrl: configuredOtaBaseUrl(),
     model: options?.model,
     hardwareRevision: options?.hardwareRevision,
     releaseId: options?.releaseId,
+    force: options?.force,
     fetchImpl: createInternetFetchImpl(8_000),
   });
 }
@@ -578,43 +621,181 @@ export async function pushCachedFirmwareToRobot(
   pkg: CachedFirmwarePackage,
   options?: {
     port?: number;
+    expectedDeviceId?: string | null;
+    isStillAuthorized?: () => boolean;
+    onJobScheduled?: (job: RobotLocalOtaJob) => void;
+    onStatusObserved?: (status: RobotLocalOtaStatus) => void;
+    onBeforeInstall?: (jobId: string) => void;
     onUploadProgress?: (progress: TransferProgress) => void;
+    fetchImpl?: typeof fetch;
+    verifyArtifact?: (cacheKey: string, expectedSize: number, expectedSha256: string) => Promise<boolean>;
+    nowMs?: () => number;
   },
 ): Promise<RobotLocalOtaJob> {
   const port = options?.port ?? DEFAULT_ROBOT_OTA_PORT;
   const origin = buildRobotOtaOrigin(host, port);
+  const now = options?.nowMs ?? (() => Date.now());
+  const expectedDeviceId = options?.expectedDeviceId?.trim() || null;
+  const assertAuthorized = () => {
+    if (options?.isStillAuthorized && !options.isStillAuthorized()) {
+      throw new Error('target_device_mismatch');
+    }
+  };
+
+  assertAuthorized();
+  if (isCachedPackageExpired(pkg, now())) {
+    throw new Error('manifest_expired');
+  }
 
   // Verify every cached artifact's SHA-256 locally BEFORE scheduling a robot OTA job
   // or pushing hundreds of megabytes over Wi-Fi. If corrupted, evict both the bad file
   // and stale metadata entry so the UI cleanly prompts re-download instead of looping.
-  if (nativeCache?.hasVerifiedFile) {
+  const verifyFn = options?.verifyArtifact ?? (nativeCache?.hasVerifiedFile
+    ? (cacheKey: string, expectedSize: number, expectedSha256: string) => nativeCache!.hasVerifiedFile!(cacheKey, expectedSize, expectedSha256)
+    : null);
+  if (verifyFn) {
     for (const item of pkg.artifacts) {
-      const ok = await nativeCache.hasVerifiedFile(
+      const ok = await verifyFn(
         item.cacheKey,
         item.artifactSizeBytes,
         item.artifactSha256,
       ).catch(() => false);
       if (!ok) {
         await clearCachedFirmwarePackage(pkg.release.releaseId).catch(() => undefined);
-        await nativeCache.deleteFile?.(item.cacheKey).catch(() => false);
+        await nativeCache?.deleteFile?.(item.cacheKey).catch(() => false);
         throw new Error('artifact_hash_mismatch');
       }
     }
   }
 
+  // Re-check authorization & manifest expiry AFTER async local SHA-256 verification.
+  assertAuthorized();
+  if (isCachedPackageExpired(pkg, now())) {
+    throw new Error('manifest_expired');
+  }
+
+  // Fail closed: pushing firmware to a robot requires an explicit frozen deviceId so a shared
+  // gateway IP (e.g. 192.168.50.1) can never silently target an unidentified or swapped robot.
+  if (!expectedDeviceId) {
+    throw new Error('target_device_mismatch');
+  }
+
   const rand = Math.random().toString(36).slice(2, 10);
   const idempotencyKey = `lan-${pkg.release.releaseId.slice(0, 24)}-${Date.now().toString(36)}-${rand}`;
-  const lanFetch = createLanFetchImpl(15_000);
+  const lanFetch = options?.fetchImpl ?? createLanFetchImpl(15_000);
 
-  const scheduled = await startRobotLocalOtaJobWithFetch(host, pkg.manifest, idempotencyKey, {
+  // Re-verify target robot identity AFTER async local hashing right before scheduling the job.
+  const preStartStatus = await readRobotLocalOtaStatusWithFetch(host, {
     port,
     fetchImpl: lanFetch,
   });
+  assertAuthorized();
+  const rawProfileDeviceId = preStartStatus.profile?.deviceId;
+  if (rawProfileDeviceId !== undefined && rawProfileDeviceId !== null && typeof rawProfileDeviceId !== 'string') {
+    throw Object.assign(new Error('ota_status_invalid'), { otaMalformed: true });
+  }
+  const freshDeviceId = typeof rawProfileDeviceId === 'string' ? rawProfileDeviceId.trim() : '';
+  if (!freshDeviceId || freshDeviceId !== expectedDeviceId) {
+    throw new Error('target_device_mismatch');
+  }
+  if (preStartStatus.lanDirectOta !== true) {
+    throw new Error('lan_direct_ota_unsupported');
+  }
+  if (preStartStatus.job !== null && preStartStatus.job !== undefined) {
+    const preJob = parseRobotLocalOtaJobReceipt(preStartStatus.job, 'status');
+    const preStartJobDeviceId = isCanonicalOtaId(preJob.deviceId) ? preJob.deviceId : '';
+    if (!preStartJobDeviceId || preStartJobDeviceId !== expectedDeviceId) {
+      throw new Error('target_device_mismatch');
+    }
+    if (!isTerminalDirectOtaPhase(preJob.phase) && preJob.phase !== 'idle') {
+      throw new Error('ota_job_in_progress');
+    }
+  }
+
+  // Re-verify live safety on the final post-hash status read for safety-gated packages so an
+  // unsafe robot state (standing / motors enabled / low battery) can never schedule a job.
+  if (packagesRequireSafetyGate([pkg])) {
+    const safetyVerdict = evaluateFreshSafetyForGatedOta(preStartStatus);
+    if (!safetyVerdict.ok) {
+      throw new Error(safetyVerdict.code || 'cms_state_not_grounded');
+    }
+  }
+
+  // Final authorization & manifest expiry check AFTER all pre-schedule awaits (including the
+  // identity GET) so a package crossing the 60s safety margin or a target switch is never scheduled.
+  assertAuthorized();
+  if (isCachedPackageExpired(pkg, now())) {
+    throw new Error('manifest_expired');
+  }
+
+  const scheduled = parseRobotLocalOtaJobReceipt(
+    await startRobotLocalOtaJobWithFetch(host, pkg.manifest, idempotencyKey, {
+      port,
+      fetchImpl: lanFetch,
+    }),
+    'start',
+  );
+
+  if (
+    !isCanonicalOtaId(scheduled.jobId)
+    || !isUploadInProgressOtaPhase(scheduled.phase)
+  ) {
+    throw Object.assign(new Error('ota_job_invalid'), { otaMalformed: true });
+  }
+  if (
+    !isCanonicalOtaId(scheduled.deviceId)
+    || scheduled.deviceId !== expectedDeviceId
+  ) {
+    // Fail closed with zero mutating follow-up writes to a mismatched or malformed receipt.
+    throw new Error('target_device_mismatch');
+  }
+  assertAuthorized();
+  options?.onJobScheduled?.(scheduled);
 
   const isBundle = pkg.release.artifactType === 'release_bundle';
   const totalBytes = pkg.artifacts.reduce((sum, item) => sum + item.artifactSizeBytes, 0);
   let sentBefore = 0;
   let uploadCompleted = false;
+
+  const verifyLiveUploadAuthorization = async (stage: 'upload' | 'install') => {
+    assertAuthorized();
+    const liveStatus = await readRobotLocalOtaStatusWithFetch(host, {
+      port,
+      fetchImpl: lanFetch,
+    });
+    assertAuthorized();
+    const liveRawDevId = liveStatus.profile?.deviceId;
+    if (liveRawDevId !== undefined && liveRawDevId !== null && typeof liveRawDevId !== 'string') {
+      throw Object.assign(new Error('ota_status_invalid'), { otaMalformed: true });
+    }
+    const liveDevId = typeof liveRawDevId === 'string' ? liveRawDevId.trim() : '';
+    if (!liveDevId || liveDevId !== expectedDeviceId) {
+      throw new Error('target_device_mismatch');
+    }
+    if (liveStatus.job !== null && liveStatus.job !== undefined) {
+      const liveJob = parseRobotLocalOtaJobReceipt(liveStatus.job, 'status');
+      const liveJobDevId = isCanonicalOtaId(liveJob.deviceId) ? liveJob.deviceId : '';
+      if (!liveJobDevId || liveJobDevId !== expectedDeviceId) {
+        throw new Error('target_device_mismatch');
+      }
+      if (liveJob.jobId !== scheduled.jobId || !isUploadInProgressOtaPhase(liveJob.phase)) {
+        options?.onStatusObserved?.(liveStatus);
+        throw new Error('ota_job_changed');
+      }
+    }
+    if (liveStatus.lanDirectOta !== true) {
+      options?.onStatusObserved?.(liveStatus);
+      throw new Error('lan_direct_ota_unsupported');
+    }
+    if (stage === 'install' && packagesRequireSafetyGate([pkg])) {
+      const safetyVerdict = evaluateFreshSafetyForGatedOta(liveStatus);
+      if (!safetyVerdict.ok) {
+        options?.onStatusObserved?.(liveStatus);
+        throw new Error(safetyVerdict.code || 'cms_state_not_grounded');
+      }
+    }
+    options?.onStatusObserved?.(liveStatus);
+  };
 
   try {
     if (nativeCache) {
@@ -632,12 +813,18 @@ export async function pushCachedFirmwareToRobot(
         }
       });
       try {
-        for (const item of pkg.artifacts) {
+        for (let artifactIdx = 0; artifactIdx < pkg.artifacts.length; artifactIdx += 1) {
+          const item = pkg.artifacts[artifactIdx];
+          assertAuthorized();
+          if (artifactIdx > 0) {
+            await verifyLiveUploadAuthorization('upload');
+          }
           currentKey = item.cacheKey;
           const uploadPath = isBundle && item.component
             ? `/v1/ota/jobs/${encodeURIComponent(scheduled.jobId)}/upload/${encodeURIComponent(item.component)}`
             : `/v1/ota/jobs/${encodeURIComponent(scheduled.jobId)}/upload`;
           const res = await nativeCache.uploadFile(item.cacheKey, `${origin}${uploadPath}`);
+          assertAuthorized();
           if (res.status < 200 || res.status >= 300) {
             let errCode = `robot_upload_http_${res.status}`;
             try {
@@ -655,7 +842,12 @@ export async function pushCachedFirmwareToRobot(
         subscription?.remove();
       }
     } else {
-      for (const item of pkg.artifacts) {
+      for (let artifactIdx = 0; artifactIdx < pkg.artifacts.length; artifactIdx += 1) {
+        const item = pkg.artifacts[artifactIdx];
+        assertAuthorized();
+        if (artifactIdx > 0) {
+          await verifyLiveUploadAuthorization('upload');
+        }
         const bytes = memoryBlobs.get(item.cacheKey);
         if (!bytes) {
           throw new Error('本地固件包已失效，请重新下载');
@@ -666,7 +858,7 @@ export async function pushCachedFirmwareToRobot(
         const bodyBuffer = bytes.buffer instanceof ArrayBuffer
           ? bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)
           : new Uint8Array(bytes).buffer;
-        const resp = await fetch(`${origin}${uploadPath}`, {
+        const resp = await (options?.fetchImpl ?? fetch)(`${origin}${uploadPath}`, {
           method: 'PUT',
           headers: {
             'content-type': 'application/octet-stream',
@@ -674,6 +866,7 @@ export async function pushCachedFirmwareToRobot(
           },
           body: bodyBuffer,
         });
+        assertAuthorized();
         if (!resp.ok) {
           const errBody = (await resp.json().catch(() => null)) as { error?: string } | null;
           throw new Error(errBody?.error || `robot_upload_http_${resp.status}`);
@@ -682,17 +875,47 @@ export async function pushCachedFirmwareToRobot(
         options?.onUploadProgress?.({ transferredBytes: sentBefore, totalBytes });
       }
     }
+    await verifyLiveUploadAuthorization('install');
     uploadCompleted = true;
+    assertAuthorized();
+    options?.onBeforeInstall?.(scheduled.jobId);
 
-    return await triggerRobotLocalOtaInstallWithFetch(host, scheduled.jobId, {
-      port,
-      fetchImpl: createLanFetchImpl(30_000),
-    });
+    const installed = parseRobotLocalOtaJobReceipt(
+      await triggerRobotLocalOtaInstallWithFetch(host, scheduled.jobId, {
+        port,
+        fetchImpl: options?.fetchImpl ?? createLanFetchImpl(30_000),
+      }),
+      'install',
+    );
+    if (
+      !isCanonicalOtaId(installed.jobId)
+      || !isPostInstallOtaPhase(installed.phase)
+    ) {
+      throw Object.assign(new Error('ota_job_invalid'), { otaMalformed: true });
+    }
+    if (
+      installed.jobId !== scheduled.jobId
+      || !isCanonicalOtaId(installed.deviceId)
+      || installed.deviceId !== expectedDeviceId
+    ) {
+      throw new Error('target_device_mismatch');
+    }
+    return installed;
   } catch (err) {
-    if (!uploadCompleted) {
+    const errMsg = err instanceof Error ? err.message : String(err ?? '');
+    const lowerErr = errMsg.toLowerCase();
+    const stillAuthorized = !options?.isStillAuthorized || options.isStillAuthorized();
+    if (
+      !uploadCompleted
+      && stillAuthorized
+      && !isMalformedDirectOtaError(err)
+      && !lowerErr.includes('target_device_mismatch')
+      && !lowerErr.includes('lan_direct_ota_unsupported')
+      && !lowerErr.includes('ota_job_changed')
+    ) {
       await cancelRobotLocalOtaJobWithFetch(host, scheduled.jobId, {
         port,
-        fetchImpl: createLanFetchImpl(6_000),
+        fetchImpl: options?.fetchImpl ?? createLanFetchImpl(6_000),
       }).catch(() => undefined);
     }
     throw err;

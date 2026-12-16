@@ -190,7 +190,8 @@ export function ControlVoiceChatPanel({
                 ? (controller.quietMode ? '#E9B963' : '#63C795')
                 : '#7A7D85';
 
-  const canSend = Boolean(controller.draft.trim()) && !controller.busy && !disconnected;
+  const controllerAllowsSubmit = controller.canSubmit ?? (!controller.busy && !disconnected && controller.phase !== 'connecting');
+  const canSend = Boolean(controller.draft.trim()) && controllerAllowsSubmit;
   const canAddMemory =
     Boolean(controller.memoryDraft.trim())
     && !controller.memoryActionBusy

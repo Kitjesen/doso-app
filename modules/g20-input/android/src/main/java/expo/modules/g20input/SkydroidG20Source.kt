@@ -21,7 +21,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 internal class SkydroidG20Source(
   context: Context,
   private val now: () -> Long = { System.nanoTime() / 1_000_000 },
-  private val trace: (Map<String, Any>) -> Unit = {}
+  private val trace: (Map<String, Any>) -> Unit = {},
+  callbackLooper: Looper = Looper.getMainLooper()
 ) : G20ReadOnlySource {
   // RCSDK retains its callback after disconnect; never let that root retain ReactContext.
   private val applicationContext = context.applicationContext
@@ -40,7 +41,7 @@ internal class SkydroidG20Source(
   }
   private val callbackLock = Any()
   @Volatile private var connection: Connection? = null
-  private val callbacks = Handler(Looper.getMainLooper())
+  private val callbacks = Handler(callbackLooper)
   private var initialized = false
   private var previousConnectionScope: Int? = null
 

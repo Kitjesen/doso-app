@@ -1622,10 +1622,14 @@ class FirmwareCacheModule : Module() {
           maxBytes = 1_048_576,
           deadlineElapsedMs = deadlineElapsedMs,
         )
-        return mapOf(
-          "status" to status,
-          "body" to body,
-        )
+        val retryAfter = conn.getHeaderField("Retry-After")?.trim()?.takeIf { it.isNotEmpty() }
+        val headers = if (retryAfter != null) mapOf("retry-after" to retryAfter) else emptyMap()
+        return buildMap {
+          put("status", status)
+          put("body", body)
+          put("headers", headers)
+          if (retryAfter != null) put("retryAfter", retryAfter)
+        }
       } catch (e: SocketTimeoutException) {
         throw IOException("internet_timeout: ${e.message ?: "timeout"}", e)
       } catch (e: UnknownHostException) {

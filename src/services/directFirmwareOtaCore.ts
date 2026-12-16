@@ -378,11 +378,22 @@ export function resolveDownloadHardwareRevision(
   return DEFAULT_ROBOT_HW_REV;
 }
 
+export const OTA_MANIFEST_SAFETY_MARGIN_MS = 60_000;
+
+export function isPublicFirmwareManifestFresh(
+  payload: Pick<PublicFirmwareLatestPayload, 'manifestExpiresAtMs'> | null | undefined,
+  nowMs = Date.now(),
+): boolean {
+  if (!payload) return false;
+  return Number.isFinite(payload.manifestExpiresAtMs)
+    && nowMs < payload.manifestExpiresAtMs - OTA_MANIFEST_SAFETY_MARGIN_MS;
+}
+
 export function isCachedPackageExpired(
   pkg: Pick<CachedFirmwarePackage, 'manifestExpiresAtMs'>,
   nowMs = Date.now(),
 ): boolean {
-  return !Number.isFinite(pkg.manifestExpiresAtMs) || nowMs >= pkg.manifestExpiresAtMs - 60_000;
+  return !Number.isFinite(pkg.manifestExpiresAtMs) || nowMs >= pkg.manifestExpiresAtMs - OTA_MANIFEST_SAFETY_MARGIN_MS;
 }
 
 export function isCachedPackageCompatibleWithRobot(
@@ -745,6 +756,252 @@ export function isRestartingOtaPhase(phase: string | null | undefined): boolean 
   return phase === 'installing' || phase === 'rebooting' || phase === 'health_checking';
 }
 
+const TERMINAL_OTA_PHASES = new Set<string>([
+  'succeeded',
+  'failed',
+  'rolled_back',
+  'recovery_required',
+  'cancelled',
+]);
+
+const OTA_PHASE_RANK: Readonly<Record<string, number>> = Object.freeze({
+  idle: 0,
+  scheduled: 1,
+  queued: 1,
+  downloading: 2,
+  verifying: 3,
+  waiting_safe_window: 4,
+  installing: 5,
+  rebooting: 6,
+  health_checking: 7,
+  rollback_pending: 8,
+  rolling_back: 9,
+  succeeded: 100,
+  failed: 100,
+  rolled_back: 100,
+  recovery_required: 100,
+  cancelled: 100,
+});
+
+export function isCanonicalOtaId(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && value.trim() === value;
+}
+
+export function isKnownOtaPhase(phase: unknown): phase is string {
+  return typeof phase === 'string' && Object.prototype.hasOwnProperty.call(OTA_PHASE_RANK, phase);
+}
+
+export function isUploadInProgressOtaPhase(phase: unknown): boolean {
+  return phase === 'scheduled' || phase === 'queued' || phase === 'downloading';
+}
+
+export function isPostInstallOtaPhase(phase: unknown): boolean {
+  return isKnownOtaPhase(phase) && phase !== 'idle' && !isUploadInProgressOtaPhase(phase);
+}
+
+export function isTerminalDirectOtaPhase(phase: unknown): boolean {
+  return typeof phase === 'string' && TERMINAL_OTA_PHASES.has(phase);
+}
+
+export function isMalformedDirectOtaError(raw: unknown): boolean {
+  if (raw && typeof raw === 'object' && (raw as { otaMalformed?: unknown }).otaMalformed === true) {
+    return true;
+  }
+  const text = (raw instanceof Error ? raw.message : String(raw ?? '')).trim().toLowerCase();
+  return text.includes('ota_job_invalid')
+    || text.includes('ota_status_invalid')
+    || text.includes('设备状态异常');
+}
+
+function createMalformedDirectOtaError(
+  message: 'ota_job_invalid' | 'ota_status_invalid' | '设备状态异常' = 'ota_job_invalid',
+): Error {
+  return Object.assign(new Error(message), { otaMalformed: true });
+}
+
+export function parseRobotLocalOtaJobReceipt(
+  raw: unknown,
+  mode: 'start' | 'install' | 'cancel' | 'status' = 'status',
+): RobotLocalOtaJob {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw createMalformedDirectOtaError('ota_job_invalid');
+  }
+  const job = raw as Record<string, unknown>;
+  if (!isCanonicalOtaId(job.jobId) || !isKnownOtaPhase(job.phase)) {
+    throw createMalformedDirectOtaError('ota_job_invalid');
+  }
+  if (job.deviceId !== undefined && job.deviceId !== null && typeof job.deviceId !== 'string') {
+    throw createMalformedDirectOtaError('ota_job_invalid');
+  }
+  if (job.releaseId !== undefined && job.releaseId !== null && typeof job.releaseId !== 'string') {
+    throw createMalformedDirectOtaError('ota_job_invalid');
+  }
+  if (job.version !== undefined && job.version !== null && typeof job.version !== 'string') {
+    throw createMalformedDirectOtaError('ota_job_invalid');
+  }
+  if (job.idempotencyKey !== undefined && job.idempotencyKey !== null && typeof job.idempotencyKey !== 'string') {
+    throw createMalformedDirectOtaError('ota_job_invalid');
+  }
+  if (job.error !== undefined && job.error !== null && typeof job.error !== 'string') {
+    throw createMalformedDirectOtaError('ota_job_invalid');
+  }
+  if (
+    job.downloadedBytes !== undefined
+    && job.downloadedBytes !== null
+    && (typeof job.downloadedBytes !== 'number' || !Number.isFinite(job.downloadedBytes) || job.downloadedBytes < 0)
+  ) {
+    throw createMalformedDirectOtaError('ota_job_invalid');
+  }
+  if (
+    job.totalBytes !== undefined
+    && job.totalBytes !== null
+    && (typeof job.totalBytes !== 'number' || !Number.isFinite(job.totalBytes) || job.totalBytes < 0)
+  ) {
+    throw createMalformedDirectOtaError('ota_job_invalid');
+  }
+  if (mode === 'start' && !isUploadInProgressOtaPhase(job.phase)) {
+    throw createMalformedDirectOtaError('ota_job_invalid');
+  }
+  if (mode === 'install' && !isPostInstallOtaPhase(job.phase)) {
+    throw createMalformedDirectOtaError('ota_job_invalid');
+  }
+  return {
+    ...(job as unknown as RobotLocalOtaJob),
+    jobId: job.jobId,
+    phase: job.phase,
+    idempotencyKey: typeof job.idempotencyKey === 'string' ? job.idempotencyKey : '',
+    deviceId: typeof job.deviceId === 'string' ? job.deviceId : '',
+    releaseId: typeof job.releaseId === 'string' ? job.releaseId : '',
+    version: typeof job.version === 'string' ? job.version : '',
+    downloadedBytes: typeof job.downloadedBytes === 'number' ? job.downloadedBytes : 0,
+    totalBytes: typeof job.totalBytes === 'number' ? job.totalBytes : 0,
+    error: typeof job.error === 'string' ? job.error : null,
+  };
+}
+
+export function parseRobotLocalOtaStatusPayload(raw: unknown): RobotLocalOtaStatus {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw createMalformedDirectOtaError('设备状态异常');
+  }
+  const data = raw as {
+    profile?: unknown;
+    job?: unknown;
+    lanDirectOta?: unknown;
+    safety?: unknown;
+  };
+  if (
+    !data.profile
+    || typeof data.profile !== 'object'
+    || Array.isArray(data.profile)
+    || typeof (data.profile as { model?: unknown }).model !== 'string'
+  ) {
+    throw createMalformedDirectOtaError('设备状态异常');
+  }
+  const profileObj = data.profile as Record<string, unknown>;
+  for (const field of ['deviceId', 'hardwareRevision', 'currentVersion', 'bootloaderVersion', 'brainstemVersion'] as const) {
+    const val = profileObj[field];
+    if (val !== undefined && val !== null && typeof val !== 'string') {
+      throw createMalformedDirectOtaError('设备状态异常');
+    }
+  }
+  const rawCompVersions = profileObj.componentVersions;
+  if (rawCompVersions !== undefined && rawCompVersions !== null) {
+    if (
+      typeof rawCompVersions !== 'object'
+      || Array.isArray(rawCompVersions)
+      || Object.prototype.toString.call(rawCompVersions) !== '[object Object]'
+    ) {
+      throw createMalformedDirectOtaError('设备状态异常');
+    }
+    for (const val of Object.values(rawCompVersions as Record<string, unknown>)) {
+      if (typeof val !== 'string') {
+        throw createMalformedDirectOtaError('设备状态异常');
+      }
+    }
+  }
+  if (
+    data.lanDirectOta !== undefined
+    && data.lanDirectOta !== null
+    && typeof data.lanDirectOta !== 'boolean'
+  ) {
+    throw createMalformedDirectOtaError('设备状态异常');
+  }
+  let parsedJob: RobotLocalOtaJob | null = null;
+  if (data.job !== undefined && data.job !== null) {
+    parsedJob = parseRobotLocalOtaJobReceipt(data.job, 'status');
+  }
+  return {
+    profile: data.profile as RobotLocalOtaProfile,
+    job: parsedJob,
+    lanDirectOta: data.lanDirectOta === true,
+    safety: (data.safety ?? null) as RobotLiveSafetySummary | null,
+  };
+}
+
+export function tryParseRobotLocalOtaStatusPayload(raw: unknown): { ok: true; value: RobotLocalOtaStatus } | { ok: false; error: Error } {
+  try {
+    return { ok: true, value: parseRobotLocalOtaStatusPayload(raw) };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err : createMalformedDirectOtaError('设备状态异常') };
+  }
+}
+
+/**
+ * Enforces monotonic OTA job state transitions for the same jobId:
+ * - Rejects malformed jobs (missing/non-canonical jobId or unknown/undefined phase).
+ * - A terminal phase is immutable (never reverts to non-terminal or mutates to another terminal phase).
+ * - Non-terminal phases never regress backwards on stale out-of-order HTTP responses.
+ */
+export function mergeMonotonicOtaJob(
+  prev: RobotLocalOtaJob | null,
+  next: RobotLocalOtaJob | null,
+  options?: { expectedJobId?: string | null },
+): RobotLocalOtaJob | null {
+  if (!next) return null;
+  if (!isCanonicalOtaId(next.jobId) || !isKnownOtaPhase(next.phase)) {
+    return prev;
+  }
+  const expectedJobId = options?.expectedJobId?.trim() || null;
+  if (expectedJobId) {
+    if (next.jobId !== expectedJobId) return prev;
+    if (prev && prev.jobId !== expectedJobId) return prev;
+  }
+  if (!prev || prev.jobId !== next.jobId) return next;
+  const prevDev = isCanonicalOtaId(prev.deviceId) ? prev.deviceId : null;
+  const nextDev = isCanonicalOtaId(next.deviceId) ? next.deviceId : null;
+  if (prevDev && nextDev && prevDev !== nextDev) return next;
+  if (TERMINAL_OTA_PHASES.has(prev.phase)) return prev;
+  if (TERMINAL_OTA_PHASES.has(next.phase)) return next;
+  const prevRank = OTA_PHASE_RANK[prev.phase];
+  const nextRank = OTA_PHASE_RANK[next.phase];
+  if (typeof prevRank === 'number' && typeof nextRank === 'number' && nextRank < prevRank) {
+    return prev;
+  }
+  return next;
+}
+
+/**
+ * Returns milliseconds until the earliest non-expired cached package crosses its 60s expiry safety
+ * margin (+25ms cushion), or null when no future expiry timer is needed.
+ */
+export function computeNextCacheExpiryDelayMs(
+  packages: readonly Pick<CachedFirmwarePackage, 'manifestExpiresAtMs'>[],
+  nowMs = Date.now(),
+  safetyMarginMs = 60_000,
+): number | null {
+  let minDelay: number | null = null;
+  for (const pkg of packages) {
+    if (!Number.isFinite(pkg.manifestExpiresAtMs)) continue;
+    const deadlineMs = pkg.manifestExpiresAtMs - safetyMarginMs;
+    if (deadlineMs <= nowMs) continue;
+    const delay = Math.max(100, Math.ceil(deadlineMs - nowMs + 25));
+    if (minDelay === null || delay < minDelay) {
+      minDelay = delay;
+    }
+  }
+  return minDelay;
+}
+
 export function isReleaseNewerThanRobot(
   release: Pick<CloudOtaRelease, 'version' | 'artifactType' | 'component' | 'policySlot' | 'bundleItems'>,
   profile: Pick<RobotLocalOtaProfile, 'currentVersion' | 'componentVersions'> | null,
@@ -798,11 +1055,15 @@ export function formatDirectOtaError(raw: unknown): string {
   if (lower.includes('legacy_robot_migration_required')) return '需先完成底层迁移';
   if (lower.includes('robot_can_mapping_missing')) return '未配置电机总线映射';
   if (lower.includes('robot_udev_rules_missing')) return '未固定通信口映射';
+  if (lower.includes('ota_job_in_progress')) return '已有升级任务进行中';
+  if (lower.includes('ota_job_invalid')) return '升级任务异常';
+  if (lower.includes('ota_status_invalid')) return '设备状态异常';
   if (lower.includes('remote_controller_active')) return '请先退出遥控器控制';
   if (lower.includes('critical_motor_fault')) return '存在电机故障';
   if (lower.includes('recovery_mode_active')) return '请先退出恢复模式';
   if (lower.includes('robot_control_disconnected')) return '控制连接已断开';
   if (lower.includes('target_control_mismatch')) return '请先连接目标机器狗';
+  if (lower.includes('target_device_mismatch')) return '目标设备已变更';
   if (lower.includes('bootstrap_arch_unsupported')) return '不支持当前设备';
   if (lower.includes('bootstrap_agent_missing')) return '请先在有网时下载固件';
   if (lower.includes('bootstrap_install_failed')) return '初始化升级服务失败';
@@ -856,7 +1117,14 @@ export function formatDirectOtaError(raw: unknown): string {
   if (lower.includes('target_model_mismatch') || lower.includes('target_hardware_mismatch')) return '机型不匹配';
   if (lower.includes('artifact_hash_mismatch') || lower.includes('artifact_size_mismatch')) return '固件包校验失败';
   if (lower.includes('ota_job_already_active') || lower.includes('ota_upload_in_progress')) return '设备正在更新中';
-  if (lower.includes('ota_authorization_required') || lower.includes('ota_admin_required')) return '设备未开启直连升级';
+  if (lower.includes('ota_job_changed')) return '升级任务已变更';
+  if (
+    lower.includes('ota_authorization_required')
+    || lower.includes('ota_admin_required')
+    || lower.includes('lan_direct_ota_unsupported')
+  ) {
+    return '设备未开启直连升级';
+  }
   if (lower.includes('public_firmware_not_found')) return '暂无可用固件';
   if (lower.includes('(429)') || lower.includes('too many requests')) return '请求频繁，请稍后重试';
   if (lower.includes('abort') || lower.includes('timeout')) return '连接超时';
@@ -935,7 +1203,7 @@ export function resolveDirectOtaJobTitle(
   job: Pick<RobotLocalOtaJob, 'releaseId' | 'version'>,
   knownReleases?: readonly CloudOtaRelease[],
 ): string {
-  const releaseId = job.releaseId.trim();
+  const releaseId = typeof job.releaseId === 'string' ? job.releaseId.trim() : '';
   const matched = releaseId
     ? knownReleases?.find((item) => item.releaseId === releaseId)
     : undefined;
@@ -959,7 +1227,7 @@ export function resolveDirectOtaJobTitle(
 }
 
 export function formatDirectOtaTargetLabel(title: string, version?: string | null): string {
-  const ver = (version ?? '').trim().replace(/^v/i, '');
+  const ver = typeof version === 'string' ? version.trim().replace(/^v/i, '') : '';
   return ver ? `${title} v${ver}` : title;
 }
 
@@ -1069,26 +1337,42 @@ export function buildRobotSafetyChecks(
   status: Pick<RobotLocalOtaStatus, 'profile' | 'safety'> | null,
 ): SafetyCheckChip[] {
   if (!status) return [];
-  const safety = status.safety ?? null;
-  const motorKnown = safety?.motorOutputEnabled !== undefined && safety?.motorOutputEnabled !== null;
+  const safety = status.safety && typeof status.safety === 'object' ? status.safety : null;
+  const motorKnown = typeof safety?.motorOutputEnabled === 'boolean';
   const motorDisabled = safety?.motorOutputEnabled === false;
-  const cms = (safety?.cmsState ?? '').trim().toLowerCase();
+  const cms = typeof safety?.cmsState === 'string' ? safety.cmsState.trim().toLowerCase() : '';
   const isGrounded = cms === 'grounded' || cms === 'zero';
-  const safetyBattery = typeof safety?.batteryPercent === 'number' && Number.isFinite(safety.batteryPercent)
-    ? safety.batteryPercent
+  const rawSafetyBattery = safety?.batteryPercent;
+  const safetyBatteryMalformed = rawSafetyBattery !== undefined && rawSafetyBattery !== null
+    && (typeof rawSafetyBattery !== 'number' || !Number.isFinite(rawSafetyBattery) || rawSafetyBattery < 0 || rawSafetyBattery > 100);
+  const safetyBattery = typeof rawSafetyBattery === 'number' && Number.isFinite(rawSafetyBattery) && rawSafetyBattery >= 0 && rawSafetyBattery <= 100
+    ? rawSafetyBattery
     : null;
-  const profileBattery = typeof status.profile.batteryPercent === 'number'
-    && Number.isFinite(status.profile.batteryPercent)
-    && status.profile.batteryPercent > 0
-    ? status.profile.batteryPercent
+  const rawProfileBattery = status.profile.batteryPercent;
+  const profileBatteryMalformed = rawProfileBattery !== undefined && rawProfileBattery !== null
+    && (typeof rawProfileBattery !== 'number' || !Number.isFinite(rawProfileBattery) || rawProfileBattery < 0 || rawProfileBattery > 100);
+  const profileBattery = !profileBatteryMalformed
+    && typeof rawProfileBattery === 'number'
+    && Number.isFinite(rawProfileBattery)
+    && rawProfileBattery > 0
+    && rawProfileBattery <= 100
+    ? rawProfileBattery
     : null;
-  const battery = safetyBattery ?? profileBattery;
-  const vbus = typeof safety?.vbusMinV === 'number' && Number.isFinite(safety.vbusMinV) && safety.vbusMinV > 0
-    ? safety.vbusMinV
+  const battery = safetyBatteryMalformed ? null : (safetyBattery ?? profileBattery);
+  const rawVbus = safety?.vbusMinV;
+  const vbusMalformed = rawVbus !== undefined && rawVbus !== null
+    && (typeof rawVbus !== 'number' || !Number.isFinite(rawVbus) || rawVbus < 0);
+  const vbus = !vbusMalformed && typeof rawVbus === 'number' && Number.isFinite(rawVbus) && rawVbus > 0
+    ? rawVbus
     : null;
-  const hasPowerData = safety != null && (battery !== null || vbus !== null);
-  const alert = (safety?.batteryAlert ?? '').trim().toLowerCase();
-  const lowVoltageLockout = safety?.lowVoltageLockout === true || alert === 'critical';
+  const rawAlert = safety?.batteryAlert;
+  const alertMalformed = rawAlert !== undefined && rawAlert !== null && typeof rawAlert !== 'string';
+  const alert = typeof rawAlert === 'string' ? rawAlert.trim().toLowerCase() : '';
+  const rawLockout = safety?.lowVoltageLockout;
+  const lockoutMalformed = rawLockout !== undefined && rawLockout !== null && typeof rawLockout !== 'boolean';
+  const lowVoltageLockout = rawLockout === true || lockoutMalformed || alert === 'critical';
+  const hasPowerData = safety != null && !safetyBatteryMalformed && !vbusMalformed && !alertMalformed
+    && (battery !== null || vbus !== null);
   const batteryLow = alert === 'low'
     || (battery !== null && battery < 20)
     || (vbus !== null && vbus < 44);
@@ -1113,6 +1397,68 @@ export function buildRobotSafetyChecks(
     },
     { key: 'power', ok: powerOk, label: powerLabel },
   ];
+}
+
+export function evaluateFreshSafetyForGatedOta(
+  status: Pick<RobotLocalOtaStatus, 'profile' | 'safety'> | null,
+): { ok: boolean; code: string | null; reason: string | null } {
+  if (!status || !status.safety) {
+    return { ok: false, code: 'safety_state_unknown', reason: '安全状态未确认' };
+  }
+  if (typeof status.safety !== 'object') {
+    return { ok: false, code: 'safety_state_unknown', reason: '安全状态未确认' };
+  }
+  const safety = status.safety;
+  const rawReason = typeof safety.reason === 'string' && safety.reason.trim() ? safety.reason.trim() : null;
+  if (safety.lowVoltageLockout !== undefined && safety.lowVoltageLockout !== null && safety.lowVoltageLockout !== false) {
+    return {
+      ok: false,
+      code: rawReason || 'low_voltage_lockout',
+      reason: rawReason ? formatDirectOtaError(rawReason) : '低电锁止',
+    };
+  }
+  if (safety.batteryAlert !== undefined && safety.batteryAlert !== null && typeof safety.batteryAlert !== 'string') {
+    return { ok: false, code: rawReason || 'power_unsafe', reason: rawReason ? formatDirectOtaError(rawReason) : '电量未知' };
+  }
+  if (
+    safety.batteryPercent !== undefined
+    && safety.batteryPercent !== null
+    && (typeof safety.batteryPercent !== 'number' || !Number.isFinite(safety.batteryPercent) || safety.batteryPercent < 0 || safety.batteryPercent > 100)
+  ) {
+    return { ok: false, code: rawReason || 'power_unsafe', reason: rawReason ? formatDirectOtaError(rawReason) : '电量未知' };
+  }
+  if (
+    safety.vbusMinV !== undefined
+    && safety.vbusMinV !== null
+    && (typeof safety.vbusMinV !== 'number' || !Number.isFinite(safety.vbusMinV) || safety.vbusMinV < 0)
+  ) {
+    return { ok: false, code: rawReason || 'power_unsafe', reason: rawReason ? formatDirectOtaError(rawReason) : '电量未知' };
+  }
+  const checks = buildRobotSafetyChecks(status);
+  const failedPower = checks.find((item) => item.key === 'power' && !item.ok);
+  const failedPostureOrMotor = checks.find((item) => (item.key === 'posture' || item.key === 'motor') && !item.ok);
+  if (failedPower) {
+    return {
+      ok: false,
+      code: rawReason || 'power_unsafe',
+      reason: rawReason ? formatDirectOtaError(rawReason) : failedPower.label,
+    };
+  }
+  if (
+    failedPostureOrMotor
+    || safety.ready !== true
+    || typeof safety.motorOutputEnabled !== 'boolean'
+    || safety.motorOutputEnabled !== false
+    || typeof safety.cmsState !== 'string'
+  ) {
+    const code = rawReason || 'cms_state_not_grounded';
+    return {
+      ok: false,
+      code,
+      reason: formatDirectOtaError(code),
+    };
+  }
+  return { ok: true, code: null, reason: null };
 }
 
 export type SafePrepStep = 'waiting_transition' | 'sitting' | 'disabling' | 'verifying';
@@ -1322,6 +1668,27 @@ export function formatDirectOtaPhaseLabel(phase: string | null | undefined, uplo
   return PHASE_LABELS[phase] ?? phase;
 }
 
+export function parseRetryAfterMs(headerValue: string | null | undefined, nowMs = Date.now()): number | null {
+  if (!headerValue) return null;
+  const trimmed = headerValue.trim();
+  if (!trimmed) return null;
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    const sec = Number.parseFloat(trimmed);
+    if (Number.isFinite(sec) && sec > 0) {
+      return Math.min(86_400_000, Math.max(5_000, Math.round(sec * 1000)));
+    }
+    return null;
+  }
+  const dateMs = Date.parse(trimmed);
+  if (Number.isFinite(dateMs)) {
+    const delta = dateMs - nowMs;
+    if (delta > 0) {
+      return Math.min(86_400_000, Math.max(5_000, Math.round(delta)));
+    }
+  }
+  return null;
+}
+
 export async function fetchPublicStableFirmwareWithFetch(options?: {
   baseUrl?: string | null;
   model?: string | null;
@@ -1351,13 +1718,143 @@ export async function fetchPublicStableFirmwareWithFetch(options?: {
   }
   if (!response.ok) {
     const errBody = (await response.json().catch(() => null)) as { error?: string } | null;
-    if (typeof errBody?.error === 'string' && errBody.error.trim()) {
-      throw new Error(errBody.error.trim());
+    const message = typeof errBody?.error === 'string' && errBody.error.trim()
+      ? errBody.error.trim()
+      : `检查固件失败 (${response.status})`;
+    const error = new Error(message) as Error & { status?: number; retryAfterMs?: number };
+    error.status = response.status;
+    if (response.status === 429) {
+      const retryHeader = typeof response.headers?.get === 'function' ? response.headers.get('retry-after') : null;
+      const parsedRetry = parseRetryAfterMs(retryHeader);
+      if (parsedRetry !== null) {
+        error.retryAfterMs = parsedRetry;
+      }
     }
-    throw new Error(`检查固件失败 (${response.status})`);
+    throw error;
   }
   const raw = await response.json();
   return parsePublicFirmwareLatestPayload(raw);
+}
+
+export type PublicFirmwareCatalogClient = Readonly<{
+  fetch: (options?: {
+    baseUrl?: string | null;
+    model?: string | null;
+    hardwareRevision?: string | null;
+    releaseId?: string | null;
+    timeoutMs?: number;
+    force?: boolean;
+    fetchImpl?: typeof fetch;
+  }) => Promise<PublicFirmwareLatestPayload | null>;
+  getCooldownRemainingMs: () => number;
+  clear: () => void;
+}>;
+
+/**
+ * Shared client-side TTL cache, in-flight deduplication, and HTTP 429 cooldown
+ * for `/v1/public/firmware/latest` so App badge sync, FirmwareUpdateScreen open,
+ * and batch downloads never burst-hit cloud rate limits or flicker on 429.
+ */
+export function createPublicFirmwareCatalogClient(config?: {
+  ttlMs?: number;
+  maxStaleFallbackAgeMs?: number;
+  defaultRateLimitCooldownMs?: number;
+  now?: () => number;
+  fetcher?: typeof fetchPublicStableFirmwareWithFetch;
+}): PublicFirmwareCatalogClient {
+  const ttlMs = config?.ttlMs ?? 60_000;
+  const maxStaleFallbackAgeMs = config?.maxStaleFallbackAgeMs ?? 5 * 60_000;
+  const defaultCooldownMs = config?.defaultRateLimitCooldownMs ?? 30_000;
+  const now = config?.now ?? (() => Date.now());
+  const fetcher = config?.fetcher ?? fetchPublicStableFirmwareWithFetch;
+  const cache = new Map<string, { payload: PublicFirmwareLatestPayload | null; storedAt: number }>();
+  const inFlight = new Map<string, Promise<PublicFirmwareLatestPayload | null>>();
+  let cooldownUntilMs = 0;
+
+  const isManifestValid = (payload: PublicFirmwareLatestPayload | null, atMs: number): boolean => {
+    if (!payload) return true;
+    return isPublicFirmwareManifestFresh(payload, atMs);
+  };
+
+  const isFallbackUsable = (entry: { payload: PublicFirmwareLatestPayload | null; storedAt: number } | undefined, atMs: number): entry is { payload: PublicFirmwareLatestPayload | null; storedAt: number } => {
+    if (!entry) return false;
+    if (atMs - entry.storedAt > maxStaleFallbackAgeMs) return false;
+    return isManifestValid(entry.payload, atMs);
+  };
+
+  const isRateLimitedError = (err: unknown): { limited: boolean; retryAfterMs: number } => {
+    if (!err || typeof err !== 'object') return { limited: false, retryAfterMs: defaultCooldownMs };
+    const status = (err as { status?: unknown }).status;
+    const retryAfterMs = (err as { retryAfterMs?: unknown }).retryAfterMs;
+    const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
+    const limited = status === 429 || msg.includes('(429)') || msg.includes('too many requests');
+    const resolvedRetry = typeof retryAfterMs === 'number' && Number.isFinite(retryAfterMs) && retryAfterMs > 0
+      ? retryAfterMs
+      : defaultCooldownMs;
+    return { limited, retryAfterMs: resolvedRetry };
+  };
+
+  return {
+    getCooldownRemainingMs() {
+      return Math.max(0, cooldownUntilMs - now());
+    },
+    clear() {
+      cache.clear();
+      inFlight.clear();
+      cooldownUntilMs = 0;
+    },
+    async fetch(options) {
+      const key = buildPublicFirmwareLatestUrl({
+        baseUrl: options?.baseUrl,
+        model: options?.model,
+        hardwareRevision: options?.hardwareRevision,
+        releaseId: options?.releaseId,
+      });
+      const currentMs = now();
+      const cached = cache.get(key);
+      if (!options?.force && cached && currentMs - cached.storedAt < ttlMs && isManifestValid(cached.payload, currentMs)) {
+        return cached.payload;
+      }
+      const existing = inFlight.get(key);
+      if (existing) {
+        return existing;
+      }
+      if (currentMs < cooldownUntilMs) {
+        if (isFallbackUsable(cached, currentMs)) return cached.payload;
+        const err = new Error('检查固件失败 (429)') as Error & { status?: number; retryAfterMs?: number };
+        err.status = 429;
+        err.retryAfterMs = cooldownUntilMs - currentMs;
+        throw err;
+      }
+      const promise = fetcher(options)
+        .then((payload) => {
+          const atMs = now();
+          if (payload && !isManifestValid(payload, atMs)) {
+            throw new Error('manifest_expired');
+          }
+          cache.set(key, { payload, storedAt: atMs });
+          return payload;
+        })
+        .catch((err) => {
+          const { limited, retryAfterMs } = isRateLimitedError(err);
+          if (limited) {
+            const atMs = now();
+            cooldownUntilMs = Math.max(cooldownUntilMs, atMs + retryAfterMs);
+            if (isFallbackUsable(cached, atMs)) {
+              return cached.payload;
+            }
+          }
+          throw err;
+        })
+        .finally(() => {
+          if (inFlight.get(key) === promise) {
+            inFlight.delete(key);
+          }
+        });
+      inFlight.set(key, promise);
+      return promise;
+    },
+  };
 }
 
 export async function readRobotLocalOtaStatusWithFetch(
@@ -1384,21 +1881,13 @@ export async function readRobotLocalOtaStatusWithFetch(
       const errBody = (await response.json().catch(() => null)) as { error?: string } | null;
       throw new Error(errBody?.error || `robot_ota_http_${response.status}`);
     }
-    const data = (await response.json()) as {
-      profile?: RobotLocalOtaProfile;
-      job?: RobotLocalOtaJob | null;
-      lanDirectOta?: boolean;
-      safety?: RobotLiveSafetySummary | null;
-    };
-    if (!data?.profile || typeof data.profile.model !== 'string') {
-      throw new Error('设备状态异常');
+    let rawData: unknown;
+    try {
+      rawData = await response.json();
+    } catch {
+      throw createMalformedDirectOtaError('设备状态异常');
     }
-    return {
-      profile: data.profile,
-      job: data.job ?? null,
-      lanDirectOta: Boolean(data.lanDirectOta),
-      safety: data.safety ?? null,
-    };
+    return parseRobotLocalOtaStatusPayload(rawData);
   } finally {
     if (timer) clearTimeout(timer);
   }
@@ -1423,10 +1912,10 @@ export async function startRobotLocalOtaJobWithFetch(
   const body = (await response.json().catch(() => null)) as
     | (RobotLocalOtaJob & { error?: string })
     | null;
-  if (!response.ok || !body?.jobId) {
+  if (!response.ok) {
     throw new Error(body?.error || `robot_ota_start_http_${response.status}`);
   }
-  return body;
+  return parseRobotLocalOtaJobReceipt(body, 'start');
 }
 
 export async function triggerRobotLocalOtaInstallWithFetch(
@@ -1434,6 +1923,9 @@ export async function triggerRobotLocalOtaInstallWithFetch(
   jobId: string,
   options?: { port?: number; fetchImpl?: typeof fetch },
 ): Promise<RobotLocalOtaJob> {
+  if (!isCanonicalOtaId(jobId)) {
+    throw createMalformedDirectOtaError('ota_job_invalid');
+  }
   const fetchFn = options?.fetchImpl ?? globalThis.fetch;
   const origin = buildRobotOtaOrigin(host, options?.port ?? DEFAULT_ROBOT_OTA_PORT);
   const response = await fetchFn(
@@ -1446,10 +1938,10 @@ export async function triggerRobotLocalOtaInstallWithFetch(
   const body = (await response.json().catch(() => null)) as
     | (RobotLocalOtaJob & { error?: string })
     | null;
-  if (!response.ok || !body?.jobId) {
+  if (!response.ok) {
     throw new Error(body?.error || `robot_ota_install_http_${response.status}`);
   }
-  return body;
+  return parseRobotLocalOtaJobReceipt(body, 'install');
 }
 
 export async function cancelRobotLocalOtaJobWithFetch(
@@ -1457,6 +1949,9 @@ export async function cancelRobotLocalOtaJobWithFetch(
   jobId: string,
   options?: { port?: number; fetchImpl?: typeof fetch },
 ): Promise<RobotLocalOtaJob> {
+  if (!isCanonicalOtaId(jobId)) {
+    throw createMalformedDirectOtaError('ota_job_invalid');
+  }
   const fetchFn = options?.fetchImpl ?? globalThis.fetch;
   const origin = buildRobotOtaOrigin(host, options?.port ?? DEFAULT_ROBOT_OTA_PORT);
   const response = await fetchFn(
@@ -1469,8 +1964,8 @@ export async function cancelRobotLocalOtaJobWithFetch(
   const body = (await response.json().catch(() => null)) as
     | (RobotLocalOtaJob & { error?: string })
     | null;
-  if (!response.ok || !body?.jobId) {
+  if (!response.ok) {
     throw new Error(body?.error || `robot_ota_cancel_http_${response.status}`);
   }
-  return body;
+  return parseRobotLocalOtaJobReceipt(body, 'cancel');
 }

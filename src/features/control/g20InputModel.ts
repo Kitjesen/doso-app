@@ -59,8 +59,46 @@ export function parseG20Sample(value: unknown): G20Sample | null {
   };
 }
 
+let cachedSignatureMode: string | null | undefined;
+let cachedSignatureSettings: readonly G20ChannelSetting[] | null = null;
+let cachedSignatureValue = '';
+
+function sameChannelSettings(a: readonly G20ChannelSetting[], b: readonly G20ChannelSetting[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const x = a[i];
+    const y = b[i];
+    if (
+      x.channelIndex !== y.channelIndex
+      || x.index !== y.index
+      || x.mapping !== y.mapping
+      || x.min !== y.min
+      || x.middle !== y.middle
+      || x.max !== y.max
+      || x.reverse !== y.reverse
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function signature(sample: G20Sample) {
-  return JSON.stringify([sample.controlMode, [...(sample.channelSettings ?? [])].sort((a, b) => a.channelIndex - b.channelIndex)]);
+  const settings = sample.channelSettings ?? [];
+  if (
+    cachedSignatureSettings !== null
+    && cachedSignatureMode === sample.controlMode
+    && sameChannelSettings(cachedSignatureSettings, settings)
+  ) {
+    return cachedSignatureValue;
+  }
+  const sorted = [...settings].sort((a, b) => a.channelIndex - b.channelIndex);
+  const computed = JSON.stringify([sample.controlMode, sorted]);
+  cachedSignatureMode = sample.controlMode;
+  cachedSignatureSettings = settings.map(item => ({ ...item }));
+  cachedSignatureValue = computed;
+  return computed;
 }
 function assertConfiguration(sample: G20Sample) {
   if (!sample.configurationReady || !sample.channelSettings) throw Error('通道配置未读取');
@@ -119,8 +157,243 @@ export function learnG20Button(calibration: G20Calibration, action: G20ButtonAct
     }
   };
 }
+export function isG20AxisMappingValid(mapping: G20AxisMapping | null | undefined): mapping is G20AxisMapping {
+  if (!mapping || typeof mapping !== 'object') return false;
+  if (!integer(mapping.channel) || mapping.channel < 0 || mapping.channel > 15) return false;
+  if (![mapping.min, mapping.center, mapping.max].every(integer)) return false;
+  if (!(mapping.min < mapping.center && mapping.center < mapping.max)) return false;
+  return mapping.sign === 1 || mapping.sign === -1;
+}
+function hasReachableIntegerInRange(center: number, tolerance: number, min: number, max: number): boolean {
+  const low = Math.ceil(Math.max(min, center - tolerance));
+  const high = Math.floor(Math.min(max, center + tolerance));
+  return low <= high;
+}
+export function isG20AxisMappingReachable(
+  mapping: G20AxisMapping | null | undefined,
+  setting: G20ChannelSetting | null | undefined,
+): mapping is G20AxisMapping {
+  if (!isG20AxisMappingValid(mapping) || !setting) return false;
+  if (!(setting.max > setting.min)) return false;
+  if (!integer(mapping.min) || !integer(mapping.center) || !integer(mapping.max)) return false;
+  if (!(mapping.min >= setting.min && mapping.max <= setting.max
+    && setting.min < mapping.center && mapping.center < setting.max)) return false;
+  // Hardware channels are IntArray values: require reachable discrete samples on both sides of center.
+  const minLowInt = Math.ceil(mapping.min);
+  const maxLowInt = Math.floor(mapping.center - 1);
+  const minHighInt = Math.ceil(mapping.center + 1);
+  const maxHighInt = Math.floor(mapping.max);
+  return minLowInt <= maxLowInt && minHighInt <= maxHighInt
+    && (mapping.center - mapping.min) >= 1 && (mapping.max - mapping.center) >= 1;
+}
+export function isG20ButtonMappingValid(mapping: G20ButtonMapping | null | undefined): mapping is G20ButtonMapping {
+  if (!mapping || typeof mapping !== 'object') return false;
+  if (!integer(mapping.channel) || mapping.channel < 0 || mapping.channel > 15) return false;
+  if (![mapping.rest, mapping.pressed].every(integer)) return false;
+  if (!Number.isFinite(mapping.tolerance) || !(mapping.tolerance > 0)) return false;
+  return Math.abs(mapping.pressed - mapping.rest) > mapping.tolerance * 2;
+}
+export function isG20ButtonMappingReachable(
+  mapping: G20ButtonMapping | null | undefined,
+  setting: G20ChannelSetting | null | undefined,
+): mapping is G20ButtonMapping {
+  if (!isG20ButtonMappingValid(mapping) || !setting) return false;
+  const span = setting.max - setting.min;
+  if (!(span > 0)) return false;
+  if (!integer(mapping.rest) || !integer(mapping.pressed)) return false;
+  if (!(mapping.tolerance >= 1 && mapping.tolerance <= span * 0.35)) return false;
+  return mapping.rest >= setting.min && mapping.rest <= setting.max
+    && mapping.pressed >= setting.min && mapping.pressed <= setting.max
+    && hasReachableIntegerInRange(mapping.rest, mapping.tolerance, setting.min, setting.max)
+    && hasReachableIntegerInRange(mapping.pressed, mapping.tolerance, setting.min, setting.max);
+}
 export function isG20Calibrated(calibration: G20Calibration | null): boolean {
-  return !!calibration && G20_AXES.every(axis => !!calibration.axes[axis]);
+  if (!calibration) return false;
+  const usedChannels = new Set<number>();
+  for (const axis of G20_AXES) {
+    const mapping = calibration.axes[axis];
+    if (!isG20AxisMappingValid(mapping) || usedChannels.has(mapping.channel)) return false;
+    usedChannels.add(mapping.channel);
+  }
+  for (const action of G20_BUTTON_ACTIONS) {
+    const mapping = calibration.buttons[action];
+    if (mapping === undefined) continue;
+    if (!isG20ButtonMappingValid(mapping) || usedChannels.has(mapping.channel)) return false;
+    usedChannels.add(mapping.channel);
+  }
+  return true;
+}
+
+/** Verifies every mapped axis and button is physically reachable within live hardware channel bounds. */
+export function isG20CalibrationCompatibleWithSample(
+  calibration: G20Calibration | null,
+  sample: G20Sample | null | undefined,
+): boolean {
+  if (!calibration || !isG20Calibrated(calibration)) return false;
+  if (!sample || !sample.configurationReady || !sample.channelSettings || sample.channelSettings.length !== 16) return false;
+  const byChannel = new Map(sample.channelSettings.map(item => [item.channelIndex, item]));
+  for (const axis of G20_AXES) {
+    const mapping = calibration.axes[axis];
+    if (!mapping || !isG20AxisMappingReachable(mapping, byChannel.get(mapping.channel))) return false;
+  }
+  for (const action of G20_BUTTON_ACTIONS) {
+    const mapping = calibration.buttons[action];
+    if (mapping === undefined) continue;
+    if (!isG20ButtonMappingReachable(mapping, byChannel.get(mapping.channel))) return false;
+  }
+  return true;
+}
+
+/** Auto-switching into physical control requires all 4 axes AND a verified reachable STOP button mapping. */
+export function isG20AutoControllable(calibration: G20Calibration | null, sample?: G20Sample | null): boolean {
+  if (!isG20Calibrated(calibration) || !isG20ButtonMappingValid(calibration?.buttons.stop)) return false;
+  if (sample !== undefined) return isG20CalibrationCompatibleWithSample(calibration, sample);
+  return true;
+}
+
+/**
+ * Standard YunZhuo G20 USA channel layout matching both BrainStem `hal/src/yunzhuo.rs`
+ * and DeepRobotics `G20DefaultChannelSettings.kt`:
+ * - CH1(0)=rightX, CH2(1)=rightY, CH3(2)=leftY, CH4(3)=leftX
+ * - CH7(6)=L2(sit), CH11(10)=L1(stand), CH13(12)=STOP(stop), CH15(14)=R1(switchPolicy), CH16(15)=R2(toggleJointParams)
+ * - CH6(5)=HOME/H-switch is intentionally omitted so physical SBUS H-switch stays conflict-free.
+ */
+export const STANDARD_G20_USA_PRESET: Readonly<{
+  axes: Readonly<Record<G20Axis, Readonly<{ channel: number; baseSign: 1 | -1 }>>>;
+  buttons: Readonly<Partial<Record<G20ButtonAction, Readonly<{ channel: number }>>>>;
+}> = Object.freeze({
+  axes: Object.freeze({
+    rightX: Object.freeze({ channel: 0, baseSign: 1 as const }),
+    rightY: Object.freeze({ channel: 1, baseSign: -1 as const }),
+    leftY: Object.freeze({ channel: 2, baseSign: -1 as const }),
+    leftX: Object.freeze({ channel: 3, baseSign: 1 as const }),
+  }),
+  buttons: Object.freeze({
+    sit: Object.freeze({ channel: 6 }),
+    stand: Object.freeze({ channel: 10 }),
+    stop: Object.freeze({ channel: 12 }),
+    switchPolicy: Object.freeze({ channel: 14 }),
+    toggleJointParams: Object.freeze({ channel: 15 }),
+  }),
+});
+
+export type G20PresetHazardCheck = Readonly<{
+  ok: boolean;
+  reason: string | null;
+  offCenterAxes: readonly G20Axis[];
+  lockedButtonChannels: readonly number[];
+}>;
+
+/**
+ * Validates that a live G20 USA sample is centered and has no buttons latched/self-locked
+ * before activating the plug-and-play standard preset.
+ */
+export function detectG20PresetHazards(sample: G20Sample): G20PresetHazardCheck {
+  if (!sample.configurationReady || !sample.channelSettings) {
+    return { ok: false, reason: '通道配置未读取', offCenterAxes: [], lockedButtonChannels: [] };
+  }
+  if (sample.controlMode !== 'USA') {
+    return { ok: false, reason: '当前非美国手模式，请手动校准', offCenterAxes: [], lockedButtonChannels: [] };
+  }
+  if (sample.channelSettings.length !== 16) {
+    return { ok: false, reason: '通道配置不完整，请手动校准', offCenterAxes: [], lockedButtonChannels: [] };
+  }
+  const byChannel = new Map(sample.channelSettings.map(item => [item.channelIndex, item]));
+  for (let channelIndex = 0; channelIndex < 16; channelIndex += 1) {
+    const item = byChannel.get(channelIndex);
+    if (!item || item.index !== channelIndex + 1 || item.mapping !== channelIndex + 1) {
+      return { ok: false, reason: '通道映射已自定义，请手动校准', offCenterAxes: [], lockedButtonChannels: [] };
+    }
+  }
+  const offCenterAxes: G20Axis[] = [];
+  for (const axis of G20_AXES) {
+    const { channel } = STANDARD_G20_USA_PRESET.axes[axis];
+    const setting = byChannel.get(channel);
+    if (!setting) {
+      return { ok: false, reason: '摇杆通道缺失', offCenterAxes: [], lockedButtonChannels: [] };
+    }
+    if (setting.index !== channel + 1 || setting.mapping !== channel + 1) {
+      return { ok: false, reason: '通道映射已自定义，请手动校准', offCenterAxes: [], lockedButtonChannels: [] };
+    }
+    const raw = sample.channels[channel];
+    const span = setting.max - setting.min;
+    if (raw < setting.min || raw > setting.max || Math.abs(raw - setting.middle) > span * 0.1) {
+      offCenterAxes.push(axis);
+    }
+  }
+  const lockedButtonChannels: number[] = [];
+  for (const action of Object.keys(STANDARD_G20_USA_PRESET.buttons) as G20ButtonAction[]) {
+    const spec = STANDARD_G20_USA_PRESET.buttons[action];
+    if (!spec) continue;
+    const setting = byChannel.get(spec.channel);
+    if (!setting) {
+      return { ok: false, reason: '按键通道缺失，请手动校准', offCenterAxes: [], lockedButtonChannels: [] };
+    }
+    if (setting.index !== spec.channel + 1 || setting.mapping !== spec.channel + 1) {
+      return { ok: false, reason: '通道映射已自定义，请手动校准', offCenterAxes: [], lockedButtonChannels: [] };
+    }
+    const raw = sample.channels[spec.channel];
+    const span = setting.max - setting.min;
+    const rest = setting.reverse ? setting.max : setting.min;
+    if (Math.abs(raw - rest) > span * 0.12) {
+      lockedButtonChannels.push(spec.channel);
+    }
+  }
+  if (offCenterAxes.length > 0) {
+    return { ok: false, reason: '请松开全部摇杆回中', offCenterAxes, lockedButtonChannels };
+  }
+  if (lockedButtonChannels.length > 0) {
+    return { ok: false, reason: '按键未复位或开启了自锁', offCenterAxes, lockedButtonChannels };
+  }
+  return { ok: true, reason: null, offCenterAxes: [], lockedButtonChannels: [] };
+}
+
+/**
+ * Builds a safety-verified plug-and-play G20 calibration directly from live hardware channelSettings
+ * (real min/middle/max + ±8% button tolerance; never hardcodes fragile `== 1950` equality).
+ */
+export function createStandardG20Calibration(sample: G20Sample): G20Calibration {
+  assertConfiguration(sample);
+  const hazard = detectG20PresetHazards(sample);
+  if (!hazard.ok) throw Error(hazard.reason ?? '无法应用默认 G20 映射');
+
+  const byChannel = new Map(sample.channelSettings!.map(item => [item.channelIndex, item]));
+  const axes: Partial<Record<G20Axis, G20AxisMapping>> = {};
+  for (const axis of G20_AXES) {
+    const { channel, baseSign } = STANDARD_G20_USA_PRESET.axes[axis];
+    const setting = byChannel.get(channel)!;
+    const sign = (setting.reverse ? -baseSign : baseSign) as 1 | -1;
+    axes[axis] = {
+      channel,
+      center: setting.middle,
+      sign,
+      min: setting.min,
+      max: setting.max,
+    };
+  }
+  const buttons: Partial<Record<G20ButtonAction, G20ButtonMapping>> = {};
+  for (const action of Object.keys(STANDARD_G20_USA_PRESET.buttons) as G20ButtonAction[]) {
+    const spec = STANDARD_G20_USA_PRESET.buttons[action];
+    if (!spec) continue;
+    const setting = byChannel.get(spec.channel);
+    if (!setting) continue;
+    const rest = setting.reverse ? setting.max : setting.min;
+    const pressed = setting.reverse ? setting.min : setting.max;
+    buttons[action] = {
+      channel: spec.channel,
+      rest,
+      pressed,
+      tolerance: (setting.max - setting.min) * 0.08,
+    };
+  }
+  return {
+    generation: sample.generation,
+    requestId: sample.requestId,
+    configuration: signature(sample),
+    baseline: [...sample.channels],
+    axes,
+    buttons,
+  };
 }
 export class G20AmbiguousButtonError extends Error {
   readonly ambiguousButton = true;
@@ -133,12 +406,14 @@ export class G20AmbiguousButtonError extends Error {
 export function isG20StopButtonPressed(calibration: G20Calibration | null, sample: G20Sample): boolean {
   if (!calibration || !isG20Calibrated(calibration)) return false;
   const mapping = calibration.buttons.stop;
-  if (!mapping || !integer(mapping.channel) || mapping.channel < 0 || mapping.channel > 15) return false;
+  if (!isG20ButtonMappingValid(mapping)) return false;
   try {
     assertSame(calibration, sample);
   } catch {
     return false;
   }
+  const setting = sample.channelSettings?.find(item => item.channelIndex === mapping.channel);
+  if (!isG20ButtonMappingReachable(mapping, setting)) return false;
   const raw = sample.channels[mapping.channel];
   return Number.isFinite(raw) && Math.abs(raw - mapping.pressed) <= mapping.tolerance;
 }
@@ -146,13 +421,11 @@ export function isG20StopButtonPressed(calibration: G20Calibration | null, sampl
 export function projectG20Input(calibration: G20Calibration, sample: G20Sample) {
   assertSame(calibration, sample);
   if (!isG20Calibrated(calibration)) throw Error('摇杆尚未完成校验');
+  const byChannel = new Map(sample.channelSettings!.map(item => [item.channelIndex, item]));
   const vector = {} as Record<G20Axis, number>;
   for (const axis of G20_AXES) {
     const mapping = calibration.axes[axis]!;
-    if (!integer(mapping.channel) || mapping.channel < 0 || mapping.channel > 15
-      || ![mapping.min, mapping.center, mapping.max].every(Number.isFinite)
-      || !(mapping.min < mapping.center && mapping.center < mapping.max)
-      || mapping.sign !== 1 && mapping.sign !== -1) throw Error('摇杆校验数据无效，请重新校验');
+    if (!isG20AxisMappingReachable(mapping, byChannel.get(mapping.channel))) throw Error('摇杆校验数据无效，请重新校验');
     const delta = sample.channels[mapping.channel] - mapping.center;
     const travel = delta >= 0 ? mapping.max - mapping.center : mapping.center - mapping.min;
     const raw = Math.max(-1, Math.min(1, delta / travel)) * mapping.sign;
@@ -168,7 +441,9 @@ export function projectG20Input(calibration: G20Calibration, sample: G20Sample) 
   for (const action of G20_BUTTON_ACTIONS) {
     const mapping = calibration.buttons[action];
     if (!mapping) continue;
+    if (!isG20ButtonMappingReachable(mapping, byChannel.get(mapping.channel))) throw Error('按键校验数据无效，请重新校验');
     const raw = sample.channels[mapping.channel];
+    if (!Number.isFinite(raw)) throw Error('按键输入无效，请重新校验');
     if (Math.abs(raw - mapping.pressed) <= mapping.tolerance) pressed.push(action);
     else if (Math.abs(raw - mapping.rest) > mapping.tolerance) throw new G20AmbiguousButtonError();
   }

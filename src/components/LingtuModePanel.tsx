@@ -2,13 +2,8 @@ import { useEffect, useState, type ComponentType } from 'react';
 import { KeyboardAvoidingView, LayoutAnimation, Platform, Pressable, StyleSheet, View } from 'react-native';
 
 function animateFoldTransition() {
-  try {
-    if (Platform?.OS !== 'web' && typeof LayoutAnimation?.configureNext === 'function' && LayoutAnimation?.Presets?.easeInEaseOut) {
-      LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
-    }
-  } catch {
-    // Headless test stub without native LayoutAnimation.
-  }
+  // Global LayoutAnimation.configureNext animates unrelated overlays/modals on Android Fabric;
+  // keep mode drawer fold instantaneous.
 }
 
 import { Text, TextInput } from './AppText';

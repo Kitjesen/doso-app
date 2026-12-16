@@ -312,16 +312,32 @@ export function FaultListPanel({
       </View>
 
       <ScrollView style={styles.faultListScroll} contentContainerStyle={styles.faultListContent} showsVerticalScrollIndicator={false}>
-        {faults.map(item => (
-          <View
-            key={item.id}
-            style={[styles.faultRow, item.severity === 'critical' ? styles.faultRowCritical : styles.faultRowWarning]}
-            testID={`control-hud-fault-item-${item.id}`}
-          >
-            <Text style={styles.faultItemTitle}>{item.title}</Text>
-            <Text style={styles.faultItemDetail}>{item.detail}</Text>
-          </View>
-        ))}
+        {faults.map(item => {
+          const isFatal = item.level === 'fatal';
+          const levelStyle = isFatal
+            ? styles.faultRowFatal
+            : item.severity === 'critical'
+              ? styles.faultRowCritical
+              : styles.faultRowWarning;
+          const badgeColor = isFatal ? '#FCA5A5' : item.severity === 'critical' ? RED : ORANGE;
+          return (
+            <View
+              key={item.id}
+              style={[styles.faultRow, levelStyle]}
+              testID={`control-hud-fault-item-${item.id}`}
+            >
+              <View style={styles.faultItemHeader}>
+                <Text style={styles.faultItemTitle}>{item.title}</Text>
+                {item.levelLabel ? (
+                  <View style={[styles.faultLevelBadge, { borderColor: badgeColor }]}>
+                    <Text style={[styles.faultLevelText, { color: badgeColor }]}>{item.levelLabel}</Text>
+                  </View>
+                ) : null}
+              </View>
+              <Text style={styles.faultItemDetail}>{item.detail}</Text>
+            </View>
+          );
+        })}
       </ScrollView>
 
       <View style={styles.faultActionsRow}>
@@ -726,6 +742,11 @@ export function GestureDeckPanel({
                     >
                       {item.label}
                     </Text>
+                    {item.cautionTag ? (
+                      <View style={styles.gestureCautionBadge}>
+                        <Text numberOfLines={1} style={styles.gestureCautionText}>{item.cautionTag}</Text>
+                      </View>
+                    ) : null}
                   </Pressable>
                 );
               })}
@@ -839,28 +860,45 @@ export function BodyHeightPanel({
         />
       </View>
 
-      <View pointerEvents="none" style={styles.heightFloatingReadout}>
-        <Text
-          numberOfLines={1}
-          style={[
-            styles.heightFloatingValue,
-            compact && styles.heightFloatingValueCompact,
-            liveHeightM === null && styles.heightFloatingValueMuted,
-            isDrafting && styles.heightFloatingValueActive,
-          ]}
-          testID="control-hud-height-current"
+      <View style={styles.heightFloatingSideCol}>
+        <Pressable
+          accessibilityLabel="关闭机身升降"
+          accessibilityRole="button"
+          hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+          onPress={onClose}
+          style={({ pressed }) => [styles.heightFloatingCloseBtn, pressed && styles.pressed]}
+          testID="control-hud-height-close"
         >
-          {displayHeightNum}
-        </Text>
-        <Text
-          numberOfLines={1}
-          style={[
-            styles.heightFloatingUnit,
-            liveHeightM === null && styles.heightFloatingUnitMuted,
-          ]}
-        >
-          m
-        </Text>
+          <Ionicons color={INK} name="close" size={14} />
+        </Pressable>
+        <View pointerEvents="none" style={styles.heightFloatingReadout}>
+          <Text
+            numberOfLines={1}
+            style={[
+              styles.heightFloatingValue,
+              compact && styles.heightFloatingValueCompact,
+              liveHeightM === null && styles.heightFloatingValueMuted,
+              isDrafting && styles.heightFloatingValueActive,
+            ]}
+            testID="control-hud-height-current"
+          >
+            {displayHeightNum}
+          </Text>
+          <Text
+            numberOfLines={1}
+            style={[
+              styles.heightFloatingUnit,
+              liveHeightM === null && styles.heightFloatingUnitMuted,
+            ]}
+          >
+            m
+          </Text>
+        </View>
+        {projected.adjustDisabled && noticeText ? (
+          <Text numberOfLines={1} style={styles.heightFloatingNotice} testID="control-hud-height-notice">
+            {noticeText}
+          </Text>
+        ) : null}
       </View>
     </View>
   );
@@ -1098,6 +1136,10 @@ const styles = StyleSheet.create({
     paddingHorizontal: 10,
     paddingVertical: 8,
   },
+  faultRowFatal: {
+    backgroundColor: 'rgba(220, 38, 38, 0.24)',
+    borderLeftColor: '#DC2626',
+  },
   faultRowCritical: {
     backgroundColor: 'rgba(239, 68, 68, 0.14)',
     borderLeftColor: RED,
@@ -1105,6 +1147,23 @@ const styles = StyleSheet.create({
   faultRowWarning: {
     backgroundColor: 'rgba(245, 158, 11, 0.14)',
     borderLeftColor: ORANGE,
+  },
+  faultItemHeader: {
+    alignItems: 'center',
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  faultLevelBadge: {
+    borderRadius: 5,
+    borderWidth: 1,
+    paddingHorizontal: 5,
+    paddingVertical: 1,
+  },
+  faultLevelText: {
+    fontSize: 10.5,
+    fontWeight: '600',
+    lineHeight: 14,
   },
   faultItemTitle: {
     color: INK,
@@ -1499,6 +1558,27 @@ const styles = StyleSheet.create({
     alignItems: 'baseline',
     flexDirection: 'row',
     gap: 3,
+  },
+  heightFloatingSideCol: {
+    alignItems: 'flex-start',
+    gap: 6,
+    justifyContent: 'center',
+  },
+  heightFloatingCloseBtn: {
+    alignItems: 'center',
+    backgroundColor: 'rgba(22, 22, 22, 0.82)',
+    borderColor: 'rgba(255, 255, 255, 0.16)',
+    borderRadius: 12,
+    borderWidth: 1,
+    height: 24,
+    justifyContent: 'center',
+    width: 24,
+  },
+  heightFloatingNotice: {
+    color: ORANGE,
+    fontSize: 11,
+    fontWeight: '600',
+    lineHeight: 15,
   },
   heightFloatingValue: {
     color: '#F5F6F8',

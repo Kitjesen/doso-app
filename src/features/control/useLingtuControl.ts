@@ -196,6 +196,7 @@ export function useLingtuControl(options: UseLingtuControlOptions): LingtuContro
   const [mapSave, setMapSave] = useState<LingtuMapSaveUiState>(IDLE_MAP_SAVE);
   const [safetyEstopActive, setSafetyEstopActive] = useState(false);
   const [estopUnconfirmed, setEstopUnconfirmed] = useState(false);
+  const [estopInFlight, setEstopInFlight] = useState(false);
   const [panelOpen, setPanelOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [maps, setMaps] = useState<readonly string[]>([]);
@@ -223,6 +224,9 @@ export function useLingtuControl(options: UseLingtuControlOptions): LingtuContro
   const appActiveRef = useRef<boolean>(appActive);
   const sessionEpochRef = useRef<number>(0);
   const pollSeqRef = useRef<number>(0);
+  const safetyOpSeqRef = useRef<number>(0);
+  const estopInFlightCountRef = useRef<number>(0);
+  const estopUnconfirmedRef = useRef<boolean>(false);
   const pollAbortRef = useRef<AbortController | null>(null);
   const busyRef = useRef(false);
   const takeoverPromiseRef = useRef<Promise<boolean> | null>(null);
@@ -231,6 +235,7 @@ export function useLingtuControl(options: UseLingtuControlOptions): LingtuContro
   const onNoticeRef = useRef(onNotice);
 
   stateRef.current = state;
+  estopUnconfirmedRef.current = estopUnconfirmed;
   mapSaveRef.current = mapSave;
   mapCatalogRef.current = mapCatalog;
   originRef.current = origin;
@@ -259,6 +264,7 @@ export function useLingtuControl(options: UseLingtuControlOptions): LingtuContro
       mountedRef.current = false;
       sessionEpochRef.current += 1;
       pollSeqRef.current += 1;
+      safetyOpSeqRef.current += 1;
       pollAbortRef.current?.abort();
       pollAbortRef.current = null;
     };
@@ -269,6 +275,7 @@ export function useLingtuControl(options: UseLingtuControlOptions): LingtuContro
     const expectedEpoch = sessionEpochRef.current;
     if (!currentOrigin || !connectedRef.current || !appActiveRef.current) return null;
     const pollSeq = ++pollSeqRef.current;
+    const pollSafetySeq = safetyOpSeqRef.current;
     pollAbortRef.current?.abort();
     const abortController = new AbortController();
     pollAbortRef.current = abortController;
@@ -284,25 +291,33 @@ export function useLingtuControl(options: UseLingtuControlOptions): LingtuContro
       pollAbortRef.current = null;
     }
     if (!isSessionCurrent(currentOrigin, expectedEpoch) || pollSeq !== pollSeqRef.current) return null;
+    const safetyFresh = safetyOpSeqRef.current === pollSafetySeq;
     if (next) {
       everAvailableOriginRef.current = currentOrigin;
       unreachableCountRef.current = 0;
       pollMissesRef.current = 0;
-      setState(next);
-      setLocalization(nextLoc);
-      if (next.estopStateKnown !== false) {
-        setSafetyEstopActive(next.estopActive);
-      }
-      if (next.estopActive) {
-        setEstopUnconfirmed(false);
+      setState(prev => {
+        const merged = safetyFresh || !prev
+          ? next
+          : { ...next, estopActive: prev.estopActive, estopStateKnown: prev.estopStateKnown };
+        return prev && JSON.stringify(prev) === JSON.stringify(merged) ? prev : merged;
+      });
+      setLocalization(prev => (prev && nextLoc && JSON.stringify(prev) === JSON.stringify(nextLoc) ? prev : nextLoc));
+      if (safetyFresh) {
+        if (next.estopStateKnown !== false) {
+          setSafetyEstopActive(next.estopActive);
+        }
+        if (next.estopActive) {
+          setEstopUnconfirmed(false);
+        }
       }
       return next;
     }
     // Even when /api/v1/mode is unavailable, apply confirmed safety-endpoint readback so
     // an active E-STOP banner and its reset control stay visible after link interruptions.
-    // Never clear a failed/unconfirmed E-STOP attempt on a negative (false) readback:
-    // that confirms the robot is NOT stopped and must keep the retry warning latched.
-    if (observedSafetyEstop !== null) {
+    // Never clear a failed/unconfirmed E-STOP attempt on a negative (false) readback or on a
+    // poll started before a newer safety operation (onEstop / resetEstop).
+    if (observedSafetyEstop !== null && safetyFresh) {
       everAvailableOriginRef.current = currentOrigin;
       unreachableCountRef.current = 0;
       setSafetyEstopActive(observedSafetyEstop);
@@ -328,6 +343,7 @@ export function useLingtuControl(options: UseLingtuControlOptions): LingtuContro
   useEffect(() => {
     sessionEpochRef.current += 1;
     pollSeqRef.current += 1;
+    safetyOpSeqRef.current += 1;
     pollAbortRef.current?.abort();
     pollAbortRef.current = null;
     const originChanged = prevOriginRef.current !== origin;
@@ -347,7 +363,11 @@ export function useLingtuControl(options: UseLingtuControlOptions): LingtuContro
       setMapCatalog([]);
       setMapsError(null);
       mapCatalogLoadedRef.current = false;
-      everAvailableOriginRef.current = null;
+      if (!origin || originChanged) {
+        // Keep LingTu presence history across brief same-origin disconnects so an active safety
+        // service can never be reclassified as absent on a transient drop.
+        everAvailableOriginRef.current = null;
+      }
       unreachableCountRef.current = 0;
       pollMissesRef.current = 0;
       minimapCacheRef.current.clear();
@@ -503,19 +523,21 @@ export function useLingtuControl(options: UseLingtuControlOptions): LingtuContro
   const switchMode = useCallback(async (mode: LingtuRuntimeMode, mapName?: string | null): Promise<boolean> => {
     const currentOrigin = originRef.current;
     const expectedEpoch = sessionEpochRef.current;
-    if (!currentOrigin || !connectedRef.current || !appActiveRef.current || busyRef.current) return false;
+    if (!currentOrigin || !connectedRef.current || !appActiveRef.current || busyRef.current || estopInFlightCountRef.current > 0) return false;
     if (mode === 'nav' && stateRef.current && !stateRef.current.availableModes.includes('nav')) return false;
 
     const targetMap = mapName ?? (mode === 'nav' ? stateRef.current?.activeMap : null);
     if (mode === 'nav' && !targetMap) {
       setPickingMap(true);
       const list = await refreshMaps();
-      if (isSessionCurrent(currentOrigin, expectedEpoch) && list.length === 0) {
+      if (isSessionCurrent(currentOrigin, expectedEpoch) && estopInFlightCountRef.current === 0 && list.length === 0) {
         onNoticeRef.current?.('暂无地图');
       }
       return false;
     }
 
+    if (!currentOrigin || !connectedRef.current || !appActiveRef.current || busyRef.current || estopInFlightCountRef.current > 0) return false;
+    const mySafetySeq = safetyOpSeqRef.current;
     busyRef.current = true;
     setBusy(true);
     try {
@@ -528,7 +550,7 @@ export function useLingtuControl(options: UseLingtuControlOptions): LingtuContro
         },
         transport,
       );
-      if (!isSessionCurrent(currentOrigin, expectedEpoch)) return false;
+      if (!isSessionCurrent(currentOrigin, expectedEpoch) || safetyOpSeqRef.current !== mySafetySeq || estopInFlightCountRef.current > 0) return false;
       if (!res.ok) {
         onNoticeRef.current?.(res.message);
         return false;
@@ -547,7 +569,7 @@ export function useLingtuControl(options: UseLingtuControlOptions): LingtuContro
       if (!confirmed) {
         for (let attempt = 0; attempt < 3; attempt += 1) {
           const polled = await readLingtuControlState(currentOrigin, transport);
-          if (!isSessionCurrent(currentOrigin, expectedEpoch)) return false;
+          if (!isSessionCurrent(currentOrigin, expectedEpoch) || safetyOpSeqRef.current !== mySafetySeq || estopInFlightCountRef.current > 0) return false;
           if (polled) {
             pollSeqRef.current += 1;
             setState(polled);
@@ -558,9 +580,11 @@ export function useLingtuControl(options: UseLingtuControlOptions): LingtuContro
           }
           if (attempt < 2) {
             await new Promise(resolve => setTimeout(resolve, 300));
+            if (!isSessionCurrent(currentOrigin, expectedEpoch) || safetyOpSeqRef.current !== mySafetySeq || estopInFlightCountRef.current > 0) return false;
           }
         }
       }
+      if (!isSessionCurrent(currentOrigin, expectedEpoch) || safetyOpSeqRef.current !== mySafetySeq || estopInFlightCountRef.current > 0) return false;
       if (!confirmed) {
         onNoticeRef.current?.('切换未确认');
         return false;
@@ -585,9 +609,11 @@ export function useLingtuControl(options: UseLingtuControlOptions): LingtuContro
   const ensurePlainTeleopAfterStop = useCallback(async (
     currentOrigin: string,
     expectedEpoch: number,
+    expectedSafetySeq: number,
     stoppedState: LingtuModeSnapshot | null,
     reason: string,
   ): Promise<LingtuModeSnapshot | null> => {
+    if (safetyOpSeqRef.current !== expectedSafetySeq || estopInFlightCountRef.current > 0) return null;
     let candidate = stoppedState;
     // Closing obstacle avoidance requires confirmed control ownership and known E-STOP state.
     // Minimal stop responses omit controlState/estopStateKnown, so read full state first.
@@ -597,7 +623,7 @@ export function useLingtuControl(options: UseLingtuControlOptions): LingtuContro
       && (candidate.controlState === null || candidate.estopStateKnown !== true)
     ) {
       const fresh = await readLingtuControlState(currentOrigin, transport).catch(() => null);
-      if (!isSessionCurrent(currentOrigin, expectedEpoch)) return null;
+      if (!isSessionCurrent(currentOrigin, expectedEpoch) || safetyOpSeqRef.current !== expectedSafetySeq || estopInFlightCountRef.current > 0) return null;
       if (fresh) {
         candidate = fresh;
         pollSeqRef.current += 1;
@@ -607,6 +633,7 @@ export function useLingtuControl(options: UseLingtuControlOptions): LingtuContro
         }
       }
     }
+    if (safetyOpSeqRef.current !== expectedSafetySeq || estopInFlightCountRef.current > 0) return null;
     if (
       !candidate
       || candidate.mode !== 'teleop_avoid'
@@ -625,7 +652,7 @@ export function useLingtuControl(options: UseLingtuControlOptions): LingtuContro
       { teleopAvoid: false, reason },
       transport,
     ).catch(() => null);
-    if (!isSessionCurrent(currentOrigin, expectedEpoch)) return null;
+    if (!isSessionCurrent(currentOrigin, expectedEpoch) || safetyOpSeqRef.current !== expectedSafetySeq || estopInFlightCountRef.current > 0) return null;
     if (!res?.ok) {
       return null;
     }
@@ -644,7 +671,7 @@ export function useLingtuControl(options: UseLingtuControlOptions): LingtuContro
     }
     for (let attempt = 0; attempt < 3; attempt += 1) {
       const polled = await readLingtuControlState(currentOrigin, transport).catch(() => null);
-      if (!isSessionCurrent(currentOrigin, expectedEpoch)) return null;
+      if (!isSessionCurrent(currentOrigin, expectedEpoch) || safetyOpSeqRef.current !== expectedSafetySeq || estopInFlightCountRef.current > 0) return null;
       if (polled) {
         pollSeqRef.current += 1;
         setState(polled);
@@ -657,6 +684,7 @@ export function useLingtuControl(options: UseLingtuControlOptions): LingtuContro
       }
       if (attempt < 2) {
         await new Promise(resolve => setTimeout(resolve, 250));
+        if (!isSessionCurrent(currentOrigin, expectedEpoch) || safetyOpSeqRef.current !== expectedSafetySeq || estopInFlightCountRef.current > 0) return null;
       }
     }
     return null;
@@ -665,12 +693,13 @@ export function useLingtuControl(options: UseLingtuControlOptions): LingtuContro
   const stopMode = useCallback(async (): Promise<boolean> => {
     const currentOrigin = originRef.current;
     const expectedEpoch = sessionEpochRef.current;
-    if (!currentOrigin || !connectedRef.current || !appActiveRef.current || busyRef.current) return false;
+    if (!currentOrigin || !connectedRef.current || !appActiveRef.current || busyRef.current || estopInFlightCountRef.current > 0) return false;
+    const mySafetySeq = safetyOpSeqRef.current;
     busyRef.current = true;
     setBusy(true);
     try {
       const res = await stopLingtuMode(currentOrigin, 'operator_stop', transport);
-      if (!isSessionCurrent(currentOrigin, expectedEpoch)) return false;
+      if (!isSessionCurrent(currentOrigin, expectedEpoch) || safetyOpSeqRef.current !== mySafetySeq || estopInFlightCountRef.current > 0) return false;
       if (!res.ok) {
         onNoticeRef.current?.(res.message);
         return false;
@@ -687,7 +716,7 @@ export function useLingtuControl(options: UseLingtuControlOptions): LingtuContro
       if (!confirmed) {
         for (let attempt = 0; attempt < 3; attempt += 1) {
           const polled = await readLingtuControlState(currentOrigin, transport);
-          if (!isSessionCurrent(currentOrigin, expectedEpoch)) return false;
+          if (!isSessionCurrent(currentOrigin, expectedEpoch) || safetyOpSeqRef.current !== mySafetySeq || estopInFlightCountRef.current > 0) return false;
           if (polled) {
             stoppedState = polled;
             pollSeqRef.current += 1;
@@ -699,15 +728,17 @@ export function useLingtuControl(options: UseLingtuControlOptions): LingtuContro
           }
           if (attempt < 2) {
             await new Promise(resolve => setTimeout(resolve, 300));
+            if (!isSessionCurrent(currentOrigin, expectedEpoch) || safetyOpSeqRef.current !== mySafetySeq || estopInFlightCountRef.current > 0) return false;
           }
         }
       }
+      if (!isSessionCurrent(currentOrigin, expectedEpoch) || safetyOpSeqRef.current !== mySafetySeq || estopInFlightCountRef.current > 0) return false;
       if (!confirmed) {
         onNoticeRef.current?.('结束未确认');
         return false;
       }
-      const finalState = await ensurePlainTeleopAfterStop(currentOrigin, expectedEpoch, stoppedState, 'operator_stop');
-      if (!isSessionCurrent(currentOrigin, expectedEpoch)) return false;
+      const finalState = await ensurePlainTeleopAfterStop(currentOrigin, expectedEpoch, mySafetySeq, stoppedState, 'operator_stop');
+      if (!isSessionCurrent(currentOrigin, expectedEpoch) || safetyOpSeqRef.current !== mySafetySeq || estopInFlightCountRef.current > 0) return false;
       if (!isStopped(finalState)) {
         onNoticeRef.current?.('结束未确认');
         return false;
@@ -726,75 +757,94 @@ export function useLingtuControl(options: UseLingtuControlOptions): LingtuContro
     const currentOrigin = originRef.current;
     const expectedEpoch = sessionEpochRef.current;
     if (!currentOrigin) return 'skipped';
-    // Never skip E-STOP based on prior /api/v1/mode poll failures, and never optimistically
-    // mark estopActive=true before robot confirmation; keep safety E-STOP independent of
-    // ordinary session busy/foreground locks.
-    // Trigger E-STOP directly without concurrent /api/v1/mode/stop (which conflicts with HTTP 409 once latched),
-    // and confirm exclusively on the safety endpoint so general-pool traffic cannot stall confirmation.
-    let estopPostStatus: number | null = null;
-    const triggered = await triggerLingtuEstop(currentOrigin, transport, {
-      onStatus: status => { estopPostStatus = status; },
-    }).catch(() => false);
-    if (!mountedRef.current || originRef.current !== currentOrigin || sessionEpochRef.current !== expectedEpoch) {
-      return 'unconfirmed';
-    }
-    if (triggered) {
-      everAvailableOriginRef.current = currentOrigin;
-      unreachableCountRef.current = 0;
-    }
-    let estopGetStatus: number | null = null;
-    const confirmedEstop = await readLingtuEstopStatus(currentOrigin, transport, {
-      onStatus: status => { estopGetStatus = status; },
-    }).catch(() => null);
-    if (!mountedRef.current || originRef.current !== currentOrigin || sessionEpochRef.current !== expectedEpoch) {
-      return 'unconfirmed';
-    }
-    if (confirmedEstop === true) {
-      everAvailableOriginRef.current = currentOrigin;
-      pollSeqRef.current += 1;
-      setSafetyEstopActive(true);
-      setState(prev => (prev ? { ...prev, estopActive: true, estopStateKnown: true } : prev));
-      setEstopUnconfirmed(false);
-      return 'confirmed';
-    }
-    if (confirmedEstop === false) {
-      everAvailableOriginRef.current = currentOrigin;
-      pollSeqRef.current += 1;
-      setSafetyEstopActive(false);
-      setState(prev => (prev ? { ...prev, estopActive: false, estopStateKnown: true } : prev));
+    // Track in-flight E-STOP synchronously and advance safetyOpSeqRef on BOTH start and commit so
+    // any mode switch / stop / takeover started before OR during E-STOP is strictly blocked/revoked.
+    estopInFlightCountRef.current += 1;
+    setEstopInFlight(true);
+    const mySafetySeq = ++safetyOpSeqRef.current;
+    pollSeqRef.current += 1;
+    pollAbortRef.current?.abort();
+    pollAbortRef.current = null;
+    try {
+      let estopPostStatus: number | null = null;
+      const triggered = await triggerLingtuEstop(currentOrigin, transport, {
+        onStatus: status => { estopPostStatus = status; },
+      }).catch(() => false);
+      if (!mountedRef.current || originRef.current !== currentOrigin || sessionEpochRef.current !== expectedEpoch
+        || safetyOpSeqRef.current !== mySafetySeq) {
+        return 'unconfirmed';
+      }
+      if (triggered) {
+        everAvailableOriginRef.current = currentOrigin;
+        unreachableCountRef.current = 0;
+      }
+      let estopGetStatus: number | null = null;
+      const confirmedEstop = await readLingtuEstopStatus(currentOrigin, transport, {
+        onStatus: status => { estopGetStatus = status; },
+      }).catch(() => null);
+      if (!mountedRef.current || originRef.current !== currentOrigin || sessionEpochRef.current !== expectedEpoch
+        || safetyOpSeqRef.current !== mySafetySeq) {
+        return 'unconfirmed';
+      }
+      if (confirmedEstop === true) {
+        everAvailableOriginRef.current = currentOrigin;
+        safetyOpSeqRef.current += 1;
+        pollSeqRef.current += 1;
+        setSafetyEstopActive(true);
+        setState(prev => (prev ? { ...prev, estopActive: true, estopStateKnown: true } : prev));
+        setEstopUnconfirmed(false);
+        return 'confirmed';
+      }
+      if (confirmedEstop === false) {
+        everAvailableOriginRef.current = currentOrigin;
+        safetyOpSeqRef.current += 1;
+        pollSeqRef.current += 1;
+        setSafetyEstopActive(false);
+        setState(prev => (prev ? { ...prev, estopActive: false, estopStateKnown: true } : prev));
+        setEstopUnconfirmed(true);
+        return 'unconfirmed';
+      }
+      // Fail-closed: only treat LingTu as absent when never observed on this origin AND BOTH
+      // safety endpoints positively reply with HTTP non-existence (404/405/501 on POST and 404/501 on GET).
+      // Any network failure (including ECONNREFUSED/timeouts/mixed errors) MUST remain unconfirmed.
+      const seenLingtuNow = everAvailableOriginRef.current === currentOrigin
+        || stateRef.current !== null
+        || estopUnconfirmedRef.current;
+      const postConfirmedAbsent = estopPostStatus === 404 || estopPostStatus === 405 || estopPostStatus === 501;
+      const getConfirmedAbsent = estopGetStatus === 404 || estopGetStatus === 501;
+      if (!triggered && !seenLingtuNow && postConfirmedAbsent && getConfirmedAbsent) {
+        unreachableCountRef.current += 1;
+        return 'skipped';
+      }
+      safetyOpSeqRef.current += 1;
       setEstopUnconfirmed(true);
       return 'unconfirmed';
+    } finally {
+      estopInFlightCountRef.current = Math.max(0, estopInFlightCountRef.current - 1);
+      if (mountedRef.current && estopInFlightCountRef.current === 0) {
+        setEstopInFlight(false);
+      }
     }
-    // Re-check current LingTu presence evidence AFTER both safety calls settle.
-    // Only treat the service as absent when never observed AND both POST and GET positively
-    // report the endpoint is absent (404/501); a 405 on POST while GET responds is a present service.
-    const seenLingtuNow = everAvailableOriginRef.current === currentOrigin
-      || stateRef.current !== null
-      || estopUnconfirmed;
-    const postAbsent = estopPostStatus === 404 || estopPostStatus === 405 || estopPostStatus === 501;
-    const getAbsent = estopGetStatus === 404 || estopGetStatus === 501;
-    if (!triggered && !seenLingtuNow && postAbsent && getAbsent) {
-      unreachableCountRef.current += 1;
-      return 'skipped';
-    }
-    setEstopUnconfirmed(true);
-    return 'unconfirmed';
-  }, [estopUnconfirmed, transport]);
+  }, [transport]);
 
   const resetEstop = useCallback(async () => {
     const currentOrigin = originRef.current;
     const expectedEpoch = sessionEpochRef.current;
-    if (!currentOrigin || !connectedRef.current || !appActiveRef.current || busyRef.current) return;
+    if (!currentOrigin || !connectedRef.current || !appActiveRef.current || busyRef.current || estopInFlightCountRef.current > 0) return;
+    const mySafetySeq = ++safetyOpSeqRef.current;
+    pollSeqRef.current += 1;
+    pollAbortRef.current?.abort();
+    pollAbortRef.current = null;
     busyRef.current = true;
     setBusy(true);
     try {
       const res = await resetLingtuEstop(currentOrigin, transport);
-      if (!isSessionCurrent(currentOrigin, expectedEpoch)) return;
+      if (!isSessionCurrent(currentOrigin, expectedEpoch) || safetyOpSeqRef.current !== mySafetySeq || estopInFlightCountRef.current > 0) return;
       if (res.ok) {
         // Confirm E-STOP actually cleared on the safety endpoint before removing the HUD banner;
         // a 2xx reset reply alone does not confirm release when mode polling is unavailable.
         const confirmedEstop = await readLingtuEstopStatus(currentOrigin, transport).catch(() => null);
-        if (!isSessionCurrent(currentOrigin, expectedEpoch)) return;
+        if (!isSessionCurrent(currentOrigin, expectedEpoch) || safetyOpSeqRef.current !== mySafetySeq || estopInFlightCountRef.current > 0) return;
         if (confirmedEstop === false) {
           pollSeqRef.current += 1;
           setSafetyEstopActive(false);
@@ -1099,6 +1149,10 @@ export function useLingtuControl(options: UseLingtuControlOptions): LingtuContro
   const onManualTakeover = useCallback((): Promise<boolean> => {
     const currentOrigin = originRef.current;
     const expectedEpoch = sessionEpochRef.current;
+    if (estopInFlightCountRef.current > 0) {
+      return Promise.resolve(false);
+    }
+    const mySafetySeq = safetyOpSeqRef.current;
     const currentState = stateRef.current;
     if (!currentOrigin || (currentState && !isAutonomousLingtuMode(currentState.mode))) {
       return Promise.resolve(true);
@@ -1109,7 +1163,7 @@ export function useLingtuControl(options: UseLingtuControlOptions): LingtuContro
     );
     const promise = stopLingtuMode(currentOrigin, 'operator_takeover', transport)
       .then(async res => {
-        if (!isSessionCurrent(currentOrigin, expectedEpoch)) return false;
+        if (!isSessionCurrent(currentOrigin, expectedEpoch) || safetyOpSeqRef.current !== mySafetySeq || estopInFlightCountRef.current > 0) return false;
         if (!res.ok) {
           onNoticeRef.current?.('接管失败');
           return false;
@@ -1122,7 +1176,7 @@ export function useLingtuControl(options: UseLingtuControlOptions): LingtuContro
         if (!isManualConfirmed(nextState)) {
           for (let attempt = 0; attempt < 2; attempt += 1) {
             nextState = await readLingtuControlState(currentOrigin, transport);
-            if (!isSessionCurrent(currentOrigin, expectedEpoch)) return false;
+            if (!isSessionCurrent(currentOrigin, expectedEpoch) || safetyOpSeqRef.current !== mySafetySeq || estopInFlightCountRef.current > 0) return false;
             if (nextState) {
               pollSeqRef.current += 1;
               setState(nextState);
@@ -1130,13 +1184,14 @@ export function useLingtuControl(options: UseLingtuControlOptions): LingtuContro
             if (isManualConfirmed(nextState)) break;
             if (attempt < 1) {
               await new Promise(resolve => setTimeout(resolve, 250));
+              if (!isSessionCurrent(currentOrigin, expectedEpoch) || safetyOpSeqRef.current !== mySafetySeq || estopInFlightCountRef.current > 0) return false;
             }
           }
         }
-        if (!isSessionCurrent(currentOrigin, expectedEpoch)) return false;
+        if (!isSessionCurrent(currentOrigin, expectedEpoch) || safetyOpSeqRef.current !== mySafetySeq || estopInFlightCountRef.current > 0) return false;
         if (isManualConfirmed(nextState)) {
-          const finalState = await ensurePlainTeleopAfterStop(currentOrigin, expectedEpoch, nextState, 'operator_takeover');
-          if (!isSessionCurrent(currentOrigin, expectedEpoch)) return false;
+          const finalState = await ensurePlainTeleopAfterStop(currentOrigin, expectedEpoch, mySafetySeq, nextState, 'operator_takeover');
+          if (!isSessionCurrent(currentOrigin, expectedEpoch) || safetyOpSeqRef.current !== mySafetySeq || estopInFlightCountRef.current > 0) return false;
           if (!isManualConfirmed(finalState)) {
             onNoticeRef.current?.('接管未确认');
             return false;
@@ -1148,7 +1203,7 @@ export function useLingtuControl(options: UseLingtuControlOptions): LingtuContro
         return false;
       })
       .catch(() => {
-        if (isSessionCurrent(currentOrigin, expectedEpoch)) {
+        if (isSessionCurrent(currentOrigin, expectedEpoch) && safetyOpSeqRef.current === mySafetySeq && estopInFlightCountRef.current === 0) {
           onNoticeRef.current?.('接管失败');
         }
         return false;
@@ -1168,7 +1223,7 @@ export function useLingtuControl(options: UseLingtuControlOptions): LingtuContro
     : safetyEstopActive;
   const controlBadge = formatLingtuControlBadge(controlState, estopActive);
   const controlCue = formatLingtuControlCue(controlState);
-  const canResetEstop = Boolean(origin && connected && appActive && !busy);
+  const canResetEstop = Boolean(origin && connected && appActive && !busy && !estopInFlight);
   const modeLabel = estopUnconfirmed
     ? '停止未确认'
     : formatLingtuModeLabel(state?.mode, estopActive);

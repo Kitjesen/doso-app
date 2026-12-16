@@ -26,6 +26,8 @@ export type StandbyScene3DProps = Readonly<{
   bodyHeightM?: number | null;
   driveInput?: StandbyDriveInput | null;
   prefsReady?: boolean;
+  /** Optional delay before cold-mounting Chromium WebView (e.g. avoid thrashing on brief video stalls). */
+  deferMountMs?: number;
 }>;
 
 type WebViewHandle = {
@@ -124,9 +126,21 @@ function StaticPosterLayer({
 
 export function StandbyScene3D({
   prefsReady = true,
+  deferMountMs = 0,
   ...rest
 }: StandbyScene3DProps) {
-  if (!prefsReady && Platform?.OS === 'android') {
+  const [mountAllowed, setMountAllowed] = useState(deferMountMs <= 0);
+  useEffect(() => {
+    if (deferMountMs <= 0) {
+      setMountAllowed(true);
+      return undefined;
+    }
+    setMountAllowed(false);
+    const timer = setTimeout(() => setMountAllowed(true), deferMountMs);
+    return () => clearTimeout(timer);
+  }, [deferMountMs]);
+
+  if ((!prefsReady && Platform?.OS === 'android') || !mountAllowed) {
     return (
       <View
         pointerEvents="none"
@@ -163,19 +177,32 @@ function StandbyScene3DInner({
     return `file:///android_asset/standby3d/index.html?${query}`;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+  const pausedRef = useRef(paused);
+  pausedRef.current = paused;
+  const driveInputRef = useRef(driveInput);
+  driveInputRef.current = driveInput;
   const lastDriveRef = useRef<string>('');
   const lastDriveSentAtRef = useRef<number>(0);
   const trailingDriveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingDriveRef = useRef<{ dx: number; dy: number; tx: number } | null>(null);
 
   const sendDriveToWebView = (dx: number, dy: number, tx: number, forceImmediate = false) => {
-    if (!webViewRef.current?.injectJavaScript) return;
+    if (pausedRef.current || !webViewRef.current?.injectJavaScript) return;
     const safeDx = Number.isFinite(dx) ? dx : 0;
     const safeDy = Number.isFinite(dy) ? dy : 0;
     const safeTx = Number.isFinite(tx) ? tx : 0;
     const isZero = Math.abs(safeDx) < 0.001 && Math.abs(safeDy) < 0.001 && Math.abs(safeTx) < 0.001;
     const sig = isZero ? '0,0,0' : `${safeDx.toFixed(3)},${safeDy.toFixed(3)},${safeTx.toFixed(3)}`;
-    if (sig === lastDriveRef.current) return;
+    if (sig === lastDriveRef.current) {
+      // Cancel any queued trailing non-zero vector (e.g. 0 -> 0.7 -> 0 inside 33ms) so the
+      // superseded timer cannot fire after returning to the last committed signature.
+      if (trailingDriveTimerRef.current) {
+        clearTimeout(trailingDriveTimerRef.current);
+        trailingDriveTimerRef.current = null;
+      }
+      pendingDriveRef.current = null;
+      return;
+    }
 
     const now = Date.now();
     const minIntervalMs = Platform?.OS === 'android' ? 33 : 16;
@@ -246,10 +273,29 @@ function StandbyScene3DInner({
   }, [interactive, ready]);
 
   useEffect(() => {
+    if (trailingDriveTimerRef.current) {
+      clearTimeout(trailingDriveTimerRef.current);
+      trailingDriveTimerRef.current = null;
+    }
+    pendingDriveRef.current = null;
+    lastDriveRef.current = '';
     if (!ready || !webViewRef.current?.injectJavaScript) return;
     webViewRef.current.injectJavaScript(
       `window.__dosoStandby3d&&window.__dosoStandby3d.setPaused(${paused ? 'true' : 'false'});true;`,
     );
+    if (!paused) {
+      const current = driveInputRef.current ?? getStandbyDriveInput();
+      if (current.driveX !== 0 || current.driveY !== 0 || current.turnX !== 0) {
+        sendDriveToWebView(current.driveX, current.driveY, current.turnX, true);
+      }
+    }
+    return () => {
+      if (trailingDriveTimerRef.current) {
+        clearTimeout(trailingDriveTimerRef.current);
+        trailingDriveTimerRef.current = null;
+      }
+      pendingDriveRef.current = null;
+    };
   }, [paused, ready]);
 
   useEffect(() => {

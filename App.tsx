@@ -9,10 +9,17 @@ import { AppToast, ToastNotice } from './src/components/AppToast';
 import { RobotMainNav, ROBOT_MAIN_NAV_LANDSCAPE_SPACE, type RobotMainTab } from './src/components/BottomNav';
 import { LandscapeGuard } from './src/components/LandscapeGuard';
 import { checkAndPromptAppUpdate, formatAppUpdateCheckError, resumePendingApkInstall } from './src/features/app-update/promptAppUpdate';
-import { getControlPolicyOptions, getPolicyStance } from './src/features/control/controlOperations';
+import { collectHudFaults } from './src/components/controlHudModel';
+import { getControlPolicyOptions, getPolicyStance, type ControlJointState } from './src/features/control/controlOperations';
+import {
+  hasFatalRobotFault,
+  JointFaultLatch,
+  type JointFaultLatchObserveOptions,
+  type JointFaultLatchSnapshot,
+} from './src/features/control/robotFaultDictionary';
 import { useBrainstemControl } from './src/features/control/useBrainstemControl';
 import { loadControlPreferences, patchControlPreferences } from './src/features/control/controlPreferences';
-import { useBrainstemTelemetry } from './src/features/control/useBrainstemTelemetry';
+import { useBrainstemTelemetry, type BrainstemMotorTelemetryEvent } from './src/features/control/useBrainstemTelemetry';
 import { useG20Input } from './src/features/control/useG20Input';
 import { useRememberedBrainstemConnection } from './src/features/control/useRememberedBrainstemConnection';
 import { useRobotHardwareStatus } from './src/features/control/useRobotHardwareStatus';
@@ -143,7 +150,7 @@ export default function App() {
     setLowLatencyMode(enabled);
   }, []);
   const [notice, setNotice] = useState<ToastNotice | null>(null);
-  const [firmwareUpdateBadge, setFirmwareUpdateBadge] = useState<string | null>(null);
+  const [firmwareUpdateBadgeState, setFirmwareUpdateBadgeState] = useState<Readonly<{ targetKey: string; text: string }> | null>(null);
   const [connectedRobotMeta, setConnectedRobotMeta] = useState<ConnectedRobotSummary | null>(null);
   const [robotOtaProfile, setRobotOtaProfile] = useState<RobotLocalOtaProfile | null>(null);
   const noticeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -524,10 +531,21 @@ export default function App() {
     void brainstemControl.interrupt();
   }, [isRobotWorkspace, portraitGuardActive, brainstemControl.interrupt]);
 
+  // Real robot target epoch: increments only when switching/committing a robot target, never on opening modals.
+  const connectionTargetEpochRef = useRef(0);
+  const appMotorSafetySyncRef = useRef<((event: BrainstemMotorTelemetryEvent) => void) | null>(null);
   const directTelemetry = useBrainstemTelemetry({
     ownerKey: WORKSPACE_OWNER_KEY,
     endpoint: controlEndpoint,
-    active: !robotConnectionVisible && (stage === 'main' || stage === 'joint-status' || (stage === 'control' && brainstemControl.state.connected)),
+    sessionKey: `${connectionTargetEpochRef.current}|${brainstemControl.connectionSequence}`,
+    active: !robotConnectionVisible && (
+      stage === 'main'
+      || stage === 'joint-status'
+      || ((stage === 'control' || stage === 'firmware-update') && brainstemControl.state.connected)
+    ),
+    onMotorSnapshot: (event) => {
+      appMotorSafetySyncRef.current?.(event);
+    },
   });
   const [jointHardwareRefreshSignal, setJointHardwareRefreshSignal] = useState(0);
   const jointStatusHardware = useRobotHardwareStatus(
@@ -669,7 +687,11 @@ export default function App() {
     stage === 'control' && !robotConnectionVisible && rearCameraActive && hasDedicatedRearStream,
   );
   const shareSingleCameraPip = Boolean(videoConfig && rearCameraActive && !hasDedicatedRearStream);
-  const g20Controller = useG20Input(stage === 'control' && !robotConnectionVisible);
+  const g20Controller = useG20Input(stage === 'control' && !robotConnectionVisible, {
+    autoStart: true,
+    autoApplyStandardPreset: true,
+    idleUiQuiet: true,
+  });
 
   const directEndpointLabel = directEndpoint
     ? `${directEndpoint.host.includes(':') ? `[${directEndpoint.host}]` : directEndpoint.host}:${directEndpoint.port}`
@@ -772,6 +794,7 @@ export default function App() {
   }, [controlEndpoint?.clientIdentityAlias, rememberedControl.connection?.endpoint.clientIdentityAlias, rememberedControl.connection?.principal]);
 
   const recordConnectedRobot = useCallback((endpoint: BrainstemGrpcEndpoint, meta?: RobotDiscoveryConnectMeta) => {
+    connectionTargetEpochRef.current += 1;
     const channel: 'wifi' | 'hotspot' = meta?.channel
       ?? (endpoint.host === ROBOT_HOTSPOT_HOST ? 'hotspot' : 'wifi');
     const rawName = meta?.name?.trim() ?? '';
@@ -1151,11 +1174,23 @@ export default function App() {
   const workspaceRobotVersion = resolvedRobotFirmwareVersion || '待同步';
   const workspaceLastSync = statusObservation?.observedAt ? lastSeenLabel(statusObservation.observedAt) : '尚未同步';
 
+  const connectedRobotMetaRef = useRef(connectedRobotMeta);
+  connectedRobotMetaRef.current = connectedRobotMeta;
+  const prevOtaProfileTargetKeyRef = useRef<string | null>(null);
+  const otaTargetIdentityKey = directEndpoint?.host?.trim()
+    ? `${directEndpoint.host.trim()}:${directEndpoint.port ?? 13145}|${connectedRobotMeta?.id ?? ''}|${activeHotspotSsid ?? ''}|${connectionTargetEpochRef.current}`
+    : null;
   useEffect(() => {
-    const host = directEndpoint?.host?.trim();
+    const host = directEndpoint?.host?.trim() || null;
     const port = directEndpoint?.port ?? 13145;
-    setRobotOtaProfile(null);
+    if (prevOtaProfileTargetKeyRef.current !== otaTargetIdentityKey) {
+      prevOtaProfileTargetKeyRef.current = otaTargetIdentityKey;
+      setRobotOtaProfile(null);
+    }
     if (!host || !workspaceConnected) {
+      if (host === ROBOT_HOTSPOT_HOST) {
+        setRobotOtaProfile(null);
+      }
       return undefined;
     }
     let cancelled = false;
@@ -1244,36 +1279,151 @@ export default function App() {
       })
       .catch(() => undefined);
     return () => { cancelled = true; };
-  }, [directEndpoint?.host, directEndpoint?.port, workspaceConnected, brainstemControl.state.connected]);
+  }, [directEndpoint?.host, directEndpoint?.port, otaTargetIdentityKey, workspaceConnected, brainstemControl.state.connected]);
 
-  // Default to X-stance stairs mode once per fresh connection when the robot is safely grounded.
-  const defaultStairsConnectEpochRef = useRef(0);
-  const wasBrainstemConnectedRef = useRef(false);
-  const defaultStairsHandledKeyRef = useRef<string | null>(null);
-  useEffect(() => {
-    const connected = brainstemControl.state.connected;
-    if (connected && !wasBrainstemConnectedRef.current) {
-      defaultStairsConnectEpochRef.current += 1;
-    } else if (!connected) {
-      defaultStairsHandledKeyRef.current = null;
+  // Default to X-stance stairs mode once per robot identity/connection epoch (never bleed across
+  // distinct robots sharing the 192.168.50.1 hotspot gateway, never re-trigger on modal open or
+  // deviceId backfill on the same open session, and never dispatch before initial motor telemetry
+  // confirms zero fatal joint faults).
+  const robotOtaProfileRef = useRef(robotOtaProfile);
+  robotOtaProfileRef.current = robotOtaProfile;
+  const defaultStairsHandledRef = useRef<{ hostPort: string; deviceIdentity: string; epoch: number; connSeq: number } | null>(null);
+  const appJointFaultLatchRef = useRef(new JointFaultLatch());
+  const appFatalJointFaultRef = useRef(false);
+  const appLatchedNonClearableRef = useRef(false);
+  const appNonClearableJointIdsRef = useRef<readonly string[]>([]);
+  const appFatalJointIdsRef = useRef<readonly string[]>([]);
+  const appLiveHostPort = directEndpoint?.host ? `${directEndpoint.host}:${directEndpoint.port}` : '';
+  const appLiveDeviceIdentity = robotOtaProfile?.deviceId?.trim()
+    || connectedRobotMeta?.id?.trim()
+    || activeHotspotSsid?.trim()
+    || '';
+  const applyAppMotorSafety = (
+    joints: readonly ControlJointState[] | undefined,
+    sampleSeq?: number,
+    options?: JointFaultLatchObserveOptions,
+  ): JointFaultLatchSnapshot => {
+    const liveHostPort = controlEndpointRef.current?.host
+      ? `${controlEndpointRef.current.host}:${controlEndpointRef.current.port}`
+      : appLiveHostPort;
+    const liveDevId = robotOtaProfileRef.current?.deviceId?.trim()
+      || connectedRobotMetaRef.current?.id?.trim()
+      || connectedHotspotSsidRef.current?.trim()
+      || activeHotspotSsid?.trim()
+      || '';
+    const liveIsAliasOrEmpty = !liveDevId
+      || (!robotOtaProfileRef.current?.deviceId?.trim() && matchRobotHotspot(liveDevId) !== null);
+    appJointFaultLatchRef.current.syncSession(
+      brainstemControlRef.current.state.connected && Boolean(liveHostPort),
+      {
+        baseKey: liveHostPort
+          ? `${liveHostPort}|${connectionTargetEpochRef.current}|${brainstemControlRef.current.connectionSequence}`
+          : '',
+        deviceIdentity: liveDevId,
+        isAliasOrEmpty: liveIsAliasOrEmpty,
+      },
+    );
+    const snap = appJointFaultLatchRef.current.observe(joints, sampleSeq, options);
+    appLatchedNonClearableRef.current = snap.hasNonClearable;
+    appNonClearableJointIdsRef.current = snap.nonClearableJointIds;
+    appFatalJointIdsRef.current = snap.fatalJointIds;
+    appFatalJointFaultRef.current = snap.hasFatal
+      || hasFatalRobotFault(collectHudFaults({
+        runtimeState: {
+          ...brainstemControlRef.current.runtimeState,
+          joints,
+        },
+        sessionError: null,
+        recoveryError: null,
+      }));
+    return snap;
+  };
+  appMotorSafetySyncRef.current = (event) => {
+    applyAppMotorSafety(event.joints, event.motorEventSeq > 0 ? event.motorEventSeq : undefined, {
+      observedAtMs: event.motorObservedAtMs,
+      allowHealthyClear: event.motorAccepted,
+      allowCurrentOnline: event.motorAccepted,
+    });
+  };
+  const liveMotorState = directTelemetry.getLiveMotorTelemetryState();
+  const renderMotorEventSeq = directTelemetry.motorEventSeq ?? 0;
+  // Inherit authoritative producer trust verdict (motorAccepted / motorObservedAtMs); never re-upgrade
+  // a motor event using connection-level presentation.fresh when liveMotorState.eventSeq === renderMotorEventSeq.
+  const useLiveMotorState = liveMotorState.eventSeq > 0 && liveMotorState.eventSeq >= renderMotorEventSeq;
+  const effectiveSafetyJoints = useLiveMotorState
+    ? liveMotorState.joints
+    : directTelemetry.presentation?.runtimeState.joints;
+  const effectiveSafetySeq = Math.max(liveMotorState.eventSeq, renderMotorEventSeq);
+  const effectiveSafetyObservedAtMs = useLiveMotorState
+    ? liveMotorState.motorObservedAtMs
+    : directTelemetry.motorObservedAtMs;
+  const effectiveSafetyAccepted = useLiveMotorState
+    ? liveMotorState.motorAccepted
+    : directTelemetry.motorAccepted;
+  const appJointFaultLatchSnapshot = applyAppMotorSafety(
+    effectiveSafetyJoints,
+    effectiveSafetySeq > 0 ? effectiveSafetySeq : undefined,
+    {
+      observedAtMs: effectiveSafetyObservedAtMs,
+      allowHealthyClear: effectiveSafetyAccepted,
+      allowCurrentOnline: effectiveSafetyAccepted,
+    },
+  );
+  brainstemControl.setExternalFatalMotorFaultGate(() => appFatalJointFaultRef.current);
+  brainstemControl.setExternalClearFaultGate((jointIds) => {
+    const liveSnap = appJointFaultLatchRef.current.snapshot();
+    if (!jointIds || jointIds.length === 0) {
+      return !appFatalJointFaultRef.current && !liveSnap.hasFatal && !liveSnap.hasNonClearable && !appLatchedNonClearableRef.current;
     }
-    wasBrainstemConnectedRef.current = connected;
-  }, [brainstemControl.state.connected]);
+    const blocked = new Set([...liveSnap.fatalJointIds, ...liveSnap.nonClearableJointIds]);
+    return jointIds.every(id => Number.isInteger(id) && id >= 0 && id <= 15 && !blocked.has(String(id)));
+  });
   useEffect(() => {
-    if (!brainstemControl.state.connected || !directEndpoint?.host) return;
+    if (!directEndpoint?.host) {
+      defaultStairsHandledRef.current = null;
+      appJointFaultLatchRef.current.reset();
+      appFatalJointFaultRef.current = false;
+      appLatchedNonClearableRef.current = false;
+      appNonClearableJointIdsRef.current = [];
+      appFatalJointIdsRef.current = [];
+    }
+  }, [directEndpoint?.host]);
+  useEffect(() => {
+    if (!brainstemControl.state.connected || !directEndpoint?.host) {
+      return;
+    }
     const runtime = brainstemControl.runtimeState;
+    const hostPort = `${directEndpoint.host}:${directEndpoint.port}`;
+    const deviceIdentity = appLiveDeviceIdentity;
+    const epoch = connectionTargetEpochRef.current;
+    const connSeq = brainstemControl.connectionSequence;
+    const latchSnap = appJointFaultLatchSnapshot;
+    const fatalFaultActive = appFatalJointFaultRef.current || latchSnap.hasFatal || runtime.faultStatus === 'active';
     if (runtime.policyCatalogStatus !== 'synced') return;
-    const sessionKey = `${directEndpoint.host}:${directEndpoint.port}#${defaultStairsConnectEpochRef.current}`;
-    if (defaultStairsHandledKeyRef.current === sessionKey) return;
+    // Wait for a CURRENT online device motor-telemetry snapshot on THIS connection before auto-switching
+    // stairs policy so an existing fatal joint fault, all-offline snapshot, or previous connection's telemetry
+    // never bypasses the gate.
+    if (!latchSnap.hasCurrentOnlineDeviceMotorTelemetry) return;
+    const prevHandled = defaultStairsHandledRef.current;
+    if (prevHandled && prevHandled.hostPort === hostPort && prevHandled.epoch === epoch && prevHandled.connSeq === connSeq) {
+      if (prevHandled.deviceIdentity === deviceIdentity) return;
+      const prevWasAliasOrEmpty = !prevHandled.deviceIdentity || matchRobotHotspot(prevHandled.deviceIdentity) !== null;
+      if (prevWasAliasOrEmpty && deviceIdentity) {
+        // Same open session backfilled deviceId after default-stairs handling; migrate identity without re-switching.
+        prevHandled.deviceIdentity = deviceIdentity;
+        return;
+      }
+    }
     if (runtime.fsmState !== 'grounded') {
       // Never disturb a robot that is already standing, walking, or transitioning when the app connects.
       if (runtime.fsmState && runtime.fsmState !== 'unknown') {
-        defaultStairsHandledKeyRef.current = sessionKey;
+        defaultStairsHandledRef.current = { hostPort, deviceIdentity, epoch, connSeq };
       }
       return;
     }
     if (
-      runtime.controlOwner === 'robot-remote'
+      fatalFaultActive
+      || runtime.controlOwner === 'robot-remote'
       || runtime.controlOwner === 'robot-remote-avoid'
       || runtime.recoveryMode?.selected
       || brainstemControl.bodyHeight?.active
@@ -1284,73 +1434,131 @@ export default function App() {
     const xStairs = getControlPolicyOptions(runtime).find(
       option => getPolicyStance(option) === 'x' && (option.terrainModeId ?? option.id) === 'stairs',
     );
-    defaultStairsHandledKeyRef.current = sessionKey;
+    defaultStairsHandledRef.current = { hostPort, deviceIdentity, epoch, connSeq };
     if (!xStairs || runtime.currentPolicy?.id === xStairs.id) return;
-    void brainstemControlRef.current.operationCallbacks.switchPolicy(xStairs.id).catch(() => undefined);
+    void brainstemControlRef.current.action('switch-profile', xStairs.id, undefined, {
+      authorizeBeforeDispatch: () => {
+        const liveSnap = appJointFaultLatchRef.current.snapshot();
+        return connectionTargetEpochRef.current === epoch
+          && brainstemControlRef.current.connectionSequence === connSeq
+          && liveSnap.hasCurrentOnlineDeviceMotorTelemetry
+          && !liveSnap.hasFatal
+          && !appFatalJointFaultRef.current
+          && brainstemControlRef.current.runtimeState.faultStatus !== 'active';
+      },
+    }).catch(() => undefined);
   }, [
     brainstemControl.state.connected,
+    brainstemControl.connectionSequence,
     brainstemControl.runtimeState,
     brainstemControl.bodyHeight?.active,
     brainstemControl.operationReadiness.switchPolicy?.ready,
+    directTelemetry.presentation?.runtimeState.joints,
     directEndpoint?.host,
     directEndpoint?.port,
+    appLiveDeviceIdentity,
+    appJointFaultLatchSnapshot.hasFatal,
+    appJointFaultLatchSnapshot.hasCurrentOnlineDeviceMotorTelemetry,
   ]);
 
-  const robotOtaProfileRef = useRef(robotOtaProfile);
-  robotOtaProfileRef.current = robotOtaProfile;
-  const robotOtaBadgeKey = `${directEndpoint?.host ?? ''}|${robotOtaProfile?.deviceId ?? ''}|${robotOtaProfile?.model ?? ''}|${robotOtaProfile?.hardwareRevision ?? ''}|${robotOtaProfile?.currentVersion ?? ''}|${workspaceRobotVersion}`;
+  const robotOtaBadgeTargetKey = [
+    directEndpoint?.host ?? '',
+    directEndpoint?.port ?? '',
+    connectionTargetEpochRef.current,
+    robotOtaProfile?.deviceId ?? '',
+    connectedRobotMeta?.id ?? '',
+    activeHotspotSsid ?? '',
+    robotOtaProfile?.model ?? connectedRobotMeta?.model ?? '',
+    robotOtaProfile?.hardwareRevision ?? '',
+  ].join('|');
+  const firmwareUpdateBadge = directEndpoint?.host && firmwareUpdateBadgeState?.targetKey === robotOtaBadgeTargetKey
+    ? firmwareUpdateBadgeState.text
+    : null;
+  const robotOtaBadgeKey = `${robotOtaBadgeTargetKey}|${robotOtaProfile?.currentVersion ?? ''}|${workspaceRobotVersion}`;
 
   useEffect(() => {
     let cancelled = false;
+    const capturedTargetKey = robotOtaBadgeTargetKey;
     if (!directEndpoint?.host) {
-      setFirmwareUpdateBadge(null);
+      setFirmwareUpdateBadgeState(null);
       return undefined;
     }
-    const profileSnapshot = robotOtaProfileRef.current;
-    void fetchPublicStableFirmware({
-      model: profileSnapshot?.model ?? 'THUNDER 01',
-      hardwareRevision: profileSnapshot?.hardwareRevision,
-    })
-      .then((latest) => {
-        if (cancelled || !latest) return;
-        const liveProfile = robotOtaProfileRef.current;
-        if (liveProfile) {
-          setFirmwareUpdateBadge(
-            isReleaseNewerThanRobot(latest.release, liveProfile)
-              ? `有新版本 v${latest.release.version}`
-              : null,
-          );
-          return;
-        }
-        if (latest.release.artifactType === 'release_bundle') {
-          setFirmwareUpdateBadge(null);
-          return;
-        }
-        const robotVer = workspaceRobotVersion !== '待同步' ? workspaceRobotVersion : null;
-        if (robotVer && (compareFirmwareVersions(latest.release.version, robotVer) ?? 0) > 0) {
-          setFirmwareUpdateBadge(`有新版本 v${latest.release.version}`);
-        } else {
-          setFirmwareUpdateBadge(null);
-        }
+    const timer = setTimeout(() => {
+      const profileSnapshot = robotOtaProfileRef.current;
+      void fetchPublicStableFirmware({
+        model: profileSnapshot?.model ?? connectedRobotMetaRef.current?.model ?? 'THUNDER 01',
+        hardwareRevision: profileSnapshot?.hardwareRevision,
       })
-      .catch(() => undefined);
-    return () => { cancelled = true; };
-  }, [robotOtaBadgeKey, directEndpoint?.host, workspaceRobotVersion]);
+        .then((latest) => {
+          if (cancelled) return;
+          if (!latest) {
+            setFirmwareUpdateBadgeState(null);
+            return;
+          }
+          const liveProfile = robotOtaProfileRef.current;
+          if (liveProfile) {
+            setFirmwareUpdateBadgeState(
+              isReleaseNewerThanRobot(latest.release, liveProfile)
+                ? { targetKey: capturedTargetKey, text: `有新版本 v${latest.release.version}` }
+                : null,
+            );
+            return;
+          }
+          if (latest.release.artifactType === 'release_bundle') {
+            setFirmwareUpdateBadgeState(null);
+            return;
+          }
+          const robotVer = workspaceRobotVersion !== '待同步' ? workspaceRobotVersion : null;
+          if (robotVer && (compareFirmwareVersions(latest.release.version, robotVer) ?? 0) > 0) {
+            setFirmwareUpdateBadgeState({ targetKey: capturedTargetKey, text: `有新版本 v${latest.release.version}` });
+          } else {
+            setFirmwareUpdateBadgeState(null);
+          }
+        })
+        .catch(() => {
+          if (!cancelled) setFirmwareUpdateBadgeState(null);
+        });
+    }, 600);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [robotOtaBadgeKey, robotOtaBadgeTargetKey, directEndpoint?.host, workspaceRobotVersion]);
 
   const handleEnterFirmwareSafeState = useCallback(async (
     onStep?: (step: SafePrepStep) => void,
     expectedHost?: string | null,
+    expectedDeviceId?: string | null,
+    expectedConnectionEpoch?: number | null,
   ) => {
     const expected = expectedHost?.trim() ?? '';
-    const connectedHost = controlEndpointRef.current?.host?.trim() ?? '';
-    if (!expected || !connectedHost || expected !== connectedHost || !brainstemControlRef.current.state.connected) {
+    const expectedDev = expectedDeviceId?.trim() || null;
+    const expectedEpoch = typeof expectedConnectionEpoch === 'number' && Number.isFinite(expectedConnectionEpoch)
+      ? expectedConnectionEpoch
+      : connectionTargetEpochRef.current;
+    const isTargetStillMatched = (): boolean => {
+      const connectedHost = controlEndpointRef.current?.host?.trim() ?? '';
+      if (!expected || !connectedHost || expected !== connectedHost || !brainstemControlRef.current.state.connected) {
+        return false;
+      }
+      if (connectionTargetEpochRef.current !== expectedEpoch) return false;
+      if (expectedDev) {
+        // Fail closed when live control target identity is missing or mismatched — never command
+        // sit-down/disable on a replacement robot whose OTA profile has not backfilled yet.
+        const liveOtaDev = robotOtaProfileRef.current?.deviceId?.trim()
+          || connectedRobotMetaRef.current?.id?.trim()
+          || null;
+        if (!liveOtaDev || liveOtaDev !== expectedDev) return false;
+      }
+      return true;
+    };
+    if (!isTargetStillMatched()) {
       throw new Error('target_control_mismatch');
     }
     await runRobotSafePrepSequence({
       readSnapshot: () => {
         const ctrl = brainstemControlRef.current;
-        const currentHost = controlEndpointRef.current?.host?.trim() ?? '';
-        if (currentHost !== expected) {
+        if (!isTargetStillMatched()) {
           return {
             connected: false,
             fsmKind: null,
@@ -1366,25 +1574,77 @@ export default function App() {
           fsmKind: st?.fsmKind ?? null,
           motorOutputEnabled: st?.motorOutputEnabled ?? null,
           owner: st?.owner ?? null,
-          criticalMotorFault: st?.criticalMotorFault ?? null,
+          criticalMotorFault: appFatalJointFaultRef.current ? true : (st?.criticalMotorFault ?? null),
           activeModeId: ctrl.state.profile?.activeModeId ?? null,
         };
       },
       sit: () => {
-        if ((controlEndpointRef.current?.host?.trim() ?? '') !== expected) {
+        if (!isTargetStillMatched()) {
           return Promise.reject(new Error('target_control_mismatch'));
         }
-        return brainstemControlRef.current.operationCallbacks.sit();
+        if (appFatalJointFaultRef.current) {
+          return Promise.reject(new Error('critical_motor_fault'));
+        }
+        return brainstemControlRef.current.action('sit-down', undefined, undefined, { blockOnExternalFatal: true });
       },
       disableMotor: () => {
-        if ((controlEndpointRef.current?.host?.trim() ?? '') !== expected) {
+        if (!isTargetStillMatched()) {
           return Promise.reject(new Error('target_control_mismatch'));
         }
-        return brainstemControlRef.current.operationCallbacks.disableMotor();
+        if (appFatalJointFaultRef.current) {
+          return Promise.reject(new Error('critical_motor_fault'));
+        }
+        return brainstemControlRef.current.action('disable', undefined, undefined, { blockOnExternalFatal: true });
       },
       onStep,
     });
   }, []);
+
+  const handleOpenFirmwareConnection = useCallback(() => {
+    setRobotConnectionVisible(true);
+  }, []);
+
+  const handleStandaloneFirmwareQuickConnect = useCallback(async (
+    nextHost: string,
+    nextPort = 13145,
+    meta?: RobotDiscoveryConnectMeta,
+  ) => {
+    const cleanNextHost = nextHost.trim();
+    const currentMeta = connectedRobotMetaRef.current;
+    const sameLanHost = Boolean(
+      cleanNextHost
+      && cleanNextHost !== ROBOT_HOTSPOT_HOST
+      && currentMeta?.host === cleanNextHost,
+    );
+    const trustedOtaId = meta?.id?.trim()
+      && (cleanNextHost !== ROBOT_HOTSPOT_HOST || meta.idVerified !== false)
+      ? meta.id.trim()
+      : undefined;
+    const candidateId = trustedOtaId || (sameLanHost ? currentMeta?.id : undefined);
+    const resolved = await resolveEndpointForConnect(cleanNextHost, nextPort, candidateId);
+    if (!resolved) {
+      setRobotConnectionVisible(true);
+      return false;
+    }
+    ssidMigrationEpochRef.current += 1;
+    const ok = await brainstemControlRef.current.connect(resolved.endpoint, resolved.principal);
+    if (ok) {
+      const latestMeta = connectedRobotMetaRef.current;
+      const verifiedDeviceId = trustedOtaId
+        || (resolved.endpoint.host !== ROBOT_HOTSPOT_HOST && latestMeta?.host === resolved.endpoint.host
+          ? latestMeta.id
+          : undefined);
+      rememberedControlRef.current.remember(resolved.endpoint, resolved.principal, {
+        ...(verifiedDeviceId ? { deviceId: verifiedDeviceId } : {}),
+        ...(meta?.hotspotSsid ? { hotspotSsid: meta.hotspotSsid } : {}),
+      });
+      setControlEndpoint(resolved.endpoint);
+      recordConnectedRobot(resolved.endpoint, verifiedDeviceId || !meta
+        ? meta
+        : { ...meta, id: undefined });
+    }
+    return ok;
+  }, [recordConnectedRobot, resolveEndpointForConnect]);
 
   if (viewportWidth <= 0 || viewportHeight <= 0 || (portraitGuardActive && Platform.OS === 'android' && !androidPortraitSettled)) {
     return (
@@ -1535,44 +1795,11 @@ export default function App() {
           <FirmwareUpdateScreen
             deviceName={workspaceDeviceName}
             robotHost={directEndpoint?.host ?? null}
+            connectionEpoch={connectionTargetEpochRef.current}
             backPressRef={firmwareBackPressRef}
             onEnterSafeState={brainstemControl.state.connected ? handleEnterFirmwareSafeState : undefined}
-            onQuickConnectRobot={async (nextHost, nextPort = 13145, meta) => {
-              const cleanNextHost = nextHost.trim();
-              const sameLanHost = Boolean(
-                cleanNextHost
-                && cleanNextHost !== ROBOT_HOTSPOT_HOST
-                && connectedRobotMeta?.host === cleanNextHost,
-              );
-              const trustedOtaId = meta?.id?.trim()
-                && (cleanNextHost !== ROBOT_HOTSPOT_HOST || meta.idVerified !== false)
-                ? meta.id.trim()
-                : undefined;
-              const candidateId = trustedOtaId || (sameLanHost ? connectedRobotMeta?.id : undefined);
-              const resolved = await resolveEndpointForConnect(cleanNextHost, nextPort, candidateId);
-              if (!resolved) {
-                setRobotConnectionVisible(true);
-                return false;
-              }
-              ssidMigrationEpochRef.current += 1;
-              const ok = await brainstemControl.connect(resolved.endpoint, resolved.principal);
-              if (ok) {
-                const verifiedDeviceId = trustedOtaId
-                  || (resolved.endpoint.host !== ROBOT_HOTSPOT_HOST && connectedRobotMeta?.host === resolved.endpoint.host
-                    ? connectedRobotMeta.id
-                    : undefined);
-                rememberedControl.remember(resolved.endpoint, resolved.principal, {
-                  ...(verifiedDeviceId ? { deviceId: verifiedDeviceId } : {}),
-                  ...(meta?.hotspotSsid ? { hotspotSsid: meta.hotspotSsid } : {}),
-                });
-                setControlEndpoint(resolved.endpoint);
-                recordConnectedRobot(resolved.endpoint, verifiedDeviceId || !meta
-                  ? meta
-                  : { ...meta, id: undefined });
-              }
-              return ok;
-            }}
-            onOpenConnection={() => setRobotConnectionVisible(true)}
+            onQuickConnectRobot={handleStandaloneFirmwareQuickConnect}
+            onOpenConnection={handleOpenFirmwareConnection}
             onBack={returnToDeviceSettings}
           />
         ) : null}
@@ -1620,7 +1847,8 @@ export default function App() {
 
                 {stage === 'control' ? (
                   <ControlScreen
-                    landscapeDocksExpanded={false}
+                    landscapeDocksExpanded={brainstemControl.state.connected}
+                    autoSelectPhysical
                     defaultDualCameraEnabled={false}
                     onRearCameraActiveChange={setRearCameraActive}
                     showPlanning={false}
@@ -1647,7 +1875,10 @@ export default function App() {
                     rearVideoRotation={shareSingleCameraPip
                       ? controlVideo.rotation
                       : rearVideoConfig && hasDedicatedRearStream ? controlRearVideo.rotation : undefined}
-                    operationTargetKey={JSON.stringify([WORKSPACE_OWNER_KEY, directEndpoint?.host, directEndpoint?.port, directEndpoint?.transport, controlEndpoint?.clientIdentityAlias])}
+                    operationTargetKey={JSON.stringify([WORKSPACE_OWNER_KEY, directEndpoint?.host, directEndpoint?.port, directEndpoint?.transport, controlEndpoint?.clientIdentityAlias, connectionTargetEpochRef.current, brainstemControl.connectionSequence])}
+                    faultDeviceKey={robotOtaProfile?.deviceId?.trim() || connectedRobotMeta?.id?.trim() || activeHotspotSsid?.trim() || undefined}
+                    jointFaultLatch={appJointFaultLatchRef.current}
+                    getLiveMotorTelemetryState={directTelemetry.getLiveMotorTelemetryState}
                     allowInteractionPreview={false}
                     batteryPercent={null}
                     recovery={{
@@ -1696,6 +1927,7 @@ export default function App() {
                     onOpenWorkspaceSettings={() => openRobotPage('settings')}
                     onOpenFirmwareUpdate={() => setStage('firmware-update')}
                     firmwareUpdateHost={directEndpoint?.host ?? null}
+                    firmwareConnectionEpoch={connectionTargetEpochRef.current}
                     onEnterFirmwareSafeState={brainstemControl.state.connected ? handleEnterFirmwareSafeState : undefined}
                     firmwareUpdateBadge={firmwareUpdateBadge}
                     canRecall={false}
@@ -1705,7 +1937,18 @@ export default function App() {
                       : directConnection.presentation ?? describeDirectRobotConnection(null)}
                     runtimeState={controlEndpoint
                       ? (brainstemControl.state.connected
-                        ? { ...brainstemControl.runtimeState, battery: directTelemetry.presentation?.runtimeState.battery, joints: directTelemetry.presentation?.runtimeState.joints, robotLinkLatencyMs: brainstemControl.latencyMs }
+                        ? {
+                          ...brainstemControl.runtimeState,
+                          battery: directTelemetry.presentation?.runtimeState.battery,
+                          joints: directTelemetry.presentation?.runtimeState.joints,
+                          motorTelemetryObservedAt: directTelemetry.presentation?.runtimeState.motorTelemetryObservedAt,
+                          motorTelemetrySeq: directTelemetry.presentation?.runtimeState.motorTelemetrySeq,
+                          motorTelemetryStartSeq: directTelemetry.presentation?.runtimeState.motorTelemetryStartSeq,
+                          motorTelemetryEventSeq: directTelemetry.presentation?.runtimeState.motorTelemetryEventSeq,
+                          motorTelemetryFresh: directTelemetry.presentation?.runtimeState.motorTelemetryFresh,
+                          motorTelemetryAccepted: directTelemetry.presentation?.runtimeState.motorTelemetryAccepted,
+                          robotLinkLatencyMs: brainstemControl.latencyMs,
+                        }
                         : describeDirectRobotConnection(null).runtimeState)
                       : (directConnection.presentation?.runtimeState ?? describeDirectRobotConnection(null).runtimeState)}
                     speedMode={brainstemControl.speedMode}

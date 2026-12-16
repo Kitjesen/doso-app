@@ -840,7 +840,7 @@ export function mountStandby3dScene(
 
   const renderer = new THREE.WebGLRenderer({
     canvas,
-    antialias: true,
+    antialias: !lowPerf,
     alpha: false,
     powerPreference: lowPerf ? 'default' : 'high-performance',
   });
@@ -854,7 +854,7 @@ export function mountStandby3dScene(
     renderer.shadowMap.needsUpdate = true;
   }
   const hostDpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
-  renderer.setPixelRatio(lowPerf ? Math.min(hostDpr, 1.25) : Math.min(hostDpr, 2));
+  renderer.setPixelRatio(lowPerf ? 1 : Math.min(hostDpr, 2));
 
   const disposeObject3DTree = (root: THREE.Object3D) => {
     const seenGeos = new Set<THREE.BufferGeometry>();

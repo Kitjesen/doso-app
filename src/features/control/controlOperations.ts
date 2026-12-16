@@ -112,6 +112,18 @@ export type ControlRuntimeState = Readonly<{
   robotLinkLatencyMs?: number | null;
   remainingRangeKm?: number | null;
   joints?: readonly ControlJointState[];
+  /** Hardware observation timestamp of the latest device motor snapshot (never changes on UI remaps). */
+  motorTelemetryObservedAt?: string | null;
+  /** Monotonic hardware-poll sequence incremented only when a new motor snapshot completes from device. */
+  motorTelemetrySeq?: number;
+  /** Monotonic sequence stamped right BEFORE GetMotorStatus starts on the wire. */
+  motorTelemetryStartSeq?: number;
+  /** Authoritative event sequence from useBrainstemTelemetry for this motor sample. */
+  motorTelemetryEventSeq?: number;
+  /** Producer-verified motor freshness verdict (never re-upgraded from connection snapshot freshness). */
+  motorTelemetryFresh?: boolean;
+  /** Producer-verified monotonic + fresh acceptance verdict for safety/clear confirmation. */
+  motorTelemetryAccepted?: boolean;
   /** Present only while a fresh ListenImu sample is held. */
   imu?: ControlImuReading;
   /** ControlStatus.owner. Omitted until a fresh status read. */
@@ -125,6 +137,10 @@ export type ControlRuntimeState = Readonly<{
    */
   terrainMode?: ControlTerrainModeState;
 }>;
+export type ControlClearMotorFaultOptions = Readonly<{
+  authorizeBeforeDispatch?: () => boolean;
+  onBeforeDispatch?: () => void;
+}>;
 export type ControlOperationCallbacks = Readonly<{
   stop?: () => void | Promise<void>;
   stand?: () => void | Promise<void>;
@@ -133,7 +149,7 @@ export type ControlOperationCallbacks = Readonly<{
   disableMotor?: () => void | Promise<void>;
   switchPolicy?: (policyId: string) => void | Promise<void>;
   setZero?: () => void | Promise<void>;
-  clearMotorFault?: () => void | Promise<void>;
+  clearMotorFault?: (jointIds?: readonly number[], options?: ControlClearMotorFaultOptions) => void | Promise<void>;
   playGesture?: (gestureName: string) => void | Promise<void>;
 }>;
 

@@ -396,6 +396,7 @@ type SettingsProps = {
   controlLeaseActiveForZeroing?: boolean;
   onReleaseControlForZeroing?: () => void;
   clearFaultReady?: boolean;
+  clearFaultConfirming?: boolean;
   onClearMotorFault?: () => void;
   appVersionLabel?: string;
   appUpdateBusy?: boolean;
@@ -1822,7 +1823,12 @@ export function renderControlSettings(p: SettingsProps) {
 
             {group('故障与运动模式', <>
               <View style={st.chipWrap}>
-                {chip('control-settings-clear-fault', '清除故障', p.onClearMotorFault, { disabled: !observed || !p.clearFaultReady })}
+                {chip(
+                  'control-settings-clear-fault',
+                  p.clearFaultConfirming ? '确认清除' : '清除故障',
+                  p.onClearMotorFault,
+                  { disabled: !observed || !p.clearFaultReady, danger: Boolean(p.clearFaultConfirming) },
+                )}
               </View>
               <View style={st.chipWrap} testID="control-settings-mode-list">
                 {livePolicies.length > 0 ? (

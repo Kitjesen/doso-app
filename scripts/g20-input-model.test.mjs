@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { beginG20Calibration, G20IntentGate, isG20Calibrated, isG20StopButtonPressed, learnG20Axis, learnG20Button,
+import { beginG20Calibration, createStandardG20Calibration, detectG20PresetHazards, G20IntentGate, isG20AutoControllable, isG20AxisMappingValid, isG20ButtonMappingValid, isG20Calibrated, isG20StopButtonPressed, learnG20Axis, learnG20Button,
   parseG20Sample, projectG20Input } from '../src/features/control/g20InputModel.ts';
 
 function sample(changes = {}, extra = {}) {
@@ -182,4 +182,65 @@ test('independent G20 stop button detection succeeds even while another normal b
   assert.throws(() => projectG20Input(calibration, mixedTransition), err => err?.ambiguousButton === true);
   assert.equal(isG20StopButtonPressed(calibration, mixedTransition), true, 'mapped stop button must remain detectable during non-stop button transition');
   assert.equal(isG20StopButtonPressed(calibration, sample({ 8: 1950, 5: 1250 }, { generation: 99 })), false, 'mismatched config generation must reject stop detection');
+});
+
+test('detectG20PresetHazards validates all 16 channels (rejects CH5/CH6 swap) and rejects out-of-range STOP channel 99', () => {
+  const restButtons = { 6: 1050, 10: 1050, 12: 1050, 14: 1050, 15: 1050 };
+  const base = sample(restButtons);
+  const swappedSettings = base.channelSettings.map(item => (
+    item.channelIndex === 4 ? { ...item, mapping: 6 }
+      : item.channelIndex === 5 ? { ...item, mapping: 5 }
+      : item
+  ));
+  const swapped = { ...base, channelSettings: swappedSettings };
+  assert.equal(detectG20PresetHazards(swapped).ok, false, 'swapped CH5/CH6 mapping must reject standard preset');
+
+  const validCal = createStandardG20Calibration(base);
+  const forgedChannel99 = {
+    ...validCal,
+    buttons: { ...validCal.buttons, stop: { channel: 99, rest: 1050, pressed: 1950, tolerance: 72 } },
+  };
+  assert.equal(isG20Calibrated(forgedChannel99), false, 'out-of-range button channel 99 must fail isG20Calibrated');
+  assert.equal(isG20AutoControllable(forgedChannel99), false, 'out-of-range STOP channel 99 must fail isG20AutoControllable');
+  assert.equal(isG20StopButtonPressed(forgedChannel99, base), false);
+  assert.throws(() => projectG20Input(forgedChannel99, base), /校验/);
+
+  // R3-P0-02: Unreachable STOP target (pressed=3000 > channel max=1950) must fail live reachability,
+  // auto-control eligibility, stop detection, and projection.
+  const unreachableStop = {
+    ...validCal,
+    buttons: { ...validCal.buttons, stop: { channel: 12, rest: 1050, pressed: 3000, tolerance: 72 } },
+  };
+  assert.equal(isG20AutoControllable(unreachableStop, base), false, 'STOP pressed=3000 > max=1950 must fail isG20AutoControllable(cal, sample)');
+  assert.equal(isG20StopButtonPressed(unreachableStop, sample({ ...restButtons, 12: 1950 })), false);
+  assert.throws(() => projectG20Input(unreachableStop, base), /校验/);
+
+  // R5-P2-03 & R6-P2-01: Fractional or non-safe-integer axis/button bounds must fail EVERY validator
+  // including isG20AxisMappingValid, isG20Calibrated, isG20AutoControllable(cal) (WITHOUT sample), and projectG20Input!
+  const fractionalAxis = {
+    ...validCal,
+    axes: {
+      ...validCal.axes,
+      leftY: { ...validCal.axes.leftY, min: 1050.1, center: 1500.1, max: 1949.9 },
+    },
+  };
+  assert.equal(isG20AxisMappingValid(fractionalAxis.axes.leftY), false, 'R6-P2-01: fractional axis must fail isG20AxisMappingValid');
+  assert.equal(isG20Calibrated(fractionalAxis), false, 'R6-P2-01: fractional axis must fail isG20Calibrated');
+  assert.equal(isG20AutoControllable(fractionalAxis), false, 'R6-P2-01: fractional axis must fail isG20AutoControllable(cal) without sample');
+  assert.equal(isG20AutoControllable(fractionalAxis, base), false, 'R5-P2-03: fractional axis bounds must fail isG20AutoControllable(cal, sample)');
+  assert.throws(() => projectG20Input(fractionalAxis, base), /校验/);
+
+  const nonSafeIntAxis = {
+    ...validCal,
+    axes: {
+      ...validCal.axes,
+      leftY: { ...validCal.axes.leftY, min: 1050, center: 1500, max: Number.MAX_SAFE_INTEGER + 2 },
+    },
+  };
+  assert.equal(isG20AxisMappingValid(nonSafeIntAxis.axes.leftY), false, 'R6-P2-01: non-safe-integer axis max must fail isG20AxisMappingValid');
+  assert.equal(isG20Calibrated(nonSafeIntAxis), false);
+  assert.equal(isG20AutoControllable(nonSafeIntAxis), false);
+
+  const fractionalButton = { channel: 12, rest: 1050.5, pressed: 1950.5, tolerance: 72 };
+  assert.equal(isG20ButtonMappingValid(fractionalButton), false, 'R6-P2-01: fractional button rest/pressed must fail isG20ButtonMappingValid');
 });

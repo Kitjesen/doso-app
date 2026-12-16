@@ -2147,7 +2147,7 @@ class RobotWifiModule : Module() {
     private const val LAN_PROBE_TIMEOUT_MS = 450
     private const val LAN_HTTP_CONNECT_TIMEOUT_MS = 600
     private const val LAN_HTTP_READ_TIMEOUT_MS = 800
-    private const val LAN_PROBE_CONCURRENCY = 64
+    private const val LAN_PROBE_CONCURRENCY = 48
     private const val QR_ACTION_RESULT = "expo.modules.robotwifi.QR_RESULT"
     private const val QR_EXTRA_REQUEST_ID = "requestId"
     private const val QR_EXTRA_STATUS = "status"

@@ -60,6 +60,17 @@ function mount(initial = {}) {
   async function settle() { for (let i = 0; i < 40; i++) await Promise.resolve(); return render(); }
   render();
   return { render, settle, calls, readers, observation, get value() { return value; }, get now() { return now; }, get lateUpdates() { return lateUpdates; },
+    jump(ms) { now += ms; return render(); },
+    jumpWithoutRender(ms) { now += ms; },
+    fireTimersWithoutRender(ms = 0) {
+      now += ms;
+      for (const [id, timer] of [...timers]) {
+        if (timer.due <= now) {
+          if (timer.interval) timer.due = now + timer.interval; else timers.delete(id);
+          timer.callback();
+        }
+      }
+    },
     advance(ms) { now += ms; for (const [id, timer] of [...timers]) if (timer.due <= now) {
       if (timer.interval) timer.due = now + timer.interval; else timers.delete(id); timer.callback();
     } return render(); },
@@ -185,4 +196,465 @@ test('unselected or inactive targets perform no reads, and unmount ignores late 
     const other = mount(next); await other.settle();
     other.advance(10000); await other.settle(); assert.equal(other.calls.length, 0); assert.equal(other.value.snapshot, null); other.unmount();
   }
+});
+
+test('R6-P0-01 / R6-P0-04 / R6-P1-02: sessionKey swap invalidates telemetry, onMotorSnapshot fires synchronously before React commit, and startSeq/own observedAt distinguish pre-dispatch motor reads', async () => {
+  const motorEvents = [];
+  const motorPending = deferred();
+  const host = mount({
+    sessionKey: 'epoch1|conn1',
+    onMotorSnapshot: (event) => { motorEvents.push(event); },
+  });
+  host.readers.motors = () => motorPending.promise;
+  // Let status/profile/voltage resolve so GetMotorStatus #1 is in flight BEFORE dispatch!
+  for (let i = 0; i < 20; i++) await Promise.resolve();
+  const liveBeforeMotorDone = host.value.getLiveMotorTelemetryState();
+  assert.equal(liveBeforeMotorDone.startSeq, 1, 'R6-P1-02: startSeq must increment right when GetMotorStatus starts');
+  assert.equal(liveBeforeMotorDone.commitSeq, 0);
+
+  // Resolve GetMotorStatus #1 with its own timestamp & fatal error WITHOUT calling host.render()!
+  const ownMotorTime = new Date(host.now + 777).toISOString();
+  motorPending.resolve({
+    observedAt: ownMotorTime,
+    motors: [{ id: 1, online: true, statusCode: 1, temperatureC: 45, voltageV: 48, positionRad: 0, velocityRps: 0, torqueNm: 0, errors: [0x08] }],
+  });
+  for (let i = 0; i < 20; i++) await Promise.resolve();
+  // Synchronous safety callback ALREADY saw the fatal motor BEFORE React re-rendered!
+  const lastEvent = motorEvents.at(-1);
+  assert.ok(lastEvent && lastEvent.joints && lastEvent.joints.length === 1, 'R6-P0-01: onMotorSnapshot must fire synchronously before React commit');
+  assert.deepEqual(lastEvent.joints[0].errors, [0x08]);
+  assert.equal(lastEvent.motorReadStartSeq, 1);
+  assert.equal(lastEvent.motorReadCommitSeq, 1);
+  assert.equal(lastEvent.motorObservedAt, ownMotorTime, 'R6-P1-02: motorObservedAt must preserve GetMotorStatus own timestamp');
+
+  // Now commit render and verify presentation carries motorTelemetryStartSeq + motorObservedAt
+  host.render();
+  assert.equal(host.value.presentation.runtimeState.motorTelemetryStartSeq, 1);
+  assert.equal(host.value.presentation.runtimeState.motorTelemetrySeq, 1);
+  assert.equal(host.value.presentation.runtimeState.motorTelemetryObservedAt, ownMotorTime);
+
+  // Switching sessionKey on the SAME endpoint immediately clears telemetry and notifies onMotorSnapshot(undefined)!
+  host.readers.status = () => deferred().promise;
+  host.render({ sessionKey: 'epoch1|conn2' });
+  assert.equal(host.value.snapshot, null, 'R6-P0-04: sessionKey change on same endpoint must clear previous connection telemetry immediately');
+  assert.equal(host.value.presentation, null);
+  assert.equal(motorEvents.at(-1).sessionKey, 'epoch1|conn2');
+  assert.equal(motorEvents.at(-1).joints, undefined);
+  assert.equal(host.value.getLiveMotorTelemetryState().joints, undefined);
+  host.unmount();
+});
+
+test('R7-P0-01 / R7-P0-02: mixed motor ID >= 32 preserves peer fatal fault synchronously, and expired/backward healthy motor frames cannot unlock JointFaultLatch', async () => {
+  const { JointFaultLatch } = await import('../src/features/control/robotFaultDictionary.ts');
+  const latch = new JointFaultLatch();
+  latch.syncSession(true, { baseKey: 'robot.example.test:13145|1', deviceIdentity: 'robot-a', isAliasOrEmpty: false });
+  const events = [];
+  const host = mount({
+    sessionKey: 'epoch1|conn1',
+    onMotorSnapshot: (event) => {
+      events.push(event);
+      latch.observe(event.joints, event.motorEventSeq > 0 ? event.motorEventSeq : undefined, {
+        observedAtMs: event.motorObservedAtMs,
+        allowHealthyClear: event.motorFresh,
+        allowCurrentOnline: event.motorFresh,
+      });
+    },
+  });
+
+  // 1. R7-P0-01: Motor id=1 (0x08 fatal) + id=32 (0x01) in the same GetMotorStatus response!
+  host.readers.motors = async () => ({
+    observedAt: new Date(host.now).toISOString(),
+    motors: [
+      { id: 1, online: true, statusCode: 1, temperatureC: 45, voltageV: 48, positionRad: 0, velocityRps: 0, torqueNm: 0, errors: [0x08] },
+      { id: 32, online: true, statusCode: 1, temperatureC: 42, voltageV: 48, positionRad: 0, velocityRps: 0, torqueNm: 0, errors: [0x01] },
+    ],
+  });
+  await host.settle();
+  assert.equal(events.at(-1).joints.length, 2, 'R7-P0-01: mixed frame with id=32 must project both J1 and J32');
+  assert.equal(latch.snapshot().hasFatal, true, 'R7-P0-01: J1 0x08 fatal must latch even alongside id=32');
+  assert.equal(latch.snapshot().hasNonClearable, true);
+
+  // 2. R7-P0-02 (a): Expired (-2min) healthy J1 motor response fires onMotorSnapshot with motorFresh=false -> MUST NOT unlock latch!
+  host.advance(5000);
+  host.readers.motors = async () => ({
+    observedAt: new Date(host.now - 120_000).toISOString(),
+    motors: [
+      { id: 1, online: true, statusCode: 0, temperatureC: 40, voltageV: 48, positionRad: 0, velocityRps: 0, torqueNm: 0, errors: [] },
+      { id: 32, online: true, statusCode: 0, temperatureC: 40, voltageV: 48, positionRad: 0, velocityRps: 0, torqueNm: 0, errors: [] },
+    ],
+  });
+  await host.value.refresh();
+  await host.settle();
+  assert.equal(latch.snapshot().hasFatal, true, 'R7-P0-02: expired -2min healthy frame must NOT unlock fatal latch');
+
+  // 3. R7-P0-02 (b): Fresh-window backward-timestamp (-7s, before initial t0!) healthy frame -> MUST NOT unlock latch!
+  const backwardTime = new Date(host.now - 7_000).toISOString();
+  host.readers.motors = async () => ({
+    observedAt: backwardTime,
+    motors: [
+      { id: 1, online: true, statusCode: 0, temperatureC: 40, voltageV: 48, positionRad: 0, velocityRps: 0, torqueNm: 0, errors: [] },
+      { id: 32, online: true, statusCode: 0, temperatureC: 40, voltageV: 48, positionRad: 0, velocityRps: 0, torqueNm: 0, errors: [] },
+    ],
+  });
+  await host.value.refresh();
+  await host.settle();
+  assert.equal(latch.snapshot().hasFatal, true, 'R7-P0-02: backward-timestamp healthy frame must NOT unlock fatal latch');
+
+  // 4. Genuine fresh monotonic healthy frame unlocks cleanly!
+  host.readers.motors = async () => ({
+    observedAt: new Date(host.now).toISOString(),
+    motors: [
+      { id: 1, online: true, statusCode: 0, temperatureC: 40, voltageV: 48, positionRad: 0, velocityRps: 0, torqueNm: 0, errors: [] },
+      { id: 32, online: true, statusCode: 0, temperatureC: 40, voltageV: 48, positionRad: 0, velocityRps: 0, torqueNm: 0, errors: [] },
+    ],
+  });
+  await host.value.refresh();
+  await host.settle();
+  assert.equal(latch.snapshot().hasFatal, false, 'R7-P0-02: genuine fresh monotonic healthy frame unlocks latch');
+  assert.equal(latch.snapshot().hasCurrentOnlineDeviceMotorTelemetry, true);
+  host.unmount();
+});
+
+test('R8-P0-01 / R8-P0-02: future/null/invalid/missing motor observedAt stays rejected across sync callback AND App render path, and malformed peer frames (-2147483648, duplicate healthy, 301C) still latch fatal via real projectedMotorStatus', async () => {
+  const { JointFaultLatch } = await import('../src/features/control/robotFaultDictionary.ts');
+
+  // 1. R8-P0-01: Future (+2s), null, invalid string, and omitted motor observedAt MUST keep motorAccepted=false
+  //    AND keep JointFaultLatch locked across BOTH onMotorSnapshot AND App.tsx's render-time observe path!
+  {
+    const latch = new JointFaultLatch();
+    latch.syncSession(true, { baseKey: 'robot.example.test:13145|1', deviceIdentity: 'robot-a', isAliasOrEmpty: false });
+    const events = [];
+    const host = mount({
+      sessionKey: 'epoch1|conn1',
+      onMotorSnapshot: (event) => {
+        events.push(event);
+        latch.observe(event.joints, event.motorEventSeq > 0 ? event.motorEventSeq : undefined, {
+          observedAtMs: event.motorObservedAtMs,
+          allowHealthyClear: event.motorAccepted,
+          allowCurrentOnline: event.motorAccepted,
+        });
+      },
+    });
+    const simulateAppRenderObserve = () => {
+      const liveMotorState = host.value.getLiveMotorTelemetryState();
+      const pres = host.value.presentation;
+      const renderMotorEventSeq = pres?.runtimeState?.motorTelemetryEventSeq ?? 0;
+      const useLiveMotorState = liveMotorState.eventSeq > 0 && liveMotorState.eventSeq >= renderMotorEventSeq;
+      const rawMotorAt = useLiveMotorState
+        ? liveMotorState.motorObservedAt
+        : pres?.runtimeState?.motorTelemetryObservedAt;
+      const parsedMotorAtMs = typeof rawMotorAt === 'string' && rawMotorAt.trim() ? Date.parse(rawMotorAt) : Number.NaN;
+      const observedAtMs = useLiveMotorState
+        ? liveMotorState.motorObservedAtMs
+        : (Number.isFinite(parsedMotorAtMs) ? parsedMotorAtMs : null);
+      const motorAccepted = useLiveMotorState
+        ? liveMotorState.motorAccepted
+        : pres?.runtimeState?.motorTelemetryAccepted === true;
+      const joints = useLiveMotorState ? liveMotorState.joints : pres?.runtimeState?.joints;
+      const seq = useLiveMotorState
+        ? liveMotorState.eventSeq
+        : (renderMotorEventSeq > 0 ? renderMotorEventSeq : undefined);
+      return latch.observe(joints, seq, {
+        observedAtMs,
+        allowHealthyClear: motorAccepted,
+        allowCurrentOnline: motorAccepted,
+      });
+    };
+
+    host.readers.motors = async () => ({
+      observedAt: new Date(host.now).toISOString(),
+      motors: [{ id: 1, online: true, statusCode: 1, temperatureC: 45, voltageV: 48, positionRad: 0, velocityRps: 0, torqueNm: 0, errors: [0x08] }],
+    });
+    await host.settle();
+    assert.equal(events.at(-1).motorAccepted, true);
+    assert.equal(latch.snapshot().hasFatal, true);
+    simulateAppRenderObserve();
+    assert.equal(latch.snapshot().hasFatal, true);
+
+    const healthyMotor = [{ id: 1, online: true, statusCode: 0, temperatureC: 40, voltageV: 48, positionRad: 0, velocityRps: 0, torqueNm: 0, errors: [] }];
+    for (const [label, makeResp] of [
+      ['future-+2s', () => ({ observedAt: new Date(host.now + 2_000).toISOString(), motors: healthyMotor })],
+      ['null', () => ({ observedAt: null, motors: healthyMotor })],
+      ['invalid-string', () => ({ observedAt: 'not-a-timestamp', motors: healthyMotor })],
+      ['missing-observedAt', () => ({ motors: healthyMotor })],
+    ]) {
+      host.advance(1_000);
+      host.readers.motors = async () => makeResp();
+      await host.value.refresh();
+      await host.settle();
+      const ev = events.at(-1);
+      const live = host.value.getLiveMotorTelemetryState();
+      assert.equal(ev.motorAccepted, false, `R8-P0-01 (${label}): onMotorSnapshot must mark motorAccepted=false`);
+      assert.equal(ev.motorFresh, false, `R8-P0-01 (${label}): onMotorSnapshot must mark motorFresh=false`);
+      assert.equal(live.motorAccepted, false, `R8-P0-01 (${label}): liveMotorState.motorAccepted must be false`);
+      assert.equal(
+        host.value.presentation?.runtimeState?.motorTelemetryAccepted,
+        false,
+        `R8-P0-01 (${label}): presentation.runtimeState.motorTelemetryAccepted must stay false even while status is fresh`,
+      );
+      assert.equal(latch.snapshot().hasFatal, true, `R8-P0-01 (${label}): sync callback must keep fatal latch locked`);
+      const afterRender = simulateAppRenderObserve();
+      assert.equal(afterRender.hasFatal, true, `R8-P0-01 (${label}): App render path must NOT re-upgrade rejected motor frame`);
+      assert.equal(afterRender.hasCurrentOnlineDeviceMotorTelemetry, false, `R8-P0-01 (${label}): rejected frame must NOT claim currentOnline`);
+    }
+
+    // Genuine fresh monotonic healthy frame unlocks cleanly!
+    host.advance(1_000);
+    host.readers.motors = async () => ({
+      observedAt: new Date(host.now).toISOString(),
+      motors: healthyMotor,
+    });
+    await host.value.refresh();
+    await host.settle();
+    assert.equal(events.at(-1).motorAccepted, true);
+    assert.equal(simulateAppRenderObserve().hasFatal, false, 'R8-P0-01: genuine fresh monotonic frame unlocks latch');
+    host.unmount();
+  }
+
+  // 2. R8-P0-02: Real brainstemGrpc.readBrainstemGrpcMotorStatus + projectedMotorStatus + useBrainstemTelemetry
+  //    MUST throw invalid_response AND still latch J1 fatal 0x08 via error.safetyMotors for:
+  //    (a) negative signed 32-bit peer error [-2147483648]
+  //    (b) duplicate healthy J1 after faulty J1
+  //    (c) peer temperatureC=301°C
+  {
+    let rawNativeMotors = [];
+    const grpcSrc = readFileSync(new URL('../src/services/brainstemGrpc.ts', import.meta.url), 'utf8');
+    const grpcMod = { exports: {} };
+    vm.runInNewContext(ts.transpileModule(grpcSrc, {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+    }).outputText, {
+      module: grpcMod,
+      exports: grpcMod.exports,
+      Date,
+      Set,
+      Map,
+      Array,
+      Object,
+      Number,
+      Math,
+      Error,
+      Promise,
+      setTimeout,
+      clearTimeout,
+      require(name) {
+        if (name === 'expo') {
+          return {
+            requireOptionalNativeModule: () => ({
+              chooseClientIdentity: async () => 'selected-identity',
+              readStatus: async (_h, _p, _a, requestId) => ({ requestId }),
+              readMotorStatus: async (_h, _p, _a, requestId) => ({
+                requestId,
+                motors: rawNativeMotors,
+              }),
+              cancelStatus: async () => undefined,
+            }),
+          };
+        }
+        if (name === 'react-native') {
+          return {
+            Platform: { OS: 'android' },
+            AppState: { currentState: 'active', addEventListener: () => ({ remove() {} }) },
+          };
+        }
+        throw new Error(`Unexpected grpc dep: ${name}`);
+      },
+    });
+
+    const cases = [
+      [
+        'negative-signed-uint32-peer',
+        [
+          { id: 1, online: true, statusCode: 1, temperatureC: 45, voltageV: 48, positionRad: 0, velocityRps: 0, torqueNm: 0, errors: [0x08] },
+          { id: 2, online: true, statusCode: 1, temperatureC: 45, voltageV: 48, positionRad: 0, velocityRps: 0, torqueNm: 0, errors: [-2147483648] },
+        ],
+      ],
+      [
+        'duplicate-healthy-peer',
+        [
+          { id: 1, online: true, statusCode: 1, temperatureC: 45, voltageV: 48, positionRad: 0, velocityRps: 0, torqueNm: 0, errors: [0x08] },
+          { id: 1, online: true, statusCode: 0, temperatureC: 40, voltageV: 48, positionRad: 0, velocityRps: 0, torqueNm: 0, errors: [] },
+        ],
+      ],
+      [
+        'over-range-temp-301C-peer',
+        [
+          { id: 1, online: true, statusCode: 1, temperatureC: 45, voltageV: 48, positionRad: 0, velocityRps: 0, torqueNm: 0, errors: [0x08] },
+          { id: 2, online: true, statusCode: 0, temperatureC: 301, voltageV: 48, positionRad: 0, velocityRps: 0, torqueNm: 0, errors: [] },
+        ],
+      ],
+    ];
+
+    for (const [label, motorsPayload] of cases) {
+      rawNativeMotors = motorsPayload;
+      const latch = new JointFaultLatch();
+      latch.syncSession(true, { baseKey: `r8-p0-02-${label}`, deviceIdentity: 'robot-a', isAliasOrEmpty: false });
+      const events = [];
+      let caughtCode = null;
+      let extractedSafety = null;
+      const host = mount({
+        sessionKey: `r8-p0-02-${label}`,
+        onMotorSnapshot: (event) => {
+          events.push(event);
+          latch.observe(event.joints, event.motorEventSeq > 0 ? event.motorEventSeq : undefined, {
+            observedAtMs: event.motorObservedAtMs,
+            allowHealthyClear: event.motorAccepted,
+            allowCurrentOnline: event.motorAccepted,
+          });
+        },
+      });
+      host.readers.motors = async (opts) => {
+        try {
+          return await grpcMod.exports.readBrainstemGrpcMotorStatus(opts);
+        } catch (err) {
+          caughtCode = err.code;
+          extractedSafety = err.safetyMotors;
+          throw err;
+        }
+      };
+      await host.settle();
+      assert.equal(caughtCode, 'invalid_response', `R8-P0-02 (${label}): strict gRPC contract must still throw invalid_response`);
+      assert.ok(Array.isArray(extractedSafety) && extractedSafety.length > 0, `R8-P0-02 (${label}): error must carry safetyMotors`);
+      if (label === 'negative-signed-uint32-peer') {
+        const j2 = extractedSafety.find(m => m.id === 2);
+        assert.ok(j2 && j2.errors.includes(0x80000000), 'R8-P0-02: negative -2147483648 must be salvaged losslessly as unsigned 0x80000000');
+      }
+      assert.equal(latch.snapshot().hasFatal, true, `R8-P0-02 (${label}): useBrainstemTelemetry must latch J1 0x08 fatal from malformed peer frame`);
+      assert.equal(latch.snapshot().fatalJointIds.includes('1'), true);
+      assert.equal(events.at(-1).motorAccepted, false, `R8-P0-02 (${label}): salvaged malformed frame must never earn motorAccepted=true`);
+      host.unmount();
+    }
+  }
+});
+
+test('R9-A1: wall-clock +16s jump and -2s rollback immediately invalidate getLiveMotorTelemetryState() and JointFaultLatch.hasCurrentOnlineDeviceMotorTelemetry', async () => {
+  const { JointFaultLatch } = await import('../src/features/control/robotFaultDictionary.ts');
+  for (const mode of ['forward-16s-jump', 'backward-2s-rollback']) {
+    const latch = new JointFaultLatch();
+    latch.syncSession(true, { baseKey: `r9-a1-${mode}`, deviceIdentity: 'robot-a', isAliasOrEmpty: false });
+    const host = mount({
+      sessionKey: `r9-a1-${mode}`,
+      onMotorSnapshot: (event) => {
+        latch.observe(event.joints, event.motorEventSeq > 0 ? event.motorEventSeq : undefined, {
+          observedAtMs: event.motorObservedAtMs,
+          allowHealthyClear: event.motorAccepted,
+          allowCurrentOnline: event.motorAccepted,
+        });
+      },
+    });
+    const simulateAppRenderObserve = () => {
+      const liveMotorState = host.value.getLiveMotorTelemetryState();
+      const pres = host.value.presentation;
+      const renderMotorEventSeq = pres?.runtimeState?.motorTelemetryEventSeq ?? 0;
+      const useLiveMotorState = liveMotorState.eventSeq > 0 && liveMotorState.eventSeq >= renderMotorEventSeq;
+      const rawMotorAt = useLiveMotorState
+        ? liveMotorState.motorObservedAt
+        : pres?.runtimeState?.motorTelemetryObservedAt;
+      const parsedMotorAtMs = typeof rawMotorAt === 'string' && rawMotorAt.trim() ? Date.parse(rawMotorAt) : Number.NaN;
+      const observedAtMs = useLiveMotorState
+        ? liveMotorState.motorObservedAtMs
+        : (Number.isFinite(parsedMotorAtMs) ? parsedMotorAtMs : null);
+      const motorAccepted = useLiveMotorState
+        ? liveMotorState.motorAccepted
+        : pres?.runtimeState?.motorTelemetryAccepted === true;
+      const joints = useLiveMotorState ? liveMotorState.joints : pres?.runtimeState?.joints;
+      const seq = useLiveMotorState
+        ? liveMotorState.eventSeq
+        : (renderMotorEventSeq > 0 ? renderMotorEventSeq : undefined);
+      return latch.observe(joints, seq, {
+        observedAtMs,
+        allowHealthyClear: motorAccepted,
+        allowCurrentOnline: motorAccepted,
+      });
+    };
+
+    host.readers.motors = async () => ({
+      observedAt: new Date(host.now).toISOString(),
+      motors: [{ id: 1, online: true, statusCode: 0, temperatureC: 42, voltageV: 48, positionRad: 0, velocityRps: 0, torqueNm: 0, errors: [] }],
+    });
+    await host.settle();
+    assert.equal(host.value.motorAccepted, true);
+    assert.equal(host.value.getLiveMotorTelemetryState().motorAccepted, true);
+    assert.equal(simulateAppRenderObserve().hasCurrentOnlineDeviceMotorTelemetry, true);
+
+    // Block subsequent refreshes so we purely test wall-clock drift against the existing snapshot.
+    host.readers.status = () => new Promise(() => {});
+    if (mode === 'forward-16s-jump') {
+      host.jump(16_000);
+      host.advance(1);
+    } else {
+      host.advance(-2_000);
+    }
+    const liveAfter = host.value.getLiveMotorTelemetryState();
+    assert.equal(host.value.motorAccepted, false, `R9-A1 (${mode}): hook motorAccepted must be false`);
+    assert.equal(liveAfter.motorFresh, false, `R9-A1 (${mode}): getLiveMotorTelemetryState().motorFresh must be false`);
+    assert.equal(liveAfter.motorAccepted, false, `R9-A1 (${mode}): getLiveMotorTelemetryState().motorAccepted must be false`);
+    assert.equal(
+      simulateAppRenderObserve().hasCurrentOnlineDeviceMotorTelemetry,
+      false,
+      `R9-A1 (${mode}): JointFaultLatch.hasCurrentOnlineDeviceMotorTelemetry must immediately drop to false`,
+    );
+    if (mode === 'backward-2s-rollback') {
+      // Even if wall clock later moves forward into the original 15s window, the same sampleSeq
+      // must stay permanently downgraded and never re-upgrade hasCurrentOnlineDeviceMotorTelemetry.
+      host.jump(3_000);
+      assert.equal(
+        simulateAppRenderObserve().hasCurrentOnlineDeviceMotorTelemetry,
+        false,
+        'R9-A1: same sampleSeq downgraded on clock rollback must never re-upgrade',
+      );
+    }
+    host.unmount();
+  }
+});
+
+test('R10-P2-01: old snapshot expiry timer firing after a newer motor sample committed (before React re-render) must NOT invalidate live getter or latch', async () => {
+  const { JointFaultLatch } = await import('../src/features/control/robotFaultDictionary.ts');
+  const latch = new JointFaultLatch();
+  latch.syncSession(true, { baseKey: 'r10-p2-01', deviceIdentity: 'robot-a', isAliasOrEmpty: false });
+  const events = [];
+  const host = mount({
+    sessionKey: 'r10-p2-01',
+    onMotorSnapshot: (event) => {
+      events.push(event);
+      latch.observe(event.joints, event.motorEventSeq > 0 ? event.motorEventSeq : undefined, {
+        observedAtMs: event.motorObservedAtMs,
+        allowHealthyClear: event.motorAccepted,
+        allowCurrentOnline: event.motorAccepted,
+      });
+    },
+  });
+  host.readers.motors = async () => ({
+    observedAt: new Date(host.now).toISOString(),
+    motors: [{ id: 1, online: true, statusCode: 0, temperatureC: 42, voltageV: 48, positionRad: 0, velocityRps: 0, torqueNm: 0, errors: [] }],
+  });
+  await host.settle();
+  const s1Seq = host.value.getLiveMotorTelemetryState().eventSeq;
+  assert.equal(host.value.motorAccepted, true);
+  assert.equal(host.value.getLiveMotorTelemetryState().motorAccepted, true);
+  assert.equal(latch.snapshot().hasCurrentOnlineDeviceMotorTelemetry, true);
+
+  // Advance to 1ms before S1's 15s expiry without re-rendering, then complete a fresh refresh cycle
+  // committing S2 synchronously into liveMotorStateRef & latch while S1's effect cleanup is still deferred.
+  host.jumpWithoutRender(14_999);
+  const refreshP = host.value.refresh(true);
+  await refreshP;
+  const s2Live = host.value.getLiveMotorTelemetryState();
+  assert.ok(s2Live.eventSeq > s1Seq, 'S2 must advance live motor eventSeq');
+  assert.equal(s2Live.motorFresh, true);
+  assert.equal(s2Live.motorAccepted, true);
+
+  // Fire S1's expiry timer at t + 15000ms BEFORE React commits S2's render / effect cleanup.
+  host.readers.status = () => new Promise(() => {});
+  host.fireTimersWithoutRender(1);
+  const liveAfterOldTimer = host.value.getLiveMotorTelemetryState();
+  assert.equal(liveAfterOldTimer.eventSeq, s2Live.eventSeq, 'R10-P2-01: old timer must not overwrite newer sample eventSeq');
+  assert.equal(liveAfterOldTimer.motorFresh, true, 'R10-P2-01: live getter must stay motorFresh=true');
+  assert.equal(liveAfterOldTimer.motorAccepted, true, 'R10-P2-01: live getter must stay motorAccepted=true');
+  assert.equal(latch.snapshot().hasCurrentOnlineDeviceMotorTelemetry, true, 'R10-P2-01: latch must stay trusted online');
+
+  // Once React commits S2's render, rendered hook values also remain valid.
+  host.render();
+  assert.equal(host.value.motorFresh, true);
+  assert.equal(host.value.motorAccepted, true);
+  host.unmount();
 });

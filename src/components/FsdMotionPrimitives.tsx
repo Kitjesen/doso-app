@@ -28,16 +28,8 @@ if (Platform.OS === 'android' && UIManager.setLayoutAnimationEnabledExperimental
 }
 
 export function triggerFsdLayoutSpring() {
-  try {
-    LayoutAnimation.configureNext({
-      duration: 240,
-      create: { type: LayoutAnimation.Types.easeInEaseOut, property: LayoutAnimation.Properties.opacity },
-      update: { type: LayoutAnimation.Types.spring, springDamping: 0.86 },
-      delete: { type: LayoutAnimation.Types.easeInEaseOut, property: LayoutAnimation.Properties.opacity },
-    });
-  } catch {
-    // Safe fallback for environments without LayoutAnimation.
-  }
+  // Global LayoutAnimation.configureNext on Android Fabric animates unrelated modals/scrollviews
+  // during background telemetry updates; keep layout transitions deterministic without global hooks.
 }
 
 function useReducedMotion(): boolean {

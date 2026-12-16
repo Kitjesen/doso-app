@@ -34,12 +34,13 @@ test('old APK, native failure and background return unknown without fabricated s
   app.currentState = 'active'; assert.equal((await reader.readControllerWifiSignal()).qualityPercent, 51);
 });
 test('Wi-Fi hook discards background/retired samples, prevents overlap and expires stale measurements', async () => {
-  const slots = [], effects = [], timers = new Set(), listeners = new Set();
-  let cursor = 0, clock = 0, resolveRead, reads = 0, active = true, value;
+  const slots = [], effects = [], timers = new Set(), timeouts = new Map(), listeners = new Set();
+  let cursor = 0, clock = 0, timeoutSeq = 0, resolveRead, reads = 0, active = true, value;
   const app = { currentState: 'active', addEventListener(_name, fn) { listeners.add(fn); return { remove: () => listeners.delete(fn) }; } };
   const react = {
+    useRef(initial) { const i = cursor++; if (!(i in slots)) slots[i] = { current: initial }; return slots[i]; },
     useState(initial) { const i = cursor++; if (!(i in slots)) slots[i] = initial;
-      return [slots[i], next => { slots[i] = next; }]; },
+      return [slots[i], next => { slots[i] = typeof next === 'function' ? next(slots[i]) : next; }]; },
     useEffect(fn, deps) { const i = cursor++; if (!slots[i] || deps.some((v, j) => v !== slots[i].deps[j])) {
       effects.push(() => { slots[i]?.cleanup?.(); slots[i] = { deps, cleanup: fn() }; });
     } },
@@ -48,6 +49,8 @@ test('Wi-Fi hook discards background/retired samples, prevents overlap and expir
   vm.runInNewContext(compile('../src/features/control/useControllerWifiSignal.ts'), {
     module, exports: module.exports, performance: { now: () => clock },
     setInterval(fn) { timers.add(fn); return fn; }, clearInterval(fn) { timers.delete(fn); },
+    setTimeout(fn, delay) { const id = ++timeoutSeq; timeouts.set(id, { fn, due: clock + delay }); return id; },
+    clearTimeout(id) { timeouts.delete(id); },
     require(name) {
       if (name === 'react') return react;
       if (name === 'react-native') return { AppState: app };
@@ -55,7 +58,12 @@ test('Wi-Fi hook discards background/retired samples, prevents overlap and expir
       throw Error(name);
     },
   });
-  const render = () => { cursor = 0; value = module.exports.useControllerWifiSignal(active); while (effects.length) effects.shift()(); };
+  const flushTimeouts = () => {
+    for (const [id, entry] of [...timeouts]) {
+      if (entry.due <= clock) { timeouts.delete(id); entry.fn(); }
+    }
+  };
+  const render = () => { flushTimeouts(); cursor = 0; value = module.exports.useControllerWifiSignal(active); while (effects.length) effects.shift()(); };
   const event = state => { app.currentState = state; for (const fn of listeners) fn(state); };
   const settle = async sample => { resolveRead(sample); await new Promise(resolve => setImmediate(resolve)); render(); };
   const sample = { source: 'controller', qualityPercent: 55, rssiDbm: -75 };
@@ -64,5 +72,5 @@ test('Wi-Fi hook discards background/retired samples, prevents overlap and expir
   event('active'); await settle(sample); assert.equal(value.qualityPercent, 55);
   clock = 5001; render(); assert.equal(value, undefined);
   for (const fn of timers) fn(); active = false; render(); await settle(sample); assert.equal(value, undefined);
-  assert.equal(timers.size, 0); assert.equal(listeners.size, 0);
+  assert.equal(timers.size, 0); assert.equal(timeouts.size, 0); assert.equal(listeners.size, 0);
 });

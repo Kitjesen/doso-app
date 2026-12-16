@@ -46,6 +46,8 @@ export function useBrainstemControl({ ownerKey, ready, autoConnectEndpoint, auto
     manualReconnect: (fallbackEndpoint?: BrainstemGrpcEndpoint | null, fallbackPrincipal?: string) =>
       recovery.manualReconnect(fallbackEndpoint, fallbackPrincipal),
     setDelegatedAvoid: (active: boolean) => session.setDelegatedAvoid(active),
+    setExternalFatalMotorFaultGate: (gate: (() => boolean) | null) => session.setExternalFatalMotorFaultGate(gate),
+    setExternalClearFaultGate: (gate: ((jointIds?: readonly number[]) => boolean) | null) => session.setExternalClearFaultGate(gate),
     setImuNotifyEnabled: (enabled: boolean) => session.setImuNotifyEnabled(enabled),
     setSpeedMode: (mode: 'normal' | 'high', speedScale?: number) => session.setSpeedMode(mode, speedScale),
     setSpeedLimitScale: (scale: number) => session.setSpeedLimitScale(scale),
@@ -67,7 +69,8 @@ export function useBrainstemControl({ ownerKey, ready, autoConnectEndpoint, auto
       enableMotor: () => session.action('enable'), disableMotor: () => session.action('disable'),
       switchPolicy: (id: string) => session.action('switch-profile', id),
       setZero: () => session.action('set-zero'),
-      clearMotorFault: () => session.action('clear-motor-fault'),
+      clearMotorFault: (jointIds?: readonly number[], options?: { authorizeBeforeDispatch?: () => boolean; onBeforeDispatch?: () => void }) =>
+        session.action('clear-motor-fault', undefined, jointIds, options),
       playGesture: (name: string) => session.action('play-gesture', name),
     },
     listGestures: () => session.listGestures(),
@@ -137,7 +140,7 @@ export function useBrainstemControl({ ownerKey, ready, autoConnectEndpoint, auto
     return () => { mounted.current = false; unsubscribe(); lifecycle.remove(); clearInterval(timer); void recovery.suspend(); };
   }, [session, recovery]);
   const signal = useControllerWifiSignal(ready && session.state.connected);
-  return { state: session.state, runtimeState: { ...session.runtimeState, signal }, latencyMs: session.latencyMs, speedMode: session.speedMode, speedLimit: session.speedLimit, bodyHeight: session.bodyHeight, recoveryStatus: session.recoveryStatus, operationReadiness: session.operationReadiness,
+  return { state: session.state, connectionSequence: session.connectionSequence, unconfirmedStopTargets: session.unconfirmedStopTargets, runtimeState: { ...session.runtimeState, signal }, latencyMs: session.latencyMs, speedMode: session.speedMode, speedLimit: session.speedLimit, bodyHeight: session.bodyHeight, recoveryStatus: session.recoveryStatus, operationReadiness: session.operationReadiness,
     canAcquire: session.canAcquire, canUseManualControl: session.canUseManualControl,
     canBeginManualControl: session.canBeginManualControl, canBeginTouchControl: session.canBeginTouchControl,
     canReconnectAfterFailure: session.canReconnectAfterFailure,

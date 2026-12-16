@@ -52,18 +52,32 @@ test('real G20 session lifecycle runs without vendor JNI; actual Expo adapter co
       '-classpath', classpath.join(path.delimiter), '-d', classes, ...files]);
     const coreClasspath = [classes, compiler[1], compiler[5]];
     compile(coreClasspath, [source('G20InputSession.kt'), path.join(native, 'test/kotlin/expo/modules/g20input/G20InputSessionTest.kt')]);
-    assert.match(run('java', ['-cp', coreClasspath.join(path.delimiter), 'expo.modules.g20input.G20InputSessionTestKt']), /PASS: 42 G20 read-only input lifecycle cases/);
+    assert.match(run('java', ['-cp', coreClasspath.join(path.delimiter), 'expo.modules.g20input.G20InputSessionTestKt']), /PASS: 43 G20 read-only input lifecycle cases/);
 
     const sdk = process.env.ANDROID_HOME || process.env.ANDROID_SDK_ROOT || 'D:/Android/Sdk';
     const android = path.join(sdk, 'platforms/android-36/android.jar');
-    const expo = path.join(root, 'node_modules/expo-modules-core/android/build/intermediates/compile_library_classes_jar/debug/bundleLibCompileToJarDebug/classes.jar');
-    await access(android); await access(expo);
+    const expoCandidates = [
+      path.join(root, 'node_modules/expo-modules-core/android/build/intermediates/compile_library_classes_jar/debug/bundleLibCompileToJarDebug/classes.jar'),
+      path.join(root, 'node_modules/expo-modules-core/android/build/intermediates/compile_library_classes_jar/release/bundleLibCompileToJarRelease/classes.jar'),
+    ];
+    let expo = null;
+    for (const candidate of expoCandidates) {
+      try { await access(candidate); expo = candidate; break; } catch {}
+    }
+    await access(android);
+    assert.ok(expo, `Missing expo-modules-core classes.jar in: ${expoCandidates.join(', ')}`);
     const vendor = path.join(output, 'vendor'); await mkdir(vendor);
     run('jar', ['xf', sdkArchive, 'classes.jar'], { cwd: vendor });
     const react = path.join(output, 'react'); await mkdir(react);
     run('jar', ['xf', await cached('com.facebook.react', 'react-android', '0.86.2', 'aar', '-release'), 'classes.jar'], { cwd: react });
+    let lifecycleJar;
+    try {
+      lifecycleJar = await cached('androidx.lifecycle', 'lifecycle-common-jvm', '2.9.0');
+    } catch {
+      lifecycleJar = await cached('androidx.lifecycle', 'lifecycle-common', '2.6.2');
+    }
     compile([...coreClasspath, android, expo, path.join(vendor, 'classes.jar'), path.join(react, 'classes.jar'), compiler[6],
-      await cached('androidx.lifecycle', 'lifecycle-common-jvm', '2.9.0')],
+      lifecycleJar],
       [source('G20InputSession.kt'), source('SkydroidG20Source.kt'), source('G20InputModule.kt')]);
   } finally { await rm(output, { recursive: true, force: true }); }
 });

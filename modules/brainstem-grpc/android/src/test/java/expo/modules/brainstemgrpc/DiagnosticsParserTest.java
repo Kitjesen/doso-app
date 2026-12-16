@@ -47,6 +47,20 @@ public final class DiagnosticsParserTest {
     Map<?, ?> first = (Map<?, ?>) ((List<?>) motorResult.get("motors")).get(0);
     check(Boolean.TRUE.equals(first.get("online")), "motor online");
     check(Math.abs((Double) first.get("temperatureC") - 42.0) < 0.001, "temperature");
+
+    // R8-P0-02: Unsigned uint32 values >= 0x80000000 must decode losslessly as positive Longs, never negative ints.
+    ByteArrayOutputStream highBitMotor = new ByteArrayOutputStream();
+    varint(highBitMotor, 1 << 3); varint(highBitMotor, 2);
+    varint(highBitMotor, 2 << 3); varint(highBitMotor, 1);
+    varint(highBitMotor, 3 << 3); varint(highBitMotor, 0x80000001L);
+    varint(highBitMotor, 9 << 3); varint(highBitMotor, 0x80000000L);
+    ByteArrayOutputStream highBitStatus = new ByteArrayOutputStream();
+    fieldBytes(highBitStatus, 1, highBitMotor.toByteArray());
+    Map<String, Object> highBitResult = MotorStatusParser.parse(highBitStatus.toByteArray());
+    Map<?, ?> second = (Map<?, ?>) ((List<?>) highBitResult.get("motors")).get(0);
+    check(Long.valueOf(0x80000001L).equals(second.get("statusCode")), "uint32 statusCode must stay positive Long");
+    List<?> errs = (List<?>) second.get("errors");
+    check(errs.size() == 1 && Long.valueOf(0x80000000L).equals(errs.get(0)), "uint32 error 0x80000000 must stay positive Long");
     System.out.println("PASS: voltage and motor diagnostics protobuf projections");
   }
 }

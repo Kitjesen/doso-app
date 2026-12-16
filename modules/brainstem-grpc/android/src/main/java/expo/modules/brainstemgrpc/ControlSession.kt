@@ -101,12 +101,17 @@ internal class ControlSession(
     // and carry the captured cancellation epoch so an intervening haltImmediately() aborts immediately.
     if (!armed.get() && (refreshProfile || profileReadAt == null || now - profileReadAt!! >= 2000L)) {
       requireEpoch(epoch)
-      profileReadAt = now
-      return try { result + mapOf("profile" to ProfileInfoParser.parse(rpc("GetProfile", EMPTY, 750, epoch = epoch))) }
-      catch (error: Failure) {
-        if (error.code in listOf("unimplemented", "unavailable", "timeout", "busy")) result + mapOf("profileUnavailable" to true)
-        else throw error
+      return try {
+        val parsedProfile = ProfileInfoParser.parse(rpc("GetProfile", EMPTY, 750, epoch = epoch))
+        profileReadAt = now
+        result + mapOf("profile" to parsedProfile)
+      } catch (error: Failure) {
+        if (error.code in listOf("unimplemented", "unavailable", "timeout", "busy")) {
+          profileReadAt = now
+          result + mapOf("profileUnavailable" to true)
+        } else throw error
       } catch (_: java.io.IOException) {
+        profileReadAt = now
         result + mapOf("profileUnavailable" to true)
       }
     }
@@ -452,6 +457,7 @@ internal class ControlSession(
 
   private fun isStopConfirmedStatus(status: Map<String, Any>): Boolean {
     val fsm = status["fsmKind"] as? String
+    if (fsm == "walking" || fsm == "transitioning") return false
     return !status.boolean("motorOutputEnabled") || fsm == "damping" || fsm == "grounded"
   }
 
@@ -463,12 +469,16 @@ internal class ControlSession(
   fun emergencyStop(): Map<String, Any> {
     emergencyStopping.set(true)
     try {
-      val hadLocalHold = token.isNotEmpty() || stopUnconfirmed
+      val hadLocalToken = token.isNotEmpty()
       var interruptFailure: Failure? = null
-      var result = try {
-        interrupt()
-      } catch (error: Failure) {
-        interruptFailure = error
+      var result = if (hadLocalToken) {
+        try {
+          interrupt()
+        } catch (error: Failure) {
+          interruptFailure = error
+          null
+        }
+      } else {
         null
       }
       if (channel.isShutdown || closed.get()) {
@@ -477,11 +487,37 @@ internal class ControlSession(
         throw interruptFailure ?: Failure("stop_unconfirmed")
       }
       if (interruptFailure != null) {
-        // Best-effort damped soft stop before surfacing unconfirmed stop failure.
-        runCatching { rpc("Damp", EMPTY, MOTION_DEADLINE_MS) }
+        // Attempt damped soft stop AND require live GetControlStatus readback before clearing
+        // stopUnconfirmed; if unconfirmed, keep stopUnconfirmed latched and surface the failure.
+        val damped = runCatching { rpc("Damp", EMPTY, MOTION_DEADLINE_MS); true }.getOrDefault(false)
+        val verified = if (damped) {
+          runCatching { ControlStatusParser.parse(rpc("GetControlStatus", EMPTY, RELEASE_DEADLINE_MS)) }.getOrNull()
+        } else {
+          null
+        }
+        if (verified != null && isStopConfirmedStatus(verified)) {
+          stopUnconfirmed = false
+          stopping.set(false)
+          return mapOf(
+            "sessionId" to id, "leaseActive" to false, "principalVerified" to principalVerified,
+            "leaseOwnerMatched" to false, "status" to verified
+          )
+        }
+        stopUnconfirmed = true
+        stopping.set(true)
         throw interruptFailure
       }
-      if (!hadLocalHold) {
+      @Suppress("UNCHECKED_CAST")
+      val releasedStatus = result?.get("status") as? Map<String, Any>
+      val localReleaseConfirmedStop = hadLocalToken && releasedStatus != null && (
+        isStopConfirmedStatus(releasedStatus)
+        || (
+          !releasedStatus.boolean("grpcLeaseActive")
+          && releasedStatus["owner"] == "none"
+          && (releasedStatus["fsmKind"] as? String) == "standing"
+        )
+      )
+      if (!localReleaseConfirmedStop) {
         val current = runCatching {
           ControlStatusParser.parse(rpc("GetControlStatus", EMPTY, RELEASE_DEADLINE_MS))
         }.getOrNull()
@@ -571,12 +607,12 @@ internal class ControlSession(
       if (closed.get() || channel.isShutdown || generation != imuGeneration) return
       val next = channel.newCall(LISTEN_IMU, CallOptions.DEFAULT).also { imuCall = it }
       next.start(object : ClientCall.Listener<ByteArray>() {
-        private var lastAt = -100L
+        private var lastAt = -200L
         override fun onMessage(message: ByteArray) {
           next.request(1)
           if (generation != imuGeneration) return
           val now = SystemClock.elapsedRealtime()
-          if (now - lastAt < 100L) return
+          if (now - lastAt < 200L) return
           val parsed = runCatching { ImuParser.parse(message) }.getOrNull() ?: return
           lastAt = now
           onSample(parsed)
@@ -693,10 +729,13 @@ internal class ControlSession(
     return action("clear-motor-fault", arg, epoch)
   }
 
+  @Volatile private var lastKnownSpeedMode: String? = null
+
   fun getSpeedMode(): Map<String, Any> {
     checkOpen()
     val (bytes, headers) = rpcWithHeaders("GetSpeedMode", EMPTY)
     val mode = try { ControlWire.parseSpeedMode(bytes) } catch (_: Exception) { throw Failure("invalid_response") }
+    lastKnownSpeedMode = mode
     return mapOf("speedMode" to mode) + parseSpeedLimitHeaders(headers)
   }
 
@@ -713,11 +752,14 @@ internal class ControlSession(
       if (!it.isFinite() || it < 0.099 || it > 1.001) throw Failure("config")
       it.coerceIn(0.10, 1.00)
     }
+    val sameKnownMode = lastKnownSpeedMode != null && lastKnownSpeedMode == normalized
     val heldOwnLease = armed.get() || token.isNotEmpty() || (stopping.get() && !stopUnconfirmed)
-    if (heldOwnLease && validatedScale == null) {
+    // Match JS classification 1:1: only a verified same-mode scale tweak preserves a live lease;
+    // cross-mode switches (even with speedScale) or unknown-mode switches must release the lease first.
+    if (heldOwnLease && (validatedScale == null || !sameKnownMode)) {
       interrupt()
     }
-    if (normalized == "high" || validatedScale == null) {
+    if (normalized == "high" || validatedScale == null || !sameKnownMode) {
       val before = ControlStatusParser.parse(rpc("GetControlStatus", EMPTY, epoch = epoch))
       if (normalized == "high" && (before.boolean("criticalMotorFault") || before["fsmKind"] == "damping")) {
         throw Failure("precondition")
@@ -727,6 +769,7 @@ internal class ControlSession(
       mapOf(SPEED_SCALE_HEADER to String.format(java.util.Locale.US, "%.4f", it))
     }
     val (_, headers) = rpcWithHeaders("SetSpeedMode", payload, epoch = epoch, extraHeaders = extraHeaders)
+    lastKnownSpeedMode = normalized
     principalVerified = !lanDev
     return status(epoch = epoch) + mapOf("speedMode" to normalized) + parseSpeedLimitHeaders(headers)
   }

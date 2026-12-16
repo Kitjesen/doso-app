@@ -11,6 +11,7 @@ const hudSource = readFileSync(resolve(rootDir, 'src/components/controlLandscape
 const scenesSource = readFileSync(resolve(rootDir, 'src/components/standbyScenes.ts'), 'utf8');
 const gestureAssetsSource = readFileSync(resolve(rootDir, 'src/components/gesturePreviewAssets.ts'), 'utf8');
 const hudModelSource = readFileSync(resolve(rootDir, 'src/components/controlHudModel.ts'), 'utf8');
+const faultDictionarySource = readFileSync(resolve(rootDir, 'src/features/control/robotFaultDictionary.ts'), 'utf8');
 
 function compileCjs(source, isTsx = false) {
   return ts.transpileModule(source, {
@@ -78,11 +79,20 @@ function loadGestureAssets() {
 }
 
 function loadHudModel() {
+  const dictModule = { exports: {} };
+  vm.runInNewContext(compileCjs(faultDictionarySource), {
+    module: dictModule,
+    exports: dictModule.exports,
+    require() { return {}; },
+  });
   const module = { exports: {} };
   vm.runInNewContext(compileCjs(hudModelSource), {
     module,
     exports: module.exports,
-    require() { return {}; },
+    require(spec) {
+      if (spec === '../features/control/robotFaultDictionary') return dictModule.exports;
+      return {};
+    },
   });
   return module.exports;
 }
@@ -246,19 +256,162 @@ test('gesturePreviewAssets maps all 35 gestures to existing GIF files and Action
   assert.equal(offlineItem?.detail, '检查关节连接');
   assert.doesNotMatch(offlineItem?.detail ?? '', /[()（）]|错误码|ID/);
 
-  // Critical fault summary names affected joints cleanly without numeric diagnostic codes;
-  // per-joint fault items keep the numeric codes for detail inspection.
+  // RobStride 8-bit fault mask decodes into structured 4-level faults, OR-merges shared bits
+  // across motors into one item, and omits redundant generic critical-fault summary shells.
+  // 0x08 (magnetic encoder, fatal) | 0x04 (overtemp, critical) = 12; 0x20 (uncalibrated, fatal) | 0x02 (overcurrent, critical) = 34.
   const criticalFaults = collectHudFaults({
     runtimeState: {
       faultStatus: 'active',
       joints: [
         { id: '3', label: '左前髋', source: 'device', online: true, fault: 'active', errors: [12, 34] },
+        { id: '7', label: '右后髋', source: 'device', online: true, fault: 'active', errors: [2] },
       ],
     },
   });
-  const summaryItem = criticalFaults.find(item => item.id === 'robot-critical-fault');
-  assert.equal(summaryItem?.detail, '异常关节：左前髋');
-  assert.doesNotMatch(summaryItem?.detail ?? '', /12|34|[()（）]/);
-  const jointDetailItem = criticalFaults.find(item => item.id === 'joint-fault-3');
-  assert.equal(jointDetailItem?.detail, '错误码：12、34');
+  assert.equal(criticalFaults.some(item => item.id === 'robot-critical-fault'), false);
+  const encoderFault = criticalFaults.find(item => item.code === 'motor-encoder');
+  assert.equal(encoderFault?.level, 'fatal');
+  assert.equal(encoderFault?.clearable, false);
+  assert.equal(encoderFault?.title, '磁编码器异常');
+  assert.equal(encoderFault?.detail, '左前髋');
+  const overcurrentFault = criticalFaults.find(item => item.code === 'motor-overcurrent');
+  assert.equal(overcurrentFault?.level, 'critical');
+  assert.equal(overcurrentFault?.clearable, true);
+  assert.equal(overcurrentFault?.detail, '左前髋、右后髋');
+  assert.equal(overcurrentFault?.componentMask, (1 << 3) | (1 << 7));
+  assert.doesNotMatch(overcurrentFault?.detail ?? '', /错误码|[()（）]/);
+
+  // Generic summary fallback only appears when faultStatus='active' has no specific motor faults.
+  const fallbackFaults = collectHudFaults({
+    runtimeState: { faultStatus: 'active', joints: [] },
+  });
+  assert.equal(fallbackFaults.length, 1);
+  assert.equal(fallbackFaults[0].id, 'robot-critical-fault');
+  assert.equal(fallbackFaults[0].clearable, true);
+
+  // P2-R2-07: deriveHudAlertBanner key changes on secondary fault replacement, component redistribution, and escalation.
+  const deriveHudAlertBanner = loadDeriveHudAlertBanner();
+  const ab = deriveHudAlertBanner({
+    faults: [
+      { id: 'fault-a', code: 'fault-a', level: 'major', severity: 'warning', title: 'A', detail: '', componentMask: 1 },
+      { id: 'fault-b', code: 'fault-b', level: 'major', severity: 'warning', title: 'B', detail: '', componentMask: 2 },
+    ],
+  });
+  const ac = deriveHudAlertBanner({
+    faults: [
+      { id: 'fault-a', code: 'fault-a', level: 'major', severity: 'warning', title: 'A', detail: '', componentMask: 1 },
+      { id: 'fault-c', code: 'fault-c', level: 'major', severity: 'warning', title: 'C', detail: '', componentMask: 2 },
+    ],
+  });
+  const abSwapped = deriveHudAlertBanner({
+    faults: [
+      { id: 'fault-a', code: 'fault-a', level: 'major', severity: 'warning', title: 'A', detail: '', componentMask: 2 },
+      { id: 'fault-b', code: 'fault-b', level: 'major', severity: 'warning', title: 'B', detail: '', componentMask: 1 },
+    ],
+  });
+  const abEscalated = deriveHudAlertBanner({
+    faults: [
+      { id: 'fault-a', code: 'fault-a', level: 'critical', severity: 'critical', title: 'A', detail: '', componentMask: 1 },
+      { id: 'fault-b', code: 'fault-b', level: 'major', severity: 'warning', title: 'B', detail: '', componentMask: 2 },
+    ],
+  });
+  assert.notEqual(ab?.key, ac?.key, 'secondary fault replacement must change alert key');
+  assert.notEqual(ab?.key, abSwapped?.key, 'component redistribution must change alert key');
+  assert.notEqual(ab?.key, abEscalated?.key, 'severity escalation must change alert key');
+
+  // P2-R2-09 & R3-P2-05: Execute real StandbyScene3D in VM to verify 0 -> 0.7 -> 0 inside 33ms cancels
+  // the queued trailing timer so stale 0.7 NEVER fires after returning to 0.
+  const standbySrc = readFileSync(resolve(rootDir, 'src/components/StandbyScene3D.tsx'), 'utf8');
+  const compiledStandby = ts.transpileModule(standbySrc, {
+    compilerOptions: { jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  const states = [], refs = [], memos = [], effects = [], injected = [];
+  const timers = new Map();
+  let nextTimerId = 1, nowMs = 1_000, busSub = null;
+  let sIdx = 0, rIdx = 0, mIdx = 0, eIdx = 0;
+  const reactStub = {
+    useState(init) {
+      const i = sIdx++;
+      if (!(i in states)) states[i] = typeof init === 'function' ? init() : init;
+      return [states[i], v => { states[i] = typeof v === 'function' ? v(states[i]) : v; }];
+    },
+    useRef(init) { const i = rIdx++; if (!(i in refs)) refs[i] = { current: init }; return refs[i]; },
+    useMemo(factory, deps) {
+      const i = mIdx++; const prev = memos[i];
+      if (!prev || !deps || deps.some((d, idx) => !Object.is(d, prev.deps[idx]))) memos[i] = { deps, value: factory() };
+      return memos[i].value;
+    },
+    useEffect(fn, deps) {
+      const i = eIdx++; const prev = effects[i];
+      if (!prev || !deps || deps.some((d, idx) => !Object.is(d, prev.deps[idx]))) {
+        prev?.cleanup?.();
+        const cleanup = fn();
+        effects[i] = { deps, cleanup: typeof cleanup === 'function' ? cleanup : null };
+      }
+    },
+  };
+  const FakeWebView = () => null;
+  const standbyMod = { exports: {} };
+  vm.runInNewContext(compiledStandby, {
+    module: standbyMod, exports: standbyMod.exports, Date: { now: () => nowMs }, Math, JSON, Number,
+    setTimeout(fn, ms) { const id = nextTimerId++; timers.set(id, { fn, at: nowMs + ms }); return id; },
+    clearTimeout(id) { timers.delete(id); },
+    require(name) {
+      if (name === 'react') return reactStub;
+      if (name === 'react/jsx-runtime') return { jsx: (t, p) => ({ type: t, props: p }), jsxs: (t, p) => ({ type: t, props: p }) };
+      if (name === 'react-native') return {
+        Animated: { Value: class { setValue() {} }, View: 'AnimatedView', timing: () => ({ start(cb) { cb?.({ finished: true }); } }) },
+        Image: 'Image', Platform: { OS: 'android' }, StyleSheet: { create: v => v, absoluteFill: {}, absoluteFillObject: {} }, View: 'View',
+      };
+      if (name === 'react-native-webview') return { WebView: FakeWebView };
+      if (name === './standbyScenes') return { getStandbySceneAsset: () => ({ uri: 'asset://gallery' }), normalizeStandbyScene: v => v };
+      if (name === './standby3d/standbyDriveBus') return {
+        getStandbyDriveInput: () => ({ driveX: 0, driveY: 0, turnX: 0 }),
+        subscribeStandbyDriveInput: fn => { busSub = fn; return () => { busSub = null; }; },
+      };
+      throw new Error(`Unexpected StandbyScene3D dep: ${name}`);
+    },
+  });
+  const renderStandby = (props = {}) => {
+    sIdx = 0; rIdx = 0; mIdx = 0; eIdx = 0;
+    const outer = standbyMod.exports.StandbyScene3D({ scene: 'gallery', paused: false, ...props });
+    return typeof outer?.type === 'function' ? outer.type(outer.props) : outer;
+  };
+  // First render mounts WebView; attach fake injectJavaScript to webViewRef and trigger onMessage(ready).
+  const tree1 = renderStandby();
+  const findWebView = node => {
+    if (!node || typeof node !== 'object') return null;
+    if (node.type === FakeWebView) return node;
+    const ch = node.props?.children;
+    if (Array.isArray(ch)) { for (const c of ch) { const r = findWebView(c); if (r) return r; } }
+    else if (ch) return findWebView(ch);
+    return null;
+  };
+  const wv = findWebView(tree1);
+  assert.ok(wv);
+  wv.props.ref.current = { injectJavaScript: code => injected.push(code) };
+  wv.props.onMessage({ nativeEvent: { data: JSON.stringify({ type: 'ready' }) } });
+  renderStandby();
+  assert.ok(typeof busSub === 'function');
+  injected.length = 0;
+
+  // Send 0 at t=1000 -> immediate inject ('0,0,0').
+  busSub({ driveX: 0, driveY: 0, turnX: 0 });
+  assert.ok(injected.some(c => c.includes('setDriveInput(0,0,0)')));
+  injected.length = 0;
+
+  // Send 0.7 at t=1010 (< 33ms) -> queued in trailing timer, NOT injected yet.
+  nowMs = 1_010;
+  busSub({ driveX: 0, driveY: 0.7, turnX: 0 });
+  assert.equal(injected.length, 0);
+  assert.equal(timers.size, 1);
+
+  // Return to 0 at t=1015 (same sig as lastDriveRef '0,0,0') -> MUST cancel the queued 0.7 timer!
+  nowMs = 1_015;
+  busSub({ driveX: 0, driveY: 0, turnX: 0 });
+  assert.equal(timers.size, 0, 'R3-P2-05: returning to 0 inside 33ms must cancel pending 0.7 trailing timer');
+  nowMs = 1_100;
+  for (const [id, t] of [...timers.entries()]) { if (t.at <= nowMs) { timers.delete(id); t.fn(); } }
+  assert.equal(injected.some(c => c.includes('0.700')), false, 'R3-P2-05: stale 0.7 vector must NEVER fire after recentering');
+  for (const eff of effects) eff?.cleanup?.();
 });

@@ -44,10 +44,11 @@ public final class MotorStatusParser {
   }
 
   private static Map<String, Object> parseMotor(Reader r) throws IOException {
-    int id = 0, statusCode = 0;
+    int id = 0;
+    long statusCode = 0L;
     boolean online = false;
     double temperature = 0, voltage = 0, position = 0, velocity = 0, torque = 0;
-    List<Integer> errors = new ArrayList<>();
+    List<Long> errors = new ArrayList<>();
     int seen = 0;
     while (r.hasNext()) {
       int tag = r.tag();
@@ -59,7 +60,12 @@ public final class MotorStatusParser {
         seen |= flag;
       }
       switch (field) {
-        case 1: r.wire(wire, 0); id = r.uint32(); if (id > 255) throw invalid(); break;
+        case 1:
+          r.wire(wire, 0);
+          long rawId = r.uint32();
+          if (rawId > 255L) throw invalid();
+          id = (int) rawId;
+          break;
         case 2: r.wire(wire, 0); online = r.bool(); break;
         case 3: r.wire(wire, 0); statusCode = r.uint32(); break;
         case 4: r.wire(wire, 1); temperature = r.doubleValue(-100, 300); break;
@@ -108,10 +114,10 @@ public final class MotorStatusParser {
       }
       throw invalid();
     }
-    int uint32() throws IOException {
+    long uint32() throws IOException {
       long value = varint();
       if (value < 0 || value > 0xffffffffL) throw invalid();
-      return (int) value;
+      return value;
     }
     boolean bool() throws IOException { return varint() == 1; }
     int tag() throws IOException {

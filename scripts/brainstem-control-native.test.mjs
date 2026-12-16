@@ -71,16 +71,30 @@ test('native control session compiles and obeys the lease/ACK/deadman lifecycle 
     t.diagnostic(sessionResult.trim());
 
     // Compile the real Expo bridge too, using the SDK and already-built/cached dependencies.
-    const sdk = process.env.ANDROID_HOME || process.env.ANDROID_SDK_ROOT;
+    const sdk = process.env.ANDROID_HOME || process.env.ANDROID_SDK_ROOT || 'D:/Android/Sdk';
     assert.ok(sdk, 'Set ANDROID_HOME to the existing SDK');
     const android = path.join(sdk, 'platforms/android-36/android.jar');
-    const expo = fileURLToPath(new URL('node_modules/expo-modules-core/android/build/intermediates/compile_library_classes_jar/debug/bundleLibCompileToJarDebug/classes.jar', root));
-    await access(android); await access(expo);
+    const expoCandidates = [
+      fileURLToPath(new URL('node_modules/expo-modules-core/android/build/intermediates/compile_library_classes_jar/debug/bundleLibCompileToJarDebug/classes.jar', root)),
+      fileURLToPath(new URL('node_modules/expo-modules-core/android/build/intermediates/compile_library_classes_jar/release/bundleLibCompileToJarRelease/classes.jar', root)),
+    ];
+    let expo = null;
+    for (const candidate of expoCandidates) {
+      try { await access(candidate); expo = candidate; break; } catch {}
+    }
+    await access(android);
+    assert.ok(expo, `Missing expo-modules-core classes.jar in: ${expoCandidates.join(', ')}`);
     const react = await cachedArtifact('com.facebook.react', 'react-android', '0.86.2', 'aar', '-release');
     const extracted = path.join(output, 'react'); await mkdir(extracted);
     run('jar', ['xf', react, 'classes.jar'], { cwd: extracted });
+    let lifecycleJar;
+    try {
+      lifecycleJar = await jar('androidx.lifecycle', 'lifecycle-common-jvm', '2.9.0');
+    } catch {
+      lifecycleJar = await jar('androidx.lifecycle', 'lifecycle-common', '2.6.2');
+    }
     const bridgeClasspath = [classpath, android, expo, path.join(extracted, 'classes.jar'), compiler[6],
-      await jar('androidx.lifecycle', 'lifecycle-common-jvm', '2.9.0'),
+      lifecycleJar,
       await jar('io.grpc', 'grpc-okhttp', '1.85.1'), await jar('io.grpc', 'grpc-core', '1.85.1')].join(path.delimiter);
     run('javac', ['-encoding', 'UTF-8', '-cp', android, '-d', classes, source('LocalIdentityCrypto.java')]);
     run('java', ['-cp', compiler.join(path.delimiter), 'org.jetbrains.kotlin.cli.jvm.K2JVMCompiler',

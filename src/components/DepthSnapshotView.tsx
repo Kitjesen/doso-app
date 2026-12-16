@@ -15,60 +15,101 @@ function snapshotUrl(host: string | null) {
   return `http://${authority}:5050/api/v1/camera/depth/snapshot`;
 }
 
-const LIVE_REFRESH_MS = 150;
+const LIVE_REFRESH_MS = 330;
 const ERROR_RETRY_MS = 1000;
 
+type DepthSlot = Readonly<{
+  nonce: number;
+  source: Readonly<{ uri: string; cache: 'reload' }>;
+}>;
+
+function makeDepthSlot(endpoint: string, nonce: number): DepthSlot {
+  return {
+    nonce,
+    source: { uri: `${endpoint}?ts=${nonce}`, cache: 'reload' },
+  };
+}
+
 function DepthPreview({ endpoint }: { endpoint: string }) {
-  const [request, setRequest] = useState<{
-    nonce: number;
+  const [state, setState] = useState<{
+    slots: readonly [DepthSlot | null, DepthSlot | null];
+    loadingSlot: 0 | 1;
+    displayedSlot: 0 | 1 | null;
     pending: boolean;
     status: 'loading' | 'ready' | 'error';
-    readyUri: string | null;
-  }>(
-    () => ({ nonce: Date.now(), pending: true, status: 'loading', readyUri: null }),
-  );
-  const { nonce, pending, status, readyUri } = request;
-  const activeUri = `${endpoint}?ts=${nonce}`;
-  const complete = (result: 'ready' | 'error', loadedUri?: string) => {
-    setRequest(current => current.nonce === nonce && current.pending
-      ? {
+  }>(() => ({
+    slots: [makeDepthSlot(endpoint, Date.now()), null],
+    loadingSlot: 0,
+    displayedSlot: null,
+    pending: true,
+    status: 'loading',
+  }));
+
+  const { slots, loadingSlot, displayedSlot, pending, status } = state;
+  const activeSlot = slots[loadingSlot]!;
+  const activeNonce = activeSlot.nonce;
+
+  const complete = (slotIndex: 0 | 1, expectedNonce: number, result: 'ready' | 'error') => {
+    setState(current => {
+      if (!current.pending || current.loadingSlot !== slotIndex) return current;
+      const slot = current.slots[slotIndex];
+      if (!slot || slot.nonce !== expectedNonce) return current;
+      return {
         ...current,
         pending: false,
         status: result,
-        readyUri: result === 'ready' ? (loadedUri ?? current.readyUri) : null,
-      }
-      : current);
+        displayedSlot: result === 'ready' ? slotIndex : null,
+      };
+    });
   };
+
   useEffect(() => {
     const timer = pending
-      ? setTimeout(() => complete('error'), 3000)
-      : setTimeout(() => setRequest(current => ({
-        ...current,
-        nonce: Math.max(Date.now(), current.nonce + 1),
-        pending: true,
-      })), status === 'ready' ? LIVE_REFRESH_MS : ERROR_RETRY_MS);
+      ? setTimeout(() => complete(loadingSlot, activeNonce, 'error'), 3000)
+      : setTimeout(() => {
+        setState(current => {
+          const prevNonce = current.slots[current.loadingSlot]?.nonce ?? 0;
+          const nextNonce = Math.max(Date.now(), prevNonce + 1);
+          // Alternate into the non-displayed slot so the currently visible backing Image never
+          // mutates its URI or triggers a duplicate network reload.
+          const nextSlot: 0 | 1 = current.displayedSlot === 0 ? 1 : 0;
+          const nextSlots: [DepthSlot | null, DepthSlot | null] = [current.slots[0], current.slots[1]];
+          nextSlots[nextSlot] = makeDepthSlot(endpoint, nextNonce);
+          return {
+            ...current,
+            slots: nextSlots,
+            loadingSlot: nextSlot,
+            pending: true,
+          };
+        });
+      }, status === 'ready' ? LIVE_REFRESH_MS : ERROR_RETRY_MS);
     return () => clearTimeout(timer);
-  }, [nonce, pending, status]);
+  }, [endpoint, loadingSlot, activeNonce, pending, status]);
+
+  const renderSlot = (slotIndex: 0 | 1) => {
+    const slot = slots[slotIndex];
+    if (!slot) return null;
+    const isLoadingSlot = slotIndex === loadingSlot;
+    const isVisible = status === 'ready' && displayedSlot === slotIndex;
+    if (!isLoadingSlot && !isVisible) return null;
+    return (
+      <Image
+        key={`depth-slot-${slotIndex}`}
+        testID={isLoadingSlot ? 'depth-image' : 'depth-image-ready'}
+        accessible={false}
+        fadeDuration={0}
+        source={slot.source}
+        resizeMode="contain"
+        style={[StyleSheet.absoluteFill, !isVisible && styles.hidden]}
+        onLoad={isLoadingSlot ? () => complete(slotIndex, slot.nonce, 'ready') : undefined}
+        onError={isLoadingSlot ? () => complete(slotIndex, slot.nonce, 'error') : undefined}
+      />
+    );
+  };
 
   return <>
-    {status === 'ready' && readyUri && readyUri !== activeUri ? (
-      <Image
-        testID="depth-image-ready"
-        accessible={false}
-        source={{ uri: readyUri }}
-        resizeMode="contain"
-        style={StyleSheet.absoluteFill}
-      />
-    ) : null}
-    <Image
-      testID="depth-image"
-      accessible={false}
-      source={{ uri: activeUri }}
-      resizeMode="contain"
-      style={[StyleSheet.absoluteFill, status !== 'ready' && styles.hidden]}
-      onLoad={() => complete('ready', activeUri)}
-      onError={() => complete('error')}
-    />
+    {renderSlot(0)}
+    {renderSlot(1)}
     <Text style={styles.status}>{status === 'ready' ? '机器狗实时源' : status === 'error' ? '深度图暂不可用' : '正在读取'}</Text>
   </>;
 }

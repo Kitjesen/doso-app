@@ -33,7 +33,15 @@ function mount(platform = 'android') {
     },
   };
   const module = { exports: {} };
-  vm.runInNewContext(code, { module, exports: module.exports, require: name => dependencies[name] });
+  let timerSeq = 0;
+  const timers = new Map();
+  vm.runInNewContext(code, {
+    module,
+    exports: module.exports,
+    setTimeout: (fn) => { const id = ++timerSeq; timers.set(id, fn); return id; },
+    clearTimeout: (id) => { timers.delete(id); },
+    require: name => dependencies[name],
+  });
   const node = module.exports.ControlPanelMotion({ testID: 'panel', style: { flex: 1 }, children: 'content' });
   const progress = node.props.style[1].opacity;
   return { node, progress, resolve, reject, listener, unmount: () => cleanup(),

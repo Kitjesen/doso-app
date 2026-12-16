@@ -523,5 +523,24 @@ fun main() {
     h.start("guarded"); h.frame(); check(h.session.getLatestObservation("guarded") == null)
     h.session.destroy(); check(h.session.getLatestObservation("guarded") == null)
   }
+  verify("checkSampleFreshness distinguishes fresh, superseded, and stale while suppressing unchanged reading onState chatter") {
+    val h = Harness(); h.start("guarded")
+    val statesBefore = h.states.size
+    h.frame(); check(h.samples.size == 1)
+    val statesAfterFirst = h.states.size
+    check(statesAfterFirst == statesBefore + 1)
+    h.clock.advance(20); h.frame(); check(h.samples.size == 2)
+    // Steady reading must not spam redundant unchanged onState events.
+    check(h.states.size == statesAfterFirst)
+    check(h.session.checkSampleFreshness(h.generation, 2) == "fresh")
+    check(h.session.checkSampleFreshness(h.generation, 1) == "superseded")
+    check(!h.session.isSampleFresh(h.generation, 1))
+    check(h.session.checkSampleFreshness(h.generation, 3) == "stale")
+    check(h.session.checkSampleFreshness(h.generation + 1, 2) == "stale")
+    // Past 150ms MAX_SAMPLE_AGE_MS, even superseded and current samples are strictly stale.
+    h.clock.time += 151L
+    check(h.session.checkSampleFreshness(h.generation, 2) == "stale")
+    check(h.session.checkSampleFreshness(h.generation, 1) == "stale")
+  }
   println("PASS: $cases G20 read-only input lifecycle cases")
 }

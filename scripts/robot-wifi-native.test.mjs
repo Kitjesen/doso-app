@@ -58,15 +58,22 @@ async function kotlinCompilerJars() {
 }
 
 function findExpoModulesCoreJar() {
-  const rel = 'node_modules/expo-modules-core/android/build/intermediates/compile_library_classes_jar/debug/bundleLibCompileToJarDebug/classes.jar';
-  const direct = path.join(root, rel);
-  if (existsSync(direct)) return direct;
+  const candidates = [
+    'node_modules/expo-modules-core/android/build/intermediates/compile_library_classes_jar/debug/bundleLibCompileToJarDebug/classes.jar',
+    'node_modules/expo-modules-core/android/build/intermediates/compile_library_classes_jar/release/bundleLibCompileToJarRelease/classes.jar',
+  ];
+  for (const rel of candidates) {
+    const direct = path.join(root, rel);
+    if (existsSync(direct)) return direct;
+  }
   const gitDir = spawnSync('git', ['rev-parse', '--git-common-dir'], { cwd: root, encoding: 'utf8', windowsHide: true });
   if (gitDir.status === 0 && gitDir.stdout.trim()) {
     const commonDir = path.resolve(root, gitDir.stdout.trim());
     const repoRoot = path.dirname(commonDir);
-    const fromMainRepo = path.join(repoRoot, 'doso-app', rel);
-    if (existsSync(fromMainRepo)) return fromMainRepo;
+    for (const rel of candidates) {
+      const fromMainRepo = path.join(repoRoot, 'doso-app', rel);
+      if (existsSync(fromMainRepo)) return fromMainRepo;
+    }
   }
   return null;
 }
@@ -186,6 +193,12 @@ test('Android RobotWifiModule compiles against real SDK/Expo and passes behavior
     runCommand(jarBin, ['xf', reactAar, 'classes.jar'], { cwd: reactDir });
     const sdkClasses = path.join(output, 'sdk-classes');
     await mkdir(sdkClasses);
+    let lifecycleJar;
+    try {
+      lifecycleJar = await cachedArtifact('androidx.lifecycle', 'lifecycle-common-jvm', '2.9.0');
+    } catch {
+      lifecycleJar = await cachedArtifact('androidx.lifecycle', 'lifecycle-common', '2.6.2');
+    }
     const sdkClasspath = [
       compiler[1],
       compiler[5],
@@ -193,7 +206,7 @@ test('Android RobotWifiModule compiles against real SDK/Expo and passes behavior
       androidJar,
       expoJar,
       path.join(reactDir, 'classes.jar'),
-      await cachedArtifact('androidx.lifecycle', 'lifecycle-common-jvm', '2.9.0'),
+      lifecycleJar,
     ].join(path.delimiter);
     runCommand(javaBin, [
       '-cp', compiler.join(path.delimiter),

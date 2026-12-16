@@ -48,10 +48,37 @@ vm.runInNewContext(ts.transpileModule(readFileSync(new URL('../src/features/cont
   setTimeout,
   clearTimeout,
 });
+const robotFaultDictionaryModule = { exports: {} };
+vm.runInNewContext(ts.transpileModule(readFileSync(new URL('../src/features/control/robotFaultDictionary.ts', import.meta.url), 'utf8'), {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+}).outputText, { module: robotFaultDictionaryModule, exports: robotFaultDictionaryModule.exports });
+const robotHotspotRulesModule = { exports: {} };
+vm.runInNewContext(ts.transpileModule(readFileSync(new URL('../src/features/robot-lifecycle/robotHotspotRules.ts', import.meta.url), 'utf8'), {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+}).outputText, { module: robotHotspotRulesModule, exports: robotHotspotRulesModule.exports });
+const robotControlReadinessModule = { exports: {} };
+vm.runInNewContext(ts.transpileModule(readFileSync(new URL('../src/features/control/robotControlReadiness.ts', import.meta.url), 'utf8'), {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+}).outputText, {
+  module: robotControlReadinessModule,
+  exports: robotControlReadinessModule.exports,
+  require(name) {
+    if (name === './controlOperations.ts' || name === './controlOperations') return operationsModule.exports;
+    if (name === './robotFaultDictionary.ts' || name === './robotFaultDictionary') return robotFaultDictionaryModule.exports;
+    throw new Error(`Unexpected robotControlReadiness dependency: ${name}`);
+  },
+});
 const controlHudModelModule = { exports: {} };
 vm.runInNewContext(ts.transpileModule(readFileSync(new URL('../src/components/controlHudModel.ts', import.meta.url), 'utf8'), {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
-}).outputText, { module: controlHudModelModule, exports: controlHudModelModule.exports });
+}).outputText, {
+  module: controlHudModelModule,
+  exports: controlHudModelModule.exports,
+  require(name) {
+    if (name === '../features/control/robotFaultDictionary') return robotFaultDictionaryModule.exports;
+    throw new Error(`Unexpected controlHudModel dependency: ${name}`);
+  },
+});
 const gestureAssetsStub = {
   gesturePreviews: new Proxy({}, {
     get: (_target, prop) => (typeof prop === 'string' ? { uri: `asset://gestures/${prop}.gif` } : undefined),
@@ -342,6 +369,8 @@ function mount({ dev = true, initialAppState = 'active', skipInitialLayout = fal
     '../components/ControlHudPanels': controlHudPanelsModule.exports,
     '../components/controlLandscapeHud': landscapeHudModule.exports,
     '../components/controlHudModel': controlHudModelModule.exports,
+    '../features/control/robotFaultDictionary': robotFaultDictionaryModule.exports,
+    '../features/robot-lifecycle/robotHotspotRules': robotHotspotRulesModule.exports,
     '../assets': gestureAssetsStub,
     '../components/RobotRecoveryControls': recoveryPanelModule.exports,
     '../features/control/robotRecovery': { beginRobotRecovery, presentRobotRecovery },
@@ -375,6 +404,7 @@ function mount({ dev = true, initialAppState = 'active', skipInitialLayout = fal
     '../theme': { useAppTheme: () => ({ colors, isDark: false }) },
     './controlLayout': layoutModule.exports,
     '../features/control/controlOperations': operationsModule.exports,
+    '../features/control/robotControlReadiness': robotControlReadinessModule.exports,
     '../services/brainstemIntegrationReadiness': {
       getBrainstemIntegrationReadiness: () => ({
         gates: [], readOnlyReady: false, controlReady: false,
@@ -574,6 +604,39 @@ function mount({ dev = true, initialAppState = 'active', skipInitialLayout = fal
       onEstop() { },
       resetEstop: async () => { },
       onManualTakeover() { },
+    },
+  };
+  dependencies['../features/control/useLingtuNavigation'] = {
+    useLingtuNavigation: () => overrides.lingtuNavigation ?? {
+      navStatus: null,
+      taskActive: false,
+      activePath: { points: [], localPoints: [], goal: null },
+      avoidSnapshot: null,
+      avoidanceCue: null,
+      speedPreset: 'normal',
+      previewTarget: null,
+      previewResult: null,
+      previewLoading: false,
+      noGoZones: [],
+      pois: [],
+      poisLoading: false,
+      busy: false,
+      relocalizing: false,
+      navError: null,
+      refreshMapAssets: async () => { },
+      clearPreview() { },
+      pickNavigationPoint: async () => null,
+      confirmGoToPreview: async () => false,
+      goToPoi: async () => false,
+      saveCurrentAsPoi: async () => false,
+      removePoi: async () => false,
+      pauseTask: async () => false,
+      resumeTask: async () => false,
+      cancelTask: async () => false,
+      setSpeedPreset: async () => false,
+      runGlobalRelocalize: async () => false,
+      submitManualInitialPose: async () => false,
+      emergencyStopNav: async () => false,
     },
   };
   dependencies['../components/LingtuModePanel'] = {
@@ -3073,7 +3136,9 @@ test('HUD status badges stay conditional and truthful across fault, cellular, ro
   screen.render();
   assert.ok(screen.find('control-hud-fault-panel'));
   assert.match(screen.copy, /异常列表/);
-  assert.match(screen.copy, /前左髋电机过温/);
+  assert.match(screen.copy, /电机过温保护/);
+  assert.match(screen.copy, /驱动过流/);
+  assert.match(screen.copy, /前左髋/);
   screen.find('control-hud-fault-panel-close').props.onPress();
   screen.render();
   assert.equal(screen.find('control-hud-fault-panel'), undefined);
@@ -4165,6 +4230,10 @@ test('proactive alert banner, physical auto-hide discs, unified openSettingsSign
     },
   });
   assert.ok(screen.find('control-hud-alert-clear'));
+  screen.find('control-hud-alert-clear').props.onPress();
+  screen.render();
+  assert.equal(cleared, 0, 'first tap on HUD alert clear arms 2-step confirmation');
+  assert.match(screen.copy, /确认清除/);
   screen.find('control-hud-alert-clear').props.onPress();
   screen.render();
   assert.equal(cleared, 1);
@@ -5518,8 +5587,10 @@ test('gestures, policy switches in stationary walking, clearMotorFault, and norm
   screen.advance(11_000);
   assert.equal(screen.find('control-operation-feedback'), undefined, 'standing into walking confirms without false 10s timeout');
 
-  // 4. clearMotorFault confirms when faultStatus becomes 'clear'.
+  // 4. clearMotorFault confirms when faultStatus becomes 'clear' (after 2-step confirmation).
   screen.render({ runtimeState: { ...baseRuntime, faultStatus: 'active', faultSummary: '电机告警' } });
+  screen.find('control-hud-alert-clear').props.onPress();
+  screen.render();
   screen.find('control-hud-alert-clear').props.onPress();
   await screen.settle();
   screen.render({ runtimeState: { ...baseRuntime, faultStatus: 'clear' } });
@@ -6817,4 +6888,2010 @@ test('landscape HUD displays active stairs Normal/High speed caps and pushes glo
   await screen.settle();
   assert.deepEqual(pushedModes.at(-1), ['high', 0.8], 'high mode confirmation must send current slider scale atomically');
   screen.unmount();
+});
+
+test('Astra Round-2 regressions: superseded STOP, no-STOP auto-restore block, fatal body-height/dropout latch, safe mixed-fault clear, and targeted clear completion', async () => {
+  // 1. Superseded STOP edge triggers E-Stop and resets motion gates so the next stick push cannot drive until re-neutral.
+  let listener = null;
+  let stopCalls = 0;
+  const driveCalls = [];
+  const g20Mock = {
+    state: {
+      available: true, reading: true, status: 'reading', calibrated: true, calibrating: false,
+      sample: { generation: 1, sequence: 1, configurationReady: true, requestStartedAtMonotonicMs: 10 },
+      buttons: { stop: { channel: 12, rest: 1050, pressed: 1950, tolerance: 72 } },
+      axes: { leftX: { channel: 3 }, leftY: { channel: 2 }, rightX: { channel: 0 }, rightY: { channel: 1 } },
+      message: null, vector: null, pressed: [],
+    },
+    start() {}, stop() {}, setLiveUiSync() {},
+    beginCalibration() {}, applyDefaultPreset() {}, learnAxis() {}, learnButton() {}, finishCalibration() {}, clearCalibration() {},
+    subscribe(fn) { listener = fn; return () => { listener = null; }; },
+    isFresh(_g, seq) { return seq !== 3; },
+    captureFence() { return 5; },
+  };
+  const baseRuntime = {
+    controlLink: 'connected',
+    controlAuthority: 'held',
+    controlOwner: 'this-device',
+    motorState: 'enabled',
+    posture: 'standing',
+    fsmState: 'standing',
+    faultStatus: 'clear',
+    policyCatalogStatus: 'synced',
+    currentPolicy: { id: 'stairs', label: '楼梯模式' },
+    joints: [{ id: '0', label: '右前髋', source: 'device', online: true, temperatureC: 38 }],
+  };
+  const bodyHeightModeCalls = [];
+  const bodyHeightSetCalls = [];
+  const clearFaultPayloads = [];
+  const screen = mount({
+    dev: false,
+    dimensions: { fontScale: 1, width: 960, height: 540 },
+    landscapeDocksExpanded: true,
+    connected: true,
+    autoSelectPhysical: true,
+    g20Controller: g20Mock,
+    canUseManualControl: true,
+    bodyHeight: { supported: true, available: true, active: false, minHeightM: 0.2, maxHeightM: 0.45, defaultHeightM: 0.32, currentHeightM: 0.32, targetHeightM: 0.32 },
+    onSetBodyHeightMode: async enabled => { bodyHeightModeCalls.push(enabled); },
+    onSetBodyHeight: async h => { bodyHeightSetCalls.push(h); },
+    productionInput: {
+      ready: true, touchReady: true,
+      onDrive: v => driveCalls.push(v),
+      onTurn: () => {},
+      onSticks: d => driveCalls.push(d),
+      onInterrupt: () => {},
+    },
+    runtimeState: baseRuntime,
+    operationReadiness: { stop: { ready: true }, clearMotorFault: { ready: true }, stand: { ready: true } },
+    operationCallbacks: {
+      stop: async () => { stopCalls += 1; },
+      clearMotorFault: async ids => { clearFaultPayloads.push(ids); },
+      stand: async () => {},
+    },
+  });
+  await screen.settle();
+  // Seed neutral frame (seq 2, fresh=true) -> physical sticks armed.
+  listener({
+    sample: { generation: 1, sequence: 2, configurationReady: true, requestStartedAtMonotonicMs: 20 },
+    frame: { vector: { leftX: 0, leftY: 0, rightX: 0, rightY: 0 }, pressed: [], neutral: true },
+  });
+  // Frame 3: superseded STOP press!
+  listener({
+    sample: { generation: 1, sequence: 3, configurationReady: true, requestStartedAtMonotonicMs: 30 },
+    frame: { vector: { leftX: 0, leftY: 0, rightX: 0, rightY: 0 }, pressed: ['stop'], neutral: false },
+    supersededStop: true,
+  });
+  assert.equal(stopCalls, 1, 'superseded STOP edge must trigger physical E-Stop');
+  // Frame 4: STOP released + stick pushed forward immediately without re-neutral -> MUST BE BLOCKED!
+  driveCalls.length = 0;
+  listener({
+    sample: { generation: 1, sequence: 4, configurationReady: true, requestStartedAtMonotonicMs: 40 },
+    frame: { vector: { leftX: 0, leftY: -0.9, rightX: 0, rightY: 0 }, pressed: [], neutral: false },
+  });
+  assert.equal(driveCalls.length, 0, 'stick motion right after superseded STOP must stay blocked until re-neutral');
+
+  // 2. Auto-restore physical path MUST refuse restoring physical mode if re-calibrated without a valid STOP button.
+  g20Mock.state = { ...g20Mock.state, calibrating: true, calibrated: false, buttons: {} };
+  screen.render({ g20Controller: { ...g20Mock } });
+  g20Mock.state = { ...g20Mock.state, calibrating: false, calibrated: true, buttons: {} };
+  screen.render({ g20Controller: { ...g20Mock } });
+  assert.equal(screen.find('control-hud-alert-banner'), undefined);
+  // Sticks must remain ignored because source dropped to touch and did NOT auto-restore physical without STOP.
+  driveCalls.length = 0;
+  listener({
+    sample: { generation: 1, sequence: 5, configurationReady: true, requestStartedAtMonotonicMs: 50 },
+    frame: { vector: { leftX: 0, leftY: 0, rightX: 0, rightY: 0 }, pressed: [], neutral: true },
+  });
+  listener({
+    sample: { generation: 1, sequence: 6, configurationReady: true, requestStartedAtMonotonicMs: 60 },
+    frame: { vector: { leftX: 0, leftY: -0.8, rightX: 0, rightY: 0 }, pressed: [], neutral: false },
+  });
+  assert.equal(driveCalls.length, 0, 'auto-restore without STOP must not re-enable physical stick forwarding');
+
+  // 3. Decoded fatal joint fault (0x08 with faultStatus='clear') blocks body-height and stays latched on motor telemetry dropout.
+  screen.render({
+    runtimeState: {
+      ...baseRuntime,
+      faultStatus: 'clear',
+      joints: [{ id: '0', label: '右前髋', source: 'device', online: true, fault: 'active', errors: [0x08], temperatureC: 40 }],
+    },
+  });
+  const heightToggle = screen.find('control-hud-body-height-toggle');
+  if (heightToggle) {
+    heightToggle.props.onPress();
+    screen.render();
+  }
+  assert.equal(bodyHeightModeCalls.length, 0, 'decoded fatal joint fault must block entering body-height mode');
+  // Transient motor telemetry dropout (joints: undefined) while still connected MUST preserve the fatal latch!
+  screen.render({
+    runtimeState: {
+      ...baseRuntime,
+      faultStatus: 'clear',
+      joints: undefined,
+    },
+  });
+  if (screen.find('control-hud-body-height-toggle')) {
+    screen.find('control-hud-body-height-toggle').props.onPress();
+    screen.render();
+  }
+  assert.equal(bodyHeightModeCalls.length, 0, 'transient motor telemetry dropout must not unlock a latched fatal joint fault');
+
+  // 4. Mixed fault (J0: 0x40 clearable + 70°C non-clearable warn + faultStatus='active') must NOT degrade to Clear-All.
+  screen.render({
+    runtimeState: {
+      ...baseRuntime,
+      faultStatus: 'active',
+      joints: [{ id: '0', label: '右前髋', source: 'device', online: true, fault: 'active', errors: [0x40], temperatureC: 70 }],
+    },
+  });
+  assert.equal(screen.find('control-hud-alert-clear'), undefined, 'blocked per-joint clear must NEVER degrade to Clear-All');
+
+  // 5. Targeted clear (J1: 0x40 with faultStatus='clear') sends [1] and does NOT falsely confirm while J1 still has 0x40.
+  screen.render({
+    runtimeState: {
+      ...baseRuntime,
+      faultStatus: 'clear',
+      joints: [
+        { id: '0', label: '右前髋', source: 'device', online: true, temperatureC: 40 },
+        { id: '1', label: '右前大', source: 'device', online: true, fault: 'active', errors: [0x40], temperatureC: 40 },
+      ],
+    },
+  });
+  assert.ok(screen.find('control-hud-alert-clear'));
+  screen.find('control-hud-alert-clear').props.onPress();
+  screen.render();
+  screen.find('control-hud-alert-clear').props.onPress();
+  await screen.settle();
+  assert.deepEqual([...clearFaultPayloads.at(-1)], [1], 'targeted clear must pass only clearable joint [1]');
+  // Still reporting 0x40 on J1 after 10s -> must NOT have prematurely confirmed!
+  screen.advance(10_500);
+  assert.match(screen.copy, /结果未确认/, 'targeted clear must not falsely confirm while J1 still reports 0x40');
+
+  // 6. Secondary fault replacement (A+B -> A+C) triggers a fresh alert haptic.
+  const hapticsBefore = screen.hapticCalls.filter(k => k === 'alert').length;
+  screen.render({
+    runtimeState: {
+      ...baseRuntime,
+      faultStatus: 'active',
+      joints: [
+        { id: '0', label: '右前髋', source: 'device', online: true, fault: 'active', errors: [0x01], temperatureC: 40 },
+        { id: '1', label: '右前大', source: 'device', online: true, fault: 'active', errors: [0x02], temperatureC: 40 },
+      ],
+    },
+  });
+  const hapticsAB = screen.hapticCalls.filter(k => k === 'alert').length;
+  assert.equal(hapticsAB, hapticsBefore + 1);
+  screen.render({
+    runtimeState: {
+      ...baseRuntime,
+      faultStatus: 'active',
+      joints: [
+        { id: '0', label: '右前髋', source: 'device', online: true, fault: 'active', errors: [0x01], temperatureC: 40 },
+        { id: '1', label: '右前大', source: 'device', online: true, fault: 'active', errors: [0x10], temperatureC: 40 },
+      ],
+    },
+  });
+  assert.equal(screen.hapticCalls.filter(k => k === 'alert').length, hapticsAB + 1, 'secondary fault replacement must fire a new alert haptic');
+  screen.unmount();
+});
+
+test('Astra Round-3 regressions: hook-fresh->screen-superseded STOP, press/release/press retry, unreachable STOP=3000, offline/partial/backfill fatal latch, recovery fatal block, clear-fault confirmation freeze, targeted clear proof, dismiss banner sync, settings 2-step clear, and pre-AppState native background restore', async () => {
+  const standardChannelSettings = Array.from({ length: 16 }, (_, channelIndex) => ({
+    channelIndex, index: channelIndex + 1, mapping: channelIndex + 1, min: 1050, middle: 1500, max: 1950, reverse: false,
+  }));
+  let listener = null;
+  let freshnessMode = 'fresh';
+  let stopCalls = 0;
+  let recoveryCommands = [];
+  const clearFaultPayloads = [];
+  const driveCalls = [];
+  let g20StartCalls = 0;
+  const g20Mock = {
+    state: {
+      status: 'reading', reading: true, available: true, calibrated: true, calibrating: false,
+      autoControllable: true, backgroundPaused: false,
+      sample: { configurationReady: true, channelSettings: standardChannelSettings },
+      axes: { leftX: { channel: 3, sign: 1, center: 1500, min: 1050, max: 1950 }, leftY: { channel: 2, sign: -1, center: 1500, min: 1050, max: 1950 }, rightX: { channel: 0, sign: 1, center: 1500, min: 1050, max: 1950 }, rightY: { channel: 1, sign: -1, center: 1500, min: 1050, max: 1950 } },
+      buttons: { stop: { channel: 12, rest: 1050, pressed: 1950, tolerance: 72 } },
+      vector: null, pressed: [], message: null, hasSavedCalibration: true,
+    },
+    start: () => { g20StartCalls += 1; },
+    stop: () => {},
+    observe: () => {},
+    setLiveUiSync: () => {},
+    subscribe: fn => { listener = fn; return () => { listener = null; }; },
+    isFresh: () => freshnessMode === 'fresh',
+    checkFreshness: () => freshnessMode,
+    captureFence: () => 10,
+  };
+  const baseRuntime = {
+    controlLink: 'connected',
+    controlAuthority: 'not-held',
+    controlOwner: 'none',
+    fsmState: 'standing',
+    posture: 'standing',
+    motorState: 'enabled',
+    faultStatus: 'clear',
+    policyCatalogStatus: 'synced',
+    currentPolicy: { id: 'flat', label: '平地' },
+    availablePolicies: [{ id: 'flat', label: '平地' }, { id: 'stairs', label: '楼梯' }],
+    joints: [
+      { id: '0', label: '右前髋', source: 'device', online: true, temperatureC: 40 },
+      { id: '1', label: '右前大', source: 'device', online: true, temperatureC: 40 },
+    ],
+  };
+  const readinessAll = {
+    stop: { ready: true }, stand: { ready: true }, sit: { ready: true },
+    enableMotor: { ready: true }, disableMotor: { ready: true },
+    clearMotorFault: { ready: true }, switchPolicy: { ready: true },
+    setZero: { ready: true }, playGesture: { ready: true },
+  };
+  const callbacks = {
+    stop: async () => { stopCalls += 1; },
+    stand: async () => {},
+    sit: async () => {},
+    enableMotor: async () => {},
+    disableMotor: async () => {},
+    clearMotorFault: async jointIds => { clearFaultPayloads.push(jointIds); },
+    switchPolicy: async () => {},
+    setZero: async () => {},
+    playGesture: async () => {},
+  };
+  let resolveEnterRecovery = null;
+  const screen = mount({
+    dimensions: { width: 960, height: 540, fontScale: 1 },
+    connected: true,
+    inputSource: 'physical',
+    autoSelectPhysical: true,
+    g20Controller: g20Mock,
+    operationTargetKey: 'target-r3',
+    faultDeviceKey: 'DOSO-THUNDER-1111',
+    runtimeState: baseRuntime,
+    operationReadiness: readinessAll,
+    operationCallbacks: callbacks,
+    recovery: {
+      status: {
+        service: 'ready', phase: 'absent', sessionSelected: false, modelConfigured: true,
+        enableSequenceVerified: true, stableStand: false, locomotionAvailable: true,
+        activeModeId: 'flat', reason: 'none', detail: '', heartbeatFresh: true, heartbeatError: null,
+      },
+      profile: {
+        available: ['flat', 'recovery'], current: 'flat', descriptions: [], currentDescription: '',
+        modeCapabilities: [
+          { id: 'flat', label: '平地', kind: 'locomotion', available: true, active: true, requiresGroundedAndIdle: false },
+          { id: 'recovery', label: '摔倒恢复', kind: 'recovery-action', available: true, active: false, requiresGroundedAndIdle: false },
+        ],
+      },
+      onCommand: async cmd => {
+        recoveryCommands.push(cmd);
+        if (cmd === 'enter') {
+          await new Promise(resolve => { resolveEnterRecovery = resolve; });
+        }
+        return {
+          service: 'ready', phase: cmd === 'enter' ? 'selected' : 'enabled', sessionSelected: true,
+          modelConfigured: true, enableSequenceVerified: true, stableStand: false, locomotionAvailable: true,
+          activeModeId: 'recovery', reason: 'none', detail: '', heartbeatFresh: true, heartbeatError: null,
+        };
+      },
+    },
+    productionInput: {
+      ready: true, touchReady: true,
+      onDrive: v => driveCalls.push(v), onTurn: () => {}, onInterrupt: () => {},
+      onSticks: d => driveCalls.push(d),
+    },
+  });
+  await screen.settle();
+
+  // 1. R3-P0-01: Frame 3 STOP pressed was fresh at hook (no supersededStop), then became superseded
+  // before ControlScreen ran -> MUST still trigger STOP! Then superseded release (seq 4) + seq 5 press -> 2nd STOP!
+  freshnessMode = 'superseded';
+  listener({
+    sample: { generation: 1, sequence: 3, configurationReady: true, requestStartedAtMonotonicMs: 20 },
+    frame: { vector: { leftX: 0, leftY: -0.9, rightX: 0, rightY: 0 }, pressed: ['stop'], neutral: false },
+  });
+  assert.equal(stopCalls, 1, 'R3-P0-01: hook-fresh -> screen-superseded STOP must still fire');
+  assert.equal(driveCalls.length, 0, 'superseded STOP must never forward stick motion');
+  listener({
+    sample: { generation: 1, sequence: 4, configurationReady: true, requestStartedAtMonotonicMs: 30 },
+    frame: { vector: { leftX: 0, leftY: 0, rightX: 0, rightY: 0 }, pressed: [], neutral: false },
+    supersededStop: true,
+  });
+  listener({
+    sample: { generation: 1, sequence: 5, configurationReady: true, requestStartedAtMonotonicMs: 40 },
+    frame: { vector: { leftX: 0, leftY: 0, rightX: 0, rightY: 0 }, pressed: ['stop'], neutral: false },
+    supersededStop: true,
+  });
+  assert.equal(stopCalls, 2, 'R3-P0-01: superseded release (seq 4) must re-arm retry STOP (seq 5)');
+  freshnessMode = 'fresh';
+
+  // 2. R3-P1-10: Native backgroundPaused fires BEFORE RN appActive becomes false -> switches to touch
+  // while preserving physical auto-restore on resume!
+  let reportedSource = 'physical';
+  screen.render({ onInputSourceChange: next => { reportedSource = next; } });
+  g20Mock.state = { ...g20Mock.state, status: 'stopped', reading: false, backgroundPaused: true };
+  screen.render({ g20Controller: { ...g20Mock }, inputSource: undefined, onInputSourceChange: next => { reportedSource = next; } });
+  assert.equal(reportedSource, 'touch', 'backgroundPaused must temporarily switch source to touch');
+  screen.background('background');
+  screen.background('active');
+  assert.ok(g20StartCalls >= 1, 'R3-P1-10: returning to foreground after native pre-AppState background must restart G20');
+  g20Mock.state = { ...g20Mock.state, status: 'reading', reading: true, backgroundPaused: false };
+  screen.render({ g20Controller: { ...g20Mock }, inputSource: undefined, onInputSourceChange: next => { reportedSource = next; } });
+  assert.equal(reportedSource, 'physical', 'R3-P1-10: physical mode must auto-restore after native pre-AppState background');
+
+  // 3. R3-P0-02: Unreachable STOP button (pressed=3000 > channel max=1950) refuses auto-switch into physical mode.
+  const unreachableScreen = mount({
+    dimensions: { width: 960, height: 540, fontScale: 1 },
+    connected: true,
+    autoSelectPhysical: true,
+    g20Controller: {
+      ...g20Mock,
+      state: {
+        ...g20Mock.state,
+        autoControllable: undefined,
+        buttons: { stop: { channel: 12, rest: 1050, pressed: 3000, tolerance: 72 } },
+      },
+    },
+    onInputSourceChange: next => { unreachableSource = next; },
+    runtimeState: baseRuntime,
+    operationReadiness: readinessAll,
+    operationCallbacks: callbacks,
+  });
+  let unreachableSource = 'touch';
+  await unreachableScreen.settle();
+  assert.equal(unreachableSource, 'touch', 'R3-P0-02: unreachable STOP pressed=3000 must block physical auto-select');
+  unreachableScreen.unmount();
+
+  // 4. R3-P0-03 & R3-P0-04: Offline J1 with 0x08 latches fatal across partial telemetry ([J0 only]) and
+  // identity backfill during empty dropout, AND blocks recovery begin AND aborts mid-sequence recovery!
+  const fallenRuntime = {
+    ...baseRuntime,
+    fsmState: 'grounded',
+    posture: 'sitting',
+    motorState: 'disabled',
+    faultStatus: 'clear',
+    joints: [
+      { id: '0', label: '右前髋', source: 'device', online: true, temperatureC: 40 },
+      { id: '1', label: '右前大', source: 'device', online: false, fault: 'active', errors: [0x08], temperatureC: 40 },
+    ],
+  };
+  screen.render({ runtimeState: fallenRuntime, faultDeviceKey: 'DOSO-THUNDER-1111' });
+  const recoverBtnFatal = screen.find('control-hud-posture-recover');
+  assert.equal(recoverBtnFatal?.props?.disabled, true, 'R3-P0-04: decoded fatal fault on offline J1 must disable recovery begin');
+  recoverBtnFatal?.props?.onPress?.();
+  await screen.settle();
+  assert.equal(recoveryCommands.length, 0, 'R3-P0-04: recovery must not send enter/enable/start while fatal fault is active');
+  // Partial telemetry reporting only healthy J0 + subsequent identity backfill during empty dropout keeps fatal latched!
+  screen.render({
+    runtimeState: { ...fallenRuntime, joints: [{ id: '0', label: '右前髋', source: 'device', online: true, temperatureC: 40 }] },
+    faultDeviceKey: 'DOSO-THUNDER-1111',
+  });
+  screen.render({
+    runtimeState: { ...fallenRuntime, joints: [] },
+    faultDeviceKey: 'robot-a-confirmed',
+  });
+  assert.equal(screen.find('control-hud-posture-recover')?.props?.disabled, true, 'R3-P0-03: partial telemetry + identity backfill must NOT unlock J1 fatal latch');
+  // Explicitly bring J1 back online & error-free -> unlocks cleanly!
+  screen.render({
+    runtimeState: {
+      ...fallenRuntime,
+      joints: [
+        { id: '0', label: '右前髋', source: 'device', online: true, fault: 'clear', errors: [], temperatureC: 40 },
+        { id: '1', label: '右前大', source: 'device', online: true, fault: 'clear', errors: [], temperatureC: 40 },
+      ],
+    },
+    faultDeviceKey: 'robot-a-confirmed',
+  });
+  assert.equal(screen.find('control-hud-posture-recover')?.props?.disabled, false);
+  // Start recovery while healthy -> mid-sequence fatal arrives before `enter` finishes -> MUST abort before `enable`!
+  screen.find('control-hud-posture-recover').props.onPress();
+  screen.render();
+  screen.render({ runtimeState: fallenRuntime, faultDeviceKey: 'robot-a-confirmed' });
+  resolveEnterRecovery?.();
+  await screen.settle();
+  assert.deepEqual(recoveryCommands, ['enter'], 'R3-P0-04: mid-sequence fatal fault must abort recovery before enable/start');
+
+  // Clear fatal by bringing J1 back online & explicitly healthy first, then inject clearable 0x02.
+  screen.render({
+    runtimeState: {
+      ...baseRuntime,
+      faultStatus: 'clear',
+      joints: [
+        { id: '0', label: '右前髋', source: 'device', online: true, fault: 'clear', errors: [], temperatureC: 40 },
+        { id: '1', label: '右前大', source: 'device', online: true, fault: 'clear', errors: [], temperatureC: 40 },
+      ],
+    },
+    faultDeviceKey: 'robot-a-confirmed',
+  });
+  screen.render({
+    runtimeState: {
+      ...baseRuntime,
+      faultStatus: 'active',
+      joints: [
+        { id: '0', label: '右前髋', source: 'device', online: true, fault: 'clear', errors: [], temperatureC: 40 },
+        { id: '1', label: '右前大', source: 'device', online: true, fault: 'active', errors: [0x02], temperatureC: 40 },
+      ],
+    },
+    faultDeviceKey: 'robot-a-confirmed',
+  });
+
+  // 5. R3-P0-05: 1st tap arms targeted [1]; motor telemetry dropout before 2nd tap auto-resets confirmation
+  // and NEVER dispatches Clear-All (`undefined`).
+  const clearBtn1 = screen.find('control-hud-alert-clear');
+  assert.ok(clearBtn1);
+  clearBtn1.props.onPress(); // 1st tap -> confirming for [1]
+  screen.render();
+  screen.render({
+    runtimeState: { ...baseRuntime, faultStatus: 'active', joints: [] },
+    faultDeviceKey: 'robot-a-confirmed',
+  });
+  const afterDropoutClear = screen.find('control-hud-alert-clear');
+  afterDropoutClear?.props?.onPress?.(); // Must only start a new confirmation or be blocked, NEVER immediately dispatch Clear-All!
+  await screen.settle();
+  assert.equal(clearFaultPayloads.length, 0, 'R3-P0-05: dropout between 1st and 2nd clear tap must reset confirmation and never degrade to Clear-All');
+
+  // Non-clearable fault (0x04 overtemp) followed by empty motor dropout MUST keep clearFaultAllowed=false!
+  screen.render({
+    runtimeState: {
+      ...baseRuntime,
+      faultStatus: 'active',
+      joints: [{ id: '1', label: '右前大', source: 'device', online: true, fault: 'active', errors: [0x04], temperatureC: 80 }],
+    },
+    faultDeviceKey: 'robot-a-confirmed',
+  });
+  screen.render({
+    runtimeState: { ...baseRuntime, faultStatus: 'active', joints: [] },
+    faultDeviceKey: 'robot-a-confirmed',
+  });
+  assert.equal(screen.find('control-hud-alert-clear'), undefined, 'R3-P0-05: non-clearable joint fault followed by motor dropout must never enable Clear-All');
+
+  // 6. R3-P1-11: Targeted clearMotorFault([1]) rejects pre-clear, missing J1, offline J1, escalated J1,
+  // and confirms ONLY when a fresh post-clear motor snapshot shows J1 online & error-free.
+  screen.advance(5_100); // expire prior recovery error toast cleanly
+  const j1ClearableJoints = [
+    { id: '0', label: '右前髋', source: 'device', online: true, temperatureC: 40 },
+    { id: '1', label: '右前大', source: 'device', online: true, fault: 'active', errors: [0x02], temperatureC: 40 },
+  ];
+  screen.render({
+    runtimeState: { ...baseRuntime, faultStatus: 'clear', joints: j1ClearableJoints },
+    faultDeviceKey: 'robot-a-confirmed',
+  });
+  screen.find('control-hud-alert-clear').props.onPress();
+  screen.render();
+  screen.find('control-hud-alert-clear').props.onPress();
+  await screen.settle();
+  assert.deepEqual([...clearFaultPayloads.at(-1)], [1]);
+  // Missing J1 (partial telemetry), offline J1, and escalated J1 (0x04) must ALL fail to confirm!
+  screen.render({
+    runtimeState: { ...baseRuntime, faultStatus: 'clear', joints: [{ id: '0', label: '右前髋', source: 'device', online: true, temperatureC: 40 }] },
+    faultDeviceKey: 'robot-a-confirmed',
+  });
+  screen.render({
+    runtimeState: {
+      ...baseRuntime,
+      faultStatus: 'clear',
+      joints: [
+        { id: '0', label: '右前髋', source: 'device', online: true, temperatureC: 40 },
+        { id: '1', label: '右前大', source: 'device', online: false, temperatureC: 40 },
+      ],
+    },
+    faultDeviceKey: 'robot-a-confirmed',
+  });
+  screen.render({
+    runtimeState: {
+      ...baseRuntime,
+      faultStatus: 'clear',
+      joints: [
+        { id: '0', label: '右前髋', source: 'device', online: true, temperatureC: 40 },
+        { id: '1', label: '右前大', source: 'device', online: true, fault: 'active', errors: [0x04], temperatureC: 80 },
+      ],
+    },
+    faultDeviceKey: 'robot-a-confirmed',
+  });
+  screen.advance(10_500);
+  assert.match(screen.copy, /结果未确认/, 'R3-P1-11: missing/offline/escalated J1 must NOT confirm targeted clear');
+
+  // Now dispatch targeted clear again and supply a FRESH online healthy J1 snapshot -> confirms cleanly (no 10s timeout)!
+  screen.render({
+    runtimeState: {
+      ...baseRuntime,
+      faultStatus: 'clear',
+      joints: [
+        { id: '0', label: '右前髋', source: 'device', online: true, temperatureC: 40 },
+        { id: '1', label: '右前大', source: 'device', online: true, fault: 'active', errors: [0x02], temperatureC: 40 },
+      ],
+    },
+    faultDeviceKey: 'robot-a-confirmed',
+  });
+  screen.find('control-hud-alert-clear').props.onPress();
+  screen.render();
+  screen.find('control-hud-alert-clear').props.onPress();
+  await screen.settle();
+  screen.render({
+    runtimeState: {
+      ...baseRuntime,
+      faultStatus: 'clear',
+      joints: [
+        { id: '0', label: '右前髋', source: 'device', online: true, fault: 'clear', errors: [], temperatureC: 40 },
+        { id: '1', label: '右前大', source: 'device', online: true, fault: 'clear', errors: [], temperatureC: 40 },
+      ],
+    },
+    faultDeviceKey: 'robot-a-confirmed',
+  });
+  screen.advance(10_500);
+  assert.doesNotMatch(screen.copy, /结果未确认/, 'R3-P1-11: fresh online healthy J1 snapshot must confirm targeted clear and cancel 10s timeout');
+
+  // 7. R3-P2-01 & R3-P2-02: Closing FaultListPanel dismisses under effectiveFaultDeviceKey and mutes HUD alert banner!
+  screen.render({
+    runtimeState: {
+      ...baseRuntime,
+      faultStatus: 'active',
+      joints: [{ id: '1', label: '右前大', source: 'device', online: true, fault: 'active', errors: [0x02], temperatureC: 40 }],
+    },
+    faultDeviceKey: 'robot-a-confirmed',
+  });
+  assert.ok(screen.find('control-hud-alert-banner'), 'active undismissed fault shows HUD alert banner');
+  screen.find('control-hud-fault-badge').props.onPress(); // opens FaultListPanel
+  screen.render();
+  screen.find('control-hud-fault-badge').props.onPress(); // closes FaultListPanel -> calls dismissAll(aggregatedHudFaults, effectiveFaultDeviceKey)
+  screen.render();
+  assert.equal(screen.find('control-hud-alert-banner'), undefined, 'R3-P2-01/02: closing FaultListPanel must mute HUD alert banner under effectiveFaultDeviceKey');
+
+  // 8. R3-P2-03: Maintenance Settings clearMotorFault chip uses 2-step target-bound confirmation!
+  const beforeSettingsClear = clearFaultPayloads.length;
+  screen.find('control-hud-settings').props.onPress();
+  screen.render();
+  screen.find('control-settings-tab-机器狗维护')?.props?.onPress?.();
+  screen.render();
+  const settingsClear = screen.find('control-settings-clear-fault');
+  assert.ok(settingsClear);
+  settingsClear.props.onPress(); // 1st tap -> arms confirmation, does NOT dispatch yet!
+  screen.render();
+  assert.equal(clearFaultPayloads.length, beforeSettingsClear, 'R3-P2-03: 1st tap in Maintenance Settings must only arm confirmation');
+  screen.find('control-settings-clear-fault').props.onPress(); // 2nd tap -> dispatches targeted [1]!
+  await screen.settle();
+  assert.equal(clearFaultPayloads.length, beforeSettingsClear + 1);
+  assert.deepEqual([...clearFaultPayloads.at(-1)], [1]);
+  screen.unmount();
+});
+
+test('Astra Round-4 regressions: 1500ms stale controlLink preserves fatal latch, J31 major/generic and epoch change block Clear-All/reuse, ambiguous frame keeps G20 STOP gate enabled, targeted clear rejects device-B/unknown/pre-dispatch, overtemp dismiss hides banner, and portrait recovery exit disables under fatal', async () => {
+  const clearFaultPayloads = [];
+  const recoveryCalls = [];
+  let stopCalls = 0;
+  let clearFaultResolver = null;
+  let g20Subscriber = null;
+  const g20Controller = {
+    state: {
+      available: true, status: 'reading', reading: true, calibrated: true, calibrating: false,
+      autoControllable: true, backgroundPaused: false, message: null,
+      sample: {
+        requestId: 'r4', generation: 1, sequence: 1, receivedAtMonotonicMs: 100, requestStartedAtMonotonicMs: 100,
+        channels: Array(16).fill(1500),
+        channelSettings: Array.from({ length: 16 }, (_, channelIndex) => ({
+          channelIndex, index: channelIndex + 1, mapping: channelIndex + 1, min: 1050, middle: 1500, max: 1950, reverse: false,
+        })),
+        controlMode: 'USA', configurationReady: true,
+      },
+      axes: { leftX: { channel: 0, min: 1050, center: 1500, max: 1950, sign: 1 } },
+      buttons: { stop: { channel: 12, rest: 1050, pressed: 1950, tolerance: 72 } },
+    },
+    isFresh: () => true,
+    checkFreshness: () => 'fresh',
+    captureFence: () => 50,
+    subscribe(cb) { g20Subscriber = cb; return () => { g20Subscriber = null; }; },
+    start() {}, observe() {}, stop() {}, setLiveUiSync() {},
+  };
+  const baseRuntime = {
+    controlLink: 'connected', controlAuthority: 'not-held', controlOwner: 'none',
+    posture: 'standing', fsmState: 'standing', motorState: 'enabled', faultStatus: 'clear',
+    policyCatalogStatus: 'synced', currentPolicy: { id: 'flat', label: '平地' },
+    availablePolicies: [{ id: 'flat', label: '平地' }, { id: 'stairs', label: '楼梯' }],
+    joints: [
+      { id: '0', label: '右前髋', source: 'device', online: true, fault: 'clear', temperatureC: 40 },
+      { id: '1', label: '右前大', source: 'device', online: true, fault: 'clear', temperatureC: 40 },
+    ],
+  };
+  const readyRecovery = {
+    status: {
+      service: 'ready', phase: 'absent', sessionSelected: false,
+      modelConfigured: true, enableSequenceVerified: true, stableStand: false,
+      locomotionAvailable: false, activeModeId: null, reason: 'none', detail: null,
+      heartbeatFresh: false, heartbeatError: null,
+    },
+    profile: {
+      current: 'flat', available: ['flat'], descriptions: ['flat'], currentDescription: 'flat',
+      modeCapabilities: [{ id: 'recovery', kind: 'recovery-action', label: '摔倒恢复', available: true, availability: 'available', unavailableReason: '' }],
+    },
+    onCommand: async cmd => {
+      recoveryCalls.push(cmd);
+      return {
+        service: 'ready', phase: cmd === 'cancel' ? 'absent' : 'running', sessionSelected: cmd !== 'cancel',
+        modelConfigured: true, enableSequenceVerified: true, stableStand: false,
+        locomotionAvailable: false, activeModeId: cmd === 'cancel' ? null : 'recovery', reason: 'none', detail: null,
+        heartbeatFresh: cmd !== 'cancel', heartbeatError: null,
+      };
+    },
+  };
+  const screen = mount({
+    dimensions: { width: 960, height: 540, fontScale: 1 },
+    connected: true,
+    inputSource: 'physical',
+    canUseManualControl: true,
+    autoSelectPhysical: true,
+    g20Controller,
+    operationTargetKey: 'target-epoch-1',
+    faultDeviceKey: 'robot-a',
+    runtimeState: baseRuntime,
+    recovery: readyRecovery,
+    operationReadiness: {
+      stop: { ready: true }, clearMotorFault: { ready: true }, stand: { ready: true },
+    },
+    operationCallbacks: {
+      stop: async () => { stopCalls += 1; },
+      clearMotorFault: ids => {
+        clearFaultPayloads.push(ids);
+        if (clearFaultResolver) {
+          return new Promise(resolve => {
+            const r = clearFaultResolver;
+            clearFaultResolver = null;
+            r(resolve);
+          });
+        }
+        return Promise.resolve();
+      },
+      stand: async () => {},
+    },
+  });
+
+  // 1. R4-P0-02: Same open connection (`connected: true`) suffers 1500ms staleness (`controlLink: 'disconnected'`)
+  // during motor dropout -> refreshes with healthy J0 only -> J1 fatal latch MUST STAY LOCKED!
+  screen.render({
+    connected: true,
+    runtimeState: {
+      ...baseRuntime,
+      joints: [
+        { id: '0', label: '右前髋', source: 'device', online: true, fault: 'clear', temperatureC: 40 },
+        { id: '1', label: '右前大', source: 'device', online: true, fault: 'active', errors: [0x08], temperatureC: 40 },
+      ],
+    },
+  });
+  screen.render({ connected: true, runtimeState: { ...baseRuntime, controlLink: 'disconnected', joints: undefined } });
+  screen.render({
+    connected: true,
+    runtimeState: {
+      ...baseRuntime,
+      controlLink: 'connected',
+      joints: [{ id: '0', label: '右前髋', source: 'device', online: true, fault: 'clear', temperatureC: 40 }],
+    },
+  });
+  const recoverBtn = screen.find('control-hud-posture-recover');
+  assert.equal(recoverBtn.props.disabled, true, 'R4-P0-02: 1500ms stale controlLink must NOT unlock J1 fatal latch on same connected session');
+  recoverBtn.props.onPress();
+  await screen.settle();
+  assert.deepEqual(recoveryCalls, []);
+
+  // Unlock J1 cleanly so subsequent tests start fresh.
+  screen.render({ connected: true, runtimeState: baseRuntime });
+
+  // 2. R4-P0-03: J31 major (0x40) + active, J31 generic fault -> dropout, and connection epoch change!
+  screen.render({
+    runtimeState: {
+      ...baseRuntime,
+      faultStatus: 'active',
+      joints: [{ id: '31', label: 'J31', source: 'device', online: true, fault: 'active', errors: [0x40], temperatureC: 40 }],
+    },
+  });
+  assert.equal(screen.find('control-hud-alert-clear'), undefined, 'R4-P0-03: J31 major 0x40 + faultStatus=active must NOT expose Clear-All');
+
+  screen.render({
+    runtimeState: {
+      ...baseRuntime,
+      faultStatus: 'active',
+      joints: [{ id: '31', label: 'J31', source: 'device', online: true, fault: 'active', errors: [], temperatureC: 40 }],
+    },
+  });
+  screen.render({ runtimeState: { ...baseRuntime, faultStatus: 'active', joints: undefined } });
+  assert.equal(screen.find('control-hud-alert-clear'), undefined, 'R4-P0-03: J31 generic fault followed by dropout must NOT expose Clear-All');
+
+  // Switch epoch cleanly and verify 1st-tap clear confirmation invalidates on epoch change even for same faultDeviceKey!
+  screen.render({
+    operationTargetKey: 'target-epoch-2',
+    faultDeviceKey: 'robot-a',
+    runtimeState: {
+      ...baseRuntime,
+      faultStatus: 'clear',
+      joints: [
+        { id: '0', label: '右前髋', source: 'device', online: true, fault: 'clear', temperatureC: 40 },
+        { id: '1', label: '右前大', source: 'device', online: true, fault: 'active', errors: [0x02], temperatureC: 40 },
+      ],
+    },
+  });
+  const clearsBeforeEpoch = clearFaultPayloads.length;
+  screen.find('control-hud-alert-clear').props.onPress(); // 1st tap on epoch-2
+  screen.render({ operationTargetKey: 'target-epoch-3', faultDeviceKey: 'robot-a' }); // epoch changes while same robot-a!
+  screen.find('control-hud-alert-clear').props.onPress(); // must arm epoch-3, NOT dispatch epoch-2!
+  await screen.settle();
+  assert.equal(clearFaultPayloads.length, clearsBeforeEpoch, 'R4-P0-03: connection epoch change must revoke 1st-tap clear confirmation');
+
+  // 3. R4-P0-04 ③: Ambiguous non-stop button frame (`sample` present, `frame: null`) keeps STOP gate armed!
+  screen.render({ operationTargetKey: 'target-epoch-3', faultDeviceKey: 'robot-a', runtimeState: baseRuntime });
+  const stopBeforeAmbig = stopCalls;
+  const sampleAt = seq => ({
+    ...g20Controller.state.sample, sequence: seq, receivedAtMonotonicMs: 100 + seq * 20, requestStartedAtMonotonicMs: 100 + seq * 20,
+  });
+  g20Subscriber({ sample: sampleAt(10), frame: null }); // ambiguous non-stop button frame (no re-render!)
+  g20Subscriber({ sample: sampleAt(11), frame: { vector: { leftX: 0, leftY: 0, rightX: 0, rightY: 0 }, pressed: ['stop'], neutral: false } });
+  assert.equal(stopCalls, stopBeforeAmbig + 1, 'R4-P0-04 ③: ambiguous button frame must keep g20StopGate enabled for immediate STOP');
+  g20Subscriber({ sample: sampleAt(12), frame: null }); // ambiguous release (no re-render!)
+  g20Subscriber({ sample: sampleAt(13), frame: { vector: { leftX: 0, leftY: 0, rightX: 0, rightY: 0 }, pressed: ['stop'], neutral: false } });
+  assert.equal(stopCalls, stopBeforeAmbig + 2, 'R4-P0-04 ③: press -> ambiguous release -> press must fire 2nd STOP');
+
+  // 4. R4-P1-11: Targeted clearMotorFault([1]) rejects fault='unknown' and Device B healthy snapshot!
+  const j1Overcurrent = {
+    ...baseRuntime,
+    faultStatus: 'clear',
+    joints: [
+      { id: '0', label: '右前髋', source: 'device', online: true, fault: 'clear', temperatureC: 40 },
+      { id: '1', label: '右前大', source: 'device', online: true, fault: 'active', errors: [0x02], temperatureC: 40 },
+    ],
+  };
+  screen.render({ operationTargetKey: 'target-epoch-4', faultDeviceKey: 'robot-a', runtimeState: j1Overcurrent });
+  screen.find('control-hud-alert-clear').props.onPress();
+  screen.render();
+  screen.find('control-hud-alert-clear').props.onPress();
+  await screen.settle();
+  // Supply J1 with fault='unknown' -> MUST NOT confirm!
+  screen.render({
+    operationTargetKey: 'target-epoch-4',
+    faultDeviceKey: 'robot-a',
+    runtimeState: {
+      ...baseRuntime,
+      faultStatus: 'clear',
+      joints: [
+        { id: '0', label: '右前髋', source: 'device', online: true, fault: 'clear', temperatureC: 40 },
+        { id: '1', label: '右前大', source: 'device', online: true, fault: 'unknown', errors: [], temperatureC: 40 },
+      ],
+    },
+  });
+  // Supply healthy J1 from DIFFERENT device 'robot-b' -> MUST NOT confirm robot-a's clear!
+  screen.render({
+    operationTargetKey: 'target-epoch-4',
+    faultDeviceKey: 'robot-b',
+    runtimeState: {
+      ...baseRuntime,
+      faultStatus: 'clear',
+      joints: [
+        { id: '0', label: '右前髋', source: 'device', online: true, fault: 'clear', temperatureC: 40 },
+        { id: '1', label: '右前大', source: 'device', online: true, fault: 'clear', errors: [], temperatureC: 40 },
+      ],
+    },
+  });
+  screen.advance(10_500);
+  assert.match(screen.copy, /结果未确认/, 'R4-P1-11: fault=unknown and Device-B healthy snapshots must NOT confirm targeted clear');
+
+  // 5. R4-P2-01: 80°C overtemp fault (and mixed normal+80°C) dismissed via FaultListPanel mutes HUD banner!
+  screen.render({
+    operationTargetKey: 'target-epoch-5',
+    faultDeviceKey: 'robot-a',
+    runtimeState: {
+      ...baseRuntime,
+      faultStatus: 'clear',
+      joints: [
+        { id: '0', label: '右前髋', source: 'device', online: true, fault: 'clear', temperatureC: 40 },
+        { id: '1', label: '右前大', source: 'device', online: true, fault: 'clear', errors: [], temperatureC: 80 },
+      ],
+    },
+  });
+  assert.ok(screen.find('control-hud-alert-banner'), '80°C overtemp shows HUD banner before dismiss');
+  assert.ok(screen.find('control-hud-fault-badge'), '80°C overtemp shows fault badge');
+  screen.find('control-hud-fault-badge').props.onPress(); // open FaultListPanel
+  screen.render();
+  screen.find('control-hud-fault-badge').props.onPress(); // close FaultListPanel -> dismisses overtemp
+  screen.render();
+  assert.equal(screen.find('control-hud-alert-banner'), undefined, 'R4-P2-01: dismissed 80°C overtemp must NOT re-spawn HUD alert banner');
+  assert.ok(screen.find('control-hud-fault-badge'), 'fault badge stays visible while overtemp persists');
+
+  // 6. R4-P2-05: Portrait recovery exit button MUST be disabled (and auto-exit suppressed) under fatal motor fault,
+  //    using REAL `service='ready'` & `kind='recovery-action'`, while in-progress recovery cancel remains clickable!
+  const callsBeforeFatalStable = recoveryCalls.length;
+  screen.render({
+    stageDimensions: { width: 412, height: 915 },
+    operationTargetKey: 'target-epoch-6',
+    faultDeviceKey: 'robot-a',
+    recovery: {
+      status: {
+        ...readyRecovery.status,
+        phase: 'stable-stand', sessionSelected: true, stableStand: true, locomotionAvailable: true,
+        activeModeId: 'recovery', heartbeatFresh: true,
+      },
+      profile: readyRecovery.profile,
+      onCommand: readyRecovery.onCommand,
+    },
+    runtimeState: {
+      ...baseRuntime,
+      recoveryMode: { status: 'available', selected: true },
+      joints: [
+        { id: '0', label: '右前髋', source: 'device', online: true, fault: 'active', errors: [0x08], temperatureC: 40 },
+      ],
+    },
+  });
+  await screen.settle();
+  const portraitRecoveryFatal = screen.find('control-terrain-mode-recovery');
+  assert.ok(portraitRecoveryFatal, 'portrait recovery button must render');
+  assert.equal(portraitRecoveryFatal.props.disabled, true, 'R4-P2-05: portrait recovery exit must be disabled under fatal fault');
+  portraitRecoveryFatal.props.onPress?.();
+  await screen.settle();
+  assert.equal(recoveryCalls.length, callsBeforeFatalStable, 'fatal portrait recovery exit must suppress auto-exit and dispatch 0 commands');
+  // Once fatal fault clears on J0, stable-stand recovery exit becomes enabled / auto-exits cleanly!
+  screen.render({
+    stageDimensions: { width: 412, height: 915 },
+    operationTargetKey: 'target-epoch-6',
+    faultDeviceKey: 'robot-a',
+    runtimeState: {
+      ...baseRuntime,
+      recoveryMode: { status: 'available', selected: true },
+      joints: [
+        { id: '0', label: '右前髋', source: 'device', online: true, fault: 'clear', errors: [], temperatureC: 40 },
+      ],
+    },
+  });
+  await screen.settle();
+  assert.equal(recoveryCalls.at(-1), 'exit', 'healthy stable-stand portrait recovery must permit exit');
+  // In-progress recovery (phase='running') under fatal fault MUST still allow cancel!
+  screen.render({
+    stageDimensions: { width: 412, height: 915 },
+    operationTargetKey: 'target-epoch-6',
+    faultDeviceKey: 'robot-a',
+    recovery: {
+      status: {
+        ...readyRecovery.status,
+        phase: 'running', sessionSelected: true, stableStand: false, locomotionAvailable: false,
+        activeModeId: 'recovery', heartbeatFresh: true,
+      },
+      profile: readyRecovery.profile,
+      onCommand: readyRecovery.onCommand,
+    },
+    runtimeState: {
+      ...baseRuntime,
+      recoveryMode: { status: 'available', selected: true },
+      joints: [
+        { id: '0', label: '右前髋', source: 'device', online: true, fault: 'active', errors: [0x08], temperatureC: 40 },
+      ],
+    },
+  });
+  const portraitRecoveryCancel = screen.find('control-terrain-mode-recovery');
+  assert.equal(portraitRecoveryCancel.props.disabled, false, 'in-progress recovery cancel must remain clickable under fatal fault');
+  portraitRecoveryCancel.props.onPress?.();
+  await screen.settle();
+  assert.equal(recoveryCalls.at(-1), 'cancel', 'in-progress recovery under fatal fault must dispatch cancel');
+  screen.unmount();
+});
+
+test('Astra Round-5 real ControlScreen + BrainstemControlSession integration: readDone J31 Clear-All block, fault=unknown latch persistence, pre-transport healthy snapshot rejection, and observedAt/seq dedup', async () => {
+  let clock = 1000;
+  let currentStatus = {
+    fsmKind: 'grounded', transition: 'none', motorOutputEnabled: false,
+    owner: 'none', criticalMotorFault: true, grpcLeaseActive: false, readyForWalk: false,
+  };
+  const currentProfile = {
+    current: 'flat', available: ['flat', 'stairs'], descriptions: ['平地', '楼梯'], currentDescription: '平地',
+    activeModeId: 'flat',
+    modeCapabilities: [
+      { id: 'flat', kind: 'locomotion', label: '平地', available: true, availability: 'available', unavailableReason: '' },
+      { id: 'recovery', kind: 'recovery-action', label: '摔倒恢复', available: true, availability: 'available', unavailableReason: '' },
+    ],
+  };
+  let releaseRead = null;
+  const dispatchedActions = [];
+  const transport = {
+    async open() {
+      return {
+        sessionId: 's-r5', transport: 'grpc-mtls', mutualTlsVerified: true,
+        leaseActive: false, principalVerified: false, leaseOwnerMatched: false,
+        status: { ...currentStatus }, profile: currentProfile,
+      };
+    },
+    async read() {
+      if (releaseRead) {
+        return await new Promise(resolve => {
+          const done = releaseRead;
+          releaseRead = null;
+          done(() => resolve({ status: { ...currentStatus }, profile: currentProfile, leaseActive: false, principalVerified: false }));
+        });
+      }
+      return { status: { ...currentStatus }, profile: currentProfile, leaseActive: false, principalVerified: false };
+    },
+    async action(_id, act, _profile, joints) {
+      dispatchedActions.push([act, joints ?? null]);
+      return { status: { ...currentStatus }, profile: currentProfile, leaseActive: false, principalVerified: true };
+    },
+    async acquire() { return { status: { ...currentStatus }, profile: currentProfile, leaseActive: true, principalVerified: true, leaseOwnerMatched: true, sequence: 1 }; },
+    async input() { return { status: { ...currentStatus }, profile: currentProfile, leaseActive: true, principalVerified: true, leaseOwnerMatched: true, sequence: 2 }; },
+    async interrupt() { return { status: { ...currentStatus }, profile: currentProfile, leaseActive: false, principalVerified: true, leaseOwnerMatched: false }; },
+    async close() {},
+  };
+
+  const session = new BrainstemControlSession(transport, () => true, () => clock);
+  await session.connect({ host: '192.168.50.1', port: 13145, clientIdentityAlias: 'r5' }, 'r5');
+  const recoveryCalls = [];
+  const readyRecovery = {
+    status: {
+      service: 'ready', phase: 'absent', sessionSelected: false,
+      modelConfigured: true, enableSequenceVerified: true, stableStand: false,
+      locomotionAvailable: false, activeModeId: null, reason: 'none', detail: null,
+      heartbeatFresh: false, heartbeatError: null,
+    },
+    profile: currentProfile,
+    onCommand: async cmd => {
+      recoveryCalls.push(cmd);
+      return { ...readyRecovery.status, phase: 'running', sessionSelected: true, heartbeatFresh: true };
+    },
+  };
+  const makeRuntime = (joints, extras = {}) => ({
+    ...session.runtimeState,
+    faultStatus: extras.faultStatus ?? 'active',
+    joints,
+    ...extras,
+  });
+
+  const screen = mount({
+    dimensions: { width: 960, height: 540, fontScale: 1 },
+    connected: true,
+    operationTargetKey: 'r5-target-1',
+    faultDeviceKey: 'robot-a',
+    runtimeState: makeRuntime(undefined, { faultStatus: 'active' }),
+    recovery: readyRecovery,
+    operationReadiness: session.operationReadiness,
+    operationCallbacks: {
+      stop: () => session.emergencyStop(),
+      clearMotorFault: (jointIds, opts) => session.action('clear-motor-fault', undefined, jointIds, opts),
+    },
+  });
+
+  try {
+    // 1. R5-P0-02: Generic Clear-All confirmed while session.refresh() is hung -> J31 0x40 arrives during readDone -> 0 transport calls!
+    let finishPendingRead = null;
+    releaseRead = fn => { finishPendingRead = fn; };
+    const pendingRefresh = session.refresh();
+    assert.equal(typeof finishPendingRead, 'function');
+    // Double-tap clear on generic fault (Clear-All)
+    screen.find('control-hud-alert-clear').props.onPress();
+    screen.render();
+    screen.find('control-hud-alert-clear').props.onPress();
+    assert.equal(dispatchedActions.length, 0, 'clear command must wait behind active readDone');
+    // Inject J31 0x40 before readDone resolves!
+    screen.render({
+      runtimeState: makeRuntime([
+        { id: '31', label: 'J31', source: 'device', online: true, fault: 'active', errors: [0x40], temperatureC: 40, updatedAt: '2026-12-14T00:00:01Z' },
+      ], { faultStatus: 'active', motorTelemetryObservedAt: '2026-12-14T00:00:01Z', motorTelemetrySeq: 1 }),
+    });
+    finishPendingRead();
+    await pendingRefresh;
+    await screen.settle();
+    assert.deepEqual(dispatchedActions, [], 'R5-P0-02: Clear-All queued during readDone must NOT dispatch once J31 0x40 arrives');
+
+    // 2. R5-P0-03: Fatal J1 0x08 -> J1 fault='unknown' keeps recovery disabled (0 calls); only fault='clear' unlocks!
+    currentStatus = { ...currentStatus, criticalMotorFault: false };
+    await session.refresh();
+    screen.render({
+      operationTargetKey: 'r5-target-2',
+      faultDeviceKey: 'robot-a',
+      runtimeState: makeRuntime([
+        { id: '0', label: '右前髋', source: 'device', online: true, fault: 'clear', errors: [], temperatureC: 40, updatedAt: '2026-12-14T00:00:02Z' },
+        { id: '1', label: '右前大', source: 'device', online: true, fault: 'active', errors: [0x08], temperatureC: 40, updatedAt: '2026-12-14T00:00:02Z' },
+      ], { faultStatus: 'clear', motorTelemetryObservedAt: '2026-12-14T00:00:02Z', motorTelemetrySeq: 2 }),
+      operationReadiness: session.operationReadiness,
+    });
+    assert.equal(screen.find('control-hud-posture-recover').props.disabled, true);
+    // J1 transitions to online=true, statusCode=3, errors=[], fault='unknown' -> MUST STAY DISABLED!
+    screen.render({
+      runtimeState: makeRuntime([
+        { id: '0', label: '右前髋', source: 'device', online: true, fault: 'clear', errors: [], temperatureC: 40, updatedAt: '2026-12-14T00:00:03Z' },
+        { id: '1', label: '右前大', source: 'device', online: true, statusCode: 3, fault: 'unknown', errors: [], temperatureC: 40, updatedAt: '2026-12-14T00:00:03Z' },
+      ], { faultStatus: 'clear', motorTelemetryObservedAt: '2026-12-14T00:00:03Z', motorTelemetrySeq: 3 }),
+    });
+    assert.equal(screen.find('control-hud-posture-recover').props.disabled, true, 'R5-P0-03: J1 fault=unknown must NOT unlock fatal latch');
+    screen.find('control-hud-posture-recover').props.onPress?.();
+    await screen.settle();
+    assert.deepEqual(recoveryCalls, [], 'R5-P0-03: recovery must remain blocked while J1 is unknown');
+    // J1 transitions to explicit fault='clear' -> unlocks cleanly!
+    screen.render({
+      runtimeState: makeRuntime([
+        { id: '0', label: '右前髋', source: 'device', online: true, fault: 'clear', errors: [], temperatureC: 40, updatedAt: '2026-12-14T00:00:04Z' },
+        { id: '1', label: '右前大', source: 'device', online: true, statusCode: 0, fault: 'clear', errors: [], temperatureC: 40, updatedAt: '2026-12-14T00:00:04Z' },
+      ], { faultStatus: 'clear', motorTelemetryObservedAt: '2026-12-14T00:00:04Z', motorTelemetrySeq: 4 }),
+    });
+    assert.equal(screen.find('control-hud-posture-recover').props.disabled, false, 'explicit fault=clear must unlock recovery');
+
+    // 3. R5-P1-03: Targeted clearMotorFault([1]) queued behind readDone:
+    //    - A healthy J1 frame arriving BEFORE transport.action dispatches must NOT confirm!
+    //    - Remapping the same joints array with the same motorTelemetrySeq/ObservedAt must NOT confirm!
+    //    - Only a genuinely new post-transport sample (motorTelemetrySeq=7) confirms!
+    screen.render({
+      operationTargetKey: 'r5-target-3',
+      faultDeviceKey: 'robot-a',
+      runtimeState: makeRuntime([
+        { id: '0', label: '右前髋', source: 'device', online: true, fault: 'clear', errors: [], temperatureC: 40, updatedAt: '2026-12-14T00:00:05Z' },
+        { id: '1', label: '右前大', source: 'device', online: true, fault: 'active', errors: [0x02], temperatureC: 40, updatedAt: '2026-12-14T00:00:05Z' },
+      ], { faultStatus: 'clear', motorTelemetryObservedAt: '2026-12-14T00:00:05Z', motorTelemetrySeq: 5 }),
+      operationReadiness: session.operationReadiness,
+    });
+    let finishReadForClear = null;
+    releaseRead = fn => { finishReadForClear = fn; };
+    const pendingRead2 = session.refresh();
+    screen.find('control-hud-alert-clear').props.onPress();
+    screen.render();
+    screen.find('control-hud-alert-clear').props.onPress();
+    assert.equal(dispatchedActions.length, 0, 'targeted clear must still be queued behind readDone');
+    // Healthy J1 snapshot arrives BEFORE transport.action is dispatched (motorTelemetrySeq=6)!
+    const preTransportHealthyJoints = [
+      { id: '0', label: '右前髋', source: 'device', online: true, fault: 'clear', errors: [], temperatureC: 40, updatedAt: '2026-12-14T00:00:06Z' },
+      { id: '1', label: '右前大', source: 'device', online: true, fault: 'clear', errors: [], temperatureC: 40, updatedAt: '2026-12-14T00:00:06Z' },
+    ];
+    // Wait: keep J1 fault active until transport dispatches vs test pre-transport healthy?
+    // Notice: if J1 became healthy before transport, authorizeBeforeDispatch rejects stale clear (even safer!)
+    // What if J1 stays active until right before onBeforeDispatch OR we test via a custom transport hook where a healthy frame arrives right BEFORE onBeforeDispatch?
+    // Let's test BOTH! First: release readDone while J1 still has 0x02 so transport.action([1]) DOES dispatch,
+    // and verify that a remapped array with the SAME seq=5 (even if mutated in a remapped render? No, same seq=5) does NOT confirm,
+    // AND ALSO test a pre-transport healthy snapshot when clearFault is still authorized!
+    finishReadForClear();
+    await pendingRead2;
+    await screen.settle();
+    assert.deepEqual(
+      dispatchedActions.map(([a, j]) => [a, j ? Array.from(j) : null]),
+      [['clear-motor-fault', [1]]],
+      'targeted clear [1] must dispatch after readDone',
+    );
+    // Re-render with a BRAND-NEW joints array reference carrying the SAME motorTelemetrySeq=5 (simulating useBrainstemTelemetry remap without a new hardware poll)!
+    screen.render({
+      runtimeState: makeRuntime(
+        preTransportHealthyJoints.map(j => ({ ...j, updatedAt: '2026-12-14T00:00:05Z' })),
+        { faultStatus: 'clear', motorTelemetryObservedAt: '2026-12-14T00:00:05Z', motorTelemetrySeq: 5 },
+      ),
+    });
+    screen.advance(10_500);
+    assert.match(screen.copy, /结果未确认/, 'R5-P1-03: remapped joints array with unchanged motorTelemetrySeq must NOT falsely confirm');
+
+    // Also test exact Codex R5-P1-03 sequence: hang readDone, double-tap Clear J1, deliver J1 healthy frame
+    // BEFORE transport.action runs -> MUST NOT enter completed and must NOT send stale clear over transport!
+    const dispatchedBeforePreHealthy = dispatchedActions.length;
+    screen.render({
+      operationTargetKey: 'r5-target-3b',
+      faultDeviceKey: 'robot-a',
+      runtimeState: makeRuntime([
+        { id: '0', label: '右前髋', source: 'device', online: true, fault: 'clear', errors: [], temperatureC: 40, updatedAt: '2026-12-14T00:00:06aZ' },
+        { id: '1', label: '右前大', source: 'device', online: true, fault: 'active', errors: [0x02], temperatureC: 40, updatedAt: '2026-12-14T00:00:06aZ' },
+      ], { faultStatus: 'clear', motorTelemetryObservedAt: '2026-12-14T00:00:06aZ', motorTelemetrySeq: 60 }),
+      operationReadiness: session.operationReadiness,
+    });
+    let finishRead3b = null;
+    releaseRead = fn => { finishRead3b = fn; };
+    const pendingRead3b = session.refresh();
+    screen.find('control-hud-alert-clear').props.onPress();
+    screen.render();
+    screen.find('control-hud-alert-clear').props.onPress();
+    // Pre-transport healthy J1 arrives while still queued behind readDone!
+    screen.render({
+      runtimeState: makeRuntime([
+        { id: '0', label: '右前髋', source: 'device', online: true, fault: 'clear', errors: [], temperatureC: 40, updatedAt: '2026-12-14T00:00:06bZ' },
+        { id: '1', label: '右前大', source: 'device', online: true, fault: 'clear', errors: [], temperatureC: 40, updatedAt: '2026-12-14T00:00:06bZ' },
+      ], { faultStatus: 'clear', motorTelemetryObservedAt: '2026-12-14T00:00:06bZ', motorTelemetrySeq: 61 }),
+    });
+    finishRead3b();
+    await pendingRead3b;
+    await screen.settle();
+    assert.equal(dispatchedActions.length, dispatchedBeforePreHealthy, 'R5-P1-03: pre-transport healthy frame during readDone must NOT falsely confirm or dispatch stale clear');
+    assert.doesNotMatch(screen.copy, /设备状态已确认/);
+
+    // Now test a genuine post-transport healthy sample (motorTelemetrySeq=7 -> seq=8) -> confirms cleanly!
+    screen.render({
+      operationTargetKey: 'r5-target-4',
+      faultDeviceKey: 'robot-a',
+      runtimeState: makeRuntime([
+        { id: '0', label: '右前髋', source: 'device', online: true, fault: 'clear', errors: [], temperatureC: 40, updatedAt: '2026-12-14T00:00:07Z' },
+        { id: '1', label: '右前大', source: 'device', online: true, fault: 'active', errors: [0x02], temperatureC: 40, updatedAt: '2026-12-14T00:00:07Z' },
+      ], { faultStatus: 'clear', motorTelemetryObservedAt: '2026-12-14T00:00:07Z', motorTelemetrySeq: 7 }),
+      operationReadiness: session.operationReadiness,
+    });
+    screen.find('control-hud-alert-clear').props.onPress();
+    screen.render();
+    screen.find('control-hud-alert-clear').props.onPress();
+    await screen.settle();
+    screen.render({
+      runtimeState: makeRuntime([
+        { id: '0', label: '右前髋', source: 'device', online: true, fault: 'clear', errors: [], temperatureC: 40, updatedAt: '2026-12-14T00:00:08Z' },
+        { id: '1', label: '右前大', source: 'device', online: true, fault: 'clear', errors: [], temperatureC: 40, updatedAt: '2026-12-14T00:00:08Z' },
+      ], { faultStatus: 'clear', motorTelemetryObservedAt: '2026-12-14T00:00:08Z', motorTelemetrySeq: 8 }),
+    });
+    screen.advance(10_500);
+    assert.doesNotMatch(screen.copy, /结果未确认/, 'post-transport healthy sample with incremented motorTelemetrySeq must confirm cleanly');
+  } finally {
+    screen.unmount();
+    session.dispose();
+  }
+});
+
+test('R6-P0-01 / R6-P0-03 (B,C) / R6-P1-01 / R6-P1-02 / R6-P2-02: pre-commit synchronous latch blocks all queued commands with ZERO React render, mid-readDone clearMotorFault does not self-reject, same-render E-Stop double-click dispatches twice, yunzhuo walking never confirms stop, and pre-dispatch/regressed/malformed motor telemetry cannot confirm targeted clear', async () => {
+  const { BrainstemControlSession } = await import('../src/features/control/brainstemControlSession.ts');
+  const { JointFaultLatch } = await import('../src/features/control/robotFaultDictionary.ts');
+
+  let clock = 1000;
+  let currentStatus = {
+    fsmKind: 'standing', transition: 'none', motorOutputEnabled: true,
+    owner: 'none', criticalMotorFault: true, grpcLeaseActive: false, readyForWalk: true,
+  };
+  const currentProfile = {
+    current: 'flat_v1', available: ['flat_v1'], descriptions: [''], currentDescription: '', activeModeId: 'flat',
+    modeCapabilities: [
+      { id: 'flat', kind: 'locomotion', available: true, availability: 'available', label: '平地', unavailableReason: '', profileId: 'flat_v1' },
+      { id: 'recovery', kind: 'recovery-action', available: true, availability: 'available', label: '摔倒恢复', unavailableReason: '', profileId: '' },
+    ],
+  };
+  let releaseRead = null;
+  const dispatched = [];
+  const stopWire = [];
+  let stopResponseStatus = null;
+  const transport = {
+    async open() {
+      return {
+        sessionId: 's-r6', transport: 'grpc-mtls', mutualTlsVerified: true,
+        leaseActive: false, principalVerified: false, leaseOwnerMatched: false,
+        status: { ...currentStatus }, profile: currentProfile,
+      };
+    },
+    async read() {
+      if (releaseRead) {
+        return await new Promise(resolve => {
+          const done = releaseRead;
+          releaseRead = null;
+          done(() => resolve({ status: { ...currentStatus }, profile: currentProfile, leaseActive: false, principalVerified: false }));
+        });
+      }
+      return { status: { ...currentStatus }, profile: currentProfile, leaseActive: false, principalVerified: false };
+    },
+    async action(_id, act, _profile, joints) {
+      dispatched.push(['action', act, joints ? Array.from(joints) : null]);
+      return { status: { ...currentStatus }, profile: currentProfile, leaseActive: false, principalVerified: true };
+    },
+    async acquire() {
+      dispatched.push(['acquire']);
+      return { status: { ...currentStatus, owner: 'grpc', grpcLeaseActive: true }, profile: currentProfile, leaseActive: true, principalVerified: true, leaseOwnerMatched: true, sequence: 1 };
+    },
+    async setSpeedMode(_id, mode) {
+      dispatched.push(['speed', mode]);
+      return { status: { ...currentStatus }, profile: currentProfile, leaseActive: false, principalVerified: true, speedMode: mode, speedScale: 1, serverScaleSupported: true };
+    },
+    async input() { return { status: { ...currentStatus }, profile: currentProfile, leaseActive: true, principalVerified: true, leaseOwnerMatched: true, sequence: 2 }; },
+    async interrupt() { return { status: { ...currentStatus }, profile: currentProfile, leaseActive: false, principalVerified: true, leaseOwnerMatched: false }; },
+    async emergencyStop(id) {
+      stopWire.push(id);
+      const nextSt = stopResponseStatus ?? { ...currentStatus, fsmKind: 'damping', motorOutputEnabled: false, owner: 'none', grpcLeaseActive: false };
+      return { status: nextSt, profile: currentProfile, leaseActive: false, principalVerified: true, leaseOwnerMatched: false };
+    },
+    async recoveryCommand(_id, cmd) {
+      dispatched.push(['recovery', cmd]);
+      return { service: 'ready', phase: 'selected', sessionSelected: true, modelConfigured: true, enableSequenceVerified: true, stableStand: false, locomotionAvailable: false, activeModeId: null, reason: 'none', detail: null, heartbeatFresh: true, heartbeatError: null };
+    },
+    async close() {},
+  };
+
+  const session = new BrainstemControlSession(transport, () => true, () => clock);
+  await session.connect({ host: '192.168.50.1', port: 13145, clientIdentityAlias: 'r6' }, 'r6');
+
+  const latch = new JointFaultLatch();
+  latch.syncSession(true, { baseKey: 'r6-precommit', deviceIdentity: 'robot-a', isAliasOrEmpty: false });
+  let liveMotorState = { startSeq: 1, commitSeq: 1, eventSeq: 1, motorObservedAt: '2026-12-14T00:00:01.000Z', joints: undefined };
+  session.setExternalFatalMotorFaultGate(() => latch.snapshot().hasFatal);
+  session.setExternalClearFaultGate((jointIds) => {
+    const snap = latch.snapshot();
+    if (!jointIds || jointIds.length === 0) return !snap.hasFatal && !snap.hasNonClearable;
+    const blocked = new Set([...snap.fatalJointIds, ...snap.nonClearableJointIds]);
+    return jointIds.every(id => Number.isInteger(id) && id >= 0 && id <= 15 && !blocked.has(String(id)));
+  });
+
+  const makeRuntime = (joints, extras = {}) => ({
+    ...session.runtimeState,
+    faultStatus: extras.faultStatus ?? 'active',
+    joints,
+    ...extras,
+  });
+
+  const screen = mount({
+    dimensions: { width: 960, height: 540, fontScale: 1 },
+    landscapeDocksExpanded: true,
+    connected: true,
+    operationTargetKey: 'r6-precommit',
+    faultDeviceKey: 'robot-a',
+    jointFaultLatch: latch,
+    getLiveMotorTelemetryState: () => liveMotorState,
+    runtimeState: makeRuntime(undefined, { faultStatus: 'active' }),
+    operationReadiness: session.operationReadiness,
+    operationCallbacks: {
+      stop: () => session.emergencyStop(),
+      stand: () => session.action('stand-up'),
+      clearMotorFault: (jointIds, opts) => session.action('clear-motor-fault', undefined, jointIds, opts),
+    },
+  });
+
+  try {
+    // 1. R6-P0-01: Pre-commit synchronous onMotorSnapshot injects J31 0x40 + J1 0x08 WITHOUT React re-rendering ->
+    //    queued Clear-All, acquire, setSpeedMode('high'), stand-up, AND recovery MUST ALL dispatch 0 calls!
+    let finishRead = null;
+    releaseRead = fn => { finishRead = fn; };
+    const pendingRefresh = session.refresh();
+    screen.find('control-hud-alert-clear').props.onPress();
+    screen.render();
+    screen.find('control-hud-alert-clear').props.onPress();
+    const acqP = session.acquire();
+    const recP = session.recoveryCommand('enter').catch(() => 'blocked');
+    // Synchronous onMotorSnapshot updates latch & liveMotorState BEFORE React commits! (NO screen.render()!)
+    const preCommitFatalJoints = [
+      { id: '31', label: 'J31', source: 'device', online: true, fault: 'active', errors: [0x40], temperatureC: 40, updatedAt: '2026-12-14T00:00:02.000Z' },
+      { id: '1', label: '右前大', source: 'device', online: true, fault: 'active', errors: [0x08], temperatureC: 40, updatedAt: '2026-12-14T00:00:02.000Z' },
+    ];
+    liveMotorState = { startSeq: 2, commitSeq: 2, eventSeq: 2, motorObservedAt: '2026-12-14T00:00:02.000Z', joints: preCommitFatalJoints };
+    latch.observe(preCommitFatalJoints, 2);
+    // Release readDone BEFORE React commits!
+    finishRead();
+    await pendingRefresh;
+    await acqP;
+    assert.equal(await recP, 'blocked');
+    await screen.settle();
+    assert.deepEqual(dispatched, [], 'R6-P0-01: synchronous pre-commit latch MUST block Clear-All, acquire, and recovery with 0 wire calls');
+
+    // 2. R6-P1-01: Queued Clear-All AND targeted clear [1] MUST NOT self-reject when React renders operationInFlight='clearMotorFault' mid-readDone!
+    latch.syncSession(true, { baseKey: 'r6-p1-01', deviceIdentity: 'robot-a', isAliasOrEmpty: false });
+    liveMotorState = { startSeq: 1, commitSeq: 1, eventSeq: 1, motorObservedAt: '2026-12-14T00:00:10.000Z', joints: undefined };
+    screen.render({
+      operationTargetKey: 'r6-p1-01',
+      runtimeState: makeRuntime(undefined, { faultStatus: 'active' }),
+      operationReadiness: session.operationReadiness,
+    });
+    let finishMidRenderRead = null;
+    releaseRead = fn => { finishMidRenderRead = fn; };
+    const midReadP = session.refresh();
+    screen.find('control-hud-alert-clear').props.onPress();
+    screen.render();
+    screen.find('control-hud-alert-clear').props.onPress();
+    // Force real React re-render while operationInFlight === 'clearMotorFault' is active behind readDone!
+    screen.render();
+    finishMidRenderRead();
+    await midReadP;
+    await screen.settle();
+    assert.deepEqual(dispatched, [['action', 'clear-motor-fault', null]], 'R6-P1-01: mid-readDone render with operationInFlight=clearMotorFault must NOT self-reject Clear-All');
+
+    // 3. R6-P1-02 & R6-P2-02: Targeted clear [1] MUST reject:
+    //    (a) in-flight pre-dispatch motor read (startSeq === dispatchedStartSeq)
+    //    (b) regressed motorTelemetrySeq (5 -> 4)
+    //    (c) advanced seq (5 -> 6) with EARLIER motorTelemetryObservedAt
+    //    (d) malformed errors: undefined, [0], [-1], [1.5]
+    //    and confirm ONLY on genuinely post-dispatch startSeq > dispatchedStartSeq, seq > dispatchedCommitSeq, observedAt >= dispatchedObservedAt, errors: []!
+    dispatched.length = 0;
+    currentStatus = { ...currentStatus, criticalMotorFault: false };
+    await session.refresh();
+    const faultyJ1 = [
+      { id: '0', label: '右前髋', source: 'device', online: true, fault: 'clear', errors: [], temperatureC: 40, updatedAt: '2026-12-14T00:00:20.000Z' },
+      { id: '1', label: '右前大', source: 'device', online: true, fault: 'active', errors: [0x02], temperatureC: 40, updatedAt: '2026-12-14T00:00:20.000Z' },
+    ];
+    latch.syncSession(true, { baseKey: 'r6-p1-02', deviceIdentity: 'robot-a', isAliasOrEmpty: false });
+    latch.observe(faultyJ1, 5);
+    // Simulate a second GetMotorStatus ALREADY IN FLIGHT (startSeq=6, commitSeq=5) BEFORE ClearMotorFault dispatches!
+    liveMotorState = { startSeq: 6, commitSeq: 5, eventSeq: 5, motorObservedAt: '2026-12-14T00:00:20.000Z', joints: faultyJ1 };
+    screen.render({
+      operationTargetKey: 'r6-p1-02',
+      runtimeState: makeRuntime(faultyJ1, { faultStatus: 'clear', motorTelemetryStartSeq: 5, motorTelemetrySeq: 5, motorTelemetryObservedAt: '2026-12-14T00:00:20.000Z' }),
+      operationReadiness: session.operationReadiness,
+    });
+    screen.find('control-hud-alert-clear').props.onPress();
+    screen.render();
+    screen.find('control-hud-alert-clear').props.onPress();
+    await screen.settle();
+    assert.deepEqual(dispatched, [['action', 'clear-motor-fault', [1]]]);
+
+    const healthyJ1 = (errors, updatedAt) => [
+      { id: '0', label: '右前髋', source: 'device', online: true, fault: 'clear', errors: [], temperatureC: 40, updatedAt },
+      { id: '1', label: '右前大', source: 'device', online: true, fault: 'clear', errors, temperatureC: 40, updatedAt },
+    ];
+    // (a) Pre-dispatch in-flight motor read (startSeq=6 === dispatchedStartSeq=6) finishes healthy -> MUST NOT confirm!
+    screen.render({
+      runtimeState: makeRuntime(healthyJ1([], '2026-12-14T00:00:21.000Z'), {
+        faultStatus: 'clear', motorTelemetryStartSeq: 6, motorTelemetrySeq: 6, motorTelemetryObservedAt: '2026-12-14T00:00:21.000Z',
+      }),
+    });
+    // (b) Regressed seq=4 -> MUST NOT confirm!
+    screen.render({
+      runtimeState: makeRuntime(healthyJ1([], '2026-12-14T00:00:22.000Z'), {
+        faultStatus: 'clear', motorTelemetryStartSeq: 7, motorTelemetrySeq: 4, motorTelemetryObservedAt: '2026-12-14T00:00:22.000Z',
+      }),
+    });
+    // (c) Earlier observedAt with higher seq -> MUST NOT confirm!
+    screen.render({
+      runtimeState: makeRuntime(healthyJ1([], '2026-12-14T00:00:19.000Z'), {
+        faultStatus: 'clear', motorTelemetryStartSeq: 8, motorTelemetrySeq: 8, motorTelemetryObservedAt: '2026-12-14T00:00:19.000Z',
+      }),
+    });
+    // (d) Malformed errors on post-dispatch seq=9 -> MUST NOT confirm!
+    for (const [idx, badErrs] of [undefined, [0], [-1], [1.5]].entries()) {
+      screen.render({
+        runtimeState: makeRuntime(healthyJ1(badErrs, `2026-12-14T00:00:2${3 + idx}.000Z`), {
+          faultStatus: 'clear', motorTelemetryStartSeq: 9 + idx, motorTelemetrySeq: 9 + idx, motorTelemetryObservedAt: `2026-12-14T00:00:2${3 + idx}.000Z`,
+        }),
+      });
+    }
+    screen.advance(10_500);
+    assert.match(screen.copy, /结果未确认/, 'R6-P1-02 / R6-P2-02: pre-dispatch startSeq, regressed seq, earlier timestamp, and malformed errors must ALL fail to confirm targeted clear');
+
+    // 4. R6-P0-03 Variant B: HUD same-render E-Stop double-click dispatches TWICE without re-rendering!
+    stopWire.length = 0;
+    stopResponseStatus = { fsmKind: 'damping', transition: 'none', motorOutputEnabled: false, owner: 'none', criticalMotorFault: false, grpcLeaseActive: false, readyForWalk: false };
+    screen.render({
+      operationTargetKey: 'r6-p0-03b',
+      runtimeState: makeRuntime(undefined, { faultStatus: 'clear', controlAuthority: 'not-held', controlOwner: 'none', fsmState: 'standing', motorState: 'enabled' }),
+      operationReadiness: session.operationReadiness,
+    });
+    const stopBtn = screen.find('control-hud-stop') ?? screen.find('control-action-stop');
+    assert.ok(stopBtn, 'HUD stop button must exist');
+    // Call the EXACT SAME render handler twice synchronously without re-rendering!
+    stopBtn.props.onPress();
+    stopBtn.props.onPress();
+    await screen.settle();
+    assert.deepEqual(stopWire, ['s-r6', 's-r6'], 'R6-P0-03 B: same-render HUD E-Stop double-click must dispatch both stops');
+
+    // 5. R6-P0-03 Variant C: Held local lease + stop leaving yunzhuo walking MUST NOT mark stop completed!
+    screen.render({
+      operationTargetKey: 'r6-p0-03c',
+      runtimeState: {
+        controlLink: 'connected', controlAuthority: 'held', controlOwner: 'this-device',
+        fsmState: 'walking', motorState: 'enabled', posture: 'unknown', faultStatus: 'clear',
+      },
+      operationCallbacks: {
+        stop: async () => {},
+      },
+    });
+    const stopBtnC = screen.find('control-hud-stop') ?? screen.find('control-action-stop');
+    stopBtnC.props.onPress();
+    await screen.settle();
+    screen.render({
+      runtimeState: {
+        controlLink: 'connected', controlAuthority: 'not-held', controlOwner: 'robot-remote',
+        fsmState: 'walking', motorState: 'enabled', posture: 'unknown', faultStatus: 'clear',
+      },
+    });
+    screen.advance(10_500);
+    assert.match(screen.copy, /结果未确认/, 'R6-P0-03 C: held local lease released while yunzhuo is still walking must NOT confirm stop');
+
+    // 6. R7-P0-05: Contradictory { walking/transitioning + motorState='disabled' } MUST NEVER confirm HUD stop!
+    for (const badFsm of ['walking', 'transitioning']) {
+      screen.render({
+        operationTargetKey: `r7-p0-05-${badFsm}`,
+        runtimeState: {
+          controlLink: 'connected', controlAuthority: 'held', controlOwner: 'this-device',
+          fsmState: badFsm, motorState: 'enabled', posture: 'unknown', faultStatus: 'clear',
+        },
+        operationCallbacks: { stop: async () => {} },
+      });
+      const btn = screen.find('control-hud-stop') ?? screen.find('control-action-stop');
+      btn.props.onPress();
+      await screen.settle();
+      screen.render({
+        runtimeState: {
+          controlLink: 'connected', controlAuthority: 'not-held', controlOwner: 'robot-remote',
+          fsmState: badFsm, motorState: 'disabled', posture: 'unknown', faultStatus: 'clear',
+        },
+      });
+      screen.advance(10_500);
+      assert.match(screen.copy, /结果未确认/, `R7-P0-05: contradictory ${badFsm}+disabled must NOT confirm HUD stop`);
+    }
+
+    // 7. R7-P1-01: Pre-commit targeted clearMotorFault([1]) queued behind readDone MUST reject when liveMotor
+    //    (with ZERO React commit) shows (a) J1 healed, (b) fault moved to J2, (c) J1 dropped/offline, (d) only J31 fault!
+    for (const [label, mutatedJoints] of [
+      ['healed', [
+        { id: '0', label: '右前髋', source: 'device', online: true, fault: 'clear', errors: [], temperatureC: 40 },
+        { id: '1', label: '右前大', source: 'device', online: true, fault: 'clear', errors: [], temperatureC: 40 },
+      ]],
+      ['moved-to-j2', [
+        { id: '0', label: '右前髋', source: 'device', online: true, fault: 'clear', errors: [], temperatureC: 40 },
+        { id: '1', label: '右前大', source: 'device', online: true, fault: 'clear', errors: [], temperatureC: 40 },
+        { id: '2', label: '右前小', source: 'device', online: true, fault: 'active', errors: [0x02], temperatureC: 40 },
+      ]],
+      ['dropped-j1', [
+        { id: '0', label: '右前髋', source: 'device', online: true, fault: 'clear', errors: [], temperatureC: 40 },
+      ]],
+      ['only-j31', [
+        { id: '0', label: '右前髋', source: 'device', online: true, fault: 'clear', errors: [], temperatureC: 40 },
+        { id: '31', label: 'J31', source: 'device', online: true, fault: 'active', errors: [0x40], temperatureC: 40 },
+      ]],
+    ]) {
+      const targetKey = `r7-p1-01-${label}`;
+      const j1Clearable = [
+        { id: '0', label: '右前髋', source: 'device', online: true, fault: 'clear', errors: [], temperatureC: 40, updatedAt: '2026-12-14T00:01:00.000Z' },
+        { id: '1', label: '右前大', source: 'device', online: true, fault: 'active', errors: [0x02], temperatureC: 40, updatedAt: '2026-12-14T00:01:00.000Z' },
+      ];
+      latch.syncSession(true, { baseKey: targetKey, deviceIdentity: 'robot-a', isAliasOrEmpty: false });
+      latch.observe(j1Clearable, 100);
+      liveMotorState = { startSeq: 100, commitSeq: 100, eventSeq: 100, motorObservedAt: '2026-12-14T00:01:00.000Z', motorObservedAtMs: Date.parse('2026-12-14T00:01:00.000Z'), motorFresh: true, joints: j1Clearable };
+      currentStatus = { ...currentStatus, criticalMotorFault: true };
+      await session.refresh();
+      screen.render({
+        operationTargetKey: targetKey,
+        faultDeviceKey: 'robot-a',
+        runtimeState: makeRuntime(j1Clearable, { faultStatus: 'clear', motorTelemetryStartSeq: 100, motorTelemetrySeq: 100, motorTelemetryObservedAt: '2026-12-14T00:01:00.000Z' }),
+        operationReadiness: session.operationReadiness,
+        operationCallbacks: {
+          clearMotorFault: (jointIds, options) => session.action('clear-motor-fault', undefined, jointIds, options),
+          stop: () => session.emergencyStop(),
+        },
+      });
+      dispatched.length = 0;
+      let finishReadP1 = null;
+      releaseRead = fn => { finishReadP1 = fn; };
+      const pendingP1 = session.refresh();
+      screen.find('control-hud-alert-clear').props.onPress();
+      screen.render();
+      screen.find('control-hud-alert-clear').props.onPress();
+      // Mutate liveMotorState BEFORE readDone resolves, with ZERO React commit!
+      liveMotorState = { startSeq: 101, commitSeq: 101, eventSeq: 101, motorObservedAt: '2026-12-14T00:01:02.000Z', motorObservedAtMs: Date.parse('2026-12-14T00:01:02.000Z'), motorFresh: true, joints: mutatedJoints };
+      latch.observe(mutatedJoints, 101);
+      finishReadP1();
+      await pendingP1;
+      await screen.settle();
+      assert.deepEqual(dispatched, [], `R7-P1-01 (${label}): stale targeted clear [1] must NOT dispatch when liveMotor already changed`);
+    }
+
+    // 8. R7-P1-02: Cross-frame targeted clearMotorFault([1]) false confirmation:
+    //    post-dispatch faulty seq=9 increments version, then (a) same seq=9 healthy,
+    //    (b) regressed seq=8 healthy (still > dispatched seq=7), and (c) earlier timestamp seq=10 healthy
+    //    MUST ALL fail to confirm; only genuinely monotonic seq=11 healthy confirms!
+    {
+      const targetKey = 'r7-p1-02-cross-frame';
+      const j1FaultyAt = (ts) => [
+        { id: '0', label: '右前髋', source: 'device', online: true, fault: 'clear', errors: [], temperatureC: 40, updatedAt: ts },
+        { id: '1', label: '右前大', source: 'device', online: true, fault: 'active', errors: [0x02], temperatureC: 40, updatedAt: ts },
+      ];
+      const j1HealthyAt = (ts) => [
+        { id: '0', label: '右前髋', source: 'device', online: true, fault: 'clear', errors: [], temperatureC: 40, updatedAt: ts },
+        { id: '1', label: '右前大', source: 'device', online: true, fault: 'clear', errors: [], temperatureC: 40, updatedAt: ts },
+      ];
+      latch.syncSession(true, { baseKey: targetKey, deviceIdentity: 'robot-a', isAliasOrEmpty: false });
+      const initialFaulty = j1FaultyAt('2026-12-14T00:02:20.000Z');
+      latch.observe(initialFaulty, 7);
+      liveMotorState = { startSeq: 7, commitSeq: 7, eventSeq: 7, motorObservedAt: '2026-12-14T00:02:20.000Z', motorObservedAtMs: Date.parse('2026-12-14T00:02:20.000Z'), motorFresh: true, joints: initialFaulty };
+      currentStatus = { ...currentStatus, criticalMotorFault: true };
+      await session.refresh();
+      screen.render({
+        operationTargetKey: targetKey,
+        faultDeviceKey: 'robot-a',
+        runtimeState: makeRuntime(initialFaulty, { faultStatus: 'clear', motorTelemetryStartSeq: 7, motorTelemetrySeq: 7, motorTelemetryObservedAt: '2026-12-14T00:02:20.000Z' }),
+        operationReadiness: session.operationReadiness,
+        operationCallbacks: {
+          clearMotorFault: (jointIds, options) => session.action('clear-motor-fault', undefined, jointIds, options),
+          stop: () => session.emergencyStop(),
+        },
+      });
+      screen.find('control-hud-alert-clear').props.onPress();
+      screen.render();
+      screen.find('control-hud-alert-clear').props.onPress();
+      await screen.settle();
+      // Post-dispatch STILL-FAULTY seq=9 at 21.0s increments motorTelemetryVersionRef!
+      screen.render({
+        runtimeState: makeRuntime(j1FaultyAt('2026-12-14T00:02:21.000Z'), {
+          faultStatus: 'clear', motorTelemetryStartSeq: 9, motorTelemetrySeq: 9, motorTelemetryObservedAt: '2026-12-14T00:02:21.000Z',
+        }),
+      });
+      // (a) Same seq=9 healthy -> unaccepted, MUST NOT confirm!
+      screen.render({
+        runtimeState: makeRuntime(j1HealthyAt('2026-12-14T00:02:21.000Z'), {
+          faultStatus: 'clear', motorTelemetryStartSeq: 9, motorTelemetrySeq: 9, motorTelemetryObservedAt: '2026-12-14T00:02:21.000Z',
+        }),
+      });
+      // (b) Regressed seq=8 (> dispatched 7, < accepted 9) healthy -> unaccepted, MUST NOT confirm!
+      screen.render({
+        runtimeState: makeRuntime(j1HealthyAt('2026-12-14T00:02:22.000Z'), {
+          faultStatus: 'clear', motorTelemetryStartSeq: 10, motorTelemetrySeq: 8, motorTelemetryObservedAt: '2026-12-14T00:02:22.000Z',
+        }),
+      });
+      // (c) Earlier timestamp 20.5s (< accepted 21.0s, >= dispatched 20.0s) with seq=10 healthy -> unaccepted, MUST NOT confirm!
+      screen.render({
+        runtimeState: makeRuntime(j1HealthyAt('2026-12-14T00:02:20.500Z'), {
+          faultStatus: 'clear', motorTelemetryStartSeq: 10, motorTelemetrySeq: 10, motorTelemetryObservedAt: '2026-12-14T00:02:20.500Z',
+        }),
+      });
+      screen.advance(10_500);
+      assert.match(screen.copy, /结果未确认/, 'R7-P1-02: unaccepted same-seq, regressed-seq, and earlier-timestamp healthy frames after post-dispatch faulty frame must NOT falsely confirm');
+    }
+
+    // 9. R8-P1-01: Queued targeted clearMotorFault([1]) behind readDone -> fresh healthy J1 (t=22s) followed by
+    //    TIME-REGRESSED clearable J1 (t=21s, within 15s window, motorAccepted=false) MUST NOT re-authorize dispatch!
+    {
+      const targetKey = 'r8-p1-01-regressed-reauth';
+      const t20 = Date.parse('2026-12-14T00:03:20.000Z');
+      const t21 = Date.parse('2026-12-14T00:03:21.000Z');
+      const t22 = Date.parse('2026-12-14T00:03:22.000Z');
+      const j1Clearable = (ts) => [
+        { id: '0', label: '右前髋', source: 'device', online: true, fault: 'clear', errors: [], temperatureC: 40, updatedAt: ts },
+        { id: '1', label: '右前大', source: 'device', online: true, fault: 'active', errors: [0x02], temperatureC: 40, updatedAt: ts },
+      ];
+      const j1Healthy = (ts) => [
+        { id: '0', label: '右前髋', source: 'device', online: true, fault: 'clear', errors: [], temperatureC: 40, updatedAt: ts },
+        { id: '1', label: '右前大', source: 'device', online: true, fault: 'clear', errors: [], temperatureC: 40, updatedAt: ts },
+      ];
+      latch.syncSession(true, { baseKey: targetKey, deviceIdentity: 'robot-a', isAliasOrEmpty: false });
+      const initJoints = j1Clearable('2026-12-14T00:03:20.000Z');
+      latch.observe(initJoints, 200, { observedAtMs: t20, allowHealthyClear: true, allowCurrentOnline: true });
+      liveMotorState = {
+        startSeq: 200, commitSeq: 200, eventSeq: 200,
+        motorObservedAt: '2026-12-14T00:03:20.000Z', motorObservedAtMs: t20, maxAcceptedObservedAtMs: t20,
+        motorFresh: true, motorAccepted: true, joints: initJoints,
+      };
+      currentStatus = { ...currentStatus, criticalMotorFault: true };
+      await session.refresh();
+      screen.render({
+        operationTargetKey: targetKey,
+        faultDeviceKey: 'robot-a',
+        runtimeState: makeRuntime(initJoints, {
+          faultStatus: 'clear', motorTelemetryStartSeq: 200, motorTelemetrySeq: 200, motorTelemetryEventSeq: 200,
+          motorTelemetryObservedAt: '2026-12-14T00:03:20.000Z', motorTelemetryFresh: true, motorTelemetryAccepted: true,
+        }),
+        operationReadiness: session.operationReadiness,
+        operationCallbacks: {
+          clearMotorFault: (jointIds, options) => session.action('clear-motor-fault', undefined, jointIds, options),
+          stop: () => session.emergencyStop(),
+        },
+      });
+      dispatched.length = 0;
+      let finishReadR8 = null;
+      releaseRead = fn => { finishReadR8 = fn; };
+      const pendingR8 = session.refresh();
+      screen.find('control-hud-alert-clear').props.onPress();
+      screen.render();
+      screen.find('control-hud-alert-clear').props.onPress();
+      // Step 1: Fresh healthy J1 at t=22s heals J1!
+      const healthy22 = j1Healthy('2026-12-14T00:03:22.000Z');
+      latch.observe(healthy22, 201, { observedAtMs: t22, allowHealthyClear: true, allowCurrentOnline: true });
+      liveMotorState = {
+        startSeq: 201, commitSeq: 201, eventSeq: 201,
+        motorObservedAt: '2026-12-14T00:03:22.000Z', motorObservedAtMs: t22, maxAcceptedObservedAtMs: t22,
+        motorFresh: true, motorAccepted: true, joints: healthy22,
+      };
+      // Step 2: Time-regressed clearable J1 at t=21s (< t22, still within 15s window!) arrives with motorAccepted=false!
+      const regressed21 = j1Clearable('2026-12-14T00:03:21.000Z');
+      latch.observe(regressed21, 202, { observedAtMs: t21, allowHealthyClear: false, allowCurrentOnline: false });
+      liveMotorState = {
+        startSeq: 202, commitSeq: 202, eventSeq: 202,
+        motorObservedAt: '2026-12-14T00:03:21.000Z', motorObservedAtMs: t21, maxAcceptedObservedAtMs: t22,
+        motorFresh: true, motorAccepted: false, joints: regressed21,
+      };
+      finishReadR8();
+      await pendingR8;
+      await screen.settle();
+      assert.deepEqual(dispatched, [], 'R8-P1-01: time-regressed clearable J1 after fresh healthy J1 must NOT re-authorize targeted clear dispatch');
+    }
+
+    // 10. R8-P1-02: Post-dispatch targeted clear confirmation MUST reject:
+    //     (a) future motorFresh=false / motorAccepted=false healthy frame
+    //     (b) React-batched/skipped higher-timestamp faulty seq=9 (t=21s) followed by regressed healthy seq=10 (t=20.5s)!
+    for (const variant of ['future-unfresh', 'skipped-seq9-regressed-seq10']) {
+      const targetKey = `r8-p1-02-${variant}`;
+      const t20 = Date.parse('2026-12-14T00:04:20.000Z');
+      const t20_5 = Date.parse('2026-12-14T00:04:20.500Z');
+      const t21 = Date.parse('2026-12-14T00:04:21.000Z');
+      const t25 = Date.parse('2026-12-14T00:04:25.000Z');
+      const j1FaultyAt = (ts) => [
+        { id: '0', label: '右前髋', source: 'device', online: true, fault: 'clear', errors: [], temperatureC: 40, updatedAt: ts },
+        { id: '1', label: '右前大', source: 'device', online: true, fault: 'active', errors: [0x02], temperatureC: 40, updatedAt: ts },
+      ];
+      const j1HealthyAt = (ts) => [
+        { id: '0', label: '右前髋', source: 'device', online: true, fault: 'clear', errors: [], temperatureC: 40, updatedAt: ts },
+        { id: '1', label: '右前大', source: 'device', online: true, fault: 'clear', errors: [], temperatureC: 40, updatedAt: ts },
+      ];
+      latch.syncSession(true, { baseKey: targetKey, deviceIdentity: 'robot-a', isAliasOrEmpty: false });
+      const initFaulty = j1FaultyAt('2026-12-14T00:04:20.000Z');
+      latch.observe(initFaulty, 7, { observedAtMs: t20, allowHealthyClear: true, allowCurrentOnline: true });
+      liveMotorState = {
+        startSeq: 7, commitSeq: 7, eventSeq: 7,
+        motorObservedAt: '2026-12-14T00:04:20.000Z', motorObservedAtMs: t20, maxAcceptedObservedAtMs: t20,
+        motorFresh: true, motorAccepted: true, joints: initFaulty,
+      };
+      currentStatus = { ...currentStatus, criticalMotorFault: true };
+      await session.refresh();
+      screen.render({
+        operationTargetKey: targetKey,
+        faultDeviceKey: 'robot-a',
+        runtimeState: makeRuntime(initFaulty, {
+          faultStatus: 'clear', motorTelemetryStartSeq: 7, motorTelemetrySeq: 7, motorTelemetryEventSeq: 7,
+          motorTelemetryObservedAt: '2026-12-14T00:04:20.000Z', motorTelemetryFresh: true, motorTelemetryAccepted: true,
+        }),
+        operationReadiness: session.operationReadiness,
+        operationCallbacks: {
+          clearMotorFault: (jointIds, options) => session.action('clear-motor-fault', undefined, jointIds, options),
+          stop: () => session.emergencyStop(),
+        },
+      });
+      screen.find('control-hud-alert-clear').props.onPress();
+      screen.render();
+      screen.find('control-hud-alert-clear').props.onPress();
+      await screen.settle();
+
+      if (variant === 'future-unfresh') {
+        const futHealthy = j1HealthyAt('2026-12-14T00:04:25.000Z');
+        latch.observe(futHealthy, 8, { observedAtMs: t25, allowHealthyClear: false, allowCurrentOnline: false });
+        liveMotorState = {
+          startSeq: 8, commitSeq: 8, eventSeq: 8,
+          motorObservedAt: '2026-12-14T00:04:25.000Z', motorObservedAtMs: t25, maxAcceptedObservedAtMs: t20,
+          motorFresh: false, motorAccepted: false, joints: futHealthy,
+        };
+        screen.render({
+          runtimeState: makeRuntime(futHealthy, {
+            faultStatus: 'clear', motorTelemetryStartSeq: 8, motorTelemetrySeq: 8, motorTelemetryEventSeq: 8,
+            motorTelemetryObservedAt: '2026-12-14T00:04:25.000Z', motorTelemetryFresh: false, motorTelemetryAccepted: false,
+          }),
+        });
+      } else {
+        // React skips rendering seq=9 (t=21s, faulty), which only hit sync latch & liveMotorState!
+        const skippedFaulty9 = j1FaultyAt('2026-12-14T00:04:21.000Z');
+        latch.observe(skippedFaulty9, 9, { observedAtMs: t21, allowHealthyClear: true, allowCurrentOnline: true });
+        liveMotorState = {
+          startSeq: 9, commitSeq: 9, eventSeq: 9,
+          motorObservedAt: '2026-12-14T00:04:21.000Z', motorObservedAtMs: t21, maxAcceptedObservedAtMs: t21,
+          motorFresh: true, motorAccepted: true, joints: skippedFaulty9,
+        };
+        // Now seq=10 arrives healthy with regressed t=20.5s (< skipped t=21s, >= dispatched t=20s)!
+        const regressedHealthy10 = j1HealthyAt('2026-12-14T00:04:20.500Z');
+        latch.observe(regressedHealthy10, 10, { observedAtMs: t20_5, allowHealthyClear: false, allowCurrentOnline: false });
+        liveMotorState = {
+          startSeq: 10, commitSeq: 10, eventSeq: 10,
+          motorObservedAt: '2026-12-14T00:04:20.500Z', motorObservedAtMs: t20_5, maxAcceptedObservedAtMs: t21,
+          motorFresh: true, motorAccepted: false, joints: regressedHealthy10,
+        };
+        screen.render({
+          runtimeState: makeRuntime(regressedHealthy10, {
+            faultStatus: 'clear', motorTelemetryStartSeq: 10, motorTelemetrySeq: 10, motorTelemetryEventSeq: 10,
+            motorTelemetryObservedAt: '2026-12-14T00:04:20.500Z', motorTelemetryFresh: true, motorTelemetryAccepted: false,
+          }),
+        });
+      }
+      screen.advance(10_500);
+      assert.match(screen.copy, /结果未确认/, `R8-P1-02 (${variant}): must NOT falsely confirm targeted clear`);
+    }
+
+    // 11. R9-A2: Targeted clearMotorFault MUST:
+    //     (a) NOT confirm from healthy telemetry arriving BEFORE transport.action settles ('healthy-before-native')
+    //     (b) NOT confirm when J1 clears 0x02 while entering 85C overtemp ('thermal')
+    //     (c) STILL confirm cleanly on genuine post-settlement healthy recovery ('normal-healthy')
+    //     (d) ABORT dispatch if J1's clearable fault code changed (0x02 -> 0x10) while queued behind readDone ('other-clearable')
+    //     (e) ABORT dispatch if the 10s deadline expired while queued behind readDone ('expired')
+    for (const variant of ['healthy-before-native', 'thermal', 'normal-healthy']) {
+      const targetKey = `r9-a2-confirm-${variant}`;
+      const t20 = Date.parse('2026-12-14T00:05:20.000Z');
+      const t21 = Date.parse('2026-12-14T00:05:21.000Z');
+      const j1FaultyAt = (ts) => [
+        { id: '0', label: '右前髋', source: 'device', online: true, fault: 'clear', errors: [], temperatureC: 40, updatedAt: ts },
+        { id: '1', label: '右前大', source: 'device', online: true, fault: 'active', errors: [0x02], temperatureC: 40, updatedAt: ts },
+      ];
+      const j1HealthyAt = (ts, tempC = 40) => [
+        { id: '0', label: '右前髋', source: 'device', online: true, fault: 'clear', errors: [], temperatureC: 40, updatedAt: ts },
+        { id: '1', label: '右前大', source: 'device', online: true, fault: 'clear', errors: [], temperatureC: tempC, updatedAt: ts },
+      ];
+      let releaseActionRpc = null;
+      const origAction = transport.action;
+      transport.action = async (_id, act, _profile, joints) => {
+        await new Promise(resolve => { releaseActionRpc = resolve; });
+        dispatched.push(['action', act, joints]);
+        return { status: { ...currentStatus }, profile: currentProfile, leaseActive: false, principalVerified: true };
+      };
+      try {
+        latch.syncSession(true, { baseKey: targetKey, deviceIdentity: 'robot-a', isAliasOrEmpty: false });
+        const initFaulty = j1FaultyAt('2026-12-14T00:05:20.000Z');
+        latch.observe(initFaulty, 300, { observedAtMs: t20, allowHealthyClear: true, allowCurrentOnline: true });
+        liveMotorState = {
+          startSeq: 300, commitSeq: 300, eventSeq: 300,
+          motorObservedAt: '2026-12-14T00:05:20.000Z', motorObservedAtMs: t20, maxAcceptedObservedAtMs: t20,
+          motorFresh: true, motorAccepted: true, joints: initFaulty,
+        };
+        currentStatus = { ...currentStatus, criticalMotorFault: true };
+        await session.refresh();
+        screen.render({
+          operationTargetKey: targetKey,
+          faultDeviceKey: 'robot-a',
+          runtimeState: makeRuntime(initFaulty, {
+            faultStatus: 'clear', motorTelemetryStartSeq: 300, motorTelemetrySeq: 300, motorTelemetryEventSeq: 300,
+            motorTelemetryObservedAt: '2026-12-14T00:05:20.000Z', motorTelemetryFresh: true, motorTelemetryAccepted: true,
+          }),
+          operationReadiness: session.operationReadiness,
+          operationCallbacks: {
+            clearMotorFault: (jointIds, options) => session.action('clear-motor-fault', undefined, jointIds, options),
+            stop: () => session.emergencyStop(),
+          },
+        });
+        screen.find('control-hud-alert-clear').props.onPress();
+        screen.render();
+        screen.find('control-hud-alert-clear').props.onPress();
+        await screen.settle();
+        assert.equal(typeof releaseActionRpc, 'function', `R9-A2 (${variant}): action RPC must be paused in flight`);
+        const showHealthy = () => {
+          const hs = j1HealthyAt('2026-12-14T00:05:21.000Z', variant === 'thermal' ? 85 : 40);
+          latch.observe(hs, 301, { observedAtMs: t21, allowHealthyClear: true, allowCurrentOnline: true });
+          liveMotorState = {
+            startSeq: 301, commitSeq: 301, eventSeq: 301,
+            motorObservedAt: '2026-12-14T00:05:21.000Z', motorObservedAtMs: t21, maxAcceptedObservedAtMs: t21,
+            motorFresh: true, motorAccepted: true, joints: hs,
+          };
+          screen.render({
+            runtimeState: makeRuntime(hs, {
+              faultStatus: 'clear', motorTelemetryStartSeq: 301, motorTelemetrySeq: 301, motorTelemetryEventSeq: 301,
+              motorTelemetryObservedAt: '2026-12-14T00:05:21.000Z', motorTelemetryFresh: true, motorTelemetryAccepted: true,
+            }),
+          });
+        };
+        if (variant === 'healthy-before-native') showHealthy();
+        releaseActionRpc();
+        await screen.settle();
+        if (variant !== 'healthy-before-native') showHealthy();
+        await screen.settle();
+        screen.advance(10_500);
+        if (variant === 'normal-healthy') {
+          assert.doesNotMatch(screen.copy, /结果未确认/, 'R9-A2 (normal-healthy): genuine post-settlement healthy J1 must confirm');
+        } else {
+          assert.match(screen.copy, /结果未确认/, `R9-A2 (${variant}): must NOT falsely confirm targeted clear`);
+        }
+      } finally {
+        transport.action = origAction;
+      }
+    }
+
+    for (const variant of ['other-clearable', 'expired']) {
+      const targetKey = `r9-a2-queued-${variant}`;
+      const t20 = Date.parse('2026-12-14T00:06:20.000Z');
+      const t21 = Date.parse('2026-12-14T00:06:21.000Z');
+      const j1FaultyAt = (ts, errCode = 0x02) => [
+        { id: '0', label: '右前髋', source: 'device', online: true, fault: 'clear', errors: [], temperatureC: 40, updatedAt: ts },
+        { id: '1', label: '右前大', source: 'device', online: true, fault: 'active', errors: [errCode], temperatureC: 40, updatedAt: ts },
+      ];
+      latch.syncSession(true, { baseKey: targetKey, deviceIdentity: 'robot-a', isAliasOrEmpty: false });
+      const initFaulty = j1FaultyAt('2026-12-14T00:06:20.000Z', 0x02);
+      latch.observe(initFaulty, 400, { observedAtMs: t20, allowHealthyClear: true, allowCurrentOnline: true });
+      liveMotorState = {
+        startSeq: 400, commitSeq: 400, eventSeq: 400,
+        motorObservedAt: '2026-12-14T00:06:20.000Z', motorObservedAtMs: t20, maxAcceptedObservedAtMs: t20,
+        motorFresh: true, motorAccepted: true, joints: initFaulty,
+      };
+      currentStatus = { ...currentStatus, criticalMotorFault: true };
+      await session.refresh();
+      screen.render({
+        operationTargetKey: targetKey,
+        faultDeviceKey: 'robot-a',
+        runtimeState: makeRuntime(initFaulty, {
+          faultStatus: 'clear', motorTelemetryStartSeq: 400, motorTelemetrySeq: 400, motorTelemetryEventSeq: 400,
+          motorTelemetryObservedAt: '2026-12-14T00:06:20.000Z', motorTelemetryFresh: true, motorTelemetryAccepted: true,
+        }),
+        operationReadiness: session.operationReadiness,
+        operationCallbacks: {
+          clearMotorFault: (jointIds, options) => session.action('clear-motor-fault', undefined, jointIds, options),
+          stop: () => session.emergencyStop(),
+        },
+      });
+      dispatched.length = 0;
+      let finishReadQ = null;
+      releaseRead = fn => { finishReadQ = fn; };
+      const pendingQ = session.refresh();
+      screen.find('control-hud-alert-clear').props.onPress();
+      screen.render();
+      screen.find('control-hud-alert-clear').props.onPress();
+      if (variant === 'other-clearable') {
+        const swappedFault = j1FaultyAt('2026-12-14T00:06:21.000Z', 0x10);
+        latch.observe(swappedFault, 401, { observedAtMs: t21, allowHealthyClear: true, allowCurrentOnline: true });
+        liveMotorState = {
+          startSeq: 401, commitSeq: 401, eventSeq: 401,
+          motorObservedAt: '2026-12-14T00:06:21.000Z', motorObservedAtMs: t21, maxAcceptedObservedAtMs: t21,
+          motorFresh: true, motorAccepted: true, joints: swappedFault,
+        };
+      } else {
+        screen.advance(10_500);
+      }
+      finishReadQ();
+      await pendingQ;
+      await screen.settle();
+      assert.deepEqual(dispatched, [], `R9-A2 (${variant}): queued clearMotorFault MUST NOT dispatch after fault swap or 10s expiry`);
+    }
+
+    // R10-P1-01: Error code change between 1st clear tap and 2nd confirmation tap (before React re-renders)
+    // MUST abort targeted clear using the 1st-tap frozen per-joint signature (ZERO clear-motor-fault calls).
+    {
+      const targetKey = 'r10-p1-01-between-taps';
+      const t30 = Date.parse('2026-12-14T00:07:00.000Z');
+      const t31 = Date.parse('2026-12-14T00:07:01.000Z');
+      const j1WithCode = (ts, errCode) => [
+        { id: '0', label: '右前髋', source: 'device', online: true, fault: 'clear', errors: [], temperatureC: 40, updatedAt: ts },
+        { id: '1', label: '右前大', source: 'device', online: true, fault: 'active', errors: [errCode], temperatureC: 40, updatedAt: ts },
+      ];
+      latch.syncSession(true, { baseKey: targetKey, deviceIdentity: 'robot-a', isAliasOrEmpty: false });
+      const init02 = j1WithCode('2026-12-14T00:07:00.000Z', 0x02);
+      latch.observe(init02, 500, { observedAtMs: t30, allowHealthyClear: true, allowCurrentOnline: true });
+      liveMotorState = {
+        startSeq: 500, commitSeq: 500, eventSeq: 500,
+        motorObservedAt: '2026-12-14T00:07:00.000Z', motorObservedAtMs: t30, maxAcceptedObservedAtMs: t30,
+        motorFresh: true, motorAccepted: true, joints: init02,
+      };
+      currentStatus = { ...currentStatus, criticalMotorFault: true };
+      await session.refresh();
+      screen.render({
+        operationTargetKey: targetKey,
+        faultDeviceKey: 'robot-a',
+        runtimeState: makeRuntime(init02, {
+          faultStatus: 'clear', motorTelemetryStartSeq: 500, motorTelemetrySeq: 500, motorTelemetryEventSeq: 500,
+          motorTelemetryObservedAt: '2026-12-14T00:07:00.000Z', motorTelemetryFresh: true, motorTelemetryAccepted: true,
+        }),
+        operationReadiness: session.operationReadiness,
+        operationCallbacks: {
+          clearMotorFault: (jointIds, options) => session.action('clear-motor-fault', undefined, jointIds, options),
+          stop: () => session.emergencyStop(),
+        },
+      });
+      dispatched.length = 0;
+      let finishReadP1 = null;
+      releaseRead = fn => { finishReadP1 = fn; };
+      const pendingP1 = session.refresh();
+      // 1st tap: freezes J1=0x02 signature.
+      screen.find('control-hud-alert-clear').props.onPress();
+      screen.render();
+      // Synchronously update live telemetry to J1=0x10 BEFORE 2nd confirmation tap & BEFORE React re-renders!
+      const live10 = j1WithCode('2026-12-14T00:07:01.000Z', 0x10);
+      latch.observe(live10, 501, { observedAtMs: t31, allowHealthyClear: true, allowCurrentOnline: true });
+      liveMotorState = {
+        startSeq: 501, commitSeq: 501, eventSeq: 501,
+        motorObservedAt: '2026-12-14T00:07:01.000Z', motorObservedAtMs: t31, maxAcceptedObservedAtMs: t31,
+        motorFresh: true, motorAccepted: true, joints: live10,
+      };
+      // 2nd confirmation tap sees stale rendered HUD (0x02), MUST reject against 1st-tap frozen signature!
+      screen.find('control-hud-alert-clear').props.onPress();
+      finishReadP1();
+      await pendingP1;
+      await screen.settle();
+      assert.deepEqual(dispatched, [], 'R10-P1-01: fault code swap between 1st and 2nd clear tap MUST emit 0 clear-motor-fault calls');
+    }
+  } finally {
+    screen.unmount();
+    session.dispose();
+  }
+});
+
+test('R14-P1-04: speed-limit scale sync retries are strictly target- and intent-bound (zero cross-device write and zero rollback of newer lowered speed)', async () => {
+  const makeLimit = scale => ({
+    mode: 'normal',
+    scale,
+    serverScaleSupported: true,
+    normalVxMax: 1.0,
+    highVxMax: 3.8,
+    effectiveVxMax: scale,
+    effectiveVyMax: 0.6 * scale,
+    effectiveYawMax: scale,
+  });
+  const baseRuntime = {
+    controlLink: 'connected',
+    controlOwner: 'none',
+    controlAuthority: 'not-held',
+    motorState: 'enabled',
+    posture: 'standing',
+    fsmState: 'standing',
+    faultStatus: 'clear',
+    policyCatalogStatus: 'synced',
+    currentPolicy: { id: 'flat', label: '平地模式' },
+  };
+
+  // Scenario A: Robot A's 0.8 request hits precondition -> disconnect A & switch to Robot B (0.3) before 250ms retry ->
+  // Robot B MUST receive 0 calls from Robot A's stale retry!
+  {
+    const callsA = [];
+    const callsB = [];
+    const screen = mount({
+      dev: false,
+      ...capableProps(),
+      dimensions: { fontScale: 1, width: 960, height: 540 },
+      landscapeDocksExpanded: true,
+      connected: true,
+      operationTargetKey: 'robot-a:1',
+      firmwareUpdateHost: '192.168.50.1',
+      speedMode: 'normal',
+      speedLimit: makeLimit(1.0),
+      onChangeSpeedLimitScale: async scale => {
+        callsA.push(scale);
+        throw Object.assign(new Error('precondition'), { code: 'precondition' });
+      },
+      runtimeState: baseRuntime,
+    });
+    try {
+      await screen.settle();
+      screen.find('control-hud-speed-limit-toggle').props.onPress();
+      await screen.settle();
+      screen.find('control-hud-speed-limit-dec').props.onPress();
+      await screen.settle();
+      screen.find('control-hud-speed-limit-dec').props.onPress();
+      await screen.settle();
+      screen.advance(100);
+      await screen.settle();
+      assert.deepEqual(callsA, [0.8]);
+
+      // Disconnect A, then switch to Robot B (scale 0.3) before the 250ms retry fires!
+      screen.render({
+        connected: false,
+        operationTargetKey: 'robot-a:1',
+        runtimeState: { ...baseRuntime, controlLink: 'disconnected' },
+      });
+      await screen.settle();
+      screen.render({
+        connected: true,
+        operationTargetKey: 'robot-b:2',
+        firmwareUpdateHost: '192.168.50.2',
+        speedLimit: makeLimit(0.3),
+        onChangeSpeedLimitScale: async scale => { callsB.push(scale); },
+        runtimeState: baseRuntime,
+      });
+      await screen.settle();
+      screen.advance(400);
+      await screen.settle();
+      assert.deepEqual(callsB, [], 'R14-P1-04 (A): Robot A retry must NEVER push 0.8 onto Robot B');
+    } finally {
+      screen.unmount();
+    }
+  }
+
+  // Scenario B: 0.8 request is in-flight -> user lowers to 0.7 (80ms debounce) -> 0.8 rejects precondition ->
+  // 0.7 MUST dispatch cleanly at 80ms and stale 0.8 MUST NEVER reschedule at 300ms!
+  {
+    const sent = [];
+    let rejectFirst80 = null;
+    const screen = mount({
+      dev: false,
+      ...capableProps(),
+      dimensions: { fontScale: 1, width: 960, height: 540 },
+      landscapeDocksExpanded: true,
+      connected: true,
+      operationTargetKey: 'robot-a:1',
+      firmwareUpdateHost: '192.168.50.1',
+      speedMode: 'normal',
+      speedLimit: makeLimit(1.0),
+      onChangeSpeedLimitScale: scale => {
+        sent.push(scale);
+        if (sent.length === 1) {
+          return new Promise((_res, rej) => {
+            rejectFirst80 = () => rej(Object.assign(new Error('precondition'), { code: 'precondition' }));
+          });
+        }
+        return Promise.resolve();
+      },
+      runtimeState: baseRuntime,
+    });
+    try {
+      await screen.settle();
+      screen.find('control-hud-speed-limit-toggle').props.onPress();
+      await screen.settle();
+      screen.find('control-hud-speed-limit-dec').props.onPress();
+      await screen.settle();
+      screen.find('control-hud-speed-limit-dec').props.onPress();
+      await screen.settle();
+      screen.advance(100);
+      await screen.settle();
+      assert.deepEqual(sent, [0.8]);
+      assert.equal(typeof rejectFirst80, 'function');
+
+      // While 0.8 is in flight, user lowers speed limit to 0.7!
+      screen.find('control-hud-speed-limit-dec').props.onPress();
+      await screen.settle();
+      // Now older 0.8 rejects with precondition BEFORE 0.7's 80ms debounce fires!
+      rejectFirst80();
+      await screen.settle();
+
+      // Advance 100ms -> 0.7 must fire cleanly; advance another 350ms -> NO stale 0.8 retry!
+      screen.advance(100);
+      await screen.settle();
+      assert.deepEqual(sent, [0.8, 0.7], 'R14-P1-04 (B): newer 0.7 debounce must NOT be cleared by older 0.8 precondition');
+      screen.advance(350);
+      await screen.settle();
+      assert.deepEqual(sent, [0.8, 0.7], 'R14-P1-04 (B): stale 0.8 must NEVER retry after user lowered to 0.7');
+    } finally {
+      screen.unmount();
+    }
+  }
 });

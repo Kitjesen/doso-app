@@ -138,6 +138,7 @@ export type ControlLandscapeHudProps = Readonly<{
   clearFaultReady?: boolean;
   clearFaultConfirming?: boolean;
   onFaultPanelClear?: () => void;
+  alertFaults?: readonly HudFaultItem[];
   showLocalControl: boolean;
   showUnlocked: boolean;
   runtimeState?: ControlRuntimeState;
@@ -192,6 +193,9 @@ export type ControlLandscapeHudProps = Readonly<{
   onSelectSpeedMode?: (mode: 'normal' | 'high') => void;
   onReconnect?: () => void;
   hasDedicatedRearCamera?: boolean;
+  showTelemetry?: boolean;
+  dampingActive?: boolean;
+  onExitDamping?: () => void;
   batteryPercent?: number | null;
   voltageV?: number | null;
   remainingRangeKm?: number | null;
@@ -311,6 +315,7 @@ export type ControlLandscapeHudProps = Readonly<{
   standbyPrefsReady?: boolean;
   standbyDriveInput?: StandbyDriveInput | null;
   standbyPaused?: boolean;
+  standbyDeferMountMs?: number;
   accentTone?: ControlAccentTone;
   alertsEnabled?: boolean;
 }>;
@@ -519,20 +524,30 @@ export function deriveHudAlertBanner({
   joints,
   voltageV,
   batteryPercent,
+  respectFaultOvertemp = false,
 }: {
   faults: readonly HudFaultItem[];
   joints?: readonly ControlJointState[];
   voltageV?: number | null;
   batteryPercent?: number | null;
+  respectFaultOvertemp?: boolean;
 }): HudAlertBanner | null {
   const nonTempFaults = faults.filter(item => !item.id.startsWith('joint-temp-') && item.id !== 'control-session-error');
   if (nonTempFaults.length > 0) {
     const primary = nonTempFaults[0];
     const hasCritical = nonTempFaults.some(item => item.severity === 'critical');
     const shortText = nonTempFaults.length === 1 && primary.title.length <= 10 ? primary.title : '检测到故障';
-    const canClearFault = nonTempFaults.some(item => item.id !== 'recovery-error' && !item.id.startsWith('joint-offline-'));
+    const canClearFault = nonTempFaults.some(item => (
+      typeof item.clearable === 'boolean'
+        ? item.clearable
+        : item.id !== 'recovery-error' && !item.id.startsWith('joint-offline-')
+    ));
+    const faultSignature = [...nonTempFaults]
+      .sort((a, b) => a.id.localeCompare(b.id))
+      .map(item => `${item.id}:${item.componentMask ?? 0}:${item.level ?? item.severity}`)
+      .join('|');
     return {
-      key: `fault:${primary.id}:${nonTempFaults.length}`,
+      key: `fault:${faultSignature}`,
       kind: 'fault',
       severity: hasCritical ? 'critical' : 'warning',
       text: shortText,
@@ -540,13 +555,24 @@ export function deriveHudAlertBanner({
     };
   }
 
+  const tempFaults = faults.filter(item => item.id.startsWith('joint-temp-'));
+  const undismissedTempMask = tempFaults.reduce((mask, item) => mask | (item.componentMask ?? 0), 0);
+  const allowAnyOvertemp = !respectFaultOvertemp || tempFaults.some(item => (item.componentMask ?? 0) === 0);
+  const canShowOvertemp = !respectFaultOvertemp || tempFaults.length > 0;
+
   let hottest: { id: string; label: string; tempC: number } | null = null;
-  for (const joint of joints ?? []) {
-    if (joint?.source !== 'device' || joint.online !== true) continue;
-    const tempC = joint.temperatureC;
-    if (typeof tempC !== 'number' || !Number.isFinite(tempC) || tempC < 65) continue;
-    if (!hottest || tempC > hottest.tempC) {
-      hottest = { id: joint.id, label: JOINT_SHORT_LABELS[joint.id] ?? joint.label, tempC };
+  if (canShowOvertemp) {
+    for (const joint of joints ?? []) {
+      if (joint?.source !== 'device' || joint.online !== true) continue;
+      const tempC = joint.temperatureC;
+      if (typeof tempC !== 'number' || !Number.isFinite(tempC) || tempC < 65) continue;
+      if (!allowAnyOvertemp) {
+        const idx = /^\d+$/.test(joint.id.trim()) ? Number.parseInt(joint.id, 10) : -1;
+        if (idx < 0 || idx > 15 || (undismissedTempMask & (1 << idx)) === 0) continue;
+      }
+      if (!hottest || tempC > hottest.tempC) {
+        hottest = { id: joint.id, label: JOINT_SHORT_LABELS[joint.id] ?? joint.label, tempC };
+      }
     }
   }
   if (hottest) {
@@ -630,6 +656,7 @@ export function controlLandscapeHud({
   clearFaultReady = false,
   clearFaultConfirming = false,
   onFaultPanelClear,
+  alertFaults,
   showLocalControl,
   showUnlocked,
   runtimeState,
@@ -675,6 +702,9 @@ export function controlLandscapeHud({
   onSelectSpeedMode,
   onReconnect,
   hasDedicatedRearCamera,
+  showTelemetry = true,
+  dampingActive = false,
+  onExitDamping,
   batteryPercent,
   voltageV,
   remainingRangeKm,
@@ -789,6 +819,7 @@ export function controlLandscapeHud({
   standbyPrefsReady = true,
   standbyDriveInput = null,
   standbyPaused = false,
+  standbyDeferMountMs = 0,
   accentTone = 'graphite',
   alertsEnabled = true,
 }: ControlLandscapeHudProps) {
@@ -887,7 +918,13 @@ export function controlLandscapeHud({
   const showCameraLabels = !ultraNarrowStage;
 
   const faults = collectHudFaults({ runtimeState, sessionError, recoveryError });
-  const alertBanner = deriveHudAlertBanner({ faults, joints, voltageV, batteryPercent });
+  const alertBanner = deriveHudAlertBanner({
+    faults: alertFaults ?? faults,
+    joints,
+    voltageV,
+    batteryPercent,
+    respectFaultOvertemp: Boolean(alertFaults),
+  });
   const signals = projectTopSignalBadges({ connection, runtimeState });
   const tempSummary = projectJointTemperatures('motor', joints);
   const standOption = postures.find(item => item.id === 'stand');
@@ -934,7 +971,7 @@ export function controlLandscapeHud({
   const anyCenterFloatingPanel = (faultPanelOpen && faults.length > 0) || Boolean(recovery);
   const anyFloatingPanel = anyCenterFloatingPanel || bodyHeightPanelOpen;
   const centerModalOpen = Boolean(settingsMenu || statusCardOpen || hasMediaGalleryOverlay || hasLingtuMapPickerOverlay || leftCategory === 'action' || anyFloatingPanel);
-  const leftTelemetryVisible = !settingsMenu && !statusCardOpen && !hasMediaGalleryOverlay && !hasLingtuMapPickerOverlay && leftCategory !== 'action' && !(narrowStage && anyCenterFloatingPanel);
+  const leftTelemetryVisible = showTelemetry && !settingsMenu && !statusCardOpen && !hasMediaGalleryOverlay && !hasLingtuMapPickerOverlay && leftCategory !== 'action' && !(narrowStage && anyCenterFloatingPanel);
   const pipVisible = dualCameraEnabled && !settingsMenu && !statusCardOpen && !hasMediaGalleryOverlay && !hasLingtuMapPickerOverlay && leftCategory !== 'action' && !(narrowStage && anyCenterFloatingPanel);
   const hideSticksForOverlay = Boolean(
     settingsMenu
@@ -1103,6 +1140,7 @@ export function controlLandscapeHud({
           <StandbyScene3D
             accentTone={accentTone}
             bodyHeightM={standbyBodyHeightM}
+            deferMountMs={standbyDeferMountMs}
             driveInput={standbyDriveInput}
             interactive={standby3dInteractive}
             paused={standby3dPaused}
@@ -1659,38 +1697,42 @@ export function controlLandscapeHud({
                     {showCameraLabels ? <Text numberOfLines={1} style={[styles.cardItemText, { fontSize: dockFont, lineHeight: dockLine }, depthActive && styles.cardItemTextActive]}>深度</Text> : null}
                   </Pressable>
 
-                  <Pressable
-                    accessibilityLabel={dualCameraEnabled ? '关闭双广角，切为单广角' : '开启双广角'}
-                    accessibilityRole="button"
-                    accessibilityState={{ selected: dualCameraEnabled }}
-                    onPress={onToggleDualCamera}
-                    style={({ pressed }) => [
-                      styles.cardItemBtn,
-                      { gap: sp(3), minHeight: shortStage ? 26 : sp(30), paddingHorizontal: camPadX },
-                      dualCameraEnabled && { backgroundColor: activeItemBg },
-                      pressed && styles.pressed,
-                    ]}
-                    testID="control-hud-camera-count-toggle"
-                  >
-                    <Ionicons color={dualCameraEnabled ? activeIconTint : INK} name={dualCameraEnabled ? 'albums-outline' : 'square-outline'} size={narrowStage ? 13 : sp(14)} />
-                    {showCameraLabels ? <Text numberOfLines={1} style={[styles.cardItemText, { fontSize: dockFont, lineHeight: dockLine }, dualCameraEnabled && styles.cardItemTextActive]}>双摄</Text> : null}
-                  </Pressable>
+                  {hasDedicatedRearCamera !== false ? (
+                    <>
+                      <Pressable
+                        accessibilityLabel={dualCameraEnabled ? '关闭双广角，切为单广角' : '开启双广角'}
+                        accessibilityRole="button"
+                        accessibilityState={{ selected: dualCameraEnabled }}
+                        onPress={onToggleDualCamera}
+                        style={({ pressed }) => [
+                          styles.cardItemBtn,
+                          { gap: sp(3), minHeight: shortStage ? 26 : sp(30), paddingHorizontal: camPadX },
+                          dualCameraEnabled && { backgroundColor: activeItemBg },
+                          pressed && styles.pressed,
+                        ]}
+                        testID="control-hud-camera-count-toggle"
+                      >
+                        <Ionicons color={dualCameraEnabled ? activeIconTint : INK} name={dualCameraEnabled ? 'albums-outline' : 'square-outline'} size={narrowStage ? 13 : sp(14)} />
+                        {showCameraLabels ? <Text numberOfLines={1} style={[styles.cardItemText, { fontSize: dockFont, lineHeight: dockLine }, dualCameraEnabled && styles.cardItemTextActive]}>双摄</Text> : null}
+                      </Pressable>
 
-                  <Pressable
-                    accessibilityLabel={`切换相机视角，当前${showMainFront ? '前视角' : '后视角'}`}
-                    accessibilityRole="button"
-                    accessibilityState={{ selected: !showMainFront }}
-                    onPress={onSwapCamera}
-                    style={({ pressed }) => [
-                      styles.cardIconOnlyBtn,
-                      { height: shortStage ? 26 : sp(28), width: shortStage ? 26 : sp(28) },
-                      !showMainFront && { backgroundColor: activeItemBg },
-                      pressed && styles.pressed,
-                    ]}
-                    testID="control-hud-camera-swap"
-                  >
-                    <Ionicons color={!showMainFront ? activeIconTint : '#D4D4D4'} name="camera-reverse-outline" size={narrowStage ? 13 : sp(14)} />
-                  </Pressable>
+                      <Pressable
+                        accessibilityLabel={`切换相机视角，当前${showMainFront ? '前视角' : '后视角'}`}
+                        accessibilityRole="button"
+                        accessibilityState={{ selected: !showMainFront }}
+                        onPress={onSwapCamera}
+                        style={({ pressed }) => [
+                          styles.cardIconOnlyBtn,
+                          { height: shortStage ? 26 : sp(28), width: shortStage ? 26 : sp(28) },
+                          !showMainFront && { backgroundColor: activeItemBg },
+                          pressed && styles.pressed,
+                        ]}
+                        testID="control-hud-camera-swap"
+                      >
+                        <Ionicons color={!showMainFront ? activeIconTint : '#D4D4D4'} name="camera-reverse-outline" size={narrowStage ? 13 : sp(14)} />
+                      </Pressable>
+                    </>
+                  ) : null}
 
                   {onToggleCameraDock ? (
                     <Pressable
@@ -2202,8 +2244,9 @@ export function controlLandscapeHud({
               accessibilityLabel="降低速度限制"
               accessibilityRole="button"
               disabled={speedLimitClamped <= 10}
+              hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
               onPress={() => onChangeSpeedLimit(speedLimitClamped - 10)}
-              style={({ pressed }) => [styles.speedStepBtn, { borderRadius: sp(11), height: sp(22), width: sp(22) }, speedLimitClamped <= 10 && styles.disabled, pressed && styles.pressed]}
+              style={({ pressed }) => [styles.speedStepBtn, { borderRadius: sp(13), height: sp(26), width: sp(26) }, speedLimitClamped <= 10 && styles.disabled, pressed && styles.pressed]}
               testID="control-hud-speed-limit-dec"
             >
               <Ionicons color={INK} name="remove" size={sp(14)} />
@@ -2215,8 +2258,9 @@ export function controlLandscapeHud({
               accessibilityLabel="提高速度限制"
               accessibilityRole="button"
               disabled={speedLimitClamped >= 100}
+              hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
               onPress={() => onChangeSpeedLimit(speedLimitClamped + 10)}
-              style={({ pressed }) => [styles.speedStepBtn, { borderRadius: sp(11), height: sp(22), width: sp(22) }, speedLimitClamped >= 100 && styles.disabled, pressed && styles.pressed]}
+              style={({ pressed }) => [styles.speedStepBtn, { borderRadius: sp(13), height: sp(26), width: sp(26) }, speedLimitClamped >= 100 && styles.disabled, pressed && styles.pressed]}
               testID="control-hud-speed-limit-inc"
             >
               <Ionicons color={INK} name="add" size={sp(14)} />
@@ -2510,7 +2554,7 @@ export function controlLandscapeHud({
                   </Pressable>
                   {alertBanner.canClearFault && clearFaultReady && onClearFault ? (
                     <Pressable
-                      accessibilityLabel="清除故障"
+                      accessibilityLabel={clearFaultConfirming ? '确认清除故障' : '清除故障'}
                       accessibilityRole="button"
                       onPress={onClearFault}
                       style={({ pressed }) => [
@@ -2521,7 +2565,7 @@ export function controlLandscapeHud({
                       testID="control-hud-alert-clear"
                     >
                       <Text numberOfLines={1} style={[styles.alertClearText, { fontSize: Math.max(10, sp(10.5)), lineHeight: sp(14) }]}>
-                        清除
+                        {clearFaultConfirming ? '确认清除' : '清除'}
                       </Text>
                     </Pressable>
                   ) : null}
@@ -2679,6 +2723,40 @@ export function controlLandscapeHud({
               </Pressable>
             ) : null}
 
+            {connection === 'connected' && (remoteControlled || remoteAvoidControlled || otherDeviceControlled) ? (
+              <View
+                accessible
+                accessibilityLabel={remoteControlled ? '遥控器控权中' : remoteAvoidControlled ? '遥控避障中' : '其他设备控权中'}
+                style={[styles.ownerAlertPill, { borderRadius: sp(10), paddingHorizontal: sp(7), paddingVertical: sp(2) }]}
+                testID="control-hud-owner-badge"
+              >
+                <Ionicons color="#FBBF24" name="radio-outline" size={sp(12)} />
+                <Text numberOfLines={1} style={[styles.ownerAlertText, { fontSize: fMeta, lineHeight: fMetaLine }]}>
+                  {remoteControlled ? '遥控器控权中' : remoteAvoidControlled ? '遥控避障中' : '其他设备控权中'}
+                </Text>
+              </View>
+            ) : null}
+
+            {connection === 'connected' && dampingActive && onExitDamping ? (
+              <Pressable
+                accessibilityLabel="解除软停"
+                accessibilityRole="button"
+                hitSlop={{ top: 8, bottom: 8, left: 6, right: 6 }}
+                onPress={onExitDamping}
+                style={({ pressed }) => [
+                  styles.dampingRecoverPill,
+                  { borderRadius: sp(12), minHeight: sp(28), paddingHorizontal: sp(9), paddingVertical: sp(3) },
+                  pressed && styles.pressed,
+                ]}
+                testID="control-hud-exit-damping"
+              >
+                <Ionicons color="#FFFFFF" name="refresh-circle-outline" size={sp(13)} />
+                <Text numberOfLines={1} style={[styles.dampingRecoverText, { fontSize: fMeta, lineHeight: fMetaLine }]}>
+                  解除软停
+                </Text>
+              </Pressable>
+            ) : null}
+
             {faults.length > 0 ? (
               <Pressable
                 accessibilityLabel={`异常列表，共 ${faults.length} 项`}
@@ -2786,27 +2864,27 @@ export function controlLandscapeHud({
               accessibilityRole="button"
               accessibilityState={{ disabled: stopDisabled }}
               disabled={stopDisabled}
-              hitSlop={{ top: 8, bottom: 10, left: 6, right: 10 }}
+              hitSlop={{ top: 8, bottom: 10, left: 8, right: 10 }}
               onPress={onStop}
               style={({ pressed }) => [
                 styles.bareEstopBtn,
                 {
-                  borderRadius: sp(15),
+                  borderRadius: sp(16),
                   gap: sp(5),
                   marginLeft: ultraNarrowStage ? 6 : narrowStage ? 8 : sp(14),
-                  minHeight: sp(30),
-                  paddingHorizontal: ultraNarrowStage ? sp(8) : sp(11),
-                  paddingVertical: sp(3),
+                  minHeight: sp(32),
+                  paddingHorizontal: ultraNarrowStage ? sp(10) : sp(13),
+                  paddingVertical: sp(4),
                 },
                 stopDisabled && styles.bareEstopDisabled,
                 pressed && !stopDisabled && styles.pressed,
               ]}
               testID="control-hud-stop"
             >
-              <View style={[styles.stopRing, { borderColor: stopDisabled ? RED_ESTOP_DISABLED : RED_ESTOP, borderRadius: sp(7), height: sp(14), width: sp(14) }]}>
-                <View style={[styles.stopCore, { backgroundColor: stopDisabled ? RED_ESTOP_DISABLED : RED_ESTOP }]} />
+              <View style={[styles.stopRing, { borderColor: stopDisabled ? 'rgba(255,255,255,0.55)' : '#FFFFFF', borderRadius: sp(7), height: sp(14), width: sp(14) }]}>
+                <View style={[styles.stopCore, { backgroundColor: stopDisabled ? 'rgba(255,255,255,0.55)' : '#FFFFFF' }]} />
               </View>
-              <Text numberOfLines={1} style={[styles.bareEstopText, { color: stopDisabled ? RED_ESTOP_DISABLED : RED_ESTOP, fontSize: Math.max(12, sp(13.5)), lineHeight: sp(18) }]}>
+              <Text numberOfLines={1} style={[styles.bareEstopText, { color: stopDisabled ? 'rgba(255,255,255,0.68)' : '#FFFFFF', fontSize: Math.max(12, sp(13.5)), lineHeight: sp(18) }]}>
                 急停
               </Text>
             </Pressable>
@@ -2971,18 +3049,40 @@ const styles = StyleSheet.create({
   readonlyDot: { backgroundColor: '#F59E0B' },
   telemetryItem: { alignItems: 'center', flexDirection: 'row', flexShrink: 0, gap: 3 },
   recordingDot: { backgroundColor: RED_ESTOP, borderRadius: 3, height: 6, width: 6 },
+  ownerAlertPill: {
+    alignItems: 'center',
+    backgroundColor: 'rgba(245, 158, 11, 0.20)',
+    borderColor: 'rgba(251, 191, 36, 0.45)',
+    borderWidth: 1,
+    flexDirection: 'row',
+    flexShrink: 0,
+    gap: 4,
+  },
+  ownerAlertText: { color: '#FDE68A', fontWeight: '600' },
+  dampingRecoverPill: {
+    alignItems: 'center',
+    backgroundColor: 'rgba(245, 158, 11, 0.90)',
+    flexDirection: 'row',
+    flexShrink: 0,
+    gap: 4,
+    justifyContent: 'center',
+  },
+  dampingRecoverText: { color: '#FFFFFF', fontWeight: '700' },
   bareEstopBtn: {
     alignItems: 'center',
-    backgroundColor: 'transparent',
+    backgroundColor: 'rgba(220, 38, 38, 0.92)',
+    borderColor: 'rgba(254, 202, 202, 0.35)',
+    borderWidth: 1,
     flexDirection: 'row',
     flexShrink: 0,
     gap: 5,
     justifyContent: 'center',
-    minHeight: 30,
+    minHeight: 32,
   },
   bareEstopDisabled: {
-    backgroundColor: 'transparent',
-    opacity: 0.48,
+    backgroundColor: 'rgba(127, 29, 29, 0.52)',
+    borderColor: 'rgba(255, 255, 255, 0.12)',
+    opacity: 0.72,
   },
   stopRing: {
     alignItems: 'center',
