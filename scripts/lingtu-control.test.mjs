@@ -25,15 +25,23 @@ vm.runInNewContext(compiled, {
   AbortController,
   setTimeout,
   clearTimeout,
+  fetch: async () => {
+    throw new Error('Unexpected real fetch in control unit tests');
+  },
 });
 
 const {
   DEFAULT_LINGTU_PORT,
+  DEFAULT_LINGTU_CLIENT_ID,
   LINGTU_MODE_LABELS,
   formatLingtuModeLabel,
   formatLingtuControlBadge,
   formatLingtuControlCue,
+  formatLingtuError,
   parseLingtuControlState,
+  parseLingtuModePayload,
+  parseLingtuMapCatalogPayload,
+  createFetchTransport,
   isAutonomousLingtuMode,
   resolveLingtuOrigin,
   readLingtuControlState,
@@ -148,7 +156,7 @@ test('switchLingtuMode posts JSON and maps conflict/lease errors concisely', asy
     {
       method: 'POST',
       url: 'http://192.168.66.13:5050/api/v1/mode/switch',
-      body: { mode: 'nav', client_id: 'doso-app', map_name: 'hall' },
+      body: { mode: 'nav', client_id: DEFAULT_LINGTU_CLIENT_ID, map_name: 'hall' },
     },
   ]);
 
@@ -195,7 +203,7 @@ test('stopLingtuMode, triggerLingtuEstop, and resetLingtuEstop call exact endpoi
   assert.equal(reset.ok, true);
 
   assert.equal(seen[0].url, 'http://192.168.66.13:5050/api/v1/mode/stop');
-  assert.deepEqual(seen[0].body, { reason: 'operator_takeover', client_id: 'doso-app' });
+  assert.deepEqual(seen[0].body, { reason: 'operator_takeover', client_id: DEFAULT_LINGTU_CLIENT_ID });
   assert.equal(seen[1].url, 'http://192.168.66.13:5050/api/v1/safety/modes/estop');
   assert.equal(seen[1].body.enabled, true);
   assert.equal(seen[1].body.client_id, 'doso-app');
@@ -796,7 +804,7 @@ test('LingtuMapPickerModal previews maps and invokes switchMode(nav, selected) o
           View: 'View',
         };
       }
-      if (name === './AppText') return { Text: 'Text' };
+      if (name === './AppText') return { Text: 'Text', TextInput: 'TextInput' };
       if (name === './PointCloudMapView') {
         return {
           PointCloudMapView: 'PointCloudMapView',
@@ -1319,7 +1327,7 @@ test('LingtuMapPickerModal deduplicates 4 renders, blocks stale poseFresh=false,
       if (name === 'react') return reactStub;
       if (name === 'react/jsx-runtime') return { jsx: (t, p) => ({ type: t, props: p }), jsxs: (t, p) => ({ type: t, props: p }), Fragment: 'Fragment' };
       if (name === 'react-native') return { Image: 'Image', Pressable: 'Pressable', ScrollView: 'ScrollView', StyleSheet: { create: v => v }, View: 'View' };
-      if (name === './AppText') return { Text: 'Text' };
+      if (name === './AppText') return { Text: 'Text', TextInput: 'TextInput' };
       if (name === './PointCloudMapView') return { PointCloudMapView: 'PointCloudMapView', renderPointCloudThumbnailDataUri: () => 'data:image/png;base64,ok' };
       if (name === '../services/lingtuControl') return mod.exports;
       throw new Error(`Unexpected dep: ${name}`);
@@ -1467,7 +1475,7 @@ test('Re-audit regressions: strict estop booleans, missing mode rejection, origi
       if (name === 'react') return reactStub;
       if (name === 'react/jsx-runtime') return { jsx: (t, p) => ({ type: t, props: p }), jsxs: (t, p) => ({ type: t, props: p }), Fragment: 'Fragment' };
       if (name === 'react-native') return { Image: 'Image', Pressable: 'Pressable', ScrollView: 'ScrollView', StyleSheet: { create: v => v, absoluteFill: {} }, View: 'View' };
-      if (name === './AppText') return { Text: 'Text' };
+      if (name === './AppText') return { Text: 'Text', TextInput: 'TextInput' };
       if (name === './PointCloudMapView') return { PointCloudMapView: 'PointCloudMapView', renderPointCloudThumbnailDataUri: () => 'data:image/png;base64,AA==' };
       if (name === '../services/lingtuControl') return mod.exports;
       throw new Error(`Unexpected dep: ${name}`);
@@ -1585,7 +1593,7 @@ test('Optimized dense 3D voxel compression preserves UTM precision, handles stal
       if (name === 'react') return { useEffect() {}, useMemo: f => f(), useRef: v => ({ current: v }), useState: v => [v, () => {}] };
       if (name === 'react/jsx-runtime') return { jsx: (t, p) => ({ type: t, props: p }), jsxs: (t, p) => ({ type: t, props: p }), Fragment: 'Fragment' };
       if (name === 'react-native') return { Platform: { OS: 'android' }, StyleSheet: { create: v => v, absoluteFill: {} }, View: 'View' };
-      if (name === './AppText') return { Text: 'Text' };
+      if (name === './AppText') return { Text: 'Text', TextInput: 'TextInput' };
       if (name === '../services/lingtuControl') return mod.exports;
       throw new Error(`Unexpected PointCloudMapView dep: ${name}`);
     },
@@ -2115,7 +2123,7 @@ test('LingtuModePanel keeps unconfirmed emergency-stop retry clickable even whil
       if (name === 'react/jsx-runtime') return jsxRuntime;
       if (name === 'react-native') return rnStub;
       if (name === '@expo/vector-icons') return { Ionicons: 'Ionicons' };
-      if (name === './AppText') return { Text: 'Text' };
+      if (name === './AppText') return { Text: 'Text', TextInput: 'TextInput' };
       if (name === './ControlGlass') return { ControlGlassTarget: 'ControlGlassTarget' };
       if (name === '../services/lingtuControl') return mod.exports;
       throw new Error(`Unexpected LingtuModePanel dep: ${name}`);
@@ -3269,4 +3277,904 @@ test('parseLingtuLocalizationPayload applies valid map_odom_tf for odom poses an
   assert.equal(invalidTf.x, 0.5);
   assert.equal(invalidTf.y, -0.5);
   assert.equal(invalidTf.yaw, -0.3);
+});
+
+test('P0-06 & P1-01: createFetchTransport injects X-Client-Id, mode/switch+stop send client_id, and gateway object/active_map/409 contracts parse cleanly', async () => {
+  assert.equal(DEFAULT_LINGTU_CLIENT_ID, 'doso-app');
+
+  // 1. Default createFetchTransport injects X-Client-Id header on GET and POST.
+  const fetchCalls = [];
+  const fetchTransport = createFetchTransport(async (url, init) => {
+    fetchCalls.push({ url, method: init.method, headers: init.headers, body: init.body });
+    return {
+      status: 200,
+      headers: { get: () => null },
+      text: async () => JSON.stringify({ ok: true, mode: 'teleop' }),
+    };
+  });
+  await fetchTransport('GET', 'http://192.168.50.1:5050/api/v1/mode', null, 2_000);
+  await switchLingtuMode('http://192.168.50.1:5050', 'teleop', { teleopAvoid: false }, fetchTransport);
+  await stopLingtuMode('http://192.168.50.1:5050', 'operator_stop', fetchTransport);
+
+  assert.equal(fetchCalls[0].headers['X-Client-Id'], 'doso-app');
+  assert.equal(fetchCalls[1].headers['X-Client-Id'], 'doso-app');
+  assert.equal(JSON.parse(fetchCalls[1].body).client_id, 'doso-app');
+  assert.equal(fetchCalls[2].headers['X-Client-Id'], 'doso-app');
+  assert.equal(JSON.parse(fetchCalls[2].body).client_id, 'doso-app');
+
+  // 2. Native lanHttp transport in useLingtuControl also injects X-Client-Id header.
+  const hookSource = readFileSync(resolve(rootDir, 'src/features/control/useLingtuControl.ts'), 'utf8');
+  const compiledHook = ts.transpileModule(hookSource, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  const nativeLanCalls = [];
+  const states = [], refs = [], memos = [], callbacks = [], effects = [];
+  let sIdx = 0, rIdx = 0, mIdx = 0, cIdx = 0, eIdx = 0;
+  const reactStub = {
+    useState(init) { const i = sIdx++; if (!(i in states)) states[i] = typeof init === 'function' ? init() : init; return [states[i], v => { states[i] = typeof v === 'function' ? v(states[i]) : v; }]; },
+    useRef(init) { const i = rIdx++; if (!(i in refs)) refs[i] = { current: init }; return refs[i]; },
+    useMemo(fn) { return fn(); },
+    useCallback(fn) { return fn; },
+    useEffect(fn, deps) {
+      const i = eIdx++; const prev = effects[i];
+      if (!prev || !deps || deps.some((d, k) => !Object.is(d, prev.deps[k]))) {
+        prev?.cleanup?.();
+        effects[i] = { deps, cleanup: fn() };
+      }
+    },
+  };
+  const nativeHookMod = { exports: {} };
+  vm.runInNewContext(compiledHook, {
+    module: nativeHookMod, exports: nativeHookMod.exports, URL, Date, Set, Map, Promise, AbortController,
+    setTimeout, clearTimeout, setInterval: () => 1, clearInterval: () => {},
+    require(name) {
+      if (name === 'react') return reactStub;
+      if (name === 'expo-modules-core') {
+        return {
+          requireOptionalNativeModule: () => ({
+            lanHttp: async (method, url, bodyText, rawHeaders) => {
+              nativeLanCalls.push({ method, url, bodyText, rawHeaders });
+              if (url.endsWith('/api/v1/mode')) return { status: 200, body: JSON.stringify({ mode: 'nav', active_map: 'lab' }) };
+              if (url.endsWith('/api/v1/safety/modes/estop')) return { status: 200, body: JSON.stringify({ active: false }) };
+              return { status: 200, body: JSON.stringify({ ok: true, mode: 'teleop' }) };
+            },
+            lanHttpCancellable: async (_reqId, method, url, bodyText, rawHeaders) => {
+              nativeLanCalls.push({ method, url, bodyText, rawHeaders });
+              if (url.endsWith('/api/v1/mode')) return { status: 200, body: JSON.stringify({ mode: 'nav', active_map: 'lab' }) };
+              if (url.endsWith('/api/v1/safety/modes/estop')) return { status: 200, body: JSON.stringify({ active: false }) };
+              return { status: 200, body: JSON.stringify({ state: 'ready', ready: true }) };
+            },
+            cancelLanRequest: async () => true,
+          }),
+        };
+      }
+      if (name === '../../services/directFirmwareOtaCore') return { isPrivateLanOrLoopbackHost: () => true };
+      if (name === '../../services/lingtuControl') return mod.exports;
+      throw new Error(`Unexpected dep: ${name}`);
+    },
+  });
+  const renderNative = () => {
+    sIdx = 0; rIdx = 0; mIdx = 0; cIdx = 0; eIdx = 0;
+    return nativeHookMod.exports.useLingtuControl({ appActive: true, connected: true, host: '192.168.50.1' });
+  };
+  let nativeCtrl = renderNative();
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  nativeCtrl = renderNative();
+  await nativeCtrl.switchMode('teleop');
+  assert.ok(nativeLanCalls.length >= 2);
+  for (const call of nativeLanCalls) {
+    assert.equal(call.rawHeaders['X-Client-Id'], 'doso-app');
+  }
+  const switchCall = nativeLanCalls.find(c => c.url.endsWith('/api/v1/mode/switch'));
+  assert.ok(switchCall);
+  assert.equal(JSON.parse(switchCall.bodyText).client_id, 'doso-app');
+  for (const eff of effects) eff?.cleanup?.();
+
+  // 3. P1-01 contract alignments: object-array available_modes, top-level active_map, and 409 source_epoch_mismatch.
+  const objModes = parseLingtuModePayload({
+    available: true,
+    mode: 'nav',
+    available_modes: [{ name: 'teleop' }, { name: 'nav' }, { name: 'unknown' }],
+  }, false);
+  assert.deepEqual([...(objModes?.availableModes ?? [])], ['teleop', 'nav']);
+
+  const catalogWithActiveMap = parseLingtuMapCatalogPayload({
+    active_map: 'floor_2',
+    maps: [
+      { name: 'floor_1', is_active: false },
+      { name: 'floor_2', is_active: false },
+    ],
+  });
+  assert.equal(catalogWithActiveMap[0].name, 'floor_2');
+  assert.equal(catalogWithActiveMap[0].isActive, true);
+  assert.equal(formatLingtuError(409, 'source_epoch_mismatch'), '地图已更新，请重试');
+});
+
+test('P0-10: brief Wi-Fi blip enters reconnecting grace window without unmounting 3D map, recovers cleanly, degrades after 20s, and preserves E-STOP priority', async () => {
+  const hookSource = readFileSync(resolve(rootDir, 'src/features/control/useLingtuControl.ts'), 'utf8');
+  const compiledHook = ts.transpileModule(hookSource, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+
+  let fakeNow = 2_000_000;
+  let pollTick = null;
+  const timers = new Map();
+  let nextTimerId = 1;
+  const states = [], refs = [], memos = [], callbacks = [], effects = [];
+  let sIdx = 0, rIdx = 0, mIdx = 0, cIdx = 0, eIdx = 0;
+  const depsChanged = (prev, next) => (
+    !prev || !next || prev.length !== next.length || next.some((d, k) => !Object.is(d, prev[k]))
+  );
+  const reactStub = {
+    useState(init) {
+      const i = sIdx++;
+      if (!(i in states)) states[i] = typeof init === 'function' ? init() : init;
+      return [states[i], v => { states[i] = typeof v === 'function' ? v(states[i]) : v; }];
+    },
+    useRef(init) { const i = rIdx++; if (!(i in refs)) refs[i] = { current: init }; return refs[i]; },
+    useMemo(fn, deps) {
+      const i = mIdx++;
+      if (!(i in memos) || depsChanged(memos[i].deps, deps)) memos[i] = { deps, value: fn() };
+      return memos[i].value;
+    },
+    useCallback(fn, deps) {
+      const i = cIdx++;
+      if (!(i in callbacks) || depsChanged(callbacks[i].deps, deps)) callbacks[i] = { deps, value: fn };
+      return callbacks[i].value;
+    },
+    useEffect(fn, deps) {
+      const i = eIdx++;
+      const prev = effects[i];
+      if (!prev || depsChanged(prev.deps, deps)) {
+        prev?.cleanup?.();
+        effects[i] = { deps, cleanup: fn() };
+      }
+    },
+  };
+  const FakeDate = class extends Date {
+    static now() { return fakeNow; }
+  };
+  const hookMod = { exports: {} };
+  vm.runInNewContext(compiledHook, {
+    module: hookMod,
+    exports: hookMod.exports,
+    URL, AbortController, Set, Map, Promise, Date: FakeDate,
+    setTimeout(fn, ms) {
+      const id = nextTimerId++;
+      timers.set(id, { fn, ms, createdAt: fakeNow });
+      return id;
+    },
+    clearTimeout(id) {
+      timers.delete(id);
+    },
+    setInterval(fn, ms) {
+      if (ms === 2_500) pollTick = fn;
+      return 1;
+    },
+    clearInterval() {
+      pollTick = null;
+    },
+    require(name) {
+      if (name === 'react') return reactStub;
+      if (name === 'expo-modules-core') return { requireOptionalNativeModule: () => null };
+      if (name === '../../services/directFirmwareOtaCore') return { isPrivateLanOrLoopbackHost: () => true };
+      if (name === '../../services/lingtuControl') return mod.exports;
+      throw new Error(`Unexpected dep: ${name}`);
+    },
+  });
+
+  let modeOnline = true;
+  let safetyActive = false;
+  let safetyOnline = true;
+  const transport = async (_method, url) => {
+    if (url.endsWith('/api/v1/mode')) {
+      if (!modeOnline) throw new Error('wifi_blip');
+      return {
+        status: 200,
+        body: JSON.stringify({
+          available: true,
+          mode: 'nav',
+          active_map: 'lab_floor_1',
+          available_modes: ['teleop', 'teleop_avoid', 'map', 'nav', 'explore'],
+          control_state: { owner: 'autonomy', delegated: false, await_center_unlock: false, delegation_degraded: false },
+        }),
+      };
+    }
+    if (url.endsWith('/api/v1/localization/status')) {
+      if (!modeOnline) throw new Error('wifi_blip');
+      return { status: 200, body: JSON.stringify({ state: 'ready', ready: true, pose_fresh: true, has_odometry: true, x: 1, y: 2 }) };
+    }
+    if (url.endsWith('/api/v1/safety/modes/estop')) {
+      if (!safetyOnline) throw new Error('safety_blip');
+      return { status: 200, body: JSON.stringify({ active: safetyActive }) };
+    }
+    return { status: 404, body: '{}' };
+  };
+
+  let curProps = { appActive: true, connected: true, host: '192.168.50.1' };
+  const render = (overrides = {}) => {
+    curProps = { ...curProps, ...overrides };
+    sIdx = 0; rIdx = 0; mIdx = 0; cIdx = 0; eIdx = 0;
+    return hookMod.exports.useLingtuControl({ ...curProps, transport });
+  };
+  const flushAsync = async () => {
+    await Promise.resolve();
+    await new Promise(resolve => setImmediate(resolve));
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  const tickPoll = async (advanceMs = 2_500) => {
+    fakeNow += advanceMs;
+    assert.equal(typeof pollTick, 'function', 'expected active poll interval');
+    pollTick();
+    await flushAsync();
+    return render();
+  };
+
+  // 1. Healthy startup & user opens 3D map (pickingMap=true).
+  let ctrl = render();
+  await flushAsync();
+  ctrl = render();
+  assert.equal(ctrl.available, true);
+  assert.equal(ctrl.reconnecting, false);
+  ctrl.setPickingMap(true);
+  ctrl = render();
+  assert.equal(ctrl.pickingMap, true);
+
+  // 2. Simulate 5-10s Wi-Fi blip (3 consecutive failed polls at +2.5s, +5.0s, +7.5s).
+  modeOnline = false;
+  safetyOnline = false;
+  ctrl = await tickPoll(2_500); // miss 1
+  assert.equal(ctrl.available, true);
+  assert.equal(ctrl.reconnecting, false, 'single miss should not flicker reconnecting');
+  assert.equal(ctrl.pickingMap, true);
+
+  ctrl = await tickPoll(2_500); // miss 2 (~5s)
+  assert.equal(ctrl.available, true, '2 misses within 20s must keep available=true');
+  assert.equal(ctrl.reconnecting, true, '2 misses must enter reconnecting state');
+  assert.equal(ctrl.pickingMap, true, '3D map must NOT be unmounted during brief Wi-Fi blip');
+
+  // 3. E-STOP still takes immediate priority even while reconnecting!
+  safetyOnline = true;
+  safetyActive = true;
+  ctrl = await tickPoll(2_500); // miss 3 (~7.5s), safety reports E-STOP active
+  assert.equal(ctrl.reconnecting, true);
+  assert.equal(ctrl.pickingMap, true);
+  assert.equal(ctrl.estopActive, true, 'E-STOP readback must take immediate effect during reconnecting');
+  assert.equal(ctrl.controlBadge?.label, '急停锁定');
+
+  // 4. Wi-Fi recovers at ~10s -> reconnecting clears while pickingMap remained open the entire time!
+  modeOnline = true;
+  safetyActive = false;
+  ctrl = await tickPoll(2_500);
+  assert.equal(ctrl.available, true);
+  assert.equal(ctrl.reconnecting, false);
+  assert.equal(ctrl.pickingMap, true, '3D map survives 10s Wi-Fi blip untouched');
+
+  // 5. Same-origin brief connected=false blip keeps pickingMap open for 20s grace window, then degrades on timeout.
+  ctrl = render({ connected: false });
+  ctrl = render({ connected: false });
+  assert.equal(ctrl.available, true, 'brief same-origin disconnect keeps available during 20s grace');
+  assert.equal(ctrl.reconnecting, true);
+  assert.equal(ctrl.pickingMap, true, 'brief same-origin disconnect does not close 3D map');
+  assert.ok(timers.size >= 1, 'expected disconnect grace timer');
+
+  // Recover within grace window (5s later) -> timer cancelled, pickingMap intact!
+  fakeNow += 5_000;
+  ctrl = render({ connected: true });
+  await flushAsync();
+  ctrl = render({ connected: true });
+  assert.equal(ctrl.available, true);
+  assert.equal(ctrl.reconnecting, false);
+  assert.equal(ctrl.pickingMap, true);
+
+  // 6. Sustained outage exceeding 20s gracefully degrades state and closes overlays.
+  modeOnline = false;
+  safetyOnline = false;
+  ctrl = await tickPoll(2_500); // miss 1 (t=0 of new outage)
+  ctrl = await tickPoll(2_500); // miss 2 (t=2.5s) -> reconnecting
+  assert.equal(ctrl.reconnecting, true);
+  assert.equal(ctrl.pickingMap, true);
+  ctrl = await tickPoll(18_000); // elapsed 20.5s >= 20_000ms -> graceful teardown!
+  assert.equal(ctrl.available, false, 'sustained >20s outage must degrade available to false');
+  assert.equal(ctrl.reconnecting, false);
+  assert.equal(ctrl.pickingMap, false);
+
+  for (const eff of effects) eff?.cleanup?.();
+});
+
+test('P1-02/04/11 LingtuMapPickerModal: map delete/rename, Z-slice presets, POI name preservation, last-point dwell, polygon No-Go, daylight theme, blackbox, and visual follow', async () => {
+  const modalSource = readFileSync(new URL('../src/components/LingtuMapPickerModal.tsx', import.meta.url), 'utf8');
+  const modalCompiled = ts.transpileModule(modalSource, {
+    compilerOptions: { jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+
+  const states = [], refs = [], memos = [], callbacks = [], effects = [];
+  let sIdx = 0, rIdx = 0, mIdx = 0, cIdx = 0, eIdx = 0;
+  const reactStub = {
+    useState(init) { const i = sIdx++; if (!(i in states)) states[i] = typeof init === 'function' ? init() : init; return [states[i], v => { states[i] = typeof v === 'function' ? v(states[i]) : v; }]; },
+    useRef(init) { const i = rIdx++; if (!(i in refs)) refs[i] = { current: init }; return refs[i]; },
+    useMemo(f, d) { const i = mIdx++; const p = memos[i]; if (!p || !d || d.some((x, k) => !Object.is(x, p.d[k]))) memos[i] = { d, v: f() }; return memos[i].v; },
+    useCallback(f, d) { const i = cIdx++; const p = callbacks[i]; if (!p || !d || d.some((x, k) => !Object.is(x, p.d[k]))) callbacks[i] = { d, v: f }; return callbacks[i].v; },
+    useEffect(f, d) { const i = eIdx++; const p = effects[i]; if (!p || !d || d.some((x, k) => !Object.is(x, p.d[k]))) { p?.c?.(); const c = f(); effects[i] = { d, c: typeof c === 'function' ? c : null }; } },
+  };
+  const modalMod = { exports: {} };
+  vm.runInNewContext(modalCompiled, {
+    module: modalMod, exports: modalMod.exports, Set, Map, Promise, Math, Number, JSON, Date, setTimeout, clearTimeout,
+    require(name) {
+      if (name === 'react') return reactStub;
+      if (name === 'react/jsx-runtime') return { jsx: (t, p) => ({ type: t, props: p }), jsxs: (t, p) => ({ type: t, props: p }), Fragment: 'Fragment' };
+      if (name === 'react-native') return { Image: 'Image', Pressable: 'Pressable', ScrollView: 'ScrollView', StyleSheet: { create: v => v, absoluteFill: {} }, View: 'View' };
+      if (name === './AppText') return { Text: 'Text', TextInput: 'TextInput' };
+      if (name === './PointCloudMapView') return { PointCloudMapView: 'PointCloudMapView', renderPointCloudThumbnailDataUri: () => 'data:image/png;base64,AA==' };
+      if (name === '../services/lingtuControl') return mod.exports;
+      throw new Error(`Unexpected dep: ${name}`);
+    },
+  });
+
+  const sampleCloud = {
+    mapId: 'office_1f',
+    contentEpoch: 3,
+    frameId: 'map',
+    count: 2,
+    totalPoints: 2,
+    points: [[0, 0, 0], [8, 6, 4]],
+    bounds: { minX: 0, maxX: 8, minY: 0, maxY: 6, minZ: 0, maxZ: 4 },
+    spanXM: 8,
+    spanYM: 6,
+    spanZM: 4,
+  };
+  const catalog = [
+    { name: 'office_1f', contentEpoch: 3, isActive: true, canActivate: true, sizeMb: 2.4, patchCount: 1, state: 'ready', activationBlockers: [] },
+    { name: 'backup_map', contentEpoch: 1, isActive: false, canActivate: true, sizeMb: 1.2, patchCount: 1, state: 'ready', activationBlockers: [] },
+  ];
+  let refreshCount = 0;
+  const deletedMaps = [];
+  const renamedMaps = [];
+  const savedRoutes = [];
+  const savedNoGos = [];
+  let blackboxCalls = 0;
+  let followStartCalls = 0;
+  let followStopCalls = 0;
+  let themeToggleCalls = 0;
+  let swapFpvCalls = 0;
+
+  const controller = {
+    available: true, origin: 'http://192.168.50.9:5050',
+    state: { mode: 'nav', activeMap: 'office_1f', teleopAvoid: false, mapSaveAllowed: false, switching: false, estopActive: false, availableModes: ['teleop', 'map', 'nav', 'explore'], controlState: null },
+    controlState: null, controlBadge: null, controlCue: null,
+    localization: { state: 'ready', ready: true, label: '已定位', tone: 'ok', x: 1, y: 1, z: 0.4, yaw: 0 },
+    mapSave: { phase: 'idle', operationId: null, mapName: null, stageLabel: null, progress: null, error: null },
+    modeLabel: '导航', modeTone: 'active', panelOpen: false, setPanelOpen() {}, busy: false,
+    maps: ['office_1f', 'backup_map'], mapCatalog: catalog, mapsLoading: false, pickingMap: true, setPickingMap() {},
+    refreshMaps: async () => { refreshCount += 1; return ['office_1f']; },
+    loadMapPointCloud: async () => sampleCloud,
+    switchMode: async () => true, toggleAvoid: async () => {}, stopMode: async () => true,
+    saveMap: async () => false, cancelMapSave: async () => {}, clearMapSave() {},
+    onEstop: async () => 'confirmed', resetEstop: async () => {}, onManualTakeover: async () => true,
+  };
+
+  let navController = {
+    busy: false, relocalizing: false, navStatus: null, taskActive: false,
+    activePath: { points: [], localPoints: [], goal: null },
+    previewTarget: null, previewResult: null, previewLoading: false,
+    multiPlanPreview: null, multiPlanLoading: false, waypointMission: null, waypointMissionActive: false,
+    speedPreset: 'fast',
+    pois: [
+      { id: 'poi-server', name: '机房北门', x: 2.0, y: 1.5, z: 0 },
+      { id: 'poi-charge', name: '充电坞', x: 6.0, y: 4.5, z: 0 },
+    ],
+    noGoZones: [], inspectionRoutes: [], inspectionStatus: null, inspectionActive: false,
+    explorationStatus: null, exploring: false, directedExploreTarget: null,
+    avoidanceSnapshot: null, avoidanceCue: null,
+    localizationDiag: { state: 'ready', ready: true, icpQuality: 0.91, degeneracy: false, degeneracyScore: null, relocalizationProgress: null, relocalizationState: null, label: '定位优 91%', tone: 'ok' },
+    liveScanPoints: [{ x: 1.5, y: 2.0, z: 0.3 }],
+    glassWalls: [{ x1: 1, y1: 0, x2: 1, y2: 3 }],
+    followStatus: { supported: true, available: true, detectorReady: true, active: false, mode: 'idle', state: 'idle', followTaskId: null, productSessionId: null, target: null, targetId: null, targetVisible: false, searchActive: false, distanceM: null, desiredDistanceM: null, reason: null, label: '跟随待机', tone: 'idle' },
+    followSupported: true,
+    followActive: false,
+    blackboxSupported: true,
+    sseConnected: true,
+    inspectionSchedules: [{ id: 's1', name: '早巡', routeId: 'r1', mapId: 'office_1f', revision: 1, startDate: '', endDate: '', localTime: '08:00', frequency: 'daily', weekdays: [], timezone: 'Asia/Shanghai', enabled: true, updatedAt: null }],
+    inspectionReports: [{ taskId: 't1', routeId: 'r1', mapId: 'office_1f', state: 'succeeded', totalPoints: 2, completedPoints: 2, evidenceCount: 2, timelineEvents: 4, createdAt: null, updatedAt: null, reason: null }],
+    inspectionEvidenceCount: 2,
+    lastFeedback: null,
+    clearFeedback() {},
+    requestPreview: async () => null, clearPreview() {}, confirmGoToPreview: async () => ({ ok: true, message: '' }),
+    previewMultiPlan: async () => null, clearMultiPlanPreview() {},
+    optimizeRouteOrder: pts => [...pts],
+    startWaypointMission: async () => ({ ok: true, message: '' }),
+    pauseWaypointMission: async () => ({ ok: true, message: '' }),
+    resumeWaypointMission: async () => ({ ok: true, message: '' }),
+    cancelWaypointMission: async () => ({ ok: true, message: '' }),
+    skipWaypoint: async () => ({ ok: true, message: '' }),
+    jumpToWaypoint: async () => ({ ok: true, message: '' }),
+    appendWaypoint: async () => ({ ok: true, message: '' }),
+    setSpeedPreset: async () => ({ ok: true, message: '' }),
+    pauseTask: async () => ({ ok: true, message: '' }),
+    resumeTask: async () => ({ ok: true, message: '' }),
+    cancelTask: async () => ({ ok: true, message: '' }),
+    runGlobalRelocalize: async () => ({ ok: true, message: '' }),
+    submitManualInitialPose: async () => ({ ok: true, message: '' }),
+    saveCurrentAsPoi: async () => ({ ok: true, message: '' }),
+    savePointAsPoi: async () => ({ ok: true, message: '' }),
+    removePoi: async () => ({ ok: true, message: '' }),
+    goToPoi: async () => ({ ok: true, message: '' }),
+    saveNoGoZone: async input => { savedNoGos.push(input); return { ok: true, message: '' }; },
+    removeNoGoZone: async () => ({ ok: true, message: '' }),
+    saveInspectionRoute: async input => { savedRoutes.push(input); return { ok: true, message: '', route: { id: 'r-new', name: input.name, mapId: 'office_1f', revision: 1, loopCount: input.loopCount ?? 1, loopMode: input.loopMode, failurePolicy: 'stop', maxRetries: 0, points: [] } }; },
+    saveAndStartInspectionRoute: async () => ({ ok: true, message: '' }),
+    startInspectionRoute: async () => ({ ok: true, message: '' }),
+    removeInspectionRoute: async () => ({ ok: true, message: '' }),
+    pauseInspection: async () => ({ ok: true, message: '' }),
+    resumeInspection: async () => ({ ok: true, message: '' }),
+    cancelInspection: async () => ({ ok: true, message: '' }),
+    startExploration: async () => ({ ok: true, message: '' }),
+    stopExploration: async () => ({ ok: true, message: '' }),
+    sendDirectedExploration: async () => ({ ok: true, message: '' }),
+    clearDirectedExploration: async () => ({ ok: true, message: '' }),
+    deleteMap: async name => { deletedMaps.push(name); return { ok: true, supported: true, message: '已删除地图', name }; },
+    renameMap: async (oldName, newName) => { renamedMaps.push({ oldName, newName }); return { ok: true, supported: true, message: '已重命名', name: newName }; },
+    saveBlackbox: async () => { blackboxCalls += 1; return { ok: true, supported: true, message: '已存黑匣子' }; },
+    startFollow: async () => { followStartCalls += 1; return { ok: true, supported: true, message: '已开启跟随' }; },
+    stopFollow: async () => { followStopCalls += 1; return { ok: true, supported: true, message: '已停止跟随' }; },
+    emergencyStopNav: async () => {},
+  };
+
+  let visualTheme = 'daylightHighContrast';
+  const collectText = node => {
+    const out = [];
+    const walk = n => {
+      if (typeof n === 'string' || typeof n === 'number') { out.push(String(n)); return; }
+      if (!n || typeof n !== 'object') return;
+      if (Array.isArray(n)) { n.forEach(walk); return; }
+      walk(n.props?.children);
+    };
+    walk(node);
+    return out.join(' ');
+  };
+  const renderModal = () => {
+    sIdx = 0; rIdx = 0; mIdx = 0; cIdx = 0; eIdx = 0;
+    const nodes = [];
+    const root = modalMod.exports.LingtuMapPickerModal({
+      controller,
+      navController,
+      robotPose: { x: 1, y: 1, z: 0.4, yaw: 0 },
+      visualTheme,
+      onToggleVisualTheme: () => { themeToggleCalls += 1; visualTheme = visualTheme === 'daylightHighContrast' ? 'darkGlass' : 'daylightHighContrast'; },
+      onSwapToFpv: () => { swapFpvCalls += 1; },
+      maxWidth: 800,
+      maxHeight: 420,
+      onClose() {},
+    });
+    const walk = n => { if (!n || typeof n !== 'object') return; if (Array.isArray(n)) { n.forEach(walk); return; } nodes.push(n); walk(n.props?.children); };
+    walk(root);
+    return { root, nodes, byId: id => nodes.find(n => n.props?.testID === id) };
+  };
+
+  let view = renderModal();
+  await new Promise(resolve => setImmediate(resolve));
+  view = renderModal();
+
+  // 1. P1-01/03/11 Daylight theme, swap-to-FPV, localization quality chip, liveScanPoints & glassWalls forwarding.
+  const pcNode = view.nodes.find(n => n.type === 'PointCloudMapView');
+  assert.ok(pcNode, '3D PointCloudMapView must render once cloud resolves');
+  assert.equal(pcNode.props.paletteMode, 'daylight');
+  assert.equal(pcNode.props.backgroundColor, '#EAEEF2');
+  assert.equal(pcNode.props.liveScanPoints.length, 1);
+  assert.equal(pcNode.props.glassWalls.length, 1);
+  assert.equal(pcNode.props.zSliceRange, null);
+
+  assert.equal(collectText(view.byId('lingtu-map-loc-quality-chip')), '定位优 91%');
+  assert.equal(collectText(view.byId('lingtu-map-theme-toggle')), '夜间');
+  assert.equal(collectText(view.byId('lingtu-map-swap-fpv')), '实景');
+  view.byId('lingtu-map-swap-fpv').props.onPress();
+  assert.equal(swapFpvCalls, 1);
+  view.byId('lingtu-map-theme-toggle').props.onPress();
+  assert.equal(themeToggleCalls, 1);
+  view = renderModal();
+  assert.equal(view.nodes.find(n => n.type === 'PointCloudMapView').props.paletteMode, 'dark');
+
+  const flushAsync = async () => {
+    await Promise.resolve();
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  // 2. P1-11 Blackbox button & Visual Follow button.
+  view.byId('lingtu-map-blackbox-btn').props.onPress();
+  await flushAsync();
+  view = renderModal();
+  assert.equal(blackboxCalls, 1);
+  assert.equal(collectText(view.byId('lingtu-map-blackbox-btn')), '已存黑匣子');
+
+  assert.equal(collectText(view.byId('lingtu-map-visual-follow-btn')), '跟随');
+  view.byId('lingtu-map-visual-follow-btn').props.onPress();
+  await flushAsync();
+  assert.equal(followStartCalls, 1);
+  navController = { ...navController, followActive: true };
+  view = renderModal();
+  assert.equal(collectText(view.byId('lingtu-map-visual-follow-btn')), '停跟随');
+  view.byId('lingtu-map-visual-follow-btn').props.onPress();
+  await flushAsync();
+  assert.equal(followStopCalls, 1);
+
+  // 3. P1-04 Saved map delete (two-step 3s confirm) & inline rename only on non-active map!
+  // Nav mode starts with map library drawer collapsed; open drawer first.
+  view.byId('lingtu-map-drawer-toggle').props.onPress();
+  view = renderModal();
+  assert.equal(view.byId('lingtu-map-delete-office_1f'), undefined, 'active map must NOT render delete button');
+  assert.equal(view.byId('lingtu-map-rename-office_1f'), undefined, 'active map must NOT render rename button');
+  assert.ok(view.byId('lingtu-map-delete-backup_map'));
+  assert.ok(view.byId('lingtu-map-rename-backup_map'));
+
+  // Inline rename backup_map -> warehouse_b
+  view.byId('lingtu-map-rename-backup_map').props.onPress();
+  view = renderModal();
+  view.byId('lingtu-map-rename-input-backup_map').props.onChangeText('warehouse_b');
+  view = renderModal();
+  view.byId('lingtu-map-rename-confirm-backup_map').props.onPress();
+  await flushAsync();
+  view = renderModal();
+  assert.deepEqual(renamedMaps, [{ oldName: 'backup_map', newName: 'warehouse_b' }]);
+
+  // Two-step delete backup_map: first click arms 确认?, second click calls deleteMap + refreshMaps!
+  assert.equal(collectText(view.byId('lingtu-map-delete-backup_map')), '✕');
+  view.byId('lingtu-map-delete-backup_map').props.onPress();
+  view = renderModal();
+  assert.equal(collectText(view.byId('lingtu-map-delete-backup_map')), '确认?');
+  assert.equal(deletedMaps.length, 0);
+  view.byId('lingtu-map-delete-backup_map').props.onPress();
+  await flushAsync();
+  assert.deepEqual(deletedMaps, ['backup_map']);
+  assert.ok(refreshCount >= 2);
+
+  // 4. P1-04 Z-axis floor slice capsule toggle + presets + min/max steppers.
+  view.byId('lingtu-map-zslice-toggle').props.onPress();
+  view = renderModal();
+  assert.ok(view.byId('lingtu-map-zslice-panel'));
+  view.byId('lingtu-map-zslice-preset-low').props.onPress();
+  view = renderModal();
+  const lowRange = view.nodes.find(n => n.type === 'PointCloudMapView').props.zSliceRange;
+  assert.deepEqual(Array.from(lowRange), [-0.3, 2.2]);
+  view.byId('lingtu-map-zslice-max-up').props.onPress();
+  view = renderModal();
+  assert.deepEqual(Array.from(view.nodes.find(n => n.type === 'PointCloudMapView').props.zSliceRange), [-0.3, 2.7]);
+  view.byId('lingtu-map-zslice-preset-all').props.onPress();
+  view = renderModal();
+  assert.equal(view.nodes.find(n => n.type === 'PointCloudMapView').props.zSliceRange, null);
+
+  // 5. P1-02 POI +路线 preserves POI names, last draft point toggles dwell, and Save Route persists loopMode/loopCount=0/speed/passThrough/label.
+  view.byId('lingtu-nav-tab-routes').props.onPress();
+  view = renderModal();
+  assert.equal(collectText(view.byId('lingtu-nav-inspection-summary')), '排班1 · 报告1');
+
+  view.byId('lingtu-nav-tab-pois').props.onPress();
+  view = renderModal();
+  view.byId('lingtu-nav-poi-add-route-poi-server').props.onPress();
+  view = renderModal();
+  view.byId('lingtu-nav-tab-pois').props.onPress();
+  view = renderModal();
+  view.byId('lingtu-nav-poi-add-route-poi-charge').props.onPress();
+  view = renderModal();
+
+  // Draft card preserves both POI names (not overwritten to 1/2) and exposes mode toggle on last point!
+  assert.ok(collectText(view.byId('lingtu-nav-draft-pt-0')).includes('机房北门'));
+  assert.ok(collectText(view.byId('lingtu-nav-draft-pt-1')).includes('充电坞'));
+  // First point toggled to 途经 (停3s -> 停10s -> 停30s -> 途经), last point toggled 停3s -> 停10s!
+  view.byId('lingtu-nav-draft-mode-0').props.onPress();
+  view = renderModal();
+  view.byId('lingtu-nav-draft-mode-0').props.onPress();
+  view = renderModal();
+  view.byId('lingtu-nav-draft-mode-0').props.onPress();
+  view = renderModal();
+  assert.equal(collectText(view.byId('lingtu-nav-draft-mode-0')), '途经');
+
+  const lastModeBtn = view.byId('lingtu-nav-draft-mode-1');
+  assert.ok(lastModeBtn, 'last draft waypoint MUST allow dwell/passThrough toggle');
+  assert.equal(collectText(lastModeBtn), '停3s');
+  lastModeBtn.props.onPress(); // 停3s -> 停10s
+  view = renderModal();
+  assert.equal(collectText(view.byId('lingtu-nav-draft-mode-1')), '停10s');
+
+  // Set loop mode = loop, loop count = 0 (无限), and save route!
+  view.byId('lingtu-nav-route-mode-loop').props.onPress();
+  view = renderModal();
+  view.byId('lingtu-nav-route-loop-0').props.onPress();
+  view = renderModal();
+  view.byId('lingtu-nav-route-save-only').props.onPress();
+  await flushAsync();
+  view = renderModal();
+  assert.equal(savedRoutes.length, 1);
+  assert.equal(savedRoutes[0].loopMode, 'loop');
+  assert.equal(savedRoutes[0].loopCount, 0);
+  assert.equal(savedRoutes[0].defaultSpeedMps, 1.2, 'fast preset maps to 1.2 m/s');
+  assert.equal(savedRoutes[0].points[0].label, '机房北门');
+  assert.equal(savedRoutes[0].points[0].passThrough, true);
+  assert.equal(savedRoutes[0].points[1].label, '充电坞');
+  assert.equal(savedRoutes[0].points[1].passThrough, false);
+  assert.equal(savedRoutes[0].points[1].dwell, 10);
+
+  // 6. P1-02 Polygon No-Go mode collects 3+ vertices and calls saveNoGoZone({ points }).
+  view.byId('lingtu-nav-tab-nogo').props.onPress();
+  view = renderModal();
+  view.byId('lingtu-nav-nogo-new').props.onPress();
+  view = renderModal();
+  view.byId('lingtu-nav-nogo-shape-polygon').props.onPress();
+  view = renderModal();
+  const onPick = view.nodes.find(n => n.type === 'PointCloudMapView').props.onPickPoint;
+  onPick({ x: 1, y: 1, z: 0 });
+  view = renderModal();
+  view.nodes.find(n => n.type === 'PointCloudMapView').props.onPickPoint({ x: 4, y: 1, z: 0 });
+  view = renderModal();
+  assert.equal(view.byId('lingtu-nav-nogo-save').props.disabled, true, 'polygon requires >=3 vertices');
+  view.nodes.find(n => n.type === 'PointCloudMapView').props.onPickPoint({ x: 2.5, y: 4, z: 0 });
+  view = renderModal();
+  assert.equal(view.byId('lingtu-nav-nogo-save').props.disabled, false);
+  view.byId('lingtu-nav-nogo-save').props.onPress();
+  await flushAsync();
+  assert.equal(savedNoGos.length, 1);
+  assert.equal(savedNoGos[0].points.length, 3);
+
+  // 7. Zero internal jargon / preaching check across rendered UI text.
+  const renderedAllText = collectText(view.root);
+  assert.doesNotMatch(renderedAllText, /DDS|5050|SSE|SLAM|mapd|暂不可用|暂未接入|子图|体素/);
+
+  // 8. Visual follow button hides cleanly when unsupported (zero fake locked buttons).
+  navController = { ...navController, followSupported: false, followActive: false, followStatus: { ...navController.followStatus, supported: false, available: false, detectorReady: false } };
+  view = renderModal();
+  assert.equal(view.byId('lingtu-map-visual-follow-btn'), undefined, 'unsupported follow must be hidden');
+
+  for (const eff of effects) eff?.c?.();
+});
+
+test('550d0e4 fusion: 18s switch timeout, 12x400ms timedOutOnSwitch recovery, and elevated Z-slice ground-clamp coexistence', async () => {
+  // 1. switchLingtuMode uses 18_000 ms timeout and sends client_id.
+  let seenTimeout = null;
+  const swRes = await switchLingtuMode(
+    'http://192.168.50.1:5050',
+    'nav',
+    { mapName: 'hall' },
+    async (_m, _url, _body, timeoutMs) => {
+      seenTimeout = timeoutMs;
+      return { status: 200, body: JSON.stringify({ ok: true, mode: 'nav', active_map: 'hall' }) };
+    },
+  );
+  assert.equal(swRes.ok, true);
+  assert.equal(seenTimeout, 18_000);
+
+  // 2. useLingtuControl.switchMode recovers from 请求超时 on poll #6 and emits 请求超时 if all 12 polls miss.
+  const hookSource = readFileSync(resolve(rootDir, 'src/features/control/useLingtuControl.ts'), 'utf8');
+  const compiledHook = ts.transpileModule(hookSource, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+
+  const runSwitchTimeoutCase = async (confirmOnPoll) => {
+    const notices = [];
+    const sleepDelays = [];
+    let pollReads = 0;
+    const states = [], refs = [], memos = [], callbacks = [], effects = [];
+    let sIdx = 0, rIdx = 0, mIdx = 0, cIdx = 0, eIdx = 0;
+    const depsChanged = (p, n) => !p || !n || p.length !== n.length || n.some((d, k) => !Object.is(d, p[k]));
+    const reactStub = {
+      useState(init) { const i = sIdx++; if (!(i in states)) states[i] = typeof init === 'function' ? init() : init; return [states[i], v => { states[i] = typeof v === 'function' ? v(states[i]) : v; }]; },
+      useRef(init) { const i = rIdx++; if (!(i in refs)) refs[i] = { current: init }; return refs[i]; },
+      useMemo(f, d) { const i = mIdx++; if (!(i in memos) || depsChanged(memos[i].d, d)) memos[i] = { d, v: f() }; return memos[i].v; },
+      useCallback(f, d) { const i = cIdx++; if (!(i in callbacks) || depsChanged(callbacks[i].d, d)) callbacks[i] = { d, v: f }; return callbacks[i].v; },
+      useEffect(f, d) { const i = eIdx++; const p = effects[i]; if (!p || depsChanged(p.d, d)) { p?.c?.(); effects[i] = { d, c: f() }; } },
+    };
+    const hookMod = { exports: {} };
+    vm.runInNewContext(compiledHook, {
+      module: hookMod, exports: hookMod.exports, URL, Date, Set, Map, Promise, AbortController,
+      setTimeout(fn, ms) {
+        sleepDelays.push(ms);
+        fn();
+        return sleepDelays.length;
+      },
+      clearTimeout() {},
+      setInterval() { return 1; },
+      clearInterval() {},
+      require(name) {
+        if (name === 'react') return reactStub;
+        if (name === 'expo-modules-core') return { requireOptionalNativeModule: () => null };
+        if (name === '../../services/directFirmwareOtaCore') return { isPrivateLanOrLoopbackHost: () => true };
+        if (name === '../../services/lingtuControl') return mod.exports;
+        throw new Error(`Unexpected dep: ${name}`);
+      },
+    });
+
+    let switchAttempted = false;
+    const transport = async (method, url) => {
+      if (method === 'POST' && url.endsWith('/api/v1/mode/switch')) {
+        switchAttempted = true;
+        throw new Error('aborted_timeout');
+      }
+      if (url.endsWith('/api/v1/mode')) {
+        if (switchAttempted) pollReads += 1;
+        const switched = switchAttempted && confirmOnPoll > 0 && pollReads >= confirmOnPoll;
+        return {
+          status: 200,
+          body: JSON.stringify({
+            available: true,
+            mode: switched ? 'nav' : 'teleop',
+            active_map: switched ? 'hall' : null,
+            switching: switchAttempted && !switched,
+            available_modes: ['teleop', 'nav'],
+          }),
+        };
+      }
+      if (url.endsWith('/api/v1/safety/modes/estop')) {
+        return { status: 200, body: JSON.stringify({ active: false }) };
+      }
+      return { status: 200, body: JSON.stringify({ state: 'ready', ready: true }) };
+    };
+    const render = () => {
+      sIdx = 0; rIdx = 0; mIdx = 0; cIdx = 0; eIdx = 0;
+      return hookMod.exports.useLingtuControl({
+        appActive: true,
+        connected: true,
+        host: '192.168.50.1',
+        transport,
+        onNotice: msg => notices.push(msg),
+      });
+    };
+    let ctrl = render();
+    await new Promise(resolve => setImmediate(resolve));
+    ctrl = render();
+    const ok = await ctrl.switchMode('nav', 'hall');
+    for (const eff of effects) eff?.c?.();
+    return { ok, notices, pollReads, sleepDelays };
+  };
+
+  const recovered = await runSwitchTimeoutCase(6);
+  assert.equal(recovered.ok, true);
+  assert.equal(recovered.notices.at(-1), '已切至导航');
+  assert.ok(recovered.sleepDelays.filter(ms => ms === 400).length === 5);
+
+  const failedTimeout = await runSwitchTimeoutCase(0);
+  assert.equal(failedTimeout.ok, false);
+  assert.equal(failedTimeout.pollReads, 12);
+  assert.equal(failedTimeout.sleepDelays.filter(ms => ms === 400).length, 11);
+  assert.equal(failedTimeout.notices.at(-1), '请求超时');
+
+  // 3. LingtuMapPickerModal ground-clamps stray ceiling Z on flat view while preserving upper-floor Z under elevated Z-slice.
+  const modalSource = readFileSync(new URL('../src/components/LingtuMapPickerModal.tsx', import.meta.url), 'utf8');
+  const modalCompiled = ts.transpileModule(modalSource, {
+    compilerOptions: { jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  const states = [], refs = [], memos = [], callbacks = [], effects = [];
+  let sIdx = 0, rIdx = 0, mIdx = 0, cIdx = 0, eIdx = 0;
+  const reactStub = {
+    useState(init) { const i = sIdx++; if (!(i in states)) states[i] = typeof init === 'function' ? init() : init; return [states[i], v => { states[i] = typeof v === 'function' ? v(states[i]) : v; }]; },
+    useRef(init) { const i = rIdx++; if (!(i in refs)) refs[i] = { current: init }; return refs[i]; },
+    useMemo(f, d) { const i = mIdx++; const p = memos[i]; if (!p || !d || d.some((x, k) => !Object.is(x, p.d[k]))) memos[i] = { d, v: f() }; return memos[i].v; },
+    useCallback(f, d) { const i = cIdx++; const p = callbacks[i]; if (!p || !d || d.some((x, k) => !Object.is(x, p.d[k]))) callbacks[i] = { d, v: f }; return callbacks[i].v; },
+    useEffect(f, d) { const i = eIdx++; const p = effects[i]; if (!p || !d || d.some((x, k) => !Object.is(x, p.d[k]))) { p?.c?.(); const c = f(); effects[i] = { d, c: typeof c === 'function' ? c : null }; } },
+  };
+  const modalMod = { exports: {} };
+  vm.runInNewContext(modalCompiled, {
+    module: modalMod, exports: modalMod.exports, Set, Map, Promise, Math, Number, JSON, Date, setTimeout, clearTimeout,
+    require(name) {
+      if (name === 'react') return reactStub;
+      if (name === 'react/jsx-runtime') return { jsx: (t, p) => ({ type: t, props: p }), jsxs: (t, p) => ({ type: t, props: p }), Fragment: 'Fragment' };
+      if (name === 'react-native') return { Image: 'Image', Pressable: 'Pressable', ScrollView: 'ScrollView', StyleSheet: { create: v => v, absoluteFill: {} }, View: 'View' };
+      if (name === './AppText') return { Text: 'Text', TextInput: 'TextInput' };
+      if (name === './PointCloudMapView') return { PointCloudMapView: 'PointCloudMapView', renderPointCloudThumbnailDataUri: () => 'data:image/png;base64,AA==' };
+      if (name === '../services/lingtuControl') return mod.exports;
+      throw new Error(`Unexpected dep: ${name}`);
+    },
+  });
+
+  const pickedGoals = [];
+  const relocSubmissions = [];
+  const multiFloorCloud = {
+    mapId: 'building_2f',
+    contentEpoch: 2,
+    frameId: 'map',
+    count: 2,
+    totalPoints: 2,
+    points: [[0, 0, 0], [10, 8, 4]],
+    bounds: { minX: 0, maxX: 10, minY: 0, maxY: 8, minZ: 0, maxZ: 4 },
+    spanXM: 10,
+    spanYM: 8,
+    spanZM: 4,
+  };
+  const controller = {
+    available: true, origin: 'http://192.168.50.9:5050',
+    state: { mode: 'nav', activeMap: 'building_2f', teleopAvoid: false, mapSaveAllowed: false, switching: false, estopActive: false, availableModes: ['teleop', 'nav'], controlState: null },
+    controlState: null, controlBadge: null, controlCue: null,
+    localization: { state: 'ready', ready: true, poseFresh: true, hasOdometry: true, label: '已定位', tone: 'ok', x: 1, y: 1, z: 0.4, yaw: 0 },
+    mapSave: { phase: 'idle', operationId: null, mapName: null, stageLabel: null, progress: null, error: null },
+    modeLabel: '导航', modeTone: 'active', panelOpen: false, setPanelOpen() {}, busy: false,
+    maps: ['building_2f'],
+    mapCatalog: [{ name: 'building_2f', contentEpoch: 2, isActive: true, canActivate: true, sizeMb: 2.0, patchCount: 1, state: 'ready', activationBlockers: [] }],
+    mapsLoading: false, pickingMap: true, setPickingMap() {},
+    refreshMaps: async () => ['building_2f'],
+    loadMapPointCloud: async () => multiFloorCloud,
+    switchMode: async () => true, toggleAvoid: async () => {}, stopMode: async () => true,
+    saveMap: async () => false, cancelMapSave: async () => {}, clearMapSave() {},
+    onEstop: async () => 'confirmed', resetEstop: async () => {}, onManualTakeover: async () => true,
+  };
+  const navController = {
+    busy: false, relocalizing: false, navStatus: null, taskActive: false,
+    activePath: { points: [], localPoints: [], goal: null },
+    previewTarget: null, previewResult: null, previewLoading: false,
+    multiPlanPreview: null, multiPlanLoading: false, waypointMission: null, waypointMissionActive: false,
+    speedPreset: 'normal', pois: [], noGoZones: [], inspectionRoutes: [], inspectionStatus: null, inspectionActive: false,
+    explorationStatus: null, exploring: false, directedExploreTarget: null,
+    avoidanceSnapshot: null, avoidanceCue: null, localizationDiag: null, liveScanPoints: [], glassWalls: [],
+    lastFeedback: null, clearFeedback() {},
+    pickNavigationPoint: async pt => { pickedGoals.push(pt); },
+    clearPreview() {}, confirmGoToPreview: async () => ({ ok: true, message: '' }),
+    previewMultiPlan: async () => null, clearMultiPlanPreview() {},
+    optimizeRouteOrder: pts => [...pts],
+    startWaypointMission: async () => ({ ok: true, message: '' }),
+    pauseWaypointMission: async () => ({ ok: true, message: '' }),
+    resumeWaypointMission: async () => ({ ok: true, message: '' }),
+    cancelWaypointMission: async () => ({ ok: true, message: '' }),
+    skipWaypoint: async () => ({ ok: true, message: '' }),
+    jumpToWaypoint: async () => ({ ok: true, message: '' }),
+    appendWaypoint: async () => ({ ok: true, message: '' }),
+    setSpeedPreset: async () => ({ ok: true, message: '' }),
+    pauseTask: async () => ({ ok: true, message: '' }),
+    resumeTask: async () => ({ ok: true, message: '' }),
+    cancelTask: async () => ({ ok: true, message: '' }),
+    runGlobalRelocalize: async () => ({ ok: true, message: '' }),
+    submitManualInitialPose: async pose => { relocSubmissions.push(pose); return { ok: true, message: '' }; },
+    saveCurrentAsPoi: async () => ({ ok: true, message: '' }),
+    savePointAsPoi: async () => ({ ok: true, message: '' }),
+    removePoi: async () => ({ ok: true, message: '' }),
+    goToPoi: async () => ({ ok: true, message: '' }),
+    saveNoGoZone: async () => ({ ok: true, message: '' }),
+    removeNoGoZone: async () => ({ ok: true, message: '' }),
+    saveInspectionRoute: async () => ({ ok: true, message: '' }),
+    saveAndStartInspectionRoute: async () => ({ ok: true, message: '' }),
+    startInspectionRoute: async () => ({ ok: true, message: '' }),
+    removeInspectionRoute: async () => ({ ok: true, message: '' }),
+    pauseInspection: async () => ({ ok: true, message: '' }),
+    resumeInspection: async () => ({ ok: true, message: '' }),
+    cancelInspection: async () => ({ ok: true, message: '' }),
+    startExploration: async () => ({ ok: true, message: '' }),
+    stopExploration: async () => ({ ok: true, message: '' }),
+    steerExploration: async () => ({ ok: true, message: '' }),
+    clearDirectedExploration: async () => ({ ok: true, message: '' }),
+    emergencyStopNav: async () => {},
+  };
+  const renderModal = () => {
+    sIdx = 0; rIdx = 0; mIdx = 0; cIdx = 0; eIdx = 0;
+    const nodes = [];
+    const root = modalMod.exports.LingtuMapPickerModal({
+      controller,
+      navController,
+      maxWidth: 800,
+      maxHeight: 420,
+      onClose() {},
+    });
+    const walk = n => { if (!n || typeof n !== 'object') return; if (Array.isArray(n)) { n.forEach(walk); return; } nodes.push(n); walk(n.props?.children); };
+    walk(root);
+    return { nodes, byId: id => nodes.find(n => n.props?.testID === id) };
+  };
+
+  let view = renderModal();
+  await new Promise(resolve => setImmediate(resolve));
+  view = renderModal();
+
+  // Flat view ('all'): stray ceiling point z=2.9 clamps to robot ground z=0.4!
+  view.nodes.find(n => n.type === 'PointCloudMapView').props.onPickPoint({ tapId: 1, x: 4.5, y: 2.0, z: 2.9, distanceFromRobotM: 3.6 });
+  assert.deepEqual({ ...pickedGoals[0] }, { x: 4.5, y: 2.0, z: 0.4 });
+
+  // Switch to elevated Z-slice ('high' -> [1.8, 4.5]): upper-floor pick z=2.4 is preserved, and reloc uses slice floor z=1.8!
+  view.byId('lingtu-map-zslice-toggle').props.onPress();
+  view = renderModal();
+  view.byId('lingtu-map-zslice-preset-high').props.onPress();
+  view = renderModal();
+  view.nodes.find(n => n.type === 'PointCloudMapView').props.onPickPoint({ tapId: 2, x: 5.5, y: 3.0, z: 2.4, distanceFromRobotM: 4.9 });
+  assert.deepEqual({ ...pickedGoals[1] }, { x: 5.5, y: 3.0, z: 2.4 });
+
+  view.byId('lingtu-nav-tab-relocalize').props.onPress();
+  view = renderModal();
+  view.nodes.find(n => n.type === 'PointCloudMapView').props.onRelocalizePoseChange({ x: 3.0, y: 3.0, z: 2.9, yaw: 0.5 });
+  view = renderModal();
+  await view.byId('lingtu-nav-confirm-relocalize').props.onPress();
+  assert.deepEqual({ ...relocSubmissions[0] }, { x: 3.0, y: 3.0, z: 1.8, yaw: 0.5 });
+
+  for (const eff of effects) eff?.c?.();
 });

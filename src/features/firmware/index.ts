@@ -1,0 +1,21 @@
+export {
+  evaluateStackVersionCompatibility,
+  formatFirmwareSafePrepError,
+  formatFirmwareSafePrepStageLabel,
+  prepareRobotForFirmwareUpdate,
+  STACK_FEATURE_MIN_VERSIONS,
+  type EvaluateStackVersionCompatibilityOptions,
+  type FirmwareNavigationSnapshot,
+  type FirmwareSafePrepErrorCode,
+  type FirmwareSafePrepResult,
+  type FirmwareSafePrepStage,
+  type PrepareRobotForFirmwareUpdateOptions,
+  type StackCompatibilityIssue,
+  type StackComponentKind,
+  type StackFeatureId,
+  type StackFeatureMinRequirement,
+  type StackVersionCompatibilityResult,
+  type StackVersionRequirement,
+  type StackVersionSnapshot,
+// @ts-expect-error Node 24 type stripping requires explicit TypeScript extensions.
+} from './firmwareSafetyInterlock.ts';

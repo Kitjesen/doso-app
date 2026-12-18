@@ -1,3 +1,7 @@
+import type { ControlVisualTheme } from './controlTheme';
+
+export type { ControlVisualTheme };
+
 export type VideoQualityPreset = '流畅' | '标清' | '高清' | '超清';
 export type StandbySceneId = 'forest' | 'charcoal' | 'gallery' | 'hangar';
 export type ControlAccentTone = 'graphite' | 'fsdBlue';
@@ -18,6 +22,7 @@ export type ControlUserPreferences = Readonly<{
   voiceBroadcastEnabled: boolean;
   standbyScene: StandbySceneId;
   accentTone: ControlAccentTone;
+  visualTheme: ControlVisualTheme;
   alertsEnabled: boolean;
   forwardDirection: 'front' | 'rear';
 }>;
@@ -27,6 +32,7 @@ export const CONTROL_USER_PREFERENCES_KEY = 'doso.control.preferences.v1';
 const VALID_QUALITIES: readonly VideoQualityPreset[] = ['流畅', '标清', '高清', '超清'];
 const VALID_STANDBY_SCENES: readonly StandbySceneId[] = ['forest', 'charcoal', 'gallery', 'hangar'];
 const VALID_ACCENT_TONES: readonly ControlAccentTone[] = ['graphite', 'fsdBlue'];
+const VALID_VISUAL_THEMES: readonly ControlVisualTheme[] = ['darkGlass', 'daylightHighContrast'];
 
 export function clampSensitivityPercent(value: unknown): number {
   if (typeof value !== 'number' || !Number.isFinite(value)) return 100;
@@ -60,6 +66,7 @@ export function createDefaultControlPreferences(): ControlUserPreferences {
     voiceBroadcastEnabled: true,
     standbyScene: 'gallery',
     accentTone: 'graphite',
+    visualTheme: 'darkGlass',
     alertsEnabled: true,
     forwardDirection: 'front',
   };
@@ -78,6 +85,9 @@ export function normalizeControlPreferences(raw: unknown): ControlUserPreference
   const accentTone = VALID_ACCENT_TONES.includes(src.accentTone as ControlAccentTone)
     ? (src.accentTone as ControlAccentTone)
     : defaults.accentTone;
+  const visualTheme = VALID_VISUAL_THEMES.includes(src.visualTheme as ControlVisualTheme)
+    ? (src.visualTheme as ControlVisualTheme)
+    : defaults.visualTheme;
   return {
     version: 1,
     sensitivityPercent: clampSensitivityPercent(src.sensitivityPercent),
@@ -94,6 +104,7 @@ export function normalizeControlPreferences(raw: unknown): ControlUserPreference
     voiceBroadcastEnabled: typeof src.voiceBroadcastEnabled === 'boolean' ? src.voiceBroadcastEnabled : defaults.voiceBroadcastEnabled,
     standbyScene,
     accentTone,
+    visualTheme,
     alertsEnabled: typeof src.alertsEnabled === 'boolean' ? src.alertsEnabled : defaults.alertsEnabled,
     forwardDirection: src.forwardDirection === 'rear' ? 'rear' : 'front',
   };

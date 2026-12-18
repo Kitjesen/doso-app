@@ -9,8 +9,15 @@ import { controlLandscapeHud, deriveHudAlertBanner } from '../components/control
 import { GestureDeckPanel } from '../components/ControlHudPanels';
 import { StatusBentoCard } from '../components/StatusBentoCard';
 import { ControlVoiceChatPanel } from '../components/ControlVoiceChatPanel';
-import { LingtuMapPickerModal } from '../components/LingtuMapPickerModal';
+import { LingtuMapPickerModal, type LingtuMapSafetySummary } from '../components/LingtuMapPickerModal';
+import { PointCloudMapView } from '../components/PointCloudMapView';
 import { LingtuModePanel } from '../components/LingtuModePanel';
+import type { LingtuMapPointCloud } from '../services/lingtuControl';
+import {
+  resolveControlPaletteMode,
+  toggleControlVisualTheme,
+  type ControlVisualTheme,
+} from '../features/control/controlTheme';
 import { MediaGalleryModal } from '../components/MediaGalleryModal';
 import { isMediaGalleryAvailable, type MediaGalleryItem } from '../services/controlMediaGallery';
 import { useRobotHardwareStatus } from '../features/control/useRobotHardwareStatus';
@@ -270,12 +277,13 @@ function useRecoveryOperator(
   fatalBlocked = false,
   isLiveFatal?: () => boolean,
 ) {
+  const [confirming, setConfirming] = useState(false);
   const [pending, setPending] = useState(false);
   const [starting, setStarting] = useState(false);
   const [cancelPending, setCancelPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const startSeqRef = useRef(0);
-  const autoExitedRef = useRef(false);
+  const confirmTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const onNoticeRef = useRef(onNotice);
   onNoticeRef.current = onNotice;
   const fatalBlockedRef = useRef(fatalBlocked);
@@ -283,16 +291,29 @@ function useRecoveryOperator(
   const isLiveFatalRef = useRef(isLiveFatal);
   isLiveFatalRef.current = isLiveFatal;
   const clearError = useCallback(() => { setError(null); }, []);
+  const dismiss = useCallback(() => {
+    if (confirmTimerRef.current) {
+      clearTimeout(confirmTimerRef.current);
+      confirmTimerRef.current = null;
+    }
+    setConfirming(false);
+  }, []);
+  useEffect(() => () => {
+    if (confirmTimerRef.current) {
+      clearTimeout(confirmTimerRef.current);
+      confirmTimerRef.current = null;
+    }
+  }, []);
   useEffect(() => {
     if (runtimeState?.controlLink !== 'connected') {
       startSeqRef.current += 1;
-      autoExitedRef.current = false;
+      dismiss();
       setError(null);
       setStarting(false);
       setPending(false);
       setCancelPending(false);
     }
-  }, [runtimeState?.controlLink]);
+  }, [dismiss, runtimeState?.controlLink]);
   useEffect(() => {
     if (!error) return;
     const timer = setTimeout(() => { setError(null); }, 5_000);
@@ -301,6 +322,11 @@ function useRecoveryOperator(
   const view = presentRobotRecovery({ status: recovery?.status ?? null, profile: recovery?.profile, runtimeState });
   const effectiveBlockedReason = fatalBlocked ? '存在致命故障' : blockedReason;
   const beginEnabled = Boolean(recovery) && view.actions.begin.enabled && !effectiveBlockedReason && !pending && !cancelPending;
+  useEffect(() => {
+    if (!beginEnabled || fatalBlocked || view.sessionActive) {
+      dismiss();
+    }
+  }, [beginEnabled, dismiss, fatalBlocked, view.sessionActive]);
   const displayReason = !recovery ? null
     : fatalBlocked ? '存在致命故障'
       : view.sessionActive ? view.reason
@@ -308,9 +334,9 @@ function useRecoveryOperator(
           : view.reason;
   const startRecovery = () => {
     if (!recovery || pending || cancelPending || !view.actions.begin.enabled || effectiveBlockedReason || fatalBlockedRef.current || isLiveFatalRef.current?.()) return;
+    dismiss();
     triggerControlHaptic('confirm');
     const seq = ++startSeqRef.current;
-    autoExitedRef.current = false;
     setStarting(true);
     setPending(true);
     setError(null);
@@ -336,14 +362,29 @@ function useRecoveryOperator(
       }
     });
   };
+  const requestBegin = () => {
+    if (!beginEnabled || fatalBlockedRef.current || isLiveFatalRef.current?.()) return;
+    if (confirming) {
+      startRecovery();
+      return;
+    }
+    triggerControlHaptic('confirm');
+    setConfirming(true);
+    onNoticeRef.current?.('再点确认恢复');
+    if (confirmTimerRef.current) clearTimeout(confirmTimerRef.current);
+    confirmTimerRef.current = setTimeout(() => {
+      confirmTimerRef.current = null;
+      setConfirming(false);
+    }, 3_000);
+  };
   const followUp = useCallback((action: Extract<RobotRecoveryOperatorAction, 'cancel' | 'exit'>) => {
-    // Stable stand uses RobotRecovery.Exit. Terrain changes stay on SwitchProfile.
+    // Stable stand uses RobotRecovery.Exit (operator-confirmed, never auto-dispatched on stable-stand).
     if (!recovery || cancelPending) return;
     if (action === 'cancel') {
       if (!starting && !view.actions.cancel.enabled) return;
+      dismiss();
       triggerControlHaptic('confirm');
       startSeqRef.current += 1;
-      autoExitedRef.current = false;
       setStarting(false);
       setPending(false);
       setCancelPending(true);
@@ -358,6 +399,7 @@ function useRecoveryOperator(
       return;
     }
     if (pending || fatalBlockedRef.current || isLiveFatalRef.current?.() || !view.actions[action].enabled) return;
+    dismiss();
     triggerControlHaptic('confirm');
     setPending(true);
     setError(null);
@@ -368,21 +410,11 @@ function useRecoveryOperator(
       setError(msg);
       onNoticeRef.current?.(msg);
     }).finally(() => { setPending(false); });
-  }, [recovery, cancelPending, starting, pending, view.actions]);
-  // Automatically return to normal standing/locomotion as soon as recovery reaches stable-stand.
-  useEffect(() => {
-    if (fatalBlocked || !view.sessionActive || !view.actions.exit.enabled) {
-      autoExitedRef.current = false;
-      return;
-    }
-    if (pending || cancelPending || autoExitedRef.current) return;
-    autoExitedRef.current = true;
-    followUp('exit');
-  }, [fatalBlocked, view.sessionActive, view.actions.exit.enabled, pending, cancelPending, followUp]);
+  }, [recovery, cancelPending, starting, pending, view.actions, dismiss]);
   return {
     view,
     fatalBlocked,
-    confirming: false,
+    confirming,
     pending,
     starting,
     cancelPending,
@@ -390,8 +422,8 @@ function useRecoveryOperator(
     clearError,
     beginEnabled,
     displayReason,
-    requestBegin: startRecovery,
-    dismiss: () => { },
+    requestBegin,
+    dismiss,
     confirm: startRecovery,
     followUp,
   };
@@ -644,6 +676,10 @@ export function ControlScreen({
   const [videoQuality, setVideoQuality] = useState<VideoQualityPreset>('高清');
   const [standbyScene, setStandbyScene] = useState<StandbySceneId>(() => createDefaultControlPreferences().standbyScene);
   const [accentTone, setAccentTone] = useState<ControlAccentTone>('graphite');
+  const [visualTheme, setVisualTheme] = useState<ControlVisualTheme>('darkGlass');
+  const visualThemeRef = useRef<ControlVisualTheme>('darkGlass');
+  visualThemeRef.current = visualTheme;
+  const [miniMapCloudState, setMiniMapCloudState] = useState<Readonly<{ key: string; cloud: LingtuMapPointCloud }> | null>(null);
   const [hotspotScanPulse, setHotspotScanPulse] = useState(0);
   const settingsHotspotReleaseRef = useRef<() => void>(() => {});
   const settingsHotspotRescanTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -730,6 +766,7 @@ export function ControlScreen({
   const [lingtuStopRevision, setLingtuStopRevision] = useState(0);
   const lingtuEstopRef = useRef<(() => Promise<LingtuEstopOutcome> | void) | null>(null);
   const lingtuTakeoverRef = useRef<(() => Promise<boolean> | void) | null>(null);
+  const lingtuSetPickingMapRef = useRef<((open: boolean) => void) | null>(null);
   const stopStartedHeldLeaseRef = useRef(false);
   const lingtuStopPendingRef = useRef(false);
   const lingtuStopFailedRef = useRef(false);
@@ -873,6 +910,7 @@ export function ControlScreen({
     mapOpen: lingtuControl.pickingMap,
     estopActive: Boolean(lingtuControl.estopActive),
     robotPose: lingtuNavRobotPose,
+    onMapEpochMutated: lingtuControl.refreshMaps,
     onNotice: showHudNotice,
   });
   lingtuPanelOpenRef.current = lingtuControl.panelOpen;
@@ -891,16 +929,30 @@ export function ControlScreen({
     || (lingtuControl.origin && lastAutonomousOriginRef.current === lingtuControl.origin && !lingtuControl.state),
   );
   lingtuAutonomousRef.current = lingtuAutonomousSticky;
+  lingtuSetPickingMapRef.current = lingtuControl.setPickingMap;
   lingtuEstopRef.current = () => {
     void lingtuNav.emergencyStopNav('operator_estop');
     return lingtuControl.onEstop();
   };
   lingtuTakeoverRef.current = () => {
+    const cancels: Promise<unknown>[] = [];
+    if (lingtuNav.waypointMissionActive) {
+      cancels.push(Promise.resolve(lingtuNav.cancelWaypointMission('operator_joystick_takeover')).catch(() => undefined));
+    }
     if (lingtuNav.taskActive) {
-      void lingtuNav.cancelTask('operator_joystick_takeover');
+      cancels.push(Promise.resolve(lingtuNav.cancelTask('operator_joystick_takeover')).catch(() => undefined));
     }
     if (lingtuNav.inspectionActive) {
-      void lingtuNav.cancelInspection('operator_joystick_takeover');
+      cancels.push(Promise.resolve(lingtuNav.cancelInspection('operator_joystick_takeover')).catch(() => undefined));
+    }
+    if (lingtuNav.exploring) {
+      cancels.push(Promise.resolve(lingtuNav.stopExploration('operator_joystick_takeover')).catch(() => undefined));
+    }
+    if (cancels.length > 0) {
+      return Promise.allSettled(cancels).then(async () => {
+        const res = await lingtuControl.onManualTakeover();
+        return res !== false;
+      });
     }
     return lingtuControl.onManualTakeover();
   };
@@ -1524,13 +1576,21 @@ export function ControlScreen({
   }, [onBack, prepareWorkspaceLeave, prepareWorkspaceLeaveRef]);
 
   const fullScreenOverlayBlockingMotion = lingtuControl.pickingMap || mediaGalleryOpen;
+  const g20PickingMapTakeoverEligible = Boolean(
+    lingtuControl.pickingMap
+    && !mediaGalleryOpen
+    && lingtuAutonomousSticky
+    && !lingtuControl.state?.estopActive,
+  );
   useEffect(() => {
     if (!fullScreenOverlayBlockingMotion) return;
-    g20MotionGate.current.reset();
+    if (!g20PickingMapTakeoverEligible) {
+      g20MotionGate.current.reset();
+    }
     physicalStickActiveRef.current = false;
     interruptInput();
     resetControls();
-  }, [fullScreenOverlayBlockingMotion, interruptInput, resetControls]);
+  }, [fullScreenOverlayBlockingMotion, g20PickingMapTakeoverEligible, interruptInput, resetControls]);
   const previewControlsEnabled = __DEV__ && allowInteractionPreview && appActive && !leaving;
   const offlinePreview = !connected && runtimeState?.controlLink !== 'connected' && !(__DEV__ && developmentInput?.ready && !productionInput);
   const faultBaseKey = operationTargetKey || 'default';
@@ -1754,6 +1814,22 @@ export function ControlScreen({
     && runtimeState?.controlOwner !== 'robot-remote-avoid'
     && !lingtuAvoidOwnsRobot,
   );
+  const canRequestPhysicalAutonomousTakeover = Boolean(
+    connected
+    && runtimeState?.controlLink === 'connected'
+    && !hasFatalDecodedJointFault
+    && appActive
+    && !leaving
+    && !mediaGalleryOpen
+    && !settingsMenuOpen && !statusCardOpen && !postureMenuOpen
+    && !joystickSettingsOpen && !inputSettingsOpen
+    && !operationInFlight && !visibleConfirmation && !selectingPolicy
+    && lingtuAutonomousSticky
+    && !lingtuControl.state?.estopActive
+    && runtimeState?.controlOwner !== 'robot-remote'
+    && runtimeState?.controlOwner !== 'robot-remote-avoid'
+    && !lingtuAvoidOwnsRobot,
+  );
   const joystickDisabled = !showVirtualDiscControls || (offlinePreview
     ? !previewAvailable
     : (!controlsEnabled && !canRequestAutonomousTakeover) || selectedInputSource !== 'touch');
@@ -1926,6 +2002,14 @@ export function ControlScreen({
     void patchControlPreferences(patch).catch(() => undefined);
   }, []);
 
+  const handleToggleVisualTheme = useCallback(() => {
+    const next = toggleControlVisualTheme(visualThemeRef.current);
+    visualThemeRef.current = next;
+    triggerControlHaptic('confirm');
+    setVisualTheme(next);
+    updateControlPrefs({ visualTheme: next });
+  }, [updateControlPrefs]);
+
   const prevVirtualDiscControlsRef = useRef(true);
   const autoHiddenDiscsForPhysicalRef = useRef(false);
   const prevInputSourceForDiscsRef = useRef<ControlInputSource>(selectedInputSource);
@@ -1995,6 +2079,8 @@ export function ControlScreen({
       setVideoQuality(saved.videoQuality);
       setStandbyScene(saved.standbyScene);
       setAccentTone(saved.accentTone);
+      visualThemeRef.current = saved.visualTheme;
+      setVisualTheme(saved.visualTheme);
       setAutoRecord(saved.autoRecord);
       setSoundVolumePercent(saved.soundVolumePercent);
       setVoiceBroadcastEnabled(saved.voiceBroadcastEnabled);
@@ -2624,7 +2710,7 @@ export function ControlScreen({
     });
     return true;
   }, [closeSettingsMenu, revokeOperationIntent, startOperation, resetControls]);
-  const physicalContext = useRef({ observingStop: false, observing: false, allowed: false, motion: false, offlinePreview: false, controlOwner: runtimeState?.controlOwner, generation: renderGeneration, runOperation, productionInput });
+  const physicalContext = useRef({ observingStop: false, observing: false, allowed: false, pickingMapTakeoverAllowed: false, motion: false, offlinePreview: false, controlOwner: runtimeState?.controlOwner, generation: renderGeneration, runOperation, productionInput });
   const lastPhysicalBlockedNoticeAtRef = useRef(0);
   const physicalBlockedReasonRef = useRef<string | null>(null);
   const physicalPolicyContextRef = useRef<Readonly<{
@@ -2669,6 +2755,7 @@ export function ControlScreen({
     observingStop: observingPhysicalStop,
     observing: observingPhysical,
     allowed: observingPhysical && !fullScreenOverlayBlockingMotion && !settingsMenuOpen && !statusCardOpen && !postureMenuOpen && !operationInFlight && !visibleConfirmation && !selectingPolicy && !confirmingHighSpeed,
+    pickingMapTakeoverAllowed: observingPhysical && lingtuControl.pickingMap && canRequestPhysicalAutonomousTakeover && !confirmingHighSpeed,
     motion: controlsEnabled,
     offlinePreview: previewAvailable,
     controlOwner: runtimeState?.controlOwner,
@@ -2676,7 +2763,11 @@ export function ControlScreen({
   };
   g20StopGate.current.setEnabled(observingPhysicalStop, g20Controller?.captureFence);
   g20Gate.current.setEnabled(observingPhysical, g20Controller?.captureFence);
-  g20MotionGate.current.setEnabled(physicalContext.current.allowed && (controlsEnabled || canRequestAutonomousTakeover), g20Controller?.captureFence);
+  g20MotionGate.current.setEnabled(
+    (physicalContext.current.allowed && (controlsEnabled || canRequestAutonomousTakeover))
+    || physicalContext.current.pickingMapTakeoverAllowed,
+    g20Controller?.captureFence,
+  );
   useEffect(() => {
     if (!g20Controller) return;
     return g20Controller.subscribe(({ sample, frame, supersededStop }) => {
@@ -2758,7 +2849,43 @@ export function ControlScreen({
         }
         return;
       }
-      if (!context.allowed) return;
+      if (!context.allowed && !context.pickingMapTakeoverAllowed) return;
+      if (!context.allowed && context.pickingMapTakeoverAllowed) {
+        const physicalRemoteOwns = context.controlOwner === 'robot-remote' || context.controlOwner === 'robot-remote-avoid';
+        const stickDeadzone = 0.12;
+        const stickDeflected = Math.abs(frame.vector.leftX) > stickDeadzone
+          || Math.abs(frame.vector.leftY) > stickDeadzone
+          || Math.abs(frame.vector.rightX) > stickDeadzone;
+        if (
+          !physicalRemoteOwns
+          && stickDeflected
+          && lingtuAutonomousRef.current
+          && !lingtuTakeoverPendingRef.current
+          && motion.send
+          && intent.send
+        ) {
+          physicalStickActiveRef.current = false;
+          lingtuTakeoverPendingRef.current = true;
+          g20MotionGate.current.reset(false);
+          showHudNotice('已人工接管');
+          const takeoverRes = lingtuTakeoverRef.current?.();
+          const completeTakeover = (accepted?: boolean) => {
+            lingtuTakeoverPendingRef.current = false;
+            if (mountedRef.current && accepted !== false) {
+              lingtuSetPickingMapRef.current?.(false);
+            }
+          };
+          if (takeoverRes && typeof (takeoverRes as Promise<unknown>).then === 'function') {
+            void (takeoverRes as Promise<boolean>).then(
+              accepted => completeTakeover(accepted),
+              () => { lingtuTakeoverPendingRef.current = false; },
+            );
+          } else {
+            completeTakeover(typeof takeoverRes === 'boolean' ? takeoverRes : true);
+          }
+        }
+        return;
+      }
       if (intent.action === 'switchPolicy') {
         const policyCtx = physicalPolicyContextRef.current;
         if (policyCtx.bodyHeightActive) {
@@ -3935,8 +4062,13 @@ export function ControlScreen({
         onPress: () => recoveryOperator.followUp(followUp),
       };
       return {
-        id, label: recoveryOperator.view.actions.begin.label, disabled: !recoveryOperator.beginEnabled, selected: false,
-        hint: recoveryOperator.displayReason ?? recoveryOperator.view.actions.begin.reason ?? undefined,
+        id,
+        label: recoveryOperator.confirming ? '确认恢复' : recoveryOperator.view.actions.begin.label,
+        disabled: !recoveryOperator.beginEnabled,
+        selected: false,
+        hint: recoveryOperator.confirming
+          ? '再点确认开始恢复'
+          : (recoveryOperator.displayReason ?? recoveryOperator.view.actions.begin.reason ?? undefined),
         onPress: recoveryOperator.requestBegin,
       };
     }
@@ -3977,6 +4109,7 @@ export function ControlScreen({
   const hudStopDisabled = !stopReadiness.ready && !voiceStopActive && !lingtuStopActive;
   const handleEmergencyStop = () => {
     dismissHudSettingsForAction();
+    recoveryOperator.dismiss();
     recoveryOperator.clearError();
     setStatusCardOpen(false);
     voiceChat.setOpen(false);
@@ -4321,6 +4454,141 @@ export function ControlScreen({
   } else if (!connected) {
     hadLiveVideoRef.current = false;
   }
+  const lingtuMapSafetySummary = useMemo<LingtuMapSafetySummary>(() => {
+    let maxMotorTempC: number | null = null;
+    for (const joint of runtimeState?.joints ?? []) {
+      if (joint.source !== 'device' || joint.online === false) continue;
+      if (typeof joint.temperatureC === 'number' && Number.isFinite(joint.temperatureC)) {
+        maxMotorTempC = maxMotorTempC === null ? joint.temperatureC : Math.max(maxMotorTempC, joint.temperatureC);
+      }
+    }
+    const postureLabel = runtimeState?.fsmState === 'damping'
+      ? '软停'
+      : runtimeState?.fsmState === 'walking'
+        ? '行走'
+        : runtimeState?.posture === 'standing'
+          ? '站立'
+          : runtimeState?.posture === 'sitting'
+            ? '坐下'
+            : null;
+    const dampingActive = runtimeState?.fsmState === 'damping';
+    return {
+      batteryPercent: resolvedBatteryPercent,
+      voltageV: runtimeState?.battery?.voltageV ?? null,
+      maxMotorTempC,
+      faultCount: aggregatedHudFaults.length,
+      hasFatalFault: hasFatalDecodedJointFault,
+      postureLabel,
+      dampingActive,
+      onExitDamping: dampingActive && disableMotorReadiness.ready
+        ? () => runOperation('disableMotor', renderGeneration)
+        : undefined,
+      onOpenFaults: aggregatedHudFaults.length > 0
+        ? () => {
+          lingtuControl.setPickingMap(false);
+          setFaultPanelOpen(true);
+        }
+        : undefined,
+    };
+  }, [
+    aggregatedHudFaults.length,
+    disableMotorReadiness.ready,
+    hasFatalDecodedJointFault,
+    lingtuControl,
+    renderGeneration,
+    resolvedBatteryPercent,
+    runOperation,
+    runtimeState?.battery?.voltageV,
+    runtimeState?.fsmState,
+    runtimeState?.joints,
+    runtimeState?.posture,
+  ]);
+  const lingtuMapPickerActive = Boolean(
+    (lingtuControl.available || lingtuControl.reconnecting)
+    && lingtuControl.pickingMap,
+  );
+  const lingtuActiveMapName = lingtuControl.state?.activeMap ?? null;
+  const lingtuRuntimeMode = lingtuControl.state?.mode ?? null;
+  const lingtuMiniMapVisible = Boolean(
+    lingtuControl.available
+    && !lingtuMapPickerActive
+    && (Boolean(lingtuActiveMapName) || lingtuRuntimeMode === 'nav' || lingtuRuntimeMode === 'explore'),
+  );
+  const lingtuMiniMapCloudKey = lingtuMiniMapVisible && lingtuActiveMapName
+    ? `${lingtuControl.origin ?? ''}|${lingtuActiveMapName}|${lingtuActiveMapContentEpoch ?? ''}`
+    : null;
+  useEffect(() => {
+    if (!lingtuMiniMapCloudKey || !lingtuActiveMapName || !appActive || leaving) return;
+    if (miniMapCloudState?.key === lingtuMiniMapCloudKey) return;
+    const loader = lingtuControl.loadMapPointCloud;
+    if (typeof loader !== 'function') return;
+    let cancelled = false;
+    void loader(lingtuActiveMapName, lingtuActiveMapContentEpoch).then(cloud => {
+      if (cancelled || !mountedRef.current || !cloud) return;
+      setMiniMapCloudState({ key: lingtuMiniMapCloudKey, cloud });
+    }).catch(() => undefined);
+    return () => { cancelled = true; };
+  }, [
+    appActive,
+    leaving,
+    lingtuActiveMapContentEpoch,
+    lingtuActiveMapName,
+    lingtuControl.loadMapPointCloud,
+    lingtuMiniMapCloudKey,
+    miniMapCloudState?.key,
+  ]);
+  const lingtuMiniMapCloud = lingtuMiniMapCloudKey && miniMapCloudState?.key === lingtuMiniMapCloudKey
+    ? miniMapCloudState.cloud
+    : null;
+  const lingtuMiniMapStatus = useMemo<string | null>(() => {
+    if (!lingtuMiniMapVisible) return null;
+    if (lingtuNav.waypointMissionActive) {
+      const done = lingtuNav.waypointMission?.completedWaypoints ?? 0;
+      const total = lingtuNav.waypointMission?.waypointCount ?? 0;
+      return total > 0 ? `多点 ${done}/${total}` : '多点巡航';
+    }
+    if (lingtuNav.taskActive) {
+      const rem = lingtuNav.navStatus?.remainingDistanceM;
+      return typeof rem === 'number' && Number.isFinite(rem) ? `剩 ${rem.toFixed(1)}m` : '导航中';
+    }
+    if (lingtuNav.exploring) return '探索中';
+    if (lingtuControl.localization?.label) return lingtuControl.localization.label;
+    if (lingtuActiveMapName) return lingtuActiveMapName;
+    return lingtuRuntimeMode === 'explore' ? '自主探索' : '地图就绪';
+  }, [
+    lingtuActiveMapName,
+    lingtuControl.localization?.label,
+    lingtuMiniMapVisible,
+    lingtuNav.exploring,
+    lingtuNav.navStatus?.remainingDistanceM,
+    lingtuNav.taskActive,
+    lingtuNav.waypointMission?.completedWaypoints,
+    lingtuNav.waypointMission?.waypointCount,
+    lingtuNav.waypointMissionActive,
+    lingtuRuntimeMode,
+  ]);
+  const lingtuMiniMapSummary = lingtuActiveMapName ?? (lingtuRuntimeMode === 'explore' ? '实时建图' : '3D 地图');
+  const handleExpandLingtuMap = useCallback(() => {
+    setStatusCardOpen(false);
+    setMediaGalleryOpen(false);
+    setLeftCategory('policy');
+    setJointTempOpen(false);
+    setJointParamsOpen(false);
+    setFaultPanelOpen(false);
+    setSpeedLimitExpanded(false);
+    setBodyHeightPanelOpen(false);
+    voiceChat.setOpen(false);
+    lingtuControl.setPanelOpen(false);
+    lingtuControl.setPickingMap(true);
+  }, [lingtuControl, voiceChat]);
+  const handleSwapMapToFpv = useCallback(() => {
+    lingtuControl.setPickingMap(false);
+  }, [lingtuControl]);
+  const lingtuMapModalThemeProps = useMemo(() => ({
+    visualTheme,
+    onToggleVisualTheme: handleToggleVisualTheme,
+    onSwapToFpv: handleSwapMapToFpv,
+  }) as Record<string, unknown>, [handleSwapMapToFpv, handleToggleVisualTheme, visualTheme]);
   const renderCameraHud = () => <View style={[styles.immersiveSurface, { backgroundColor: 'transparent', height: immersiveCanvasHeight }]} testID="control-immersive-surface">
     {controlLandscapeHud({
       robotName: immersiveRobotName,
@@ -5229,7 +5497,71 @@ export function ControlScreen({
         : null,
       lingtuControlCue: lingtuControl.available ? lingtuControl.controlCue : null,
       lingtuAvoidanceCue: lingtuControl.available ? lingtuNav.avoidanceCue : null,
-      lingtuNavTaskBar: lingtuControl.available && lingtuNav.inspectionActive ? (
+      lingtuNavTaskBar: lingtuControl.available && lingtuNav.waypointMissionActive && lingtuNav.waypointMission ? (
+        <View style={styles.lingtuNavHudPill} testID="lingtu-hud-nav-task-pill">
+          <Pressable
+            accessibilityRole="button"
+            onPress={() => lingtuControl.setPickingMap(true)}
+            style={styles.lingtuNavHudMain}
+            testID="lingtu-hud-nav-open-map"
+          >
+            <View
+              style={[
+                styles.lingtuNavHudDot,
+                lingtuNav.waypointMission.paused && styles.lingtuNavHudDotPaused,
+              ]}
+            />
+            <Text numberOfLines={1} style={styles.lingtuNavHudText}>
+              {lingtuNav.waypointMission.paused
+                ? '多点已暂停'
+                : lingtuNav.waypointMission.returningHome
+                  ? (lingtuNav.waypointMission.remainingDistanceM > 0.1
+                    ? `返航中 · 剩 ${lingtuNav.waypointMission.remainingDistanceM.toFixed(1)} m`
+                    : '返航中')
+                  : lingtuNav.waypointMission.dwellRemainingS > 0.1
+                    ? `多点 ${lingtuNav.waypointMission.currentIndex + 1}/${lingtuNav.waypointMission.waypointCount} · 停 ${lingtuNav.waypointMission.dwellRemainingS.toFixed(0)}s`
+                    : lingtuNav.waypointMission.waypointCount > 0
+                      ? `多点 ${lingtuNav.waypointMission.currentIndex + 1}/${lingtuNav.waypointMission.waypointCount}${lingtuNav.waypointMission.remainingDistanceM > 0.1 ? ` · 剩 ${lingtuNav.waypointMission.remainingDistanceM.toFixed(1)} m` : ''}`
+                      : '多点导航中'}
+            </Text>
+          </Pressable>
+          <Pressable
+            accessibilityRole="button"
+            onPress={() => { void lingtuNav.skipWaypoint(); }}
+            style={({ pressed }) => [styles.lingtuNavHudBtn, pressed && styles.pressed]}
+            testID="lingtu-hud-nav-skip"
+          >
+            <Text style={styles.lingtuNavHudBtnText}>跳过</Text>
+          </Pressable>
+          {lingtuNav.waypointMission.paused ? (
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => { void lingtuNav.resumeWaypointMission(); }}
+              style={({ pressed }) => [styles.lingtuNavHudBtn, pressed && styles.pressed]}
+              testID="lingtu-hud-nav-resume"
+            >
+              <Text style={styles.lingtuNavHudBtnText}>继续</Text>
+            </Pressable>
+          ) : (
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => { void lingtuNav.pauseWaypointMission(); }}
+              style={({ pressed }) => [styles.lingtuNavHudBtn, pressed && styles.pressed]}
+              testID="lingtu-hud-nav-pause"
+            >
+              <Text style={styles.lingtuNavHudBtnText}>暂停</Text>
+            </Pressable>
+          )}
+          <Pressable
+            accessibilityRole="button"
+            onPress={() => { void lingtuNav.cancelWaypointMission('operator_hud_cancel'); }}
+            style={({ pressed }) => [styles.lingtuNavHudCancelBtn, pressed && styles.pressed]}
+            testID="lingtu-hud-nav-cancel"
+          >
+            <Text style={styles.lingtuNavHudCancelText}>取消</Text>
+          </Pressable>
+        </View>
+      ) : lingtuControl.available && lingtuNav.inspectionActive ? (
         <View style={styles.lingtuNavHudPill} testID="lingtu-hud-nav-task-pill">
           <Pressable
             accessibilityRole="button"
@@ -5296,9 +5628,13 @@ export function ControlScreen({
             <Text numberOfLines={1} style={styles.lingtuNavHudText}>
               {lingtuNav.navStatus?.taskState === 'PAUSED'
                 ? '导航已暂停'
-                : lingtuNav.navStatus?.remainingDistanceM != null
-                  ? `导航中 · 剩 ${lingtuNav.navStatus.remainingDistanceM.toFixed(1)} m`
-                  : '自主导航中'}
+                : lingtuNav.navStatus?.taskState === 'PLANNING'
+                  ? '路径规划中'
+                  : lingtuNav.navStatus?.taskState === 'RECOVERING'
+                    ? '绕障恢复中'
+                    : lingtuNav.navStatus?.remainingDistanceM != null
+                      ? `导航中 · 剩 ${lingtuNav.navStatus.remainingDistanceM.toFixed(1)} m`
+                      : '自主导航中'}
             </Text>
           </Pressable>
           {lingtuNav.navStatus?.taskState === 'PAUSED' ? (
@@ -5329,6 +5665,30 @@ export function ControlScreen({
             <Text style={styles.lingtuNavHudCancelText}>取消</Text>
           </Pressable>
         </View>
+      ) : lingtuControl.available && lingtuNav.exploring ? (
+        <View style={styles.lingtuNavHudPill} testID="lingtu-hud-nav-task-pill">
+          <Pressable
+            accessibilityRole="button"
+            onPress={() => lingtuControl.setPickingMap(true)}
+            style={styles.lingtuNavHudMain}
+            testID="lingtu-hud-nav-open-map"
+          >
+            <View style={styles.lingtuNavHudDot} />
+            <Text numberOfLines={1} style={styles.lingtuNavHudText}>
+              {lingtuNav.explorationStatus?.frontierCount != null
+                ? `探索中 · 前沿 ${lingtuNav.explorationStatus.frontierCount}`
+                : '自主探索中'}
+            </Text>
+          </Pressable>
+          <Pressable
+            accessibilityRole="button"
+            onPress={() => { void lingtuNav.stopExploration('operator_hud_stop'); }}
+            style={({ pressed }) => [styles.lingtuNavHudCancelBtn, pressed && styles.pressed]}
+            testID="lingtu-hud-explore-stop"
+          >
+            <Text style={styles.lingtuNavHudCancelText}>停止</Text>
+          </Pressable>
+        </View>
       ) : null,
       lingtuLocalizationLabel: lingtuControl.localization?.label ?? null,
       lingtuLocalizationTone: lingtuControl.localization?.tone ?? 'idle',
@@ -5356,18 +5716,43 @@ export function ControlScreen({
           onClose={() => lingtuControl.setPanelOpen(false)}
         />
       ) : null,
-      lingtuMapPickerOpen: lingtuControl.available && lingtuControl.pickingMap,
-      onCloseLingtuMapPicker: () => lingtuControl.setPickingMap(false),
-      lingtuMapPickerOverlay: lingtuControl.available && lingtuControl.pickingMap ? (
+      lingtuMapPickerOpen: lingtuMapPickerActive,
+      onCloseLingtuMapPicker: handleSwapMapToFpv,
+      lingtuMiniMapVisible,
+      lingtuMiniMapTitle: '3D 地图',
+      lingtuMiniMapStatus,
+      lingtuMiniMapSummary,
+      lingtuMiniMapPreview: lingtuMiniMapCloud ? (
+        <PointCloudMapView
+          cameraPreset="top"
+          followRobot
+          goalMarker={lingtuNav.activePath.goal ?? null}
+          paletteMode={resolveControlPaletteMode(visualTheme)}
+          plannedPath={lingtuNav.activePath.points.length >= 2 ? {
+            points: lingtuNav.activePath.points,
+            localPoints: lingtuNav.activePath.localPoints,
+            mode: 'active',
+          } : null}
+          pointCloud={lingtuMiniMapCloud}
+          robotPose={lingtuNavRobotPose}
+          viewportMode="mini"
+        />
+      ) : null,
+      onExpandLingtuMap: handleExpandLingtuMap,
+      visualTheme,
+      onToggleVisualTheme: handleToggleVisualTheme,
+      lingtuMapPickerOverlay: lingtuMapPickerActive ? (
         <LingtuMapPickerModal
           accentTone={accentTone}
           controller={lingtuControl}
           navController={lingtuNav}
+          safetySummary={lingtuMapSafetySummary}
           fullScreen
           maxHeight={effectiveSafeHeight}
           maxWidth={effectiveSafeWidth}
-          onClose={() => lingtuControl.setPickingMap(false)}
+          onClose={handleSwapMapToFpv}
           safeInsets={landscapeSafeInsets}
+          {...lingtuMapModalThemeProps}
         />
       ) : null,
       showVirtualDiscControls,
@@ -5989,14 +6374,18 @@ export function ControlScreen({
                             : null;
                         const label = portraitFollowUp
                           ? recoveryOperator.view.actions[portraitFollowUp].label
-                          : '摔倒恢复';
+                          : recoveryOperator.confirming
+                            ? '确认恢复'
+                            : '摔倒恢复';
                         const disabled = portraitFollowUp
                           ? (portraitFollowUp === 'cancel' ? recoveryOperator.cancelPending : (recoveryOperator.pending || recoveryOperator.fatalBlocked))
                           : !recoveryOperator.beginEnabled;
-                        const active = Boolean(portraitFollowUp) || runtimeState?.recoveryMode?.selected === true;
+                        const active = Boolean(portraitFollowUp) || recoveryOperator.confirming || runtimeState?.recoveryMode?.selected === true;
                         const hint = portraitFollowUp
                           ? recoveryOperator.view.phaseLabel
-                          : (recoveryOperator.displayReason ?? recoveryOperator.view.actions.begin.reason ?? recoveryLabel);
+                          : recoveryOperator.confirming
+                            ? '再点确认开始恢复'
+                            : (recoveryOperator.displayReason ?? recoveryOperator.view.actions.begin.reason ?? recoveryLabel);
                         return <Pressable
                           testID="control-terrain-mode-recovery"
                           accessibilityRole="button"

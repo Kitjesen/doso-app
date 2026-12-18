@@ -1,12 +1,18 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
+import vm from 'node:vm';
+import ts from 'typescript';
 import {
   aggregateRobotFaults,
   extractComponentIndices,
   FaultDismissTracker,
+  getRobotFaultRemedy,
   hasClearableRobotFault,
   hasFatalRobotFault,
+  isUndismissableFaultLevel,
   JointFaultLatch,
+  ROBOT_FAULT_REMEDY_BY_CODE,
   ROBSTRIDE_FAULT_SPECS,
 } from '../src/features/control/robotFaultDictionary.ts';
 import {
@@ -16,12 +22,27 @@ import {
 import {
   createStandardG20Calibration,
   detectG20PresetHazards,
+  G20_EXTENDED_KEY_BINDINGS,
+  G20_LONG_PRESS_THRESHOLD_MS,
   G20IntentGate,
+  G20ShortcutResolver,
+  getStandardG20Preset,
+  INITIAL_G20_SHORTCUT_STATE,
   isG20AutoControllable,
+  normalizeG20HandMode,
   projectG20Input,
+  resolveG20BodyHeightChannel,
+  resolveG20ShortcutAction,
+  STANDARD_G20_JAPAN_PRESET,
   STANDARD_G20_USA_PRESET,
 } from '../src/features/control/g20InputModel.ts';
 import { BrainstemControlSession } from '../src/features/control/brainstemControlSession.ts';
+import {
+  evaluateStackVersionCompatibility,
+  formatFirmwareSafePrepError,
+  formatFirmwareSafePrepStageLabel,
+  prepareRobotForFirmwareUpdate,
+} from '../src/features/firmware/index.ts';
 
 function standardSettings() {
   return Array.from({ length: 16 }, (_, idx) => ({
@@ -705,4 +726,587 @@ test('R3-P0-03 / R3-P0-05 / R3-P2-01: offline fatal error decoding, per-joint Jo
   assert.equal(nextSeqHealthy.hasFatal, false, 'R10-P2-02: strictly newer sampleSeq=6 healthy frame must clear latched fatal');
   assert.equal(nextSeqHealthy.hasNonClearable, false);
   assert.equal(nextSeqHealthy.hasCurrentOnlineDeviceMotorTelemetry, true);
+});
+
+test('P1-09: every motor/system fault provides concise 4-8 char remedy and FaultDismissTracker protects critical/fatal red-badge awareness', () => {
+  const forbiddenJargon = /[()（）]|\b(?:gRPC|CAN|SBUS|DDS|ROS|5050|OTA|Brainstem|LingTu)\b|暂不可用|暂未接入/i;
+
+  for (const spec of ROBSTRIDE_FAULT_SPECS) {
+    assert.ok(spec.remedy.length >= 4 && spec.remedy.length <= 8, `${spec.code} remedy length=${spec.remedy.length}`);
+    assert.doesNotMatch(spec.remedy, forbiddenJargon);
+  }
+  for (const [code, remedy] of Object.entries(ROBOT_FAULT_REMEDY_BY_CODE)) {
+    assert.ok(remedy.length >= 4 && remedy.length <= 8, `${code} remedy length=${remedy.length}`);
+    assert.doesNotMatch(remedy, forbiddenJargon);
+  }
+  assert.equal(getRobotFaultRemedy('motor-step-loss'), '降速清障重启');
+
+  const aggregated = aggregateRobotFaults({
+    runtimeState: {
+      faultStatus: 'active',
+      joints: [
+        { id: '0', label: '右前髋', source: 'device', online: true, fault: 'active', errors: [0x01 | 0x02 | 0x04 | 0x08] },
+        { id: '1', label: '右前大腿', source: 'device', online: true, fault: 'active', errors: [0x10 | 0x20 | 0x40 | 0x80] },
+        { id: '2', label: '右前小腿', source: 'device', online: false },
+        { id: '3', label: '左前髋', source: 'device', online: true, temperatureC: 78 },
+        { id: '4', label: '左前大腿', source: 'device', online: true, temperatureC: 67 },
+        { id: '5', label: '左前小腿', source: 'device', online: true, fault: 'active', errors: [0x1ff] },
+        { id: '6', label: '右后髋', source: 'device', online: true, fault: 'active', errors: [] },
+      ],
+    },
+    sessionError: '连接断开',
+    recoveryError: '站立失败',
+  });
+  assert.ok(aggregated.length >= 13);
+  for (const item of aggregated) {
+    assert.ok(typeof item.remedy === 'string' && item.remedy.length >= 4 && item.remedy.length <= 8, `${item.code} missing concise remedy`);
+    assert.doesNotMatch(item.remedy, forbiddenJargon);
+  }
+  assert.equal(aggregated.find(item => item.code === 'joint-offline')?.remedy, '重启检查接线');
+  assert.equal(aggregated.find(item => item.code === 'joint-temp-protect')?.remedy, '停机降温');
+  assert.equal(aggregated.find(item => item.code === 'motor-overcurrent')?.remedy, '降载重启');
+  assert.equal(aggregated.find(item => item.code === 'motor-encoder')?.remedy, '联系售后检修');
+
+  // Anti-mute verification: fatal/critical retain red-badge awareness even after dismissAll, while minor warnings mute cleanly.
+  assert.equal(isUndismissableFaultLevel('fatal'), true);
+  assert.equal(isUndismissableFaultLevel('critical'), true);
+  assert.equal(isUndismissableFaultLevel('major'), false);
+  assert.equal(isUndismissableFaultLevel('minor'), false);
+
+  const tracker = new FaultDismissTracker();
+  const fatalItem = { code: 'motor-encoder', componentMask: 1, level: 'fatal' };
+  const criticalItem = { code: 'motor-overcurrent', componentMask: 2, level: 'critical' };
+  const minorItem = { code: 'joint-temp-warn', componentMask: 4, level: 'minor' };
+  const mixed = [fatalItem, criticalItem, minorItem];
+
+  // Closing the fault drawer via dismissAll suppresses popup banner (legacy compat) while keeping red badge alive!
+  tracker.dismissAll(mixed, 'dog-p1');
+  assert.equal(tracker.getNextAlert(mixed, { deviceKey: 'dog-p1' }), null);
+  assert.equal(tracker.hasActiveCriticalUndismissable(mixed, { deviceKey: 'dog-p1' }), true);
+  const badgeAfterClose = tracker.getPersistentBadgeSummary(mixed, { deviceKey: 'dog-p1' });
+  assert.equal(badgeAfterClose.showRedBadge, true);
+  assert.equal(badgeAfterClose.hasActiveCriticalUndismissable, true);
+  assert.equal(badgeAfterClose.hasFatal, true);
+  assert.equal(badgeAfterClose.criticalCount, 2);
+  assert.equal(badgeAfterClose.highestPersistentLevel, 'fatal');
+
+  // When only minor warning remains and is dismissed, red badge clears cleanly.
+  assert.equal(tracker.hasActiveCriticalUndismissable([minorItem], { deviceKey: 'dog-p1' }), false);
+  assert.equal(tracker.getPersistentBadgeSummary([minorItem], { deviceKey: 'dog-p1' }).showRedBadge, false);
+
+  // dismissMuteableOnly / preserveCritical refuses to silence fatal & critical alerts in the first place.
+  const strictTracker = new FaultDismissTracker();
+  const muteResult = strictTracker.dismissMuteableOnly(mixed, 'dog-p1');
+  assert.deepEqual(muteResult, { dismissedCount: 1, retainedCriticalCount: 2 });
+  assert.equal(strictTracker.isDismissed(minorItem, 'dog-p1'), true);
+  assert.equal(strictTracker.isDismissed(fatalItem, 'dog-p1'), false);
+  assert.equal(strictTracker.isDismissed(criticalItem, 'dog-p1'), false);
+  assert.equal(strictTracker.getNextAlert(mixed, { deviceKey: 'dog-p1' })?.code, 'motor-encoder');
+
+  // Recovery clears undismissable status once hardware faults are gone.
+  assert.equal(strictTracker.hasActiveCriticalUndismissable([], { deviceKey: 'dog-p1' }), false);
+  assert.equal(strictTracker.getPersistentBadgeSummary([], { deviceKey: 'dog-p1' }).showRedBadge, false);
+});
+
+test('P1-09: DepthSnapshotView resolves real LingTu gateway origin instead of hardcoded :5050', () => {
+  const lingtuSource = readFileSync(new URL('../src/services/lingtuControl.ts', import.meta.url), 'utf8');
+  const lingtuCompiled = ts.transpileModule(lingtuSource, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  const lingtuMod = { exports: {} };
+  vm.runInNewContext(lingtuCompiled, {
+    module: lingtuMod,
+    exports: lingtuMod.exports,
+    URL,
+    Date,
+    AbortController,
+    setTimeout,
+    clearTimeout,
+  });
+
+  const depthSource = readFileSync(new URL('../src/components/DepthSnapshotView.tsx', import.meta.url), 'utf8');
+  const depthCompiled = ts.transpileModule(depthSource, {
+    compilerOptions: { jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+
+  const jsx = (type, props, key) => ({ type, props, key });
+  const depthMod = { exports: {} };
+  const reactStub = {
+    useState(initial) { return [typeof initial === 'function' ? initial() : initial, () => {}]; },
+    useRef(initial) { return { current: initial }; },
+    useMemo(factory) { return factory(); },
+    useEffect() {},
+  };
+  vm.runInNewContext(depthCompiled, {
+    module: depthMod,
+    exports: depthMod.exports,
+    Date: { now: () => 123456 },
+    setTimeout,
+    clearTimeout,
+    require(name) {
+      if (name === 'react') return reactStub;
+      if (name === 'react/jsx-runtime') return { jsx, jsxs: jsx, Fragment: 'Fragment' };
+      if (name === 'react-native') {
+        return {
+          Image: 'Image',
+          Pressable: 'Pressable',
+          View: 'View',
+          StyleSheet: { create: v => v, absoluteFill: { position: 'absolute' } },
+          PanResponder: { create: panHandlers => ({ panHandlers }) },
+        };
+      }
+      if (name === '@expo/vector-icons') return { Ionicons: 'Icon' };
+      if (name === './AppText') return { Text: 'Text' };
+      if (name === '../services/lingtuControl') return lingtuMod.exports;
+      throw new Error(`Unexpected DepthSnapshotView dep: ${name}`);
+    },
+  });
+
+  const { resolveDepthSnapshotUrl, DepthSnapshotView } = depthMod.exports;
+  assert.equal(
+    resolveDepthSnapshotUrl({ host: '192.168.66.64', lingtuOrigin: 'https://robot-proxy.lan:8443/gateway' }),
+    'https://robot-proxy.lan:8443/api/v1/camera/depth/snapshot',
+  );
+  assert.equal(
+    resolveDepthSnapshotUrl({ host: '192.168.66.64', lingtuOrigin: 'http://10.0.0.12:9090' }),
+    'http://10.0.0.12:9090/api/v1/camera/depth/snapshot',
+  );
+  assert.equal(
+    resolveDepthSnapshotUrl({ host: '192.168.66.64', lingtuOrigin: 'ftp://invalid.local' }),
+    null,
+  );
+  assert.equal(
+    resolveDepthSnapshotUrl({ host: '192.168.66.65:13145' }),
+    'http://192.168.66.65:5050/api/v1/camera/depth/snapshot',
+  );
+  assert.equal(
+    resolveDepthSnapshotUrl({ host: '::1' }),
+    'http://[::1]:5050/api/v1/camera/depth/snapshot',
+  );
+
+  // Render DepthSnapshotView with custom lingtuOrigin and confirm <Image> uses the proxy origin.
+  const nodes = [];
+  const walk = node => {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) { node.forEach(walk); return; }
+    if (typeof node.type === 'function') { walk(node.type(node.props)); return; }
+    nodes.push(node);
+    walk(node.props?.children);
+  };
+  walk(DepthSnapshotView({
+    host: '192.168.66.64',
+    lingtuOrigin: 'https://lan-gw.local:9443',
+    active: true,
+    fillContainer: true,
+  }));
+  const img = nodes.find(n => n.props?.testID === 'depth-image');
+  assert.ok(img, 'DepthSnapshotView should render depth-image with explicit lingtuOrigin');
+  assert.equal(img.props.source.uri, 'https://lan-gw.local:9443/api/v1/camera/depth/snapshot?ts=123456');
+});
+
+test('P1-05: G20 JAPAN preset, R1/R2 short+long quick actions, and rightY body-height channel', () => {
+  // Japan preset swaps vertical axes (CH2=leftY, CH3=rightY) while preserving USA preset untouched.
+  assert.deepEqual(STANDARD_G20_JAPAN_PRESET.axes, {
+    rightX: { channel: 0, baseSign: 1 },
+    rightY: { channel: 2, baseSign: -1 },
+    leftY: { channel: 1, baseSign: -1 },
+    leftX: { channel: 3, baseSign: 1 },
+  });
+  assert.deepEqual(STANDARD_G20_JAPAN_PRESET.buttons, STANDARD_G20_USA_PRESET.buttons);
+  assert.equal(normalizeG20HandMode('JP'), 'JAPAN');
+  assert.equal(normalizeG20HandMode('JAPAN'), 'JAPAN');
+  assert.equal(normalizeG20HandMode('USA'), 'USA');
+  assert.equal(normalizeG20HandMode('CUSTOM'), null);
+  assert.equal(getStandardG20Preset('JP'), STANDARD_G20_JAPAN_PRESET);
+  assert.equal(getStandardG20Preset('USA'), STANDARD_G20_USA_PRESET);
+
+  const neutralChannels = Array(16).fill(1500);
+  for (const idx of [6, 10, 12, 14, 15]) neutralChannels[idx] = 1050;
+  const japanSample = makeG20Sample(neutralChannels, { controlMode: 'JP' });
+  assert.equal(detectG20PresetHazards(japanSample).ok, true);
+  assert.equal(detectG20PresetHazards(makeG20Sample(neutralChannels, { controlMode: 'CUSTOM' })).ok, false);
+
+  // Off-center CH2 (idx 1) in Japan mode reports leftY (not rightY).
+  const jpLeftYOff = [...neutralChannels];
+  jpLeftYOff[1] = 1900;
+  const jpHazard = detectG20PresetHazards(makeG20Sample(jpLeftYOff, { controlMode: 'JAPAN' }));
+  assert.equal(jpHazard.ok, false);
+  assert.deepEqual(jpHazard.offCenterAxes, ['leftY']);
+
+  // Standard Japan calibration projects CH2(1)=1950 -> leftY=-1 and CH3(2)=1950 -> rightY=-1.
+  const jpCal = createStandardG20Calibration(japanSample);
+  assert.equal(isG20AutoControllable(jpCal, japanSample), true);
+  const jpDriveAndHeight = [...neutralChannels];
+  jpDriveAndHeight[1] = 1950; // left stick up -> forward drive
+  jpDriveAndHeight[2] = 1950; // right stick up -> raise body height
+  const jpFrame = projectG20Input(jpCal, makeG20Sample(jpDriveAndHeight, { controlMode: 'JP', sequence: 2 }));
+  assert.equal(jpFrame.vector.leftY, -1);
+  assert.equal(jpFrame.vector.rightY, -1);
+
+  // rightY body-height normalized channel (+raise on stick up, -lower on stick down, deadzone & clamping).
+  assert.equal(resolveG20BodyHeightChannel({ rightY: -0.1 }).active, false);
+  assert.equal(resolveG20BodyHeightChannel({ rightY: -0.1 }).direction, 'hold');
+  const raiseOut = resolveG20BodyHeightChannel(jpFrame.vector, { dtMs: 200, currentHeight: 0.5 });
+  assert.equal(raiseOut.active, true);
+  assert.equal(raiseOut.direction, 'raise');
+  assert.equal(raiseOut.normalized, 1);
+  assert.ok(raiseOut.delta > 0 && raiseOut.nextHeight > 0.5 && raiseOut.nextHeight <= 1);
+  const lowerOut = resolveG20BodyHeightChannel({ rightY: 1 }, { dtMs: 500, currentHeight: 0.05, minHeight: 0, maxHeight: 1 });
+  assert.equal(lowerOut.direction, 'lower');
+  assert.equal(lowerOut.normalized, -1);
+  assert.equal(lowerOut.nextHeight, 0);
+  assert.equal(resolveG20BodyHeightChannel(Number.NaN).direction, 'hold');
+
+  // R1/R2 short-press & long-press quick-action resolver.
+  assert.equal(G20_EXTENDED_KEY_BINDINGS.R1.longAction, 'toggleSplitMap');
+  assert.equal(G20_EXTENDED_KEY_BINDINGS.R2.shortAction, 'capturePhoto');
+  assert.equal(G20_EXTENDED_KEY_BINDINGS.R2.longAction, 'toggleHeadlight');
+
+  const resolver = new G20ShortcutResolver();
+  // R1 short press -> switchPolicy on release
+  assert.equal(resolver.step({ pressed: ['switchPolicy'] }, 100).action, null);
+  const r1Short = resolver.step({ pressed: [] }, 300);
+  assert.equal(r1Short.action, 'switchPolicy');
+  assert.equal(r1Short.trigger, 'short');
+  assert.equal(r1Short.key, 'R1');
+
+  // R1 long press -> toggleSplitMap once held >= threshold, no repeat, nothing on release
+  assert.equal(resolver.step({ pressed: ['switchPolicy'] }, 1000).action, null);
+  const r1Long = resolver.step({ pressed: ['switchPolicy'] }, 1000 + G20_LONG_PRESS_THRESHOLD_MS);
+  assert.equal(r1Long.action, 'toggleSplitMap');
+  assert.equal(r1Long.trigger, 'long');
+  assert.equal(resolver.step({ pressed: ['switchPolicy'] }, 2000).action, null);
+  assert.equal(resolver.step({ pressed: [] }, 2100).action, null);
+
+  // R2 short press -> capturePhoto; R2 long press -> toggleHeadlight
+  assert.equal(resolver.step({ pressed: ['toggleJointParams'] }, 3000).action, null);
+  const r2Short = resolver.step({ pressed: [] }, 3200);
+  assert.equal(r2Short.action, 'capturePhoto');
+  assert.equal(r2Short.trigger, 'short');
+
+  assert.equal(resolver.step({ pressed: ['toggleJointParams'] }, 4000).action, null);
+  const r2Long = resolver.step({ pressed: ['toggleJointParams'] }, 4000 + G20_LONG_PRESS_THRESHOLD_MS);
+  assert.equal(r2Long.action, 'toggleHeadlight');
+  assert.equal(r2Long.trigger, 'long');
+  assert.equal(resolver.step({ pressed: [] }, 4700).action, null);
+
+  // STOP during hold cancels and suppresses until release; simultaneous R1+R2 chord is suppressed.
+  let st = INITIAL_G20_SHORTCUT_STATE;
+  st = resolveG20ShortcutAction(st, { pressed: ['switchPolicy'] }, 5000).state;
+  const stopCancel = resolveG20ShortcutAction(st, { pressed: ['switchPolicy', 'stop'] }, 5200);
+  assert.equal(stopCancel.action, null);
+  assert.equal(resolveG20ShortcutAction(stopCancel.state, { pressed: ['switchPolicy'] }, 6000).action, null);
+  const afterRelease = resolveG20ShortcutAction(stopCancel.state, { pressed: [] }, 6100);
+  assert.equal(afterRelease.action, null);
+  assert.equal(afterRelease.state.suppressed, false);
+});
+
+test('P1-05: LingtuModePanel displays amber 重连中 badge when reconnecting and applies >=44dp hitSlop to key actions', () => {
+  const lingtuSource = readFileSync(new URL('../src/services/lingtuControl.ts', import.meta.url), 'utf8');
+  const lingtuMod = { exports: {} };
+  vm.runInNewContext(
+    ts.transpileModule(lingtuSource, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText,
+    { module: lingtuMod, exports: lingtuMod.exports, URL, Date, AbortController, setTimeout, clearTimeout },
+  );
+
+  const panelSource = readFileSync(new URL('../src/components/LingtuModePanel.tsx', import.meta.url), 'utf8');
+  const compiledPanel = ts.transpileModule(panelSource, {
+    compilerOptions: { jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+
+  const panelMod = { exports: {} };
+  const reactStub = {
+    useState(initial) { return [typeof initial === 'function' ? initial() : initial, () => {}]; },
+    useEffect() {},
+  };
+  vm.runInNewContext(compiledPanel, {
+    module: panelMod,
+    exports: panelMod.exports,
+    setTimeout,
+    clearTimeout,
+    require(name) {
+      if (name === 'react') return reactStub;
+      if (name === 'react/jsx-runtime') return { jsx: (type, props) => ({ type, props }), jsxs: (type, props) => ({ type, props }), Fragment: 'Fragment' };
+      if (name === 'react-native') {
+        return {
+          KeyboardAvoidingView: 'KeyboardAvoidingView',
+          Platform: { OS: 'android' },
+          Pressable: 'Pressable',
+          StyleSheet: { create: v => v },
+          View: 'View',
+        };
+      }
+      if (name === './AppText') return { Text: 'Text', TextInput: 'TextInput' };
+      if (name === '../services/lingtuControl') return lingtuMod.exports;
+      throw new Error(`Unexpected LingtuModePanel dep: ${name}`);
+    },
+  });
+
+  const renderPanel = (overrides = {}, defaultExpanded = false) => {
+    const controller = {
+      available: true,
+      reconnecting: false,
+      origin: 'http://192.168.50.1:5050',
+      state: {
+        mode: 'explore',
+        activeMap: null,
+        teleopAvoid: false,
+        mapSaveAllowed: false,
+        switching: false,
+        estopActive: false,
+        availableModes: ['teleop', 'teleop_avoid', 'map', 'nav', 'explore'],
+        controlState: null,
+      },
+      controlState: null,
+      controlBadge: null,
+      controlCue: null,
+      localization: null,
+      mapSave: { phase: 'idle', operationId: null, mapName: null, stageLabel: null, progress: null, error: null },
+      modeLabel: '探索',
+      modeTone: 'active',
+      panelOpen: true,
+      setPanelOpen() {},
+      busy: false,
+      maps: [],
+      mapsLoading: false,
+      pickingMap: false,
+      setPickingMap() {},
+      refreshMaps: async () => [],
+      switchMode: async () => true,
+      toggleAvoid: async () => {},
+      stopMode: async () => true,
+      saveMap: async () => false,
+      cancelMapSave: async () => {},
+      clearMapSave() {},
+      onEstop() {},
+      resetEstop: async () => {},
+      onManualTakeover() {},
+      ...overrides,
+    };
+    const nodes = [];
+    const walk = n => {
+      if (!n || typeof n !== 'object') return;
+      if (Array.isArray(n)) { n.forEach(walk); return; }
+      nodes.push(n);
+      walk(n.props?.children);
+    };
+    walk(panelMod.exports.LingtuModePanel({ controller, defaultExpanded }));
+    return nodes;
+  };
+
+  // Connected state has no reconnecting badge.
+  const idleNodes = renderPanel({ reconnecting: false }, false);
+  assert.equal(idleNodes.find(n => n.props?.testID === 'lingtu-reconnecting-badge'), undefined);
+
+  // Reconnecting state shows amber dot + 重连中 in both collapsed and expanded layouts.
+  for (const expanded of [false, true]) {
+    const reconnNodes = renderPanel({ reconnecting: true }, expanded);
+    const badge = reconnNodes.find(n => n.props?.testID === 'lingtu-reconnecting-badge');
+    assert.ok(badge, `reconnecting badge must render when expanded=${expanded}`);
+    const texts = [];
+    const findText = n => {
+      if (typeof n === 'string') texts.push(n);
+      else if (Array.isArray(n)) n.forEach(findText);
+      else if (n && typeof n === 'object') findText(n.props?.children);
+    };
+    findText(badge);
+    assert.ok(texts.includes('重连中'));
+  }
+
+  // Verify >=44dp glove-friendly hitSlop on mode buttons, 地图/地图库, and 结束任务.
+  const assertLargeHitSlop = (node, label) => {
+    assert.ok(node, `${label} must be rendered`);
+    const hs = node.props.hitSlop;
+    assert.ok(hs && typeof hs === 'object', `${label} should use explicit hitSlop insets`);
+    assert.ok(hs.top >= 12 && hs.bottom >= 12, `${label} vertical hitSlop must reach >=44dp target`);
+  };
+  assertLargeHitSlop(idleNodes.find(n => n.props?.testID === 'lingtu-mode-btn-explore'), 'collapsed mode btn');
+  assertLargeHitSlop(idleNodes.find(n => n.props?.testID === 'lingtu-map-library-trigger'), '地图/地图库 trigger');
+  assertLargeHitSlop(idleNodes.find(n => n.props?.testID === 'lingtu-mode-stop'), '结束任务 trigger');
+  const expandedNodes = renderPanel({ reconnecting: false }, true);
+  assertLargeHitSlop(expandedNodes.find(n => n.props?.testID === 'lingtu-mode-btn-nav'), 'expanded mode pill');
+});
+
+test('P1-08: evaluateStackVersionCompatibility checks App/Brainstem/LingTu floors and feature gates with 4-8 char hints', () => {
+  // Real current 0.0.x production stack passes default and explicit feature checks cleanly.
+  const okRes = evaluateStackVersionCompatibility({
+    appVersion: '0.0.33',
+    brainstemVersion: 'v0.0.27',
+    lingtuVersion: '0.0.1+build7',
+  });
+  assert.equal(okRes.compatible, true);
+  assert.equal(okRes.canProceedOta, true);
+  assert.equal(okRes.summaryHint, null);
+  assert.deepEqual(okRes.unsupportedFeatures, []);
+
+  // Outdated LingTu / Brainstem / App versions flag concise 4-8 char hints without blocking OTA.
+  const oldNav = evaluateStackVersionCompatibility(
+    { appVersion: '0.0.33', brainstemVersion: '0.0.27', componentVersions: { nav: '0.0.0' } },
+    { requiredFeatures: ['multi_waypoint', 'glass_avoidance'] },
+  );
+  assert.equal(oldNav.compatible, false);
+  assert.equal(oldNav.canProceedOta, true);
+  assert.deepEqual(oldNav.unsupportedFeatures, ['multi_waypoint', 'glass_avoidance']);
+  assert.equal(oldNav.summaryHint, '需新版导航固件');
+  assert.ok(oldNav.summaryHint.length >= 4 && oldNav.summaryHint.length <= 8);
+
+  const oldAppAndBrainstem = evaluateStackVersionCompatibility(
+    { appVersion: '0.0.31', brainstemVersion: '0.0.24', lingtuVersion: '0.0.1' },
+    { requiredFeatures: ['multi_waypoint', 'stair_gait_switch'] },
+  );
+  assert.equal(oldAppAndBrainstem.compatible, false);
+  assert.equal(oldAppAndBrainstem.canProceedOta, true);
+  assert.deepEqual(oldAppAndBrainstem.unsupportedFeatures, ['multi_waypoint', 'stair_gait_switch']);
+  assert.equal(oldAppAndBrainstem.issues.find(i => i.component === 'app')?.hint, '请先升级应用');
+  assert.equal(oldAppAndBrainstem.issues.find(i => i.component === 'brainstem')?.hint, '需新版主控固件');
+
+  // Hard release requirements block OTA when App or Brainstem or LingTu is below floor or missing.
+  const blocked = evaluateStackVersionCompatibility(
+    { appVersion: '0.0.31', brainstemVersion: '0.0.25', lingtuVersion: null },
+    { minAppVersion: '0.0.33', releaseRequires: { brainstem: '0.0.27', lingtu: '0.0.1' } },
+  );
+  assert.equal(blocked.compatible, false);
+  assert.equal(blocked.canProceedOta, false);
+  assert.equal(blocked.issues.length, 3);
+  assert.equal(blocked.summaryHint, '请先升级应用');
+  for (const issue of blocked.issues) {
+    assert.ok(issue.hint.length >= 4 && issue.hint.length <= 8, `hint "${issue.hint}" must be 4-8 chars`);
+  }
+  assert.equal(blocked.issues.find(i => i.component === 'brainstem')?.hint, '请升级主控固件');
+  assert.equal(blocked.issues.find(i => i.component === 'lingtu')?.hint, '导航版本未知');
+});
+
+test('P1-08: prepareRobotForFirmwareUpdate enforces strict nav-stop -> safe-lock -> sit -> disable order and aborts on any unconfirmed step', async () => {
+  // 1. Happy path: active nav -> stop -> safe-lock -> sit -> disableMotor in strict order.
+  const calls = [];
+  let nowMs = 0;
+  let navState = { available: true, mode: 'nav', switching: false, estopActive: false, estopStateKnown: true, taskActive: true };
+  let controlSnap = { connected: true, fsmKind: 'standing', motorOutputEnabled: true, owner: 'grpc', criticalMotorFault: false };
+
+  const stages = [];
+  const res = await prepareRobotForFirmwareUpdate({
+    navigationAvailable: true,
+    readNavigationState: async () => navState,
+    stopNavigation: async (reason) => {
+      calls.push(`stopNavigation:${reason}`);
+      navState = { ...navState, mode: 'teleop', taskActive: false };
+      return { ok: true, state: navState };
+    },
+    lockNavigationSafeState: async () => {
+      calls.push('lockNavigationSafeState');
+      navState = { ...navState, estopActive: true, estopStateKnown: true, safeLocked: true };
+      return true;
+    },
+    readControlSnapshot: () => controlSnap,
+    sit: async () => {
+      calls.push('sit');
+      controlSnap = { ...controlSnap, fsmKind: 'grounded' };
+    },
+    disableMotor: async () => {
+      calls.push('disableMotor');
+      controlSnap = { ...controlSnap, motorOutputEnabled: false };
+    },
+    onStage: (s) => stages.push(s),
+    sleep: async (ms) => { nowMs += ms; },
+    now: () => nowMs,
+  });
+
+  assert.equal(res.ok, true);
+  assert.equal(res.navigationStopped, true);
+  assert.equal(res.safeStateLocked, true);
+  assert.deepEqual(calls, [
+    'stopNavigation:firmware_ota_safe_prep',
+    'lockNavigationSafeState',
+    'sit',
+    'disableMotor',
+  ]);
+  assert.deepEqual(stages, [
+    'checking_navigation',
+    'stopping_navigation',
+    'locking_safe_state',
+    'sitting',
+    'disabling',
+    'verifying',
+  ]);
+  assert.equal(formatFirmwareSafePrepStageLabel('locking_safe_state'), '锁止安全态');
+
+  // 2. Unconfirmed navigation stop aborts immediately (never locks, sits, or disables motors).
+  const abortCalls1 = [];
+  let t1 = 0;
+  const failStop = await prepareRobotForFirmwareUpdate({
+    navigationAvailable: true,
+    readNavigationState: async () => ({ available: true, mode: 'explore', taskActive: true, estopActive: false }),
+    stopNavigation: async () => { abortCalls1.push('stopNavigation'); return { ok: true }; },
+    lockNavigationSafeState: async () => { abortCalls1.push('lock'); return true; },
+    readControlSnapshot: () => ({ connected: true, fsmKind: 'standing', motorOutputEnabled: true }),
+    sit: async () => { abortCalls1.push('sit'); },
+    disableMotor: async () => { abortCalls1.push('disable'); },
+    sleep: async (ms) => { t1 += ms; },
+    now: () => t1,
+    navigationStopTimeoutMs: 500,
+    pollIntervalMs: 250,
+  });
+  assert.equal(failStop.ok, false);
+  assert.equal(failStop.failedStage, 'stopping_navigation');
+  assert.equal(failStop.code, 'navigation_still_active');
+  assert.equal(failStop.message, '导航未确认停止');
+  assert.deepEqual(abortCalls1, ['stopNavigation']);
+
+  // 3. Unconfirmed safe-state lock aborts before sit/disable.
+  const abortCalls2 = [];
+  let t2 = 0;
+  const failLock = await prepareRobotForFirmwareUpdate({
+    navigationAvailable: true,
+    readNavigationState: async () => ({ available: true, mode: 'teleop', taskActive: false, estopActive: false, estopStateKnown: true }),
+    stopNavigation: async () => { abortCalls2.push('stop'); return true; },
+    lockNavigationSafeState: async () => { abortCalls2.push('lock'); return true; },
+    readControlSnapshot: () => ({ connected: true, fsmKind: 'standing', motorOutputEnabled: true }),
+    sit: async () => { abortCalls2.push('sit'); },
+    disableMotor: async () => { abortCalls2.push('disable'); },
+    sleep: async (ms) => { t2 += ms; },
+    now: () => t2,
+    navigationLockTimeoutMs: 500,
+    pollIntervalMs: 250,
+  });
+  assert.equal(failLock.ok, false);
+  assert.equal(failLock.failedStage, 'locking_safe_state');
+  assert.equal(failLock.code, 'navigation_lock_unconfirmed');
+  assert.equal(failLock.message, formatFirmwareSafePrepError('navigation_lock_unconfirmed'));
+  assert.deepEqual(abortCalls2, ['lock']);
+
+  // 4. Sit never reaches grounded -> aborts and NEVER disables motors while standing!
+  const abortCalls3 = [];
+  let t3 = 0;
+  const failSit = await prepareRobotForFirmwareUpdate({
+    navigationAvailable: false,
+    readControlSnapshot: () => ({ connected: true, fsmKind: 'standing', motorOutputEnabled: true }),
+    sit: async () => { abortCalls3.push('sit'); },
+    disableMotor: async () => { abortCalls3.push('disable'); },
+    sleep: async (ms) => { t3 += ms; },
+    now: () => t3,
+    sitTimeoutMs: 500,
+    pollIntervalMs: 250,
+  });
+  assert.equal(failSit.ok, false);
+  assert.equal(failSit.failedStage, 'sitting');
+  assert.equal(failSit.code, 'cms_state_not_grounded');
+  assert.equal(failSit.stagesCompleted.includes('sitting'), false);
+  assert.deepEqual(abortCalls3, ['sit']);
+
+  // 5. Disable motor never confirms motorOutputEnabled=false -> fails closed.
+  let t4 = 0;
+  const failDisable = await prepareRobotForFirmwareUpdate({
+    navigationAvailable: false,
+    readControlSnapshot: () => ({ connected: true, fsmKind: 'grounded', motorOutputEnabled: true }),
+    sit: async () => {},
+    disableMotor: async () => {},
+    sleep: async (ms) => { t4 += ms; },
+    now: () => t4,
+    disableTimeoutMs: 500,
+    pollIntervalMs: 250,
+  });
+  assert.equal(failDisable.ok, false);
+  assert.equal(failDisable.failedStage, 'disabling');
+  assert.equal(failDisable.code, 'motor_output_enabled');
+  assert.equal(failDisable.message, '电机未确认失能');
 });

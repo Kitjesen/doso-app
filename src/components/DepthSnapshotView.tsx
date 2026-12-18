@@ -4,15 +4,78 @@ import { Image, PanResponder, Pressable, StyleSheet, View } from 'react-native';
 
 import { Text } from './AppText';
 
+type ResolveLingtuOriginFn = typeof import('../services/lingtuControl').resolveLingtuOrigin;
+
 const MIN_SIZE = 96;
 const MAX_SIZE = 260;
+const DEPTH_SNAPSHOT_PATH = '/api/v1/camera/depth/snapshot';
 
-function snapshotUrl(host: string | null) {
-  if (!host) return null;
-  const normalized = host.trim().replace(/^\[|\]$/g, '');
-  if (!normalized || /[^0-9a-f:.]/i.test(normalized)) return null;
-  const authority = normalized.includes(':') ? `[${normalized}]` : normalized;
-  return `http://${authority}:5050/api/v1/camera/depth/snapshot`;
+let cachedResolveLingtuOrigin: ResolveLingtuOriginFn | null | undefined;
+function getResolveLingtuOrigin(): ResolveLingtuOriginFn | null {
+  if (cachedResolveLingtuOrigin !== undefined) return cachedResolveLingtuOrigin;
+  try {
+    const mod = require('../services/lingtuControl') as { resolveLingtuOrigin?: ResolveLingtuOriginFn };
+    cachedResolveLingtuOrigin = typeof mod.resolveLingtuOrigin === 'function' ? mod.resolveLingtuOrigin : null;
+  } catch {
+    cachedResolveLingtuOrigin = null;
+  }
+  return cachedResolveLingtuOrigin;
+}
+
+function parseHttpOriginFallback(endpoint: string): string | null {
+  const match = /^(https?):\/\/([^/?#@]+)(?:[/?#].*)?$/i.exec(endpoint.trim());
+  if (!match) return null;
+  const protocol = match[1].toLowerCase();
+  const authority = match[2].trim();
+  if (!authority || /[\s]/.test(authority)) return null;
+  return `${protocol}://${authority}`;
+}
+
+function normalizeHostForOrigin(host: string): string | null {
+  const trimmed = host.trim();
+  if (!trimmed || /[\s?#]/.test(trimmed)) return null;
+  // Bracket bare IPv6 literals so origin resolution preserves the full address instead of stripping `:digits`.
+  if (!/^https?:\/\//i.test(trimmed) && !trimmed.startsWith('[')) {
+    const colonCount = (trimmed.match(/:/g) ?? []).length;
+    if (colonCount >= 2) {
+      if (!/^[0-9a-f:.]+$/i.test(trimmed)) return null;
+      return `[${trimmed}]`;
+    }
+  }
+  return trimmed;
+}
+
+export function resolveDepthSnapshotUrl({
+  host,
+  lingtuOrigin,
+}: {
+  host?: string | null;
+  lingtuOrigin?: string | null;
+}): string | null {
+  const resolveOrigin = getResolveLingtuOrigin();
+  const explicitOrigin = lingtuOrigin?.trim();
+  if (explicitOrigin) {
+    const resolved = resolveOrigin
+      ? resolveOrigin({ endpoint: explicitOrigin })
+      : parseHttpOriginFallback(explicitOrigin);
+    return resolved ? `${resolved}${DEPTH_SNAPSHOT_PATH}` : null;
+  }
+
+  const normalizedHost = host ? normalizeHostForOrigin(host) : null;
+  if (!normalizedHost) return null;
+
+  if (resolveOrigin) {
+    const resolved = resolveOrigin({ host: normalizedHost });
+    return resolved ? `${resolved}${DEPTH_SNAPSHOT_PATH}` : null;
+  }
+
+  // Fallback for isolated test sandboxes without lingtuControl loaded.
+  const withoutScheme = normalizedHost.replace(/^https?:\/\//i, '').split('/')[0] ?? '';
+  const hostOnly = withoutScheme.replace(/:[0-9]+$/, '').trim();
+  if (!hostOnly || /[\s/?#@]/.test(hostOnly)) return null;
+  const isBracketedIpv6 = hostOnly.startsWith('[') && hostOnly.endsWith(']');
+  if (!isBracketedIpv6 && /[^0-9a-z.-]/i.test(hostOnly)) return null;
+  return `http://${hostOnly}:5050${DEPTH_SNAPSHOT_PATH}`;
 }
 
 const LIVE_REFRESH_MS = 330;
@@ -114,8 +177,16 @@ function DepthPreview({ endpoint }: { endpoint: string }) {
   </>;
 }
 
-export function DepthSnapshotView({ host, active, size = 124, defaultExpanded = false, fillContainer = false }: {
+export function DepthSnapshotView({
+  host,
+  lingtuOrigin,
+  active,
+  size = 124,
+  defaultExpanded = false,
+  fillContainer = false,
+}: {
   host: string | null;
+  lingtuOrigin?: string | null;
   active: boolean;
   size?: number;
   defaultExpanded?: boolean;
@@ -132,7 +203,7 @@ export function DepthSnapshotView({ host, active, size = 124, defaultExpanded = 
   const resize = useRef({ allowed: canResize, frameSize, limit });
   resize.current = { allowed: canResize, frameSize, limit };
   const dragStart = useRef<number | null>(null);
-  const endpoint = snapshotUrl(host);
+  const endpoint = resolveDepthSnapshotUrl({ host, lingtuOrigin });
 
   const resizePanResponder = useMemo(() => PanResponder.create({
     onStartShouldSetPanResponder: () => resize.current.allowed,

@@ -50,6 +50,12 @@ const TEXT_SHADOW = {
   textShadowRadius: 5,
 } as const;
 
+// Glove-friendly >=44dp effective hit targets without bloating visual chrome.
+const MODE_PILL_HIT_SLOP = { top: 12, bottom: 12, left: 6, right: 6 } as const;
+const MODE_ITEM_HIT_SLOP = { top: 12, bottom: 12, left: 10, right: 10 } as const;
+const INLINE_ACTION_HIT_SLOP = { top: 12, bottom: 12, left: 10, right: 10 } as const;
+const ESTOP_ACTION_HIT_SLOP = { top: 11, bottom: 11, left: 8, right: 8 } as const;
+
 const SWITCHER_MODES: readonly LingtuRuntimeMode[] = ['teleop', 'map', 'nav', 'explore'];
 
 const MODE_ICONS: Readonly<Record<LingtuRuntimeMode, string>> = {
@@ -81,6 +87,7 @@ export function LingtuModePanel({
   defaultExpanded = true,
 }: LingtuModePanelProps) {
   const { state, localization, mapSave, busy, mapsLoading, pickingMap } = controller;
+  const isReconnecting = Boolean(controller.reconnecting);
   const [mapNameDraft, setMapNameDraft] = useState(() => suggestDefaultMapName());
   const [saveInputOpen, setSaveInputOpen] = useState(false);
   const [confirmingEstopReset, setConfirmingEstopReset] = useState(false);
@@ -117,6 +124,7 @@ export function LingtuModePanel({
             accessibilityLabel="取消解除急停"
             accessibilityRole="button"
             disabled={busy}
+            hitSlop={ESTOP_ACTION_HIT_SLOP}
             onPress={() => setConfirmingEstopReset(false)}
             style={({ pressed }) => [styles.miniGhostBtn, busy && styles.disabled, pressed && styles.pressed]}
             testID="lingtu-estop-reset-cancel"
@@ -127,6 +135,7 @@ export function LingtuModePanel({
             accessibilityLabel="确认解除急停"
             accessibilityRole="button"
             disabled={resetDisabled}
+            hitSlop={ESTOP_ACTION_HIT_SLOP}
             onPress={() => {
               setConfirmingEstopReset(false);
               void controller.resetEstop();
@@ -143,6 +152,7 @@ export function LingtuModePanel({
             <Pressable
               accessibilityLabel="重试急停"
               accessibilityRole="button"
+              hitSlop={ESTOP_ACTION_HIT_SLOP}
               onPress={() => { void controller.onEstop(); }}
               style={({ pressed }) => [styles.estopConfirmBtn, pressed && styles.pressed]}
               testID="lingtu-estop-retry"
@@ -154,6 +164,7 @@ export function LingtuModePanel({
             accessibilityLabel="解除急停"
             accessibilityRole="button"
             disabled={resetDisabled}
+            hitSlop={ESTOP_ACTION_HIT_SLOP}
             onPress={() => setConfirmingEstopReset(true)}
             style={({ pressed }) => [styles.miniGhostBtn, resetDisabled && styles.disabled, pressed && styles.pressed]}
             testID="lingtu-estop-reset"
@@ -225,7 +236,7 @@ export function LingtuModePanel({
     const selected = isModeSelected(mode);
     const showInlineAvoid = mode === 'teleop' && selected && showAvoidToggle;
     const showInlineMapLibrary = selected && !state.estopActive && !estopUncertain
-      && (mode === 'teleop' || (mode === 'map' && !saveInputOpen && !savingMap));
+      && (mode === 'teleop' || mode === 'explore' || (mode === 'map' && !saveInputOpen && !savingMap));
     const showInlineSave = mode === 'map' && (selected || mapSave.phase !== 'idle') && showSaveChip;
     const showInlineNav = mode === 'nav' && (selected || pickingMap);
     const showInlineExploreLoc = mode === 'explore' && selected && Boolean(localization?.label);
@@ -241,7 +252,7 @@ export function LingtuModePanel({
             accessibilityRole="switch"
             accessibilityState={{ checked: avoidActive, disabled: busy || state.switching }}
             disabled={busy || state.switching}
-            hitSlop={8}
+            hitSlop={INLINE_ACTION_HIT_SLOP}
             onPress={() => { void controller.toggleAvoid(); }}
             style={({ pressed }) => [
               styles.avoidInlineBtn,
@@ -268,14 +279,14 @@ export function LingtuModePanel({
           </Pressable>
         ) : null}
 
-        {/* Direct frameless 地图库 entry during 手动 / 建图 so saved maps don't require switching to 导航 first */}
+        {/* Direct frameless 地图库 / 3D 地图 entry during 手动 / 建图 / 探索 */}
         {showInlineMapLibrary ? (
           <Pressable
-            accessibilityLabel="打开地图库"
+            accessibilityLabel={mode === 'explore' ? '打开地图' : '打开地图库'}
             accessibilityRole="button"
             accessibilityState={{ expanded: pickingMap, disabled: busy || mapsLoading }}
             disabled={busy || mapsLoading}
-            hitSlop={8}
+            hitSlop={INLINE_ACTION_HIT_SLOP}
             onPress={openMapPicker}
             style={({ pressed }) => [
               styles.avoidInlineBtn,
@@ -298,7 +309,7 @@ export function LingtuModePanel({
                 pickingMap && styles.avoidInlineTextActive,
               ]}
             >
-              地图库
+              {mode === 'explore' ? '地图' : '地图库'}
             </Text>
           </Pressable>
         ) : null}
@@ -419,6 +430,7 @@ export function LingtuModePanel({
               accessibilityLabel="保存当前地图"
               accessibilityRole="button"
               disabled={busy || !state.mapSaveAllowed}
+              hitSlop={INLINE_ACTION_HIT_SLOP}
               onPress={() => setSaveInputOpen(true)}
               style={({ pressed }) => [
                 styles.actionChip,
@@ -441,6 +453,7 @@ export function LingtuModePanel({
             accessibilityLabel="选择导航地图"
             accessibilityRole="button"
             disabled={busy || mapsLoading}
+            hitSlop={INLINE_ACTION_HIT_SLOP}
             onPress={openMapPicker}
             style={({ pressed }) => [
               styles.actionChip,
@@ -470,6 +483,7 @@ export function LingtuModePanel({
             accessibilityLabel="结束任务"
             accessibilityRole="button"
             disabled={busy || state.switching}
+            hitSlop={INLINE_ACTION_HIT_SLOP}
             onPress={() => { void controller.stopMode(); }}
             style={({ pressed }) => [
               styles.actionChip,
@@ -484,6 +498,17 @@ export function LingtuModePanel({
       </>
     );
   };
+
+  const reconnectingBadge = isReconnecting ? (
+    <View
+      accessibilityLabel="重连中"
+      style={styles.reconnectingBadge}
+      testID="lingtu-reconnecting-badge"
+    >
+      <View style={[styles.dot, { backgroundColor: AMBER }]} />
+      <Text numberOfLines={1} style={styles.reconnectingText}>重连中</Text>
+    </View>
+  ) : null;
 
   return (
     <KeyboardAvoidingView
@@ -509,7 +534,7 @@ export function LingtuModePanel({
                     accessibilityRole="button"
                     accessibilityState={{ disabled: busy || state.switching, selected }}
                     disabled={busy || state.switching}
-                    hitSlop={4}
+                    hitSlop={MODE_PILL_HIT_SLOP}
                     onPress={() => handleModePress(mode)}
                     style={({ pressed }) => [
                       styles.modePillItem,
@@ -536,7 +561,7 @@ export function LingtuModePanel({
                 <Pressable
                   accessibilityLabel="收起导航栏"
                   accessibilityRole="button"
-                  hitSlop={6}
+                  hitSlop={INLINE_ACTION_HIT_SLOP}
                   onPress={() => {
                     animateFoldTransition();
                     setExpanded(false);
@@ -547,6 +572,7 @@ export function LingtuModePanel({
                   <Text style={styles.modeChevron}>‹</Text>
                 </Pressable>
               ) : null}
+              {reconnectingBadge}
             </View>
             {activeMode ? (
               <View pointerEvents="box-none" style={styles.railRow}>
@@ -564,7 +590,7 @@ export function LingtuModePanel({
                   accessibilityRole="button"
                   accessibilityState={{ disabled: busy || state.switching, selected }}
                   disabled={busy || state.switching}
-                  hitSlop={6}
+                  hitSlop={MODE_ITEM_HIT_SLOP}
                   onPress={() => handleModePress(mode)}
                   style={({ pressed }) => [
                     styles.modeItem,
@@ -595,6 +621,7 @@ export function LingtuModePanel({
                     <Text style={styles.modeChevron}>▸</Text>
                   ) : null}
                 </Pressable>
+                {reconnectingBadge}
                 {renderInlineChip(mode)}
               </View>
             </View>
@@ -820,6 +847,23 @@ const styles = StyleSheet.create({
     color: INK,
     fontSize: 10,
     fontWeight: '600',
+  },
+  reconnectingBadge: {
+    alignItems: 'center',
+    backgroundColor: 'rgba(245, 158, 11, 0.22)',
+    borderColor: 'rgba(245, 158, 11, 0.45)',
+    borderRadius: 10,
+    borderWidth: 1,
+    flexDirection: 'row',
+    gap: 4,
+    height: 20,
+    paddingHorizontal: 6,
+  },
+  reconnectingText: {
+    color: '#FCD34D',
+    fontSize: 10,
+    fontWeight: '700',
+    ...TEXT_SHADOW,
   },
   disabled: {
     opacity: 0.45,

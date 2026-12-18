@@ -37,21 +37,51 @@ export type RobStrideFaultSpec = Readonly<{
   bit: number;
   code: string;
   title: string;
+  remedy: string;
   domain: RobotFaultDomain;
   level: RobotFaultLevel;
   clearable: boolean;
 }>;
 
 export const ROBSTRIDE_FAULT_SPECS: readonly RobStrideFaultSpec[] = Object.freeze([
-  Object.freeze({ bit: 0x08, code: 'motor-encoder', title: '磁编码器异常', domain: 'joint', level: 'fatal', clearable: false }),
-  Object.freeze({ bit: 0x80, code: 'motor-driver-hw', title: '驱动器异常', domain: 'joint', level: 'fatal', clearable: false }),
-  Object.freeze({ bit: 0x20, code: 'motor-uncalibrated', title: '电机未标定', domain: 'joint', level: 'fatal', clearable: false }),
-  Object.freeze({ bit: 0x02, code: 'motor-overcurrent', title: '驱动过流', domain: 'joint', level: 'critical', clearable: true }),
-  Object.freeze({ bit: 0x01, code: 'bus-undervoltage', title: '母线欠压', domain: 'power', level: 'critical', clearable: true }),
-  Object.freeze({ bit: 0x04, code: 'motor-overtemp-hw', title: '电机过温保护', domain: 'joint', level: 'critical', clearable: false }),
-  Object.freeze({ bit: 0x10, code: 'motor-stall', title: '堵转过载', domain: 'joint', level: 'critical', clearable: true }),
-  Object.freeze({ bit: 0x40, code: 'bus-overvoltage', title: '母线过压', domain: 'power', level: 'major', clearable: true }),
+  Object.freeze({ bit: 0x08, code: 'motor-encoder', title: '磁编码器异常', remedy: '联系售后检修', domain: 'joint', level: 'fatal', clearable: false }),
+  Object.freeze({ bit: 0x80, code: 'motor-driver-hw', title: '驱动器异常', remedy: '断电联系售后', domain: 'joint', level: 'fatal', clearable: false }),
+  Object.freeze({ bit: 0x20, code: 'motor-uncalibrated', title: '电机未标定', remedy: '重新标定零位', domain: 'joint', level: 'fatal', clearable: false }),
+  Object.freeze({ bit: 0x02, code: 'motor-overcurrent', title: '驱动过流', remedy: '降载重启', domain: 'joint', level: 'critical', clearable: true }),
+  Object.freeze({ bit: 0x01, code: 'bus-undervoltage', title: '母线欠压', remedy: '停机及时充电', domain: 'power', level: 'critical', clearable: true }),
+  Object.freeze({ bit: 0x04, code: 'motor-overtemp-hw', title: '电机过温保护', remedy: '停机静置降温', domain: 'joint', level: 'critical', clearable: false }),
+  Object.freeze({ bit: 0x10, code: 'motor-stall', title: '堵转过载', remedy: '清除阻碍重启', domain: 'joint', level: 'critical', clearable: true }),
+  Object.freeze({ bit: 0x40, code: 'bus-overvoltage', title: '母线过压', remedy: '减速平稳停机', domain: 'power', level: 'major', clearable: true }),
 ]);
+
+/** Concise 4–8 char on-site remediation guidance indexed by fault code. */
+export const ROBOT_FAULT_REMEDY_BY_CODE: Readonly<Record<string, string>> = Object.freeze({
+  'motor-encoder': '联系售后检修',
+  'motor-driver-hw': '断电联系售后',
+  'motor-uncalibrated': '重新标定零位',
+  'motor-overcurrent': '降载重启',
+  'bus-undervoltage': '停机及时充电',
+  'motor-overtemp-hw': '停机静置降温',
+  'motor-stall': '清除阻碍重启',
+  'motor-step-loss': '降速清障重启',
+  'bus-overvoltage': '减速平稳停机',
+  'joint-offline': '重启检查接线',
+  'joint-fault-unknown': '断电联系售后',
+  'joint-fault-generic': '停机检查重试',
+  'joint-temp-protect': '停机降温',
+  'joint-temp-warn': '降速注意散热',
+  'robot-critical-fault': '立即停机检查',
+  'control-session-error': '检查网络重连',
+  'recovery-error': '清空周边重试',
+});
+
+export function getRobotFaultRemedy(code: string, level?: RobotFaultLevel): string {
+  const mapped = ROBOT_FAULT_REMEDY_BY_CODE[code];
+  if (mapped) return mapped;
+  if (level === 'fatal') return '联系售后检修';
+  if (level === 'critical') return '立即停机检查';
+  return '降速检查状态';
+}
 
 export type RobotFaultItem = Readonly<{
   id: string;
@@ -62,6 +92,8 @@ export type RobotFaultItem = Readonly<{
   severity: 'critical' | 'warning';
   title: string;
   detail: string;
+  /** Concise 4–8 char field remediation action. */
+  remedy: string;
   /** Bitmask over joints 0..15 (OR-merged across all joints sharing this fault). */
   componentMask: number;
   affectedLabels: readonly string[];
@@ -74,6 +106,7 @@ type JointAccumulator = {
   domain: RobotFaultDomain;
   level: RobotFaultLevel;
   title: string;
+  remedy: string;
   clearable: boolean;
   hasUnencodableJoint: boolean;
   componentMask: number;
@@ -121,6 +154,7 @@ function addToBucket(
     domain: RobotFaultDomain;
     level: RobotFaultLevel;
     title: string;
+    remedy?: string;
     clearable: boolean;
     singleDetail?: string;
   },
@@ -148,6 +182,7 @@ function addToBucket(
     domain: spec.domain,
     level: spec.level,
     title: spec.title,
+    remedy: spec.remedy ?? getRobotFaultRemedy(spec.code, spec.level),
     clearable: spec.clearable,
     hasUnencodableJoint: unencodable,
     componentMask: bit,
@@ -189,6 +224,7 @@ function finalizeBucket(acc: JointAccumulator): RobotFaultItem {
         severity: meta.hudSeverity,
         title: `${acc.labels[0]} 离线`,
         detail: '检查关节连接',
+        remedy: acc.remedy,
         componentMask: acc.componentMask,
         affectedLabels: [...acc.labels],
         clearable: false,
@@ -203,6 +239,7 @@ function finalizeBucket(acc: JointAccumulator): RobotFaultItem {
       severity: meta.hudSeverity,
       title: '关节离线',
       detail: formatAffectedJoints(acc.labels),
+      remedy: acc.remedy,
       componentMask: acc.componentMask,
       affectedLabels: [...acc.labels],
       clearable: false,
@@ -223,6 +260,7 @@ function finalizeBucket(acc: JointAccumulator): RobotFaultItem {
       severity: meta.hudSeverity,
       title: acc.title,
       detail,
+      remedy: acc.remedy,
       componentMask: acc.componentMask,
       affectedLabels: [...acc.labels],
       clearable: false,
@@ -238,6 +276,7 @@ function finalizeBucket(acc: JointAccumulator): RobotFaultItem {
     severity: meta.hudSeverity,
     title: acc.title,
     detail: count > 0 ? formatAffectedJoints(acc.labels) : (acc.singleDetail ?? '检查关节状态'),
+    remedy: acc.remedy,
     componentMask: acc.componentMask,
     affectedLabels: [...acc.labels],
     clearable: acc.clearable && !acc.hasUnencodableJoint,
@@ -349,6 +388,7 @@ export function aggregateRobotFaults({
       severity: meta.hudSeverity,
       title: '本体故障',
       detail: runtimeState.faultSummary?.trim() || '检查关节状态或立即急停',
+      remedy: getRobotFaultRemedy('robot-critical-fault', 'critical'),
       componentMask: 0,
       affectedLabels: [],
       clearable: !hasUnencodableJointFault,
@@ -366,6 +406,7 @@ export function aggregateRobotFaults({
       severity: meta.hudSeverity,
       title: '连接异常',
       detail: sessionError,
+      remedy: getRobotFaultRemedy('control-session-error', 'minor'),
       componentMask: 0,
       affectedLabels: [],
       clearable: false,
@@ -383,6 +424,7 @@ export function aggregateRobotFaults({
       severity: meta.hudSeverity,
       title: '恢复异常',
       detail: recoveryError,
+      remedy: getRobotFaultRemedy('recovery-error', 'major'),
       componentMask: 0,
       affectedLabels: [],
       clearable: false,
@@ -400,6 +442,25 @@ export function hasFatalRobotFault(faults: readonly Pick<RobotFaultItem, 'level'
 export function hasClearableRobotFault(faults: readonly Pick<RobotFaultItem, 'clearable'>[]): boolean {
   return faults.some(item => item.clearable);
 }
+
+/** Critical and fatal faults must never disappear silently after closing a popup drawer. */
+export function isUndismissableFaultLevel(level?: RobotFaultLevel | null): boolean {
+  return level === 'fatal' || level === 'critical';
+}
+
+export function isMuteableWarningLevel(level?: RobotFaultLevel | null): boolean {
+  return level === 'minor' || level === 'major';
+}
+
+export type FaultPersistentIndicatorSummary<T extends TrackedFaultInput = TrackedFaultInput> = Readonly<{
+  showRedBadge: boolean;
+  hasActiveCriticalUndismissable: boolean;
+  hasFatal: boolean;
+  criticalCount: number;
+  undismissedCount: number;
+  highestPersistentLevel: RobotFaultLevel | null;
+  persistentCriticalFaults: readonly T[];
+}>;
 
 /**
  * Tracks dismissed faults by (deviceKey, code, componentMask, severityRank) so an ongoing fault
@@ -515,8 +576,15 @@ export class FaultDismissTracker {
     return moved;
   }
 
-  dismiss(code: string, componentMask = 0, level?: RobotFaultLevel, deviceKey = 'default'): void {
+  dismiss(
+    code: string,
+    componentMask = 0,
+    level?: RobotFaultLevel,
+    deviceKey = 'default',
+    options?: { preserveCritical?: boolean },
+  ): void {
     if (!code) return;
+    if (options?.preserveCritical && isUndismissableFaultLevel(level)) return;
     const key = this.keyFor(code, deviceKey);
     const prev = this.dismissed.get(key);
     const nextRank = this.rankOf(level);
@@ -529,10 +597,82 @@ export class FaultDismissTracker {
     });
   }
 
-  dismissAll(faults: readonly TrackedFaultInput[], deviceKey = 'default'): void {
+  dismissAll(
+    faults: readonly TrackedFaultInput[],
+    deviceKey = 'default',
+    options?: { preserveCritical?: boolean },
+  ): void {
     for (const item of faults) {
-      this.dismiss(item.code, item.componentMask ?? 0, item.level, deviceKey);
+      this.dismiss(item.code, item.componentMask ?? 0, item.level, deviceKey, options);
     }
+  }
+
+  /**
+   * Mutes only warning-tier (`minor` / `major`) alerts while refusing to suppress
+   * `critical` / `fatal` faults so severe hardware faults cannot be silenced by mistake.
+   */
+  dismissMuteableOnly(
+    faults: readonly TrackedFaultInput[],
+    deviceKey = 'default',
+  ): Readonly<{ dismissedCount: number; retainedCriticalCount: number }> {
+    let dismissedCount = 0;
+    let retainedCriticalCount = 0;
+    for (const item of faults) {
+      if (isUndismissableFaultLevel(item.level)) {
+        retainedCriticalCount += 1;
+        continue;
+      }
+      this.dismiss(item.code, item.componentMask ?? 0, item.level, deviceKey);
+      dismissedCount += 1;
+    }
+    return { dismissedCount, retainedCriticalCount };
+  }
+
+  /**
+   * Returns true whenever any active `fatal` or `critical` fault exists, even after the
+   * operator closed/dismissed the fault drawer, guaranteeing persistent red-badge awareness.
+   */
+  hasActiveCriticalUndismissable(
+    faults: readonly TrackedFaultInput[],
+    options?: { telemetryValid?: boolean; jointTelemetryValid?: boolean; observedJointMask?: number; deviceKey?: string },
+  ): boolean {
+    this.sync(faults, options);
+    return faults.some(item => isUndismissableFaultLevel(item.level));
+  }
+
+  /**
+   * Computes persistent HUD red-badge status: warning-tier alerts stay quiet once dismissed,
+   * while active `fatal`/`critical` faults always keep the red indicator illuminated until cleared.
+   */
+  getPersistentBadgeSummary<T extends TrackedFaultInput>(
+    faults: readonly T[],
+    options?: { telemetryValid?: boolean; jointTelemetryValid?: boolean; observedJointMask?: number; deviceKey?: string },
+  ): FaultPersistentIndicatorSummary<T> {
+    const undismissed = this.getUndismissed(faults, options);
+    const persistentCriticalFaults = faults.filter(item => isUndismissableFaultLevel(item.level));
+    const hasActiveCritical = persistentCriticalFaults.length > 0;
+    const hasFatal = persistentCriticalFaults.some(item => item.level === 'fatal');
+    let highestPersistentLevel: RobotFaultLevel | null = null;
+    for (const item of faults) {
+      if (!item.level) continue;
+      const visible = isUndismissableFaultLevel(item.level) || undismissed.includes(item);
+      if (!visible) continue;
+      if (
+        !highestPersistentLevel
+        || ROBOT_FAULT_LEVEL_META[item.level].rank > ROBOT_FAULT_LEVEL_META[highestPersistentLevel].rank
+      ) {
+        highestPersistentLevel = item.level;
+      }
+    }
+    return {
+      showRedBadge: hasActiveCritical || undismissed.some(item => item.level === 'major' || isUndismissableFaultLevel(item.level)),
+      hasActiveCriticalUndismissable: hasActiveCritical,
+      hasFatal,
+      criticalCount: persistentCriticalFaults.length,
+      undismissedCount: undismissed.length,
+      highestPersistentLevel,
+      persistentCriticalFaults,
+    };
   }
 
   isDismissed(

@@ -251,6 +251,13 @@ export function isG20AutoControllable(calibration: G20Calibration | null, sample
   return true;
 }
 
+export type G20StickHandMode = 'USA' | 'JAPAN';
+
+export type G20StandardPreset = Readonly<{
+  axes: Readonly<Record<G20Axis, Readonly<{ channel: number; baseSign: 1 | -1 }>>>;
+  buttons: Readonly<Partial<Record<G20ButtonAction, Readonly<{ channel: number }>>>>;
+}>;
+
 /**
  * Standard YunZhuo G20 USA channel layout matching both BrainStem `hal/src/yunzhuo.rs`
  * and DeepRobotics `G20DefaultChannelSettings.kt`:
@@ -258,10 +265,7 @@ export function isG20AutoControllable(calibration: G20Calibration | null, sample
  * - CH7(6)=L2(sit), CH11(10)=L1(stand), CH13(12)=STOP(stop), CH15(14)=R1(switchPolicy), CH16(15)=R2(toggleJointParams)
  * - CH6(5)=HOME/H-switch is intentionally omitted so physical SBUS H-switch stays conflict-free.
  */
-export const STANDARD_G20_USA_PRESET: Readonly<{
-  axes: Readonly<Record<G20Axis, Readonly<{ channel: number; baseSign: 1 | -1 }>>>;
-  buttons: Readonly<Partial<Record<G20ButtonAction, Readonly<{ channel: number }>>>>;
-}> = Object.freeze({
+export const STANDARD_G20_USA_PRESET: G20StandardPreset = Object.freeze({
   axes: Object.freeze({
     rightX: Object.freeze({ channel: 0, baseSign: 1 as const }),
     rightY: Object.freeze({ channel: 1, baseSign: -1 as const }),
@@ -277,6 +281,35 @@ export const STANDARD_G20_USA_PRESET: Readonly<{
   }),
 });
 
+/**
+ * Standard YunZhuo G20 Mode 1 (JAPAN / 日本手) channel layout:
+ * - Swaps vertical channels relative to USA Mode 2: CH1(0)=rightX, CH2(1)=leftY, CH3(2)=rightY, CH4(3)=leftX
+ * - Physical buttons remain identical to USA preset; CH6(5) H-switch stays omitted.
+ */
+export const STANDARD_G20_JAPAN_PRESET: G20StandardPreset = Object.freeze({
+  axes: Object.freeze({
+    rightX: Object.freeze({ channel: 0, baseSign: 1 as const }),
+    rightY: Object.freeze({ channel: 2, baseSign: -1 as const }),
+    leftY: Object.freeze({ channel: 1, baseSign: -1 as const }),
+    leftX: Object.freeze({ channel: 3, baseSign: 1 as const }),
+  }),
+  buttons: STANDARD_G20_USA_PRESET.buttons,
+});
+
+export function normalizeG20HandMode(controlMode: string | null | undefined): G20StickHandMode | null {
+  const normalized = controlMode?.trim().toUpperCase();
+  if (normalized === 'USA' || normalized === 'US') return 'USA';
+  if (normalized === 'JAPAN' || normalized === 'JP' || normalized === 'JAP') return 'JAPAN';
+  return null;
+}
+
+export function getStandardG20Preset(controlMode: string | null | undefined): G20StandardPreset | null {
+  const mode = normalizeG20HandMode(controlMode);
+  if (mode === 'USA') return STANDARD_G20_USA_PRESET;
+  if (mode === 'JAPAN') return STANDARD_G20_JAPAN_PRESET;
+  return null;
+}
+
 export type G20PresetHazardCheck = Readonly<{
   ok: boolean;
   reason: string | null;
@@ -285,15 +318,16 @@ export type G20PresetHazardCheck = Readonly<{
 }>;
 
 /**
- * Validates that a live G20 USA sample is centered and has no buttons latched/self-locked
+ * Validates that a live G20 USA or JAPAN sample is centered and has no buttons latched/self-locked
  * before activating the plug-and-play standard preset.
  */
 export function detectG20PresetHazards(sample: G20Sample): G20PresetHazardCheck {
   if (!sample.configurationReady || !sample.channelSettings) {
     return { ok: false, reason: '通道配置未读取', offCenterAxes: [], lockedButtonChannels: [] };
   }
-  if (sample.controlMode !== 'USA') {
-    return { ok: false, reason: '当前非美国手模式，请手动校准', offCenterAxes: [], lockedButtonChannels: [] };
+  const preset = getStandardG20Preset(sample.controlMode);
+  if (!preset) {
+    return { ok: false, reason: '当前摇杆手型不支持预设，请手动校准', offCenterAxes: [], lockedButtonChannels: [] };
   }
   if (sample.channelSettings.length !== 16) {
     return { ok: false, reason: '通道配置不完整，请手动校准', offCenterAxes: [], lockedButtonChannels: [] };
@@ -307,7 +341,7 @@ export function detectG20PresetHazards(sample: G20Sample): G20PresetHazardCheck 
   }
   const offCenterAxes: G20Axis[] = [];
   for (const axis of G20_AXES) {
-    const { channel } = STANDARD_G20_USA_PRESET.axes[axis];
+    const { channel } = preset.axes[axis];
     const setting = byChannel.get(channel);
     if (!setting) {
       return { ok: false, reason: '摇杆通道缺失', offCenterAxes: [], lockedButtonChannels: [] };
@@ -322,8 +356,8 @@ export function detectG20PresetHazards(sample: G20Sample): G20PresetHazardCheck 
     }
   }
   const lockedButtonChannels: number[] = [];
-  for (const action of Object.keys(STANDARD_G20_USA_PRESET.buttons) as G20ButtonAction[]) {
-    const spec = STANDARD_G20_USA_PRESET.buttons[action];
+  for (const action of Object.keys(preset.buttons) as G20ButtonAction[]) {
+    const spec = preset.buttons[action];
     if (!spec) continue;
     const setting = byChannel.get(spec.channel);
     if (!setting) {
@@ -350,17 +384,18 @@ export function detectG20PresetHazards(sample: G20Sample): G20PresetHazardCheck 
 
 /**
  * Builds a safety-verified plug-and-play G20 calibration directly from live hardware channelSettings
- * (real min/middle/max + ±8% button tolerance; never hardcodes fragile `== 1950` equality).
+ * (supports both USA Mode 2 and JAPAN Mode 1; real min/middle/max + ±8% button tolerance).
  */
 export function createStandardG20Calibration(sample: G20Sample): G20Calibration {
   assertConfiguration(sample);
   const hazard = detectG20PresetHazards(sample);
   if (!hazard.ok) throw Error(hazard.reason ?? '无法应用默认 G20 映射');
 
+  const preset = getStandardG20Preset(sample.controlMode)!;
   const byChannel = new Map(sample.channelSettings!.map(item => [item.channelIndex, item]));
   const axes: Partial<Record<G20Axis, G20AxisMapping>> = {};
   for (const axis of G20_AXES) {
-    const { channel, baseSign } = STANDARD_G20_USA_PRESET.axes[axis];
+    const { channel, baseSign } = preset.axes[axis];
     const setting = byChannel.get(channel)!;
     const sign = (setting.reverse ? -baseSign : baseSign) as 1 | -1;
     axes[axis] = {
@@ -372,8 +407,8 @@ export function createStandardG20Calibration(sample: G20Sample): G20Calibration 
     };
   }
   const buttons: Partial<Record<G20ButtonAction, G20ButtonMapping>> = {};
-  for (const action of Object.keys(STANDARD_G20_USA_PRESET.buttons) as G20ButtonAction[]) {
-    const spec = STANDARD_G20_USA_PRESET.buttons[action];
+  for (const action of Object.keys(preset.buttons) as G20ButtonAction[]) {
+    const spec = preset.buttons[action];
     if (!spec) continue;
     const setting = byChannel.get(spec.channel);
     if (!setting) continue;
@@ -505,4 +540,289 @@ export class G20IntentGate {
     }
     return { send: true, action: null };
   }
+}
+
+export const G20_LONG_PRESS_THRESHOLD_MS = 550;
+export const G20_BODY_HEIGHT_DEADZONE = 0.12;
+export const G20_BODY_HEIGHT_STEP_RATE_PER_SEC = 0.35;
+
+export type G20PhysicalShortcutKey = 'R1' | 'R2';
+
+export type G20QuickAction =
+  | 'switchPolicy'
+  | 'toggleSplitMap'
+  | 'capturePhoto'
+  | 'toggleHeadlight';
+
+export type G20ExtendedKeyBinding = Readonly<{
+  key: G20PhysicalShortcutKey;
+  sourceButton: G20ButtonAction;
+  channel: number;
+  shortAction: G20QuickAction;
+  shortLabel: string;
+  longAction: G20QuickAction;
+  longLabel: string;
+  longPressMs: number;
+}>;
+
+/**
+ * Extended dual-mode bindings for YunZhuo G20 shoulder buttons:
+ * - R1 (CH15/idx 14): short press -> switchPolicy (切策略), long press -> toggleSplitMap (同屏切图)
+ * - R2 (CH16/idx 15): short press -> capturePhoto (抓拍), long press -> toggleHeadlight (强光)
+ */
+export const G20_EXTENDED_KEY_BINDINGS: Readonly<Record<G20PhysicalShortcutKey, G20ExtendedKeyBinding>> = Object.freeze({
+  R1: Object.freeze({
+    key: 'R1',
+    sourceButton: 'switchPolicy',
+    channel: 14,
+    shortAction: 'switchPolicy',
+    shortLabel: '切策略',
+    longAction: 'toggleSplitMap',
+    longLabel: '同屏切图',
+    longPressMs: G20_LONG_PRESS_THRESHOLD_MS,
+  }),
+  R2: Object.freeze({
+    key: 'R2',
+    sourceButton: 'toggleJointParams',
+    channel: 15,
+    shortAction: 'capturePhoto',
+    shortLabel: '抓拍',
+    longAction: 'toggleHeadlight',
+    longLabel: '强光',
+    longPressMs: G20_LONG_PRESS_THRESHOLD_MS,
+  }),
+});
+
+export type G20ShortcutTrackState = Readonly<{
+  activeKey: G20PhysicalShortcutKey | null;
+  pressedAtMs: number | null;
+  longFired: boolean;
+  suppressed: boolean;
+}>;
+
+export const INITIAL_G20_SHORTCUT_STATE: G20ShortcutTrackState = Object.freeze({
+  activeKey: null,
+  pressedAtMs: null,
+  longFired: false,
+  suppressed: false,
+});
+
+export type G20ShortcutResolution = Readonly<{
+  state: G20ShortcutTrackState;
+  action: G20QuickAction | null;
+  trigger: 'short' | 'long' | null;
+  key: G20PhysicalShortcutKey | null;
+  heldMs: number;
+}>;
+
+/**
+ * Pure state-transition resolver for G20 R1/R2 short-press & long-press quick actions.
+ * - STOP or multi-button chords immediately cancel pending holds and suppress until release.
+ * - Long-press fires once as soon as hold duration reaches `longPressMs` without waiting for release.
+ * - Releasing before `longPressMs` fires the short-press action; releasing after long-press fires nothing.
+ */
+export function resolveG20ShortcutAction(
+  prevState: G20ShortcutTrackState,
+  input: Readonly<{ pressed: readonly G20ButtonAction[]; vector?: Partial<G20Vector> }>,
+  nowMs: number,
+  options?: Readonly<{ longPressMs?: number; requireNeutralSticks?: boolean }>,
+): G20ShortcutResolution {
+  if (!Number.isFinite(nowMs)) {
+    return { state: prevState, action: null, trigger: null, key: null, heldMs: 0 };
+  }
+  const thresholdMs = typeof options?.longPressMs === 'number' && Number.isFinite(options.longPressMs) && options.longPressMs > 0
+    ? options.longPressMs
+    : G20_LONG_PRESS_THRESHOLD_MS;
+  const pressed = input.pressed;
+
+  // STOP always takes precedence and aborts any in-progress quick-action hold.
+  if (pressed.includes('stop')) {
+    return {
+      state: { activeKey: null, pressedAtMs: null, longFired: false, suppressed: true },
+      action: null,
+      trigger: null,
+      key: null,
+      heldMs: 0,
+    };
+  }
+
+  const r1Pressed = pressed.includes(G20_EXTENDED_KEY_BINDINGS.R1.sourceButton);
+  const r2Pressed = pressed.includes(G20_EXTENDED_KEY_BINDINGS.R2.sourceButton);
+  const hasOtherButton = pressed.some(
+    btn => btn !== G20_EXTENDED_KEY_BINDINGS.R1.sourceButton && btn !== G20_EXTENDED_KEY_BINDINGS.R2.sourceButton,
+  );
+  const sticksNonNeutral = options?.requireNeutralSticks === true
+    && input.vector !== undefined
+    && Object.values(input.vector).some(v => typeof v === 'number' && v !== 0);
+
+  if ((r1Pressed && r2Pressed) || hasOtherButton || sticksNonNeutral) {
+    return {
+      state: { activeKey: null, pressedAtMs: null, longFired: false, suppressed: pressed.length > 0 },
+      action: null,
+      trigger: null,
+      key: null,
+      heldMs: 0,
+    };
+  }
+
+  const currentKey: G20PhysicalShortcutKey | null = r1Pressed ? 'R1' : r2Pressed ? 'R2' : null;
+
+  if (prevState.suppressed) {
+    return {
+      state: currentKey === null ? INITIAL_G20_SHORTCUT_STATE : prevState,
+      action: null,
+      trigger: null,
+      key: null,
+      heldMs: 0,
+    };
+  }
+
+  if (currentKey !== null) {
+    if (prevState.activeKey !== currentKey) {
+      return {
+        state: { activeKey: currentKey, pressedAtMs: nowMs, longFired: false, suppressed: false },
+        action: null,
+        trigger: null,
+        key: currentKey,
+        heldMs: 0,
+      };
+    }
+    const pressedAt = prevState.pressedAtMs ?? nowMs;
+    const heldMs = Math.max(0, nowMs - pressedAt);
+    if (!prevState.longFired && heldMs >= thresholdMs) {
+      const binding = G20_EXTENDED_KEY_BINDINGS[currentKey];
+      return {
+        state: { activeKey: currentKey, pressedAtMs: pressedAt, longFired: true, suppressed: false },
+        action: binding.longAction,
+        trigger: 'long',
+        key: currentKey,
+        heldMs,
+      };
+    }
+    return {
+      state: prevState,
+      action: null,
+      trigger: null,
+      key: currentKey,
+      heldMs,
+    };
+  }
+
+  // Key released
+  if (prevState.activeKey !== null) {
+    const releasedKey = prevState.activeKey;
+    const binding = G20_EXTENDED_KEY_BINDINGS[releasedKey];
+    const heldMs = Math.max(0, nowMs - (prevState.pressedAtMs ?? nowMs));
+    if (prevState.longFired) {
+      return {
+        state: INITIAL_G20_SHORTCUT_STATE,
+        action: null,
+        trigger: null,
+        key: releasedKey,
+        heldMs,
+      };
+    }
+    const isLong = heldMs >= thresholdMs;
+    return {
+      state: INITIAL_G20_SHORTCUT_STATE,
+      action: isLong ? binding.longAction : binding.shortAction,
+      trigger: isLong ? 'long' : 'short',
+      key: releasedKey,
+      heldMs,
+    };
+  }
+
+  return {
+    state: INITIAL_G20_SHORTCUT_STATE,
+    action: null,
+    trigger: null,
+    key: null,
+    heldMs: 0,
+  };
+}
+
+export class G20ShortcutResolver {
+  private state: G20ShortcutTrackState = INITIAL_G20_SHORTCUT_STATE;
+
+  reset(): void {
+    this.state = INITIAL_G20_SHORTCUT_STATE;
+  }
+
+  step(
+    input: Readonly<{ pressed: readonly G20ButtonAction[]; vector?: Partial<G20Vector> }>,
+    nowMs: number,
+    options?: Readonly<{ longPressMs?: number; requireNeutralSticks?: boolean }>,
+  ): G20ShortcutResolution {
+    const res = resolveG20ShortcutAction(this.state, input, nowMs, options);
+    this.state = res.state;
+    return res;
+  }
+}
+
+export type G20BodyHeightChannelOutput = Readonly<{
+  /** Normalized height adjustment intent in [-1, 1]: +1 raises body (right stick up), -1 lowers body. */
+  normalized: number;
+  direction: 'raise' | 'lower' | 'hold';
+  active: boolean;
+  /** Signed height delta when `dtMs` is provided. */
+  delta: number;
+  /** Clamped target normalized height in [minHeight, maxHeight] when `currentHeight` is provided. */
+  nextHeight: number | null;
+}>;
+
+/**
+ * Pure normalizer for the G20 `rightY` body-height fine-tuning channel.
+ * Preserves `rightX` yaw independence while mapping stick-up (`rightY < 0`) to `+raise`
+ * and stick-down (`rightY > 0`) to `-lower` with configurable deadzone and rate clamping.
+ */
+export function resolveG20BodyHeightChannel(
+  input: number | Pick<G20Vector, 'rightY'>,
+  options?: Readonly<{
+    deadzone?: number;
+    dtMs?: number;
+    ratePerSec?: number;
+    currentHeight?: number | null;
+    minHeight?: number;
+    maxHeight?: number;
+  }>,
+): G20BodyHeightChannelOutput {
+  const rawRightY = typeof input === 'number' ? input : input.rightY;
+  const minHeight = typeof options?.minHeight === 'number' && Number.isFinite(options.minHeight) ? options.minHeight : 0;
+  const maxHeight = typeof options?.maxHeight === 'number' && Number.isFinite(options.maxHeight) ? options.maxHeight : 1;
+  const currentHeight = typeof options?.currentHeight === 'number' && Number.isFinite(options.currentHeight)
+    ? Math.max(minHeight, Math.min(maxHeight, options.currentHeight))
+    : null;
+
+  if (typeof rawRightY !== 'number' || !Number.isFinite(rawRightY)) {
+    return { normalized: 0, direction: 'hold', active: false, delta: 0, nextHeight: currentHeight };
+  }
+
+  const rawDeadzone = typeof options?.deadzone === 'number' && Number.isFinite(options.deadzone)
+    ? options.deadzone
+    : G20_BODY_HEIGHT_DEADZONE;
+  const deadzone = Math.max(0, Math.min(0.95, rawDeadzone));
+  // Stick up in G20 projection is negative (`rightY = -1`); invert so +1 means raise body height.
+  const upward = Math.max(-1, Math.min(1, -rawRightY));
+  const abs = Math.abs(upward);
+  const normalized = abs <= deadzone ? 0 : Math.sign(upward) * (abs - deadzone) / (1 - deadzone);
+  const direction: 'raise' | 'lower' | 'hold' = normalized > 0 ? 'raise' : normalized < 0 ? 'lower' : 'hold';
+
+  const ratePerSec = typeof options?.ratePerSec === 'number' && Number.isFinite(options.ratePerSec) && options.ratePerSec > 0
+    ? options.ratePerSec
+    : G20_BODY_HEIGHT_STEP_RATE_PER_SEC;
+  const dtMs = typeof options?.dtMs === 'number' && Number.isFinite(options.dtMs) && options.dtMs > 0
+    ? Math.min(500, options.dtMs)
+    : 0;
+  const delta = normalized !== 0 && dtMs > 0 ? normalized * ratePerSec * (dtMs / 1000) : 0;
+  const nextHeight = currentHeight !== null
+    ? Math.max(minHeight, Math.min(maxHeight, currentHeight + delta))
+    : null;
+
+  return {
+    normalized,
+    direction,
+    active: normalized !== 0,
+    delta,
+    nextHeight,
+  };
 }

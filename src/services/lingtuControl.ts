@@ -1,4 +1,5 @@
 export const DEFAULT_LINGTU_PORT = 5050;
+export const DEFAULT_LINGTU_CLIENT_ID = 'doso-app';
 
 export const LINGTU_RUNTIME_MODES = [
   'teleop',
@@ -299,6 +300,13 @@ export function formatLingtuError(status: number, detail?: string | null): strin
   if (text.includes('save_map') || text.includes('savemap') || text.includes('recorder') || text.includes('saving')) {
     return '保存地图中';
   }
+  if (
+    text.includes('source_epoch_mismatch')
+    || text.includes('content_epoch_conflict')
+    || text.includes('epoch_mismatch')
+  ) {
+    return '地图已更新，请重试';
+  }
   if (text.includes('map_name') || text.includes('active_map') || text.includes('no_map') || text.includes('missing map')) {
     return '请先选图';
   }
@@ -340,7 +348,9 @@ export function parseLingtuModePayload(
       : null;
 
   const rawAvailable = Array.isArray(obj.available_modes)
-    ? obj.available_modes.filter(isRuntimeMode)
+    ? obj.available_modes
+        .map(item => (typeof item === 'string' ? item : asRecord(item)?.name))
+        .filter(isRuntimeMode)
     : [];
   const controlState = parseLingtuControlState(obj.control_state);
   const estopStateKnown = controlState?.owner === 'estop' || typeof estopActive === 'boolean';
@@ -433,7 +443,9 @@ async function readFetchBodyBounded(
 export function createFetchTransport(
   fetchImpl: typeof fetch = fetch,
   maxResponseBytes = MAX_LINGTU_RESPONSE_BYTES,
+  clientId = DEFAULT_LINGTU_CLIENT_ID,
 ): LingtuControlTransport {
+  const resolvedClientId = clientId.trim() || DEFAULT_LINGTU_CLIENT_ID;
   return async (method, url, jsonBody, timeoutMs, options) => {
     const controller = new AbortController();
     const externalSignal = options?.signal;
@@ -445,7 +457,10 @@ export function createFetchTransport(
     externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
-      const headers: Record<string, string> = { Accept: 'application/json' };
+      const headers: Record<string, string> = {
+        Accept: 'application/json',
+        'X-Client-Id': resolvedClientId,
+      };
       if (jsonBody !== null) headers['Content-Type'] = 'application/json';
       const response = await fetchImpl(url, {
         method,
@@ -511,7 +526,11 @@ export async function readLingtuControlState(
 export function parseLingtuMapCatalogPayload(payload: unknown): readonly LingtuSavedMapSummary[] {
   const data = asRecord(payload);
   if (!data || !Array.isArray(data.maps)) return [];
-  const activeName = typeof data.active === 'string' ? data.active.trim() : '';
+  const activeName = typeof data.active_map === 'string' && data.active_map.trim()
+    ? data.active_map.trim()
+    : typeof data.active === 'string'
+      ? data.active.trim()
+      : '';
   const seen = new Set<string>();
   const items: LingtuSavedMapSummary[] = [];
 
@@ -1517,7 +1536,7 @@ export async function switchLingtuMode(
   options: { mapName?: string | null; teleopAvoid?: boolean; reason?: string; clientId?: string } = {},
   transport: LingtuControlTransport = createFetchTransport(),
 ): Promise<LingtuActionResult> {
-  const clientId = options.clientId?.trim() || 'doso-app';
+  const clientId = options.clientId?.trim() || DEFAULT_LINGTU_CLIENT_ID;
   const body: Record<string, unknown> = { mode, client_id: clientId };
   if (options.mapName) body.map_name = options.mapName;
   if (typeof options.teleopAvoid === 'boolean') body.teleop_avoid = options.teleopAvoid;
@@ -1547,12 +1566,14 @@ export async function stopLingtuMode(
   origin: string,
   reason = 'operator_stop',
   transport: LingtuControlTransport = createFetchTransport(),
+  clientId = DEFAULT_LINGTU_CLIENT_ID,
 ): Promise<LingtuActionResult> {
+  const resolvedClientId = clientId.trim() || DEFAULT_LINGTU_CLIENT_ID;
   try {
     const res = await transport(
       'POST',
       `${origin}/api/v1/mode/stop`,
-      JSON.stringify({ reason, client_id: 'doso-app' }),
+      JSON.stringify({ reason, client_id: resolvedClientId }),
       4_000,
     );
     const data = parseJson(res.body);
@@ -1583,7 +1604,7 @@ export async function triggerLingtuEstop(
       `${origin}/api/v1/safety/modes/estop`,
       JSON.stringify({
         enabled: true,
-        client_id: 'doso-app',
+        client_id: DEFAULT_LINGTU_CLIENT_ID,
         request_id: `estop-${Date.now()}`,
       }),
       2_500,
@@ -1603,7 +1624,7 @@ export async function resetLingtuEstop(
     const res = await transport(
       'POST',
       `${origin}/api/v1/estop/reset`,
-      JSON.stringify({ reason: 'operator_reset', client_id: 'doso-app' }),
+      JSON.stringify({ reason: 'operator_reset', client_id: DEFAULT_LINGTU_CLIENT_ID }),
       4_000,
     );
     const data = parseJson(res.body);

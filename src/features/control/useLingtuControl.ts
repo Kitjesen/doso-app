@@ -6,6 +6,7 @@ import {
   cancelLingtuMapSaveOperation,
   compressLingtuPointCloud,
   createFetchTransport,
+  DEFAULT_LINGTU_CLIENT_ID,
   formatLingtuControlBadge,
   formatLingtuControlCue,
   formatLingtuModeLabel,
@@ -36,6 +37,21 @@ import {
 } from '../../services/lingtuControl';
 
 type NativeLanRequestModule = {
+  lanHttp?: (
+    method: string,
+    url: string,
+    bodyText: string | null,
+    rawHeaders: Record<string, string> | null,
+    timeoutMs: number | null,
+  ) => Promise<{ status: number; body: string }>;
+  lanHttpCancellable?: (
+    requestId: string,
+    method: string,
+    url: string,
+    bodyText: string | null,
+    rawHeaders: Record<string, string> | null,
+    timeoutMs: number | null,
+  ) => Promise<{ status: number; body: string }>;
   lanRequest?: (
     method: 'GET' | 'POST',
     url: string,
@@ -55,12 +71,23 @@ type NativeLanRequestModule = {
 const nativeCache = requireOptionalNativeModule<NativeLanRequestModule>('DosoFirmwareCache');
 
 const POLL_INTERVAL_MS = 2_500;
+const RECONNECT_MISS_THRESHOLD = 2;
+const RECONNECT_GRACE_MS = 20_000;
+const RECONNECT_MAX_MISSES = 8;
 let lanReqSeq = 0;
 
 function createPlatformTransport(): LingtuControlTransport {
   const fetchTransport = createFetchTransport();
-  if (!nativeCache?.lanRequest) return fetchTransport;
-  const lanRequest = nativeCache.lanRequest.bind(nativeCache);
+  if (!nativeCache?.lanHttp && !nativeCache?.lanRequest) return fetchTransport;
+  const lanHttp = typeof nativeCache.lanHttp === 'function'
+    ? nativeCache.lanHttp.bind(nativeCache)
+    : null;
+  const lanHttpCancellable = typeof nativeCache.lanHttpCancellable === 'function'
+    ? nativeCache.lanHttpCancellable.bind(nativeCache)
+    : null;
+  const lanRequest = typeof nativeCache.lanRequest === 'function'
+    ? nativeCache.lanRequest.bind(nativeCache)
+    : null;
   const lanRequestCancellable = typeof nativeCache.lanRequestCancellable === 'function'
     ? nativeCache.lanRequestCancellable.bind(nativeCache)
     : null;
@@ -70,12 +97,17 @@ function createPlatformTransport(): LingtuControlTransport {
   return (method, url, jsonBody, timeoutMs, options) => {
     try {
       const host = new URL(url).hostname;
-      if (isPrivateLanOrLoopbackHost(host) && (method === 'GET' || method === 'POST')) {
+      if (isPrivateLanOrLoopbackHost(host)) {
         const signal = options?.signal;
         if (signal?.aborted) {
           return Promise.reject(new Error('lan_request_cancelled'));
         }
-        if (signal && lanRequestCancellable && cancelLanRequest) {
+        const headers: Record<string, string> = {
+          Accept: 'application/json',
+          'X-Client-Id': DEFAULT_LINGTU_CLIENT_ID,
+          ...(jsonBody !== null ? { 'Content-Type': 'application/json' } : {}),
+        };
+        if (signal && lanHttpCancellable && cancelLanRequest) {
           const requestId = `lingtu-${Date.now()}-${++lanReqSeq}`;
           return new Promise<{ status: number; body: string }>((resolve, reject) => {
             const onAbort = () => {
@@ -83,7 +115,7 @@ function createPlatformTransport(): LingtuControlTransport {
               reject(new Error('lan_request_cancelled'));
             };
             signal.addEventListener('abort', onAbort, { once: true });
-            lanRequestCancellable(requestId, method, url, jsonBody, timeoutMs).then(
+            lanHttpCancellable(requestId, method, url, jsonBody, headers, timeoutMs).then(
               value => {
                 signal.removeEventListener('abort', onAbort);
                 resolve(value);
@@ -95,7 +127,34 @@ function createPlatformTransport(): LingtuControlTransport {
             );
           });
         }
-        return lanRequest(method, url, jsonBody, timeoutMs);
+        if (lanHttp) {
+          return lanHttp(method, url, jsonBody, headers, timeoutMs);
+        }
+        if (method === 'GET' || method === 'POST') {
+          if (signal && lanRequestCancellable && cancelLanRequest) {
+            const requestId = `lingtu-${Date.now()}-${++lanReqSeq}`;
+            return new Promise<{ status: number; body: string }>((resolve, reject) => {
+              const onAbort = () => {
+                void cancelLanRequest(requestId).catch(() => undefined);
+                reject(new Error('lan_request_cancelled'));
+              };
+              signal.addEventListener('abort', onAbort, { once: true });
+              lanRequestCancellable(requestId, method, url, jsonBody, timeoutMs).then(
+                value => {
+                  signal.removeEventListener('abort', onAbort);
+                  resolve(value);
+                },
+                error => {
+                  signal.removeEventListener('abort', onAbort);
+                  reject(error);
+                },
+              );
+            });
+          }
+          if (lanRequest) {
+            return lanRequest(method, url, jsonBody, timeoutMs);
+          }
+        }
       }
     } catch {
       // Fall through to standard fetch.
@@ -135,6 +194,7 @@ const IDLE_MAP_SAVE: LingtuMapSaveUiState = {
 
 export type LingtuControlController = Readonly<{
   available: boolean;
+  reconnecting: boolean;
   origin: string | null;
   state: LingtuModeSnapshot | null;
   controlState: LingtuControlState | null;
@@ -204,6 +264,7 @@ export function useLingtuControl(options: UseLingtuControlOptions): LingtuContro
   const [mapsLoading, setMapsLoading] = useState(false);
   const [mapsError, setMapsError] = useState<string | null>(null);
   const [pickingMap, setPickingMap] = useState(false);
+  const [reconnecting, setReconnecting] = useState(false);
 
   const mountedRef = useRef(true);
   const minimapCacheRef = useRef<Map<string, LingtuMapMinimap>>(new Map());
@@ -218,6 +279,8 @@ export function useLingtuControl(options: UseLingtuControlOptions): LingtuContro
   const everAvailableOriginRef = useRef<string | null>(null);
   const unreachableCountRef = useRef(0);
   const pollMissesRef = useRef(0);
+  const pollOutageStartedAtRef = useRef<number | null>(null);
+  const disconnectGraceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const originRef = useRef<string | null>(origin);
   const prevOriginRef = useRef<string | null>(origin);
   const connectedRef = useRef<boolean>(connected);
@@ -258,6 +321,13 @@ export function useLingtuControl(options: UseLingtuControlOptions): LingtuContro
     && appActiveRef.current
   ), []);
 
+  const clearDisconnectGraceTimer = useCallback(() => {
+    if (disconnectGraceTimerRef.current !== null) {
+      clearTimeout(disconnectGraceTimerRef.current);
+      disconnectGraceTimerRef.current = null;
+    }
+  }, []);
+
   useEffect(() => {
     mountedRef.current = true;
     return () => {
@@ -265,10 +335,11 @@ export function useLingtuControl(options: UseLingtuControlOptions): LingtuContro
       sessionEpochRef.current += 1;
       pollSeqRef.current += 1;
       safetyOpSeqRef.current += 1;
+      clearDisconnectGraceTimer();
       pollAbortRef.current?.abort();
       pollAbortRef.current = null;
     };
-  }, []);
+  }, [clearDisconnectGraceTimer]);
 
   const refreshState = useCallback(async (): Promise<LingtuModeSnapshot | null> => {
     const currentOrigin = originRef.current;
@@ -296,6 +367,8 @@ export function useLingtuControl(options: UseLingtuControlOptions): LingtuContro
       everAvailableOriginRef.current = currentOrigin;
       unreachableCountRef.current = 0;
       pollMissesRef.current = 0;
+      pollOutageStartedAtRef.current = null;
+      setReconnecting(false);
       setState(prev => {
         const merged = safetyFresh || !prev
           ? next
@@ -330,12 +403,30 @@ export function useLingtuControl(options: UseLingtuControlOptions): LingtuContro
       unreachableCountRef.current += 1;
     }
     pollMissesRef.current += 1;
-    // Tolerate 2 consecutive transient misses when LingTu was live before clearing state & overlays.
-    if (everAvailableOriginRef.current !== currentOrigin || pollMissesRef.current >= 2) {
+    const hadLiveState = everAvailableOriginRef.current === currentOrigin && stateRef.current !== null;
+    if (!hadLiveState) {
+      pollOutageStartedAtRef.current = null;
+      setReconnecting(false);
       setState(null);
       setLocalization(null);
       setPanelOpen(false);
       setPickingMap(false);
+      return null;
+    }
+    const nowMs = Date.now();
+    pollOutageStartedAtRef.current ??= nowMs;
+    const outageElapsedMs = nowMs - pollOutageStartedAtRef.current;
+    // Distinguish brief Wi-Fi/link blips (reconnecting grace window) from sustained outage
+    // so 3D map views and unsaved route/no-go drafts are never forcefully unmounted on a 5s drop.
+    if (outageElapsedMs >= RECONNECT_GRACE_MS || pollMissesRef.current >= RECONNECT_MAX_MISSES) {
+      pollOutageStartedAtRef.current = null;
+      setReconnecting(false);
+      setState(null);
+      setLocalization(null);
+      setPanelOpen(false);
+      setPickingMap(false);
+    } else if (pollMissesRef.current >= RECONNECT_MISS_THRESHOLD) {
+      setReconnecting(true);
     }
     return null;
   }, [isSessionCurrent, transport]);
@@ -344,14 +435,17 @@ export function useLingtuControl(options: UseLingtuControlOptions): LingtuContro
     sessionEpochRef.current += 1;
     pollSeqRef.current += 1;
     safetyOpSeqRef.current += 1;
+    clearDisconnectGraceTimer();
     pollAbortRef.current?.abort();
     pollAbortRef.current = null;
     const originChanged = prevOriginRef.current !== origin;
     prevOriginRef.current = origin;
-    if (!origin || !connected || originChanged) {
+    const clearLiveSession = (resetOriginHistory: boolean) => {
+      pollOutageStartedAtRef.current = null;
+      setReconnecting(false);
       setState(null);
       setLocalization(null);
-      if (!origin || originChanged) {
+      if (resetOriginHistory) {
         // Only clear E-STOP state when switching to a different robot or clearing origin;
         // preserve same-origin safety indication across brief control link interruptions.
         setSafetyEstopActive(false);
@@ -363,7 +457,7 @@ export function useLingtuControl(options: UseLingtuControlOptions): LingtuContro
       setMapCatalog([]);
       setMapsError(null);
       mapCatalogLoadedRef.current = false;
-      if (!origin || originChanged) {
+      if (resetOriginHistory) {
         // Keep LingTu presence history across brief same-origin disconnects so an active safety
         // service can never be reclassified as absent on a transient drop.
         everAvailableOriginRef.current = null;
@@ -374,20 +468,44 @@ export function useLingtuControl(options: UseLingtuControlOptions): LingtuContro
       pointCloudCacheRef.current.clear();
       inFlightMinimapRef.current.clear();
       inFlightPointCloudRef.current.clear();
-      if (!origin || originChanged) {
-        const nextTracked = origin ? trackedSavesByOriginRef.current.get(origin) : undefined;
-        setMapSave(nextTracked ? {
-          phase: 'saving',
-          operationId: nextTracked.operationId,
-          mapName: nextTracked.mapName,
-          stageLabel: nextTracked.operationId ? '保存中' : '已提交',
-          progress: null,
-          error: null,
-        } : IDLE_MAP_SAVE);
-      }
+    };
+    if (!origin || originChanged) {
+      clearLiveSession(true);
+      const nextTracked = origin ? trackedSavesByOriginRef.current.get(origin) : undefined;
+      setMapSave(nextTracked ? {
+        phase: 'saving',
+        operationId: nextTracked.operationId,
+        mapName: nextTracked.mapName,
+        stageLabel: nextTracked.operationId ? '保存中' : '已提交',
+        progress: null,
+        error: null,
+      } : IDLE_MAP_SAVE);
       if (!origin || !connected) {
         return;
       }
+    } else if (!connected) {
+      const canGracefullyReconnect = appActive
+        && everAvailableOriginRef.current === origin
+        && stateRef.current !== null;
+      if (canGracefullyReconnect) {
+        const nowMs = Date.now();
+        pollOutageStartedAtRef.current ??= nowMs;
+        const remainingGraceMs = Math.max(0, RECONNECT_GRACE_MS - (nowMs - pollOutageStartedAtRef.current));
+        if (remainingGraceMs > 0) {
+          const graceOrigin = origin;
+          setReconnecting(true);
+          disconnectGraceTimerRef.current = setTimeout(() => {
+            disconnectGraceTimerRef.current = null;
+            if (!mountedRef.current || originRef.current !== graceOrigin || connectedRef.current) return;
+            clearLiveSession(false);
+          }, remainingGraceMs);
+          return () => {
+            clearDisconnectGraceTimer();
+          };
+        }
+      }
+      clearLiveSession(false);
+      return;
     }
     if (!appActive) return;
 
@@ -412,12 +530,13 @@ export function useLingtuControl(options: UseLingtuControlOptions): LingtuContro
     }, POLL_INTERVAL_MS);
     return () => {
       clearInterval(timer);
+      clearDisconnectGraceTimer();
       sessionEpochRef.current += 1;
       pollSeqRef.current += 1;
       pollAbortRef.current?.abort();
       pollAbortRef.current = null;
     };
-  }, [appActive, connected, origin, refreshState]);
+  }, [appActive, clearDisconnectGraceTimer, connected, origin, refreshState]);
 
   const refreshMaps = useCallback(async (): Promise<readonly string[]> => {
     const currentOrigin = originRef.current;
@@ -1236,6 +1355,7 @@ export function useLingtuControl(options: UseLingtuControlOptions): LingtuContro
 
   return useMemo(() => ({
     available: state !== null,
+    reconnecting,
     origin,
     state,
     controlState,
@@ -1294,6 +1414,7 @@ export function useLingtuControl(options: UseLingtuControlOptions): LingtuContro
     origin,
     panelOpen,
     pickingMap,
+    reconnecting,
     refreshMaps,
     resetEstop,
     saveMap,

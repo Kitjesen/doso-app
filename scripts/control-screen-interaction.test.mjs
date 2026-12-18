@@ -39,6 +39,13 @@ const g20Module = { exports: {} };
 vm.runInNewContext(ts.transpileModule(readFileSync(new URL('../src/features/control/g20InputModel.ts', import.meta.url), 'utf8'), {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
 }).outputText, { module: g20Module, exports: g20Module.exports });
+const controlThemeModule = { exports: {} };
+vm.runInNewContext(ts.transpileModule(readFileSync(new URL('../src/features/control/controlTheme.ts', import.meta.url), 'utf8'), {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+}).outputText, {
+  module: controlThemeModule,
+  exports: controlThemeModule.exports,
+});
 const controlPrefsModule = { exports: {} };
 vm.runInNewContext(ts.transpileModule(readFileSync(new URL('../src/features/control/controlPreferences.ts', import.meta.url), 'utf8'), {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
@@ -154,6 +161,7 @@ vm.runInNewContext(ts.transpileModule(readFileSync(new URL('../src/components/co
   require(name) {
     if (name in hudComponentDependencies) return hudComponentDependencies[name];
     if (name === 'expo-linear-gradient') return { LinearGradient: 'LinearGradient' };
+    if (name === '../features/control/controlTheme') return controlThemeModule.exports;
     if (name === './ControlHudDashboard') return controlHudDashboardModule.exports;
     if (name === './ControlHudPanels') return controlHudPanelsModule.exports;
     throw new Error(`Unexpected landscape HUD dependency: ${name}`);
@@ -388,6 +396,7 @@ function mount({ dev = true, initialAppState = 'active', skipInitialLayout = fal
     },
     '../components/G20InputPanel': { G20InputPanel: 'G20InputPanel' },
     '../features/control/g20InputModel': g20Module.exports,
+    '../features/control/controlTheme': controlThemeModule.exports,
     '../features/control/controlPreferences': {
       ...controlPrefsModule.exports,
       loadControlPreferences: async () => storedControlPrefs,
@@ -617,9 +626,19 @@ function mount({ dev = true, initialAppState = 'active', skipInitialLayout = fal
       previewTarget: null,
       previewResult: null,
       previewLoading: false,
+      multiPlanPreview: null,
+      multiPlanLoading: false,
       noGoZones: [],
       pois: [],
       poisLoading: false,
+      inspectionRoutes: [],
+      inspectionStatus: null,
+      inspectionActive: false,
+      waypointMission: null,
+      waypointMissionActive: false,
+      explorationStatus: null,
+      exploring: false,
+      directedExploreTarget: null,
       busy: false,
       relocalizing: false,
       navError: null,
@@ -629,11 +648,35 @@ function mount({ dev = true, initialAppState = 'active', skipInitialLayout = fal
       confirmGoToPreview: async () => false,
       goToPoi: async () => false,
       saveCurrentAsPoi: async () => false,
+      savePointAsPoi: async () => false,
       removePoi: async () => false,
+      saveNoGoZone: async () => ({ ok: false, message: '' }),
+      removeNoGoZone: async () => ({ ok: false, message: '' }),
       pauseTask: async () => false,
       resumeTask: async () => false,
       cancelTask: async () => false,
       setSpeedPreset: async () => false,
+      previewMultiPlan: async () => null,
+      clearMultiPlanPreview() { },
+      optimizeRouteOrder: pts => [...pts],
+      startWaypointMission: async () => ({ ok: false, supported: true, message: '' }),
+      appendWaypoint: async () => ({ ok: false, supported: true, message: '' }),
+      skipWaypoint: async () => { },
+      jumpToWaypoint: async () => { },
+      pauseWaypointMission: async () => { },
+      resumeWaypointMission: async () => { },
+      cancelWaypointMission: async () => { },
+      saveInspectionRoute: async () => ({ ok: false, message: '' }),
+      saveAndStartInspectionRoute: async () => ({ ok: false, message: '' }),
+      startInspectionRoute: async () => ({ ok: false, message: '' }),
+      removeInspectionRoute: async () => ({ ok: false, message: '' }),
+      pauseInspection: async () => { },
+      resumeInspection: async () => { },
+      cancelInspection: async () => { },
+      startExploration: async () => ({ ok: false, message: '' }),
+      stopExploration: async () => ({ ok: false, message: '' }),
+      steerExploration: async () => ({ ok: false, message: '' }),
+      clearDirectedExploration: async () => ({ ok: false, message: '' }),
       runGlobalRelocalize: async () => false,
       submitManualInitialPose: async () => false,
       emergencyStopNav: async () => false,
@@ -644,6 +687,9 @@ function mount({ dev = true, initialAppState = 'active', skipInitialLayout = fal
   };
   dependencies['../components/LingtuMapPickerModal'] = {
     LingtuMapPickerModal: 'LingtuMapPickerModal',
+  };
+  dependencies['../components/PointCloudMapView'] = {
+    PointCloudMapView: 'PointCloudMapView',
   };
   dependencies['../components/MediaGalleryModal'] = {
     MediaGalleryModal: 'MediaGalleryModal',
@@ -738,6 +784,7 @@ function mount({ dev = true, initialAppState = 'active', skipInitialLayout = fal
     ControlJoystickPair,
     find,
     get inputPanel() { return nodes.find(node => node.type === 'G20InputPanel')?.props; },
+    get mapPickerModal() { return nodes.find(node => node.type === 'LingtuMapPickerModal')?.props; },
     render,
     get backCalls() { return backCalls; },
     get navigationCalls() { return navigationCalls; },
@@ -3013,7 +3060,7 @@ function recoveryStatus(patch = {}) {
   };
 }
 
-test('one tap starts recovery directly without separate modal/panel and auto-exits on stable stand', async () => {
+test('two-step inline confirmation starts recovery without separate modal/panel and requires explicit exit on stable stand', async () => {
   const commands = [];
   const policies = [];
   const standing = { controlLink: 'connected', controlAuthority: 'held', posture: 'standing', motorState: 'enabled', speed: { linearMps: 0, lateralMps: 0, yawRps: 0, source: 'device' } };
@@ -3039,11 +3086,22 @@ test('one tap starts recovery directly without separate modal/panel and auto-exi
   assert.equal(dock().props.accessibilityLabel, '摔倒恢复');
   assert.equal(screen.find('control-recovery-panel'), undefined, 'no separate floating recovery panel');
   assert.doesNotMatch(screen.copy, /进入恢复|使能恢复|摔倒起立|退出并回到运动/);
-  // Single tap immediately triggers enter -> enable -> start with zero confirmation dialog!
+  // P0-02: First tap arms in-place 2-step confirmation (0 wire commands, no separate modal/panel); 3s timeout resets.
   dock().props.onPress();
   await screen.settle();
   assert.equal(screen.find('control-recovery-confirm-submit'), undefined, 'no separate confirmation modal');
   assert.equal(screen.find('control-recovery-panel'), undefined, 'no separate recovery overlay');
+  assert.equal(dock().props.accessibilityLabel, '确认恢复');
+  assert.deepEqual(commands, [], 'first tap must only arm two-step confirmation');
+  screen.advance(3_100);
+  await screen.settle();
+  assert.equal(dock().props.accessibilityLabel, '摔倒恢复', '3s timeout must disarm recovery confirmation');
+  // Re-arm and confirm within 3s -> dispatches enter -> enable -> start.
+  dock().props.onPress();
+  await screen.settle();
+  assert.equal(dock().props.accessibilityLabel, '确认恢复');
+  dock().props.onPress();
+  await screen.settle();
   assert.deepEqual(commands, ['enter', 'enable', 'start']);
   assert.deepEqual(policies, []);
   screen.render({ recovery: { ...recovery, status: recoveryStatus({ phase: 'getting-up', sessionSelected: true, heartbeatFresh: true }) } });
@@ -3052,8 +3110,12 @@ test('one tap starts recovery directly without separate modal/panel and auto-exi
   dock().props.onPress();
   await screen.settle();
   assert.deepEqual(commands, ['enter', 'enable', 'start', 'cancel']);
-  // Reaching stable-stand automatically calls Exit to return to normal control without an extra tap!
+  // P0-02: Reaching stable-stand MUST NOT auto-call Exit (prevents power-cut drop on older firmware); operator taps explicitly.
   screen.render({ recovery: { ...recovery, status: recoveryStatus({ phase: 'stable-stand', sessionSelected: true, stableStand: true, locomotionAvailable: true, heartbeatFresh: true }) } });
+  await screen.settle();
+  assert.deepEqual(commands, ['enter', 'enable', 'start', 'cancel'], 'stable-stand must never auto-dispatch exit');
+  assert.equal(dock().props.disabled, false);
+  dock().props.onPress();
   await screen.settle();
   assert.deepEqual(commands.at(-1), 'exit');
   assert.deepEqual(policies, []);
@@ -3071,7 +3133,7 @@ test('one tap starts recovery directly without separate modal/panel and auto-exi
   screen.unmount();
 });
 
-test('portrait recovery triggers inline without opening a separate page or card', async () => {
+test('portrait recovery triggers inline with two-step confirmation without opening a separate page or card', async () => {
   const standing = { controlLink: 'connected', controlAuthority: 'held', posture: 'sitting', motorState: 'disabled', speed: { linearMps: 0, lateralMps: 0, yawRps: 0, source: 'device' } };
   const calls = [];
   const screen = mount({
@@ -3090,10 +3152,14 @@ test('portrait recovery triggers inline without opening a separate page or card'
   });
   assert.equal(screen.find('control-recovery-panel'), undefined, 'portrait must not show separate recovery card');
   assert.equal(screen.find('control-gesture-library'), undefined);
-  const inlineBtn = screen.find('control-terrain-mode-recovery');
-  assert.equal(inlineBtn.props.disabled, false);
-  assert.equal(inlineBtn.props.accessibilityLabel, '摔倒恢复');
-  inlineBtn.props.onPress();
+  const inlineBtn = () => screen.find('control-terrain-mode-recovery');
+  assert.equal(inlineBtn().props.disabled, false);
+  assert.equal(inlineBtn().props.accessibilityLabel, '摔倒恢复');
+  inlineBtn().props.onPress();
+  await screen.settle();
+  assert.equal(inlineBtn().props.accessibilityLabel, '确认恢复');
+  assert.deepEqual(calls, [], 'first tap in portrait must only arm confirmation');
+  inlineBtn().props.onPress();
   await screen.settle();
   assert.equal(screen.find('control-gesture-library'), undefined, 'tapping must not open a separate recovery page');
   assert.deepEqual(calls, ['enter', 'enable', 'start']);
@@ -6488,7 +6554,7 @@ test('recovery cancel stays reachable and dispatches immediately while recovery 
     return idleStatus;
   };
 
-  // Landscape HUD path — single tap starts immediately!
+  // Landscape HUD path — two-step confirmation starts recovery!
   const screen = mount({
     dev: false,
     landscapeDocksExpanded: true,
@@ -6497,6 +6563,8 @@ test('recovery cancel stays reachable and dispatches immediately while recovery 
     runtimeState: { controlLink: 'connected', posture: 'sitting', fsmState: 'grounded', motorState: 'enabled' },
     recovery: { status: idleStatus, profile: recoveryProfile, onCommand },
   });
+  await screen.settle();
+  screen.find('control-hud-posture-recover').props.onPress();
   await screen.settle();
   screen.find('control-hud-posture-recover').props.onPress();
   await screen.settle();
@@ -6514,7 +6582,7 @@ test('recovery cancel stays reachable and dispatches immediately while recovery 
   await screen.settle();
   screen.unmount();
 
-  // Portrait path — inline button starts immediately and flips to Cancel in place!
+  // Portrait path — two-step inline confirmation starts and flips to Cancel in place!
   sent.length = 0;
   const portrait = mount({
     dev: false,
@@ -6523,6 +6591,8 @@ test('recovery cancel stays reachable and dispatches immediately while recovery 
     runtimeState: { controlLink: 'connected', posture: 'sitting', fsmState: 'grounded', motorState: 'enabled' },
     recovery: { status: idleStatus, profile: recoveryProfile, onCommand },
   });
+  await portrait.settle();
+  portrait.find('control-terrain-mode-recovery').props.onPress();
   await portrait.settle();
   portrait.find('control-terrain-mode-recovery').props.onPress();
   await portrait.settle();
@@ -7283,7 +7353,9 @@ test('Astra Round-3 regressions: hook-fresh->screen-superseded STOP, press/relea
     faultDeviceKey: 'robot-a-confirmed',
   });
   assert.equal(screen.find('control-hud-posture-recover')?.props?.disabled, false);
-  // Start recovery while healthy -> mid-sequence fatal arrives before `enter` finishes -> MUST abort before `enable`!
+  // Start recovery while healthy (2-step confirm) -> mid-sequence fatal arrives before `enter` finishes -> MUST abort before `enable`!
+  screen.find('control-hud-posture-recover').props.onPress();
+  screen.render();
   screen.find('control-hud-posture-recover').props.onPress();
   screen.render();
   screen.render({ runtimeState: fallenRuntime, faultDeviceKey: 'robot-a-confirmed' });
@@ -7723,7 +7795,7 @@ test('Astra Round-4 regressions: 1500ms stale controlLink preserves fatal latch,
   portraitRecoveryFatal.props.onPress?.();
   await screen.settle();
   assert.equal(recoveryCalls.length, callsBeforeFatalStable, 'fatal portrait recovery exit must suppress auto-exit and dispatch 0 commands');
-  // Once fatal fault clears on J0, stable-stand recovery exit becomes enabled / auto-exits cleanly!
+  // Once fatal fault clears on J0, stable-stand recovery exit becomes enabled without auto-exiting; explicit tap dispatches exit!
   screen.render({
     stageDimensions: { width: 412, height: 915 },
     operationTargetKey: 'target-epoch-6',
@@ -7737,7 +7809,12 @@ test('Astra Round-4 regressions: 1500ms stale controlLink preserves fatal latch,
     },
   });
   await screen.settle();
-  assert.equal(recoveryCalls.at(-1), 'exit', 'healthy stable-stand portrait recovery must permit exit');
+  const portraitRecoveryHealthy = screen.find('control-terrain-mode-recovery');
+  assert.equal(portraitRecoveryHealthy.props.disabled, false, 'healthy stable-stand portrait recovery exit must unlock');
+  assert.equal(recoveryCalls.length, callsBeforeFatalStable, 'healthy stable-stand must wait for explicit operator exit tap');
+  portraitRecoveryHealthy.props.onPress?.();
+  await screen.settle();
+  assert.equal(recoveryCalls.at(-1), 'exit', 'healthy stable-stand portrait recovery must permit explicit exit');
   // In-progress recovery (phase='running') under fatal fault MUST still allow cancel!
   screen.render({
     stageDimensions: { width: 412, height: 915 },
@@ -8894,4 +8971,884 @@ test('R14-P1-04: speed-limit scale sync retries are strictly target- and intent-
       screen.unmount();
     }
   }
+});
+
+test('P0-05 / P0-07(UI) / P0-08 / P0-09(UI) / P0-10(UI): PointCloudMapView PICK storm elimination, pointercancel isolation, 3D map safety strip & E-Stop bar, avoidance cue, guards, no-map explore, and draft cache', async () => {
+  const pcSource = readFileSync(new URL('../src/components/PointCloudMapView.tsx', import.meta.url), 'utf8');
+  const modalSource = readFileSync(new URL('../src/components/LingtuMapPickerModal.tsx', import.meta.url), 'utf8');
+  const lingtuControlSrc = readFileSync(new URL('../src/services/lingtuControl.ts', import.meta.url), 'utf8');
+  const lcMod = { exports: {} };
+  vm.runInNewContext(
+    ts.transpileModule(lingtuControlSrc, {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+    }).outputText,
+    { module: lcMod, exports: lcMod.exports, URL, fetch: () => Promise.reject(new Error('unused')), setTimeout, clearTimeout, AbortController },
+  );
+
+  // 1. P0-05: PointCloudMapView WebGL inline script MUST NOT re-emit PICK inside setRobotPose,
+  //    MUST separate pointercancel from pointerup, and MUST expose clearPicked + monotonic tapId.
+  const pcCompiled = ts.transpileModule(pcSource, {
+    compilerOptions: { jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  const pcMod = { exports: {} };
+  vm.runInNewContext(pcCompiled, {
+    module: pcMod,
+    exports: pcMod.exports,
+    Int16Array, Int32Array, Uint8Array, Float32Array, Float64Array, Math, JSON, Buffer,
+    require(name) {
+      if (name === 'react') {
+        return {
+          createElement: (type, props) => ({ type, props }),
+          memo: c => c,
+          useEffect: () => {},
+          useMemo: f => f(),
+          useRef: v => ({ current: v }),
+          useState: v => [typeof v === 'function' ? v() : v, () => {}],
+        };
+      }
+      if (name === 'react/jsx-runtime') return { jsx: (t, p) => ({ type: t, props: p }), jsxs: (t, p) => ({ type: t, props: p }), Fragment: 'Fragment' };
+      if (name === 'react-native') return { Platform: { OS: 'android' }, StyleSheet: { create: v => v, absoluteFill: {} }, View: 'View' };
+      if (name === 'react-native-webview') return { WebView: 'MockWebView' };
+      if (name === '../services/lingtuControl') return lcMod.exports;
+      throw new Error(`Unexpected PointCloudMapView dep: ${name}`);
+    },
+  });
+  const pcTree = pcMod.exports.PointCloudMapView({
+    pointCloud: {
+      mapId: 'lab', count: 2, totalPoints: 2,
+      points: [[0, 0, 0], [5, 5, 1]],
+      bounds: { minX: 0, maxX: 5, minY: 0, maxY: 5, minZ: 0, maxZ: 1 },
+      spanXM: 5, spanYM: 5, spanZM: 1,
+    },
+  });
+  const viewerHtml = pcTree.props.children.props.source.html;
+  const scriptBody = viewerHtml.match(/<script>([\s\S]*?)<\/script>/)?.[1] ?? '';
+  assert.ok(scriptBody.length > 0);
+  assert.doesNotThrow(() => new Function(scriptBody), 'PointCloudMapView inline script must compile cleanly');
+  const setRobotPoseBody = scriptBody.match(/setRobotPose:\s*function\([^)]*\)\s*\{([\s\S]*?)\},\s*clearPicked:/)?.[1] ?? '';
+  assert.ok(setRobotPoseBody.length > 0, 'expected setRobotPose followed by clearPicked');
+  assert.equal(setRobotPoseBody.includes("type: 'PICK'"), false, 'P0-05: setRobotPose must NEVER post PICK messages');
+  assert.match(scriptBody, /canvas\.addEventListener\('pointercancel',\s*cancelPointer\)/, 'P0-05: pointercancel must use dedicated cancelPointer handler');
+  assert.match(scriptBody, /tapId:\s*\+\+pickSeq/, 'P0-05: PICK events must stamp monotonic tapId');
+  // Web Canvas2D robot effect must also not re-invoke onPickRef.
+  const webRobotEffect = pcSource.match(/useEffect\(\(\)\s*=>\s*\{\s*if\s*\(followRobot\s*&&\s*robot\)[\s\S]*?\},\s*\[followRobot,\s*robot\]\);/)?.[0] ?? '';
+  assert.ok(webRobotEffect.length > 0, 'expected WebPointCloudCanvas robot effect');
+  assert.equal(webRobotEffect.includes('onPickRef'), false, 'P0-05: Web Canvas2D robot effect must not re-fire onPickPoint');
+
+  // 2. Mount LingtuMapPickerModal with a stateful React stub + fake timer clock.
+  const modalCompiled = ts.transpileModule(modalSource, {
+    compilerOptions: { jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+
+  const createModalHarness = () => {
+    const states = []; const refs = []; const memos = []; const callbacks = []; const effects = [];
+    let sIdx = 0; let rIdx = 0; let mIdx = 0; let cIdx = 0; let eIdx = 0;
+    const timers = new Map();
+    let timerId = 0;
+    const fakeSetTimeout = (fn, ms) => { const id = ++timerId; timers.set(id, { fn, ms }); return id; };
+    const fakeClearTimeout = id => { timers.delete(id); };
+    const reactStub = {
+      useState(init) { const i = sIdx++; if (!(i in states)) states[i] = typeof init === 'function' ? init() : init; return [states[i], v => { states[i] = typeof v === 'function' ? v(states[i]) : v; }]; },
+      useRef(init) { const i = rIdx++; if (!(i in refs)) refs[i] = { current: init }; return refs[i]; },
+      useMemo(f, d) { const i = mIdx++; const p = memos[i]; if (!p || !d || d.some((x, k) => !Object.is(x, p.d[k]))) memos[i] = { d, v: f() }; return memos[i].v; },
+      useCallback(f, d) { const i = cIdx++; const p = callbacks[i]; if (!p || !d || d.some((x, k) => !Object.is(x, p.d[k]))) callbacks[i] = { d, v: f }; return callbacks[i].value ?? callbacks[i].v; },
+      useEffect(f, d) { const i = eIdx++; const p = effects[i]; if (!p || !d || d.some((x, k) => !Object.is(x, p.d[k]))) { p?.c?.(); const c = f(); effects[i] = { d, c: typeof c === 'function' ? c : null }; } },
+    };
+    const modalMod = { exports: {} };
+    vm.runInNewContext(modalCompiled, {
+      module: modalMod, exports: modalMod.exports, Set, Map, Promise, Math, Number, Date, setTimeout: fakeSetTimeout, clearTimeout: fakeClearTimeout,
+      require(name) {
+        if (name === 'react') return reactStub;
+        if (name === 'react/jsx-runtime') return { jsx: (t, p) => ({ type: t, props: p }), jsxs: (t, p) => ({ type: t, props: p }), Fragment: 'Fragment' };
+        if (name === 'react-native') return { Image: 'Image', Pressable: 'Pressable', ScrollView: 'ScrollView', StyleSheet: { create: v => v, absoluteFill: {}, hairlineWidth: 1 }, View: 'View' };
+        if (name === './AppText') return { Text: 'Text', TextInput: 'TextInput' };
+        if (name === './PointCloudMapView') return { PointCloudMapView: 'PointCloudMapView', renderPointCloudThumbnailDataUri: () => 'data:image/png;base64,ok' };
+        if (name === '../services/lingtuControl') return lcMod.exports;
+        throw new Error(`Unexpected LingtuMapPickerModal dep: ${name}`);
+      },
+    });
+    const render = props => {
+      sIdx = 0; rIdx = 0; mIdx = 0; cIdx = 0; eIdx = 0;
+      const nodes = [];
+      const walk = n => { if (!n || typeof n !== 'object') return; if (Array.isArray(n)) { n.forEach(walk); return; } nodes.push(n); walk(n.props?.children); };
+      walk(modalMod.exports.LingtuMapPickerModal(props));
+      return {
+        nodes,
+        byId: id => nodes.find(n => n.props?.testID === id),
+        texts: () => nodes.filter(n => n.type === 'Text' && typeof n.props?.children === 'string').map(n => n.props.children).join(' '),
+      };
+    };
+    const fireTimers = () => {
+      const pending = [...timers.values()];
+      timers.clear();
+      for (const item of pending) item.fn();
+    };
+    const unmount = () => {
+      for (const eff of effects) eff?.c?.();
+    };
+    const remount = () => {
+      unmount();
+      states.length = 0; refs.length = 0; memos.length = 0; callbacks.length = 0; effects.length = 0;
+      timers.clear();
+    };
+    return { modalMod, render, fireTimers, unmount, remount };
+  };
+
+  const sampleCloud = {
+    mapId: 'lab_floor_1', contentEpoch: 5, frameId: 'map', count: 2, totalPoints: 2,
+    points: [[0, 0, 0], [10, 10, 1]],
+    bounds: { minX: 0, maxX: 10, minY: 0, maxY: 10, minZ: 0, maxZ: 1 },
+    spanXM: 10, spanYM: 10, spanZM: 1,
+  };
+  const baseCtrl = (patch = {}) => ({
+    available: true, reconnecting: false, origin: 'http://192.168.50.1:5050',
+    state: { mode: 'nav', activeMap: 'lab_floor_1', teleopAvoid: false, mapSaveAllowed: false, switching: false, estopActive: false, availableModes: ['teleop', 'nav', 'explore'], controlState: null },
+    controlState: null, controlBadge: null, controlCue: null,
+    localization: { state: 'ready', ready: true, poseFresh: true, hasOdometry: true, x: 0, y: 0, z: 0, yaw: 0, label: '已定位', tone: 'ok' },
+    mapSave: { phase: 'idle', operationId: null, mapName: null, stageLabel: null, progress: null, error: null },
+    modeLabel: '导航', modeTone: 'active', panelOpen: false, setPanelOpen() {}, busy: false,
+    maps: ['lab_floor_1'],
+    mapCatalog: [{ name: 'lab_floor_1', contentEpoch: 5, isActive: true, canActivate: true, activationBlockers: [], hasPcd: true, hasOccupancy: true, hasOctomap: true, sizeMb: 10, patchCount: 5, state: 'READY' }],
+    mapsLoading: false, pickingMap: true, setPickingMap() {},
+    refreshMaps: async () => ['lab_floor_1'],
+    loadMapPointCloud: async () => sampleCloud,
+    switchMode: async () => true, toggleAvoid: async () => {}, stopMode: async () => true,
+    saveMap: async () => false, cancelMapSave: async () => {}, clearMapSave() {},
+    onEstop: async () => 'confirmed', resetEstop: async () => {}, onManualTakeover: async () => true,
+    estopActive: false, estopUnconfirmed: false, canResetEstop: true,
+    ...patch,
+  });
+  const calls = {
+    pickNav: 0, confirmGo: 0, appendWp: 0, jumpWp: [], cancelWp: 0,
+    removeRoute: 0, removePoi: 0, removeNoGo: 0, resetEstop: 0, startExplore: 0,
+  };
+  const baseNav = (patch = {}) => ({
+    navStatus: null, taskActive: false, activePath: { points: [], localPoints: [], goal: null },
+    avoidSnapshot: null, avoidanceCue: null, speedPreset: 'normal',
+    previewTarget: null, previewResult: null, previewLoading: false,
+    multiPlanPreview: null, multiPlanLoading: false,
+    noGoZones: [{ id: 'ng1', name: '楼梯口', points: [{ x: 1, y: 1 }, { x: 2, y: 1 }, { x: 2, y: 2 }, { x: 1, y: 2 }] }],
+    pois: [{ id: 'p1', name: '充电座', x: 2, y: 3, z: 0 }],
+    poisLoading: false,
+    inspectionRoutes: [{ id: 'r1', name: '一楼巡检', mapId: 'lab_floor_1', revision: 1, loopCount: 1, failurePolicy: 'stop', points: [{ id: 'rp1', x: 1, y: 1, z: 0, dwell: 0 }, { id: 'rp2', x: 4, y: 1, z: 0, dwell: 3 }] }],
+    inspectionStatus: null, inspectionActive: false,
+    waypointMission: null, waypointMissionActive: false,
+    explorationStatus: null, exploring: false, directedExploreTarget: null,
+    busy: false, relocalizing: false, navError: null,
+    refreshMapAssets: async () => {}, clearPreview() {},
+    pickNavigationPoint: async () => { calls.pickNav += 1; return null; },
+    confirmGoToPreview: async () => { calls.confirmGo += 1; return { ok: true, message: '' }; },
+    goToPoi: async () => ({ ok: true, message: '' }),
+    saveCurrentAsPoi: async () => ({ ok: true, message: '' }),
+    savePointAsPoi: async () => ({ ok: true, message: '' }),
+    removePoi: async () => { calls.removePoi += 1; return { ok: true, message: '' }; },
+    saveNoGoZone: async () => ({ ok: true, message: '' }),
+    removeNoGoZone: async () => { calls.removeNoGo += 1; return { ok: true, message: '' }; },
+    pauseTask: async () => ({ ok: true, message: '' }),
+    resumeTask: async () => ({ ok: true, message: '' }),
+    cancelTask: async () => ({ ok: true, message: '' }),
+    setSpeedPreset: async () => ({ ok: true, message: '' }),
+    previewMultiPlan: async () => null, clearMultiPlanPreview() {},
+    optimizeRouteOrder: pts => [...pts],
+    startWaypointMission: async () => ({ ok: true, supported: true, message: '' }),
+    appendWaypoint: async () => { calls.appendWp += 1; return { ok: true, supported: true, message: '' }; },
+    skipWaypoint: async () => ({ ok: true, message: '' }),
+    jumpToWaypoint: async idx => { calls.jumpWp.push(idx); return { ok: true, message: '' }; },
+    pauseWaypointMission: async () => ({ ok: true, message: '' }),
+    resumeWaypointMission: async () => ({ ok: true, message: '' }),
+    cancelWaypointMission: async () => { calls.cancelWp += 1; return { ok: true, message: '' }; },
+    saveInspectionRoute: async () => ({ ok: true, message: '' }),
+    saveAndStartInspectionRoute: async () => ({ ok: true, message: '' }),
+    startInspectionRoute: async () => ({ ok: true, message: '' }),
+    removeInspectionRoute: async () => { calls.removeRoute += 1; return { ok: true, message: '' }; },
+    pauseInspection: async () => ({ ok: true, message: '' }),
+    resumeInspection: async () => ({ ok: true, message: '' }),
+    cancelInspection: async () => ({ ok: true, message: '' }),
+    startExploration: async () => { calls.startExplore += 1; return { ok: true, message: '' }; },
+    stopExploration: async () => ({ ok: true, message: '' }),
+    steerExploration: async () => ({ ok: true, message: '' }),
+    clearDirectedExploration: async () => ({ ok: true, message: '' }),
+    runGlobalRelocalize: async () => ({ ok: true, message: '' }),
+    submitManualInitialPose: async () => ({ ok: true, message: '' }),
+    emergencyStopNav: async () => ({ ok: true, message: '' }),
+    ...patch,
+  });
+
+  // 2a. P0-05 + P0-08 + P0-09(unreachable)
+  const h = createModalHarness();
+  const estopCtrl = baseCtrl({
+    estopActive: true,
+    reconnecting: true,
+    resetEstop: async () => { calls.resetEstop += 1; },
+  });
+  const unreachableNav = baseNav({
+    previewTarget: { x: 4, y: 0, z: 0 },
+    previewResult: { reachable: false, pathPoints: [], distanceM: null, reason: '目标点不可达' },
+  });
+  const safety = { batteryPercent: 18, maxMotorTempC: 76, faultCount: 2, postureLabel: '站立' };
+  let view = h.render({ controller: estopCtrl, navController: unreachableNav, safetySummary: safety, fullScreen: true, maxWidth: 960, maxHeight: 540, onClose() {} });
+  await Promise.resolve(); await Promise.resolve();
+  view = h.render({ controller: estopCtrl, navController: unreachableNav, safetySummary: safety, fullScreen: true, maxWidth: 960, maxHeight: 540, onClose() {} });
+
+  // P0-08: Safety strip, reconnecting badge & in-map E-Stop two-step reset banner all visible!
+  assert.ok(view.byId('lingtu-map-safety-strip'), 'P0-08: 3D map must show safety telemetry strip');
+  assert.ok(view.byId('lingtu-map-safety-fault'), 'P0-08: 3D map must show fault red dot');
+  assert.ok(view.byId('lingtu-map-reconnecting-badge'), 'P0-10: 3D map must show reconnecting badge');
+  assert.ok(view.byId('lingtu-map-estop-banner'), 'P0-08: 3D map must show high-contrast E-Stop banner');
+  view.byId('lingtu-map-estop-reset').props.onPress();
+  view = h.render({ controller: estopCtrl, navController: unreachableNav, safetySummary: safety, fullScreen: true, maxWidth: 960, maxHeight: 540, onClose() {} });
+  assert.equal(calls.resetEstop, 0, 'P0-08: first tap on in-map E-Stop reset must require confirmation');
+  view.byId('lingtu-map-estop-reset-confirm').props.onPress();
+  assert.equal(calls.resetEstop, 1, 'P0-08: confirming in-map E-Stop reset must invoke controller.resetEstop');
+
+  // P0-09(UI): Unreachable preview disables 出发前往, shows red alert, and suppresses straight fallback path.
+  const goBtn = view.byId('lingtu-nav-go');
+  assert.equal(goBtn.props.disabled, true, 'P0-09: unreachable goal must disable 出发前往');
+  assert.ok(view.byId('lingtu-nav-preview-unreachable'), 'P0-09: unreachable goal must render red error indicator');
+  const pcNode = view.nodes.find(n => n.type === 'PointCloudMapView');
+  assert.equal(pcNode.props.plannedPath, null, 'P0-09: unreachable preview must NOT draw straight fallback line');
+
+  // P0-05: Duplicate tapId ignored, and moving robotPose 5 times updates live 距本机 distance via useMemo with 0 extra pickNavigationPoint calls!
+  const normalCtrl = baseCtrl();
+  const pickNav = baseNav();
+  view = h.render({ controller: normalCtrl, navController: pickNav, fullScreen: true, maxWidth: 960, maxHeight: 540, onClose() {} });
+  const pcPick = view.nodes.find(n => n.type === 'PointCloudMapView');
+  pcPick.props.onPickPoint({ x: 3, y: 4, z: 0, distanceFromRobotM: 5, tapId: 101 });
+  view = h.render({ controller: normalCtrl, navController: pickNav, fullScreen: true, maxWidth: 960, maxHeight: 540, onClose() {} });
+  pcPick.props.onPickPoint({ x: 3, y: 4, z: 0, distanceFromRobotM: 5, tapId: 101 }); // duplicate tapId
+  for (let step = 1; step <= 5; step += 1) {
+    view = h.render({
+      controller: baseCtrl({ localization: { state: 'ready', ready: true, poseFresh: true, hasOdometry: true, x: step * 0.5, y: 0, z: 0, yaw: 0, label: '已定位', tone: 'ok' } }),
+      navController: pickNav, fullScreen: true, maxWidth: 960, maxHeight: 540, onClose() {},
+    });
+  }
+  assert.equal(calls.pickNav, 1, 'P0-05: duplicate tapId and 5 moving robotPose updates must NOT re-trigger pickNavigationPoint');
+  assert.match(view.texts(), /距本机 4\.0 m/, 'P0-05: live picked distance must recalculate via useMemo as robotPose moves');
+
+  // 2b. P0-07(UI) + P0-09(UI): Running multi-point avoidanceCue, explicit + 追点, row focus vs 跳至, two-step cancel & delete
+  const wpMissionNav = baseNav({
+    waypointMissionActive: true,
+    avoidanceCue: { label: '前方玻璃停障', tone: 'error' },
+    waypointMission: {
+      active: true, state: 'EXECUTING', paused: false, currentIndex: 0, completedWaypoints: 0,
+      waypointCount: 2, currentLoop: 0, returningHome: false, reverseLeg: false,
+      remainingDistanceM: 4.5, dwellRemainingS: 0, skippedWaypoints: 0,
+      waypoints: [{ id: 'w1', x: 1, y: 0, z: 0 }, { id: 'w2', x: 5, y: 0, z: 0 }],
+    },
+  });
+  view = h.render({ controller: normalCtrl, navController: wpMissionNav, fullScreen: true, maxWidth: 960, maxHeight: 540, onClose() {} });
+  view = h.render({ controller: normalCtrl, navController: wpMissionNav, fullScreen: true, maxWidth: 960, maxHeight: 540, onClose() {} });
+  assert.ok(view.byId('lingtu-map-avoidance-cue'), 'P0-07: continuous multi-point running bar must display avoidanceCue');
+  assert.match(view.texts(), /前方玻璃停障/);
+
+  // Map tap with + 追点 OFF must NOT call appendWaypoint; toggling + 追点 ON enables appendWaypoint!
+  view.nodes.find(n => n.type === 'PointCloudMapView').props.onPickPoint({ x: 8, y: 1, z: 0, distanceFromRobotM: 8, tapId: 201 });
+  assert.equal(calls.appendWp, 0, 'P0-09: map tap must NOT append waypoint while + 追点 is OFF');
+  view.byId('lingtu-nav-route-append-toggle').props.onPress();
+  view = h.render({ controller: normalCtrl, navController: wpMissionNav, fullScreen: true, maxWidth: 960, maxHeight: 540, onClose() {} });
+  view.nodes.find(n => n.type === 'PointCloudMapView').props.onPickPoint({ x: 8, y: 1, z: 0, distanceFromRobotM: 8, tapId: 202 });
+  assert.equal(calls.appendWp, 1, 'P0-09: map tap must append waypoint once + 追点 is ON');
+
+  // Clicking running waypoint row only focuses camera; clicking explicit 跳至 calls jumpToWaypoint!
+  view.byId('lingtu-nav-wp-focus-1').props.onPress();
+  assert.deepEqual(calls.jumpWp, [], 'P0-09: clicking running waypoint row must only focus camera, not jump');
+  view.byId('lingtu-nav-wp-jump-1').props.onPress();
+  assert.deepEqual(calls.jumpWp, [1], 'P0-09: clicking explicit 跳至 button must invoke jumpToWaypoint');
+
+  // Two-step confirmation on cancelling running waypoint mission (1st tap arms, 3s resets, 2nd tap cancels).
+  view.byId('lingtu-nav-route-cancel').props.onPress();
+  view = h.render({ controller: normalCtrl, navController: wpMissionNav, fullScreen: true, maxWidth: 960, maxHeight: 540, onClose() {} });
+  assert.equal(calls.cancelWp, 0, 'P0-09: first tap on cancel must arm confirmation');
+  h.fireTimers();
+  view = h.render({ controller: normalCtrl, navController: wpMissionNav, fullScreen: true, maxWidth: 960, maxHeight: 540, onClose() {} });
+  view.byId('lingtu-nav-route-cancel').props.onPress();
+  view = h.render({ controller: normalCtrl, navController: wpMissionNav, fullScreen: true, maxWidth: 960, maxHeight: 540, onClose() {} });
+  assert.equal(calls.cancelWp, 0, 'P0-09: expired 3s confirm must re-arm rather than cancel immediately');
+  view.byId('lingtu-nav-route-cancel').props.onPress();
+  assert.equal(calls.cancelWp, 1, 'P0-09: second tap within 3s must cancel running mission');
+
+  // Two-step confirmation on deleting saved route, POI, and No-Go zone + P0-10 draft persistence across remount.
+  const idleRoutesNav = baseNav();
+  view = h.render({ controller: normalCtrl, navController: idleRoutesNav, fullScreen: true, maxWidth: 960, maxHeight: 540, onClose() {} });
+  view.byId('lingtu-nav-route-del-r1').props.onPress();
+  view = h.render({ controller: normalCtrl, navController: idleRoutesNav, fullScreen: true, maxWidth: 960, maxHeight: 540, onClose() {} });
+  assert.equal(calls.removeRoute, 0, 'P0-09: first tap on route delete must not delete');
+  view.byId('lingtu-nav-route-del-r1').props.onPress();
+  assert.equal(calls.removeRoute, 1, 'P0-09: second tap on route delete must delete');
+
+  view.byId('lingtu-nav-tab-pois').props.onPress();
+  view = h.render({ controller: normalCtrl, navController: idleRoutesNav, fullScreen: true, maxWidth: 960, maxHeight: 540, onClose() {} });
+  view.byId('lingtu-nav-poi-del-p1').props.onPress();
+  view = h.render({ controller: normalCtrl, navController: idleRoutesNav, fullScreen: true, maxWidth: 960, maxHeight: 540, onClose() {} });
+  assert.equal(calls.removePoi, 0, 'P0-09: first tap on POI delete must not delete');
+  view.byId('lingtu-nav-poi-del-p1').props.onPress();
+  assert.equal(calls.removePoi, 1, 'P0-09: second tap on POI delete must delete');
+
+  view.byId('lingtu-nav-tab-nogo').props.onPress();
+  view = h.render({ controller: normalCtrl, navController: idleRoutesNav, fullScreen: true, maxWidth: 960, maxHeight: 540, onClose() {} });
+  view.byId('lingtu-nav-nogo-del-ng1').props.onPress();
+  view = h.render({ controller: normalCtrl, navController: idleRoutesNav, fullScreen: true, maxWidth: 960, maxHeight: 540, onClose() {} });
+  assert.equal(calls.removeNoGo, 0, 'P0-09: first tap on No-Go delete must not delete');
+  view.byId('lingtu-nav-nogo-del-ng1').props.onPress();
+  assert.equal(calls.removeNoGo, 1, 'P0-09: second tap on No-Go delete must delete');
+
+  // P0-10: Start a No-Go draft, pick 1 corner, unmount and remount -> corner draft persists!
+  view.byId('lingtu-nav-nogo-new').props.onPress();
+  view = h.render({ controller: normalCtrl, navController: idleRoutesNav, fullScreen: true, maxWidth: 960, maxHeight: 540, onClose() {} });
+  view.nodes.find(n => n.type === 'PointCloudMapView').props.onPickPoint({ x: 2, y: 2, z: 0, distanceFromRobotM: 2.8, tapId: 301 });
+  view = h.render({ controller: normalCtrl, navController: idleRoutesNav, fullScreen: true, maxWidth: 960, maxHeight: 540, onClose() {} });
+  h.remount();
+  let remounted = h.render({ controller: normalCtrl, navController: idleRoutesNav, fullScreen: true, maxWidth: 960, maxHeight: 540, onClose() {} });
+  await Promise.resolve(); await Promise.resolve();
+  remounted = h.render({ controller: normalCtrl, navController: idleRoutesNav, fullScreen: true, maxWidth: 960, maxHeight: 540, onClose() {} });
+  remounted.byId('lingtu-nav-tab-nogo').props.onPress();
+  remounted = h.render({ controller: normalCtrl, navController: idleRoutesNav, fullScreen: true, maxWidth: 960, maxHeight: 540, onClose() {} });
+  assert.ok(remounted.byId('lingtu-nav-nogo-draft-bar'), 'P0-10: unsaved No-Go draft mode must survive remount');
+  assert.match(remounted.texts(), /点对角第 2 角/, 'P0-10: unsaved No-Go 1st corner must persist across remount');
+  h.modalMod.exports.clearLingtuMapDraftCachesForTest();
+  h.unmount();
+  const h2 = createModalHarness();
+  // Also test P0-10 no-map explore: entries=[] still renders PointCloudMapView reference grid + enabled 开始探索!
+  const emptyExploreCtrl = baseCtrl({
+    state: { mode: 'explore', activeMap: null, teleopAvoid: false, mapSaveAllowed: false, switching: false, estopActive: false, availableModes: ['teleop', 'explore'], controlState: null },
+    maps: [],
+    mapCatalog: [],
+  });
+  const exploreNav = baseNav({ exploring: false });
+  const emptyView = h2.render({ controller: emptyExploreCtrl, navController: exploreNav, fullScreen: true, maxWidth: 960, maxHeight: 540, onClose() {} });
+  assert.ok(emptyView.nodes.find(n => n.type === 'PointCloudMapView'), 'P0-10: no-map explore must render empty 3D reference grid canvas');
+  const startExploreBtn = emptyView.byId('lingtu-explore-start');
+  assert.ok(startExploreBtn, 'P0-10: no-map explore must render explore bottom bar with 开始探索');
+  assert.equal(startExploreBtn.props.disabled, false);
+  startExploreBtn.props.onPress();
+  assert.equal(calls.startExplore, 1);
+  h2.unmount();
+});
+
+test('P0-08: ControlScreen passes live safetySummary to 3D map and unlocks G20 physical stick autonomous takeover while pickingMap=true', async () => {
+  const hardware = physicalFixture();
+  const events = [];
+  let stickSends = 0;
+  let pickingClosed = 0;
+  const screen = mount({
+    dev: false,
+    landscapeDocksExpanded: false,
+    dimensions: { width: 960, height: 600, fontScale: 1 },
+    connected: true,
+    batteryPercent: 72,
+    inputSource: 'physical',
+    g20Controller: hardware.controller,
+    runtimeState: {
+      controlLink: 'connected',
+      controlAuthority: 'not-held',
+      controlOwner: 'remote',
+      motorState: 'enabled',
+      fsmState: 'walking',
+      posture: 'standing',
+      faultStatus: 'clear',
+      joints: [
+        { id: '0', label: '右前髋', source: 'device', online: true, temperatureC: 68 },
+      ],
+    },
+    productionInput: {
+      ready: false,
+      touchReady: false,
+      onDrive() {},
+      onTurn() {},
+      onSticks() { stickSends += 1; },
+      onInterrupt() {},
+    },
+    lingtuControl: {
+      available: true,
+      reconnecting: false,
+      origin: 'http://192.168.50.1:5050',
+      state: {
+        mode: 'nav',
+        activeMap: 'lab_floor_1',
+        teleopAvoid: false,
+        mapSaveAllowed: false,
+        switching: false,
+        estopActive: false,
+        availableModes: ['teleop', 'nav', 'explore'],
+        controlState: { owner: 'autonomy', delegated: false, awaitCenterUnlock: false, delegationDegraded: false },
+      },
+      controlState: { owner: 'autonomy', delegated: false, awaitCenterUnlock: false, delegationDegraded: false },
+      controlBadge: { label: '自主运行', tone: 'ok' },
+      controlCue: null,
+      localization: null,
+      mapSave: { phase: 'idle', operationId: null, mapName: null, stageLabel: null, progress: null, error: null },
+      modeLabel: '导航',
+      modeTone: 'active',
+      panelOpen: false,
+      setPanelOpen() {},
+      busy: false,
+      maps: ['lab_floor_1'],
+      mapsLoading: false,
+      pickingMap: true,
+      setPickingMap(open) { if (open === false) pickingClosed += 1; },
+      refreshMaps: async () => ['lab_floor_1'],
+      switchMode: async () => true,
+      toggleAvoid: async () => {},
+      stopMode: async () => true,
+      saveMap: async () => false,
+      cancelMapSave: async () => {},
+      clearMapSave() {},
+      onEstop: async () => 'confirmed',
+      resetEstop: async () => {},
+      onManualTakeover: async () => { events.push('takeover'); return true; },
+    },
+    lingtuNavigation: {
+      navStatus: { taskState: 'EXECUTING', remainingDistanceM: 3.2 },
+      taskActive: true,
+      activePath: { points: [], localPoints: [], goal: null },
+      avoidSnapshot: null,
+      avoidanceCue: null,
+      speedPreset: 'normal',
+      previewTarget: null,
+      previewResult: null,
+      previewLoading: false,
+      multiPlanPreview: null,
+      multiPlanLoading: false,
+      noGoZones: [],
+      pois: [],
+      poisLoading: false,
+      inspectionRoutes: [],
+      inspectionStatus: null,
+      inspectionActive: false,
+      waypointMission: null,
+      waypointMissionActive: false,
+      explorationStatus: null,
+      exploring: false,
+      directedExploreTarget: null,
+      busy: false,
+      relocalizing: false,
+      navError: null,
+      refreshMapAssets: async () => {},
+      clearPreview() {},
+      pickNavigationPoint: async () => null,
+      confirmGoToPreview: async () => ({ ok: true, message: '' }),
+      goToPoi: async () => ({ ok: true, message: '' }),
+      saveCurrentAsPoi: async () => ({ ok: true, message: '' }),
+      savePointAsPoi: async () => ({ ok: true, message: '' }),
+      removePoi: async () => ({ ok: true, message: '' }),
+      saveNoGoZone: async () => ({ ok: true, message: '' }),
+      removeNoGoZone: async () => ({ ok: true, message: '' }),
+      pauseTask: async () => ({ ok: true, message: '' }),
+      resumeTask: async () => ({ ok: true, message: '' }),
+      cancelTask: async () => { events.push('cancelTask'); return { ok: true, message: '' }; },
+      setSpeedPreset: async () => ({ ok: true, message: '' }),
+      previewMultiPlan: async () => null,
+      clearMultiPlanPreview() {},
+      optimizeRouteOrder: pts => [...pts],
+      startWaypointMission: async () => ({ ok: true, supported: true, message: '' }),
+      appendWaypoint: async () => ({ ok: true, supported: true, message: '' }),
+      skipWaypoint: async () => {},
+      jumpToWaypoint: async () => {},
+      pauseWaypointMission: async () => {},
+      resumeWaypointMission: async () => {},
+      cancelWaypointMission: async () => {},
+      saveInspectionRoute: async () => ({ ok: true, message: '' }),
+      saveAndStartInspectionRoute: async () => ({ ok: true, message: '' }),
+      startInspectionRoute: async () => ({ ok: true, message: '' }),
+      removeInspectionRoute: async () => ({ ok: true, message: '' }),
+      pauseInspection: async () => {},
+      resumeInspection: async () => {},
+      cancelInspection: async () => {},
+      startExploration: async () => ({ ok: true, message: '' }),
+      stopExploration: async () => ({ ok: true, message: '' }),
+      steerExploration: async () => ({ ok: true, message: '' }),
+      clearDirectedExploration: async () => ({ ok: true, message: '' }),
+      runGlobalRelocalize: async () => false,
+      submitManualInitialPose: async () => false,
+      emergencyStopNav: async () => false,
+    },
+  });
+  await screen.settle();
+
+  // 1. ControlScreen passes live safetySummary (batteryPercent=72, maxMotorTempC=68, postureLabel='行走') into LingtuMapPickerModal.
+  const modalProps = screen.mapPickerModal;
+  assert.ok(modalProps, 'LingtuMapPickerModal must be mounted when pickingMap=true');
+  assert.equal(modalProps.safetySummary?.batteryPercent, 72);
+  assert.equal(modalProps.safetySummary?.maxMotorTempC, 68);
+  assert.equal(modalProps.safetySummary?.postureLabel, '行走');
+
+  // 2. Deflecting G20 physical stick beyond deadzone while pickingMap=true in autonomous nav:
+  //    MUST cancel nav task FIRST, then invoke onManualTakeover, close 3D map, and send 0 blind stick commands!
+  hardware.sample({ neutral: true });
+  hardware.sample({ moving: true });
+  await screen.settle();
+  assert.deepEqual(events, ['cancelTask', 'takeover'], 'P0-08: G20 stick during 3D map autonomous nav must cancel nav BEFORE takeover');
+  assert.equal(pickingClosed, 1, 'P0-08: smooth G20 takeover must close 3D map to return to FPV');
+  assert.equal(stickSends, 0, 'P0-08: zero blind stick commands sent during takeover transition tick');
+  screen.unmount();
+});
+
+test('P2-01 / P1-05: daylight high-contrast theme tokens, persistence, top-bar toggle, and 44dp glove hitSlop', async () => {
+  // 1. Token & preferences contract
+  const {
+    CONTROL_THEME_TOKENS,
+    getControlThemeTokens,
+    normalizeControlVisualTheme,
+    toggleControlVisualTheme,
+    resolveControlPaletteMode,
+  } = controlThemeModule.exports;
+  assert.equal(CONTROL_THEME_TOKENS.darkGlass.canvasBg, '#000000');
+  assert.equal(CONTROL_THEME_TOKENS.daylightHighContrast.canvasBg, '#EAEEF2');
+  assert.equal(CONTROL_THEME_TOKENS.daylightHighContrast.dockBg, '#F8FAFC');
+  assert.equal(CONTROL_THEME_TOKENS.daylightHighContrast.borderColor, '#0F172A');
+  assert.equal(CONTROL_THEME_TOKENS.daylightHighContrast.borderWidth, 2);
+  assert.equal(toggleControlVisualTheme('darkGlass'), 'daylightHighContrast');
+  assert.equal(toggleControlVisualTheme('daylightHighContrast'), 'darkGlass');
+  assert.equal(resolveControlPaletteMode('daylightHighContrast'), 'daylight');
+  assert.equal(resolveControlPaletteMode('darkGlass'), 'dark');
+  assert.equal(normalizeControlVisualTheme('invalid'), 'darkGlass');
+  assert.equal(getControlThemeTokens('daylightHighContrast').toggleLabel, '夜间');
+
+  const defaultPrefs = controlPrefsModule.exports.createDefaultControlPreferences();
+  assert.equal(defaultPrefs.visualTheme, 'darkGlass');
+  assert.equal(
+    controlPrefsModule.exports.normalizeControlPreferences({ version: 1, sensitivityPercent: 110 }).visualTheme,
+    'darkGlass',
+    'legacy preferences without visualTheme must default cleanly to darkGlass',
+  );
+  assert.equal(
+    controlPrefsModule.exports.normalizeControlPreferences({ visualTheme: 'daylightHighContrast' }).visualTheme,
+    'daylightHighContrast',
+  );
+
+  // 2. Mount landscape ControlScreen, verify top-bar theme toggle, daylight styling, and >=44dp hitSlop
+  const screen = mount({
+    dev: false,
+    landscapeDocksExpanded: true,
+    dimensions: { width: 960, height: 540, fontScale: 1 },
+    connected: true,
+    batteryPercent: 84,
+    runtimeState: {
+      controlLink: 'connected',
+      controlAuthority: 'held',
+      motorState: 'enabled',
+      fsmState: 'standing',
+      posture: 'standing',
+      faultStatus: 'clear',
+    },
+  });
+  await screen.settle();
+
+  const toggleBtn = screen.find('control-hud-theme-toggle');
+  assert.ok(toggleBtn, 'landscape HUD top bar must render control-hud-theme-toggle');
+  assert.ok(screen.copy.includes('强光'), 'darkGlass theme must show 强光 toggle label');
+  assert.ok(toggleBtn.props.hitSlop?.top >= 6 && toggleBtn.props.hitSlop?.bottom >= 6, 'theme toggle must have glove hitSlop');
+
+  // Verify high-frequency primary HUD buttons have >=44dp glove hitSlop
+  for (const id of [
+    'control-hud-stop',
+    'control-hud-settings',
+    'control-hud-motor-power',
+    'control-hud-quick-stand',
+    'control-hud-quick-sit',
+    'control-hud-photo-capture',
+    'control-hud-record-toggle',
+    'control-hud-open-status',
+  ]) {
+    const node = screen.find(id);
+    assert.ok(node, `expected primary button ${id}`);
+    assert.ok(node.props.hitSlop, `${id} must expose glove-friendly hitSlop`);
+  }
+
+  // Toggle to daylightHighContrast
+  toggleBtn.props.onPress();
+  screen.render();
+  await screen.settle();
+
+  assert.ok(screen.copy.includes('夜间'), 'daylightHighContrast theme must show 夜间 toggle label');
+  const primaryDockStyles = [screen.find('control-hud-primary-card')?.props.style].flat(Infinity).filter(Boolean);
+  assert.ok(
+    primaryDockStyles.some(s => s.backgroundColor === '#F8FAFC' && s.borderColor === '#0F172A' && s.borderWidth === 2),
+    'daylight theme must switch dock surface to solid #F8FAFC with 2px #0F172A border',
+  );
+  const estopBtn = screen.find('control-hud-stop');
+  const estopStyles = [typeof estopBtn.props.style === 'function' ? estopBtn.props.style({ pressed: false }) : estopBtn.props.style].flat(Infinity).filter(Boolean);
+  assert.ok(
+    estopStyles.some(s => s.backgroundColor === '#B91C1C' && s.borderColor === '#FFFFFF' && s.borderWidth === 2),
+    'daylight theme must style E-Stop with #B91C1C fill and 2px #FFFFFF border',
+  );
+
+  // Toggle back to darkGlass
+  screen.find('control-hud-theme-toggle').props.onPress();
+  screen.render();
+  await screen.settle();
+  assert.ok(screen.copy.includes('强光'), 'toggling back must restore 强光 label');
+  screen.unmount();
+});
+
+test('P2-01: FPV <-> 3D mini-map floating card hides when LingTu unavailable, swaps to full-screen modal, and links visualTheme', async () => {
+  // 1. Disconnected / LingTu unavailable -> zero fake placeholder
+  const noLingtu = mount({
+    dev: false,
+    landscapeDocksExpanded: true,
+    dimensions: { width: 960, height: 540, fontScale: 1 },
+    connected: false,
+  });
+  await noLingtu.settle();
+  assert.equal(noLingtu.find('control-hud-mini-map-card'), undefined, 'mini-map card must stay hidden when LingTu is unavailable');
+  noLingtu.unmount();
+
+  // 2. LingTu available with active map + live point cloud preview + theme sync + swap to full-screen & back
+  let pickingMap = false;
+  const pickHistory = [];
+  const sampleCloud = {
+    mapId: 'office_2f',
+    contentEpoch: 3,
+    frameId: 'map',
+    count: 2,
+    rawCount: 2,
+    voxelSizeM: 0.1,
+    totalPoints: 2,
+    builtAtMs: 1700000000000,
+    cleanupState: 'ready',
+    points: [[0, 0, 0], [3, 2, 0.8]],
+    bounds: { minX: 0, maxX: 3, minY: 0, maxY: 2, minZ: 0, maxZ: 0.8 },
+    spanXM: 3,
+    spanYM: 2,
+    spanZM: 0.8,
+  };
+  const lingtuCtrl = {
+    available: true,
+    reconnecting: false,
+    origin: 'http://192.168.50.1:5050',
+    state: {
+      mode: 'nav',
+      activeMap: 'office_2f',
+      teleopAvoid: false,
+      mapSaveAllowed: false,
+      switching: false,
+      estopActive: false,
+      availableModes: ['teleop', 'nav', 'explore'],
+      controlState: null,
+    },
+    controlState: null,
+    controlBadge: null,
+    controlCue: null,
+    localization: { label: '定位优', tone: 'ok', hasOdometry: true, poseFresh: true, x: 1, y: 1, z: 0, yaw: 0.2 },
+    mapSave: { phase: 'idle', operationId: null, mapName: null, stageLabel: null, progress: null, error: null },
+    modeLabel: '导航',
+    modeTone: 'active',
+    panelOpen: false,
+    setPanelOpen() {},
+    busy: false,
+    maps: ['office_2f'],
+    mapCatalog: [{ name: 'office_2f', contentEpoch: 3, isActive: true, canActivate: true, activationBlockers: [], hasPcd: true, hasOccupancy: true, hasOctomap: true, sizeMb: 2.1, patchCount: 1, state: 'ready' }],
+    mapsLoading: false,
+    get pickingMap() { return pickingMap; },
+    setPickingMap(open) { pickingMap = Boolean(open); pickHistory.push(pickingMap); },
+    loadMapPointCloud: async () => sampleCloud,
+    refreshMaps: async () => ['office_2f'],
+    switchMode: async () => true,
+    toggleAvoid: async () => {},
+    stopMode: async () => true,
+    saveMap: async () => false,
+    cancelMapSave: async () => {},
+    clearMapSave() {},
+    onEstop: async () => 'confirmed',
+    resetEstop: async () => {},
+    onManualTakeover: async () => true,
+  };
+  const screen = mount({
+    dev: false,
+    landscapeDocksExpanded: true,
+    dimensions: { width: 960, height: 540, fontScale: 1 },
+    connected: true,
+    lingtuControl: lingtuCtrl,
+    lingtuNavigation: {
+      navStatus: { taskState: 'EXECUTING', remainingDistanceM: 4.5 },
+      taskActive: true,
+      activePath: { points: [{ x: 1, y: 1, z: 0 }, { x: 3, y: 2, z: 0 }], localPoints: [], goal: { x: 3, y: 2, z: 0 } },
+      avoidSnapshot: null,
+      avoidanceCue: null,
+      speedPreset: 'normal',
+      previewTarget: null,
+      previewResult: null,
+      previewLoading: false,
+      multiPlanPreview: null,
+      multiPlanLoading: false,
+      noGoZones: [],
+      pois: [],
+      poisLoading: false,
+      inspectionRoutes: [],
+      inspectionStatus: null,
+      inspectionActive: false,
+      waypointMission: null,
+      waypointMissionActive: false,
+      explorationStatus: null,
+      exploring: false,
+      directedExploreTarget: null,
+      busy: false,
+      relocalizing: false,
+      navError: null,
+      refreshMapAssets: async () => {},
+      clearPreview() {},
+      pickNavigationPoint: async () => null,
+      confirmGoToPreview: async () => ({ ok: true, message: '' }),
+      goToPoi: async () => ({ ok: true, message: '' }),
+      saveCurrentAsPoi: async () => ({ ok: true, message: '' }),
+      savePointAsPoi: async () => ({ ok: true, message: '' }),
+      removePoi: async () => ({ ok: true, message: '' }),
+      saveNoGoZone: async () => ({ ok: true, message: '' }),
+      removeNoGoZone: async () => ({ ok: true, message: '' }),
+      pauseTask: async () => ({ ok: true, message: '' }),
+      resumeTask: async () => ({ ok: true, message: '' }),
+      cancelTask: async () => ({ ok: true, message: '' }),
+      setSpeedPreset: async () => ({ ok: true, message: '' }),
+      previewMultiPlan: async () => null,
+      clearMultiPlanPreview() {},
+      optimizeRouteOrder: pts => [...pts],
+      startWaypointMission: async () => ({ ok: true, supported: true, message: '' }),
+      appendWaypoint: async () => ({ ok: true, supported: true, message: '' }),
+      skipWaypoint: async () => {},
+      jumpToWaypoint: async () => {},
+      pauseWaypointMission: async () => {},
+      resumeWaypointMission: async () => {},
+      cancelWaypointMission: async () => {},
+      saveInspectionRoute: async () => ({ ok: true, message: '' }),
+      saveAndStartInspectionRoute: async () => ({ ok: true, message: '' }),
+      startInspectionRoute: async () => ({ ok: true, message: '' }),
+      removeInspectionRoute: async () => ({ ok: true, message: '' }),
+      pauseInspection: async () => {},
+      resumeInspection: async () => {},
+      cancelInspection: async () => {},
+      startExploration: async () => ({ ok: true, message: '' }),
+      stopExploration: async () => ({ ok: true, message: '' }),
+      steerExploration: async () => ({ ok: true, message: '' }),
+      clearDirectedExploration: async () => ({ ok: true, message: '' }),
+      runGlobalRelocalize: async () => false,
+      submitManualInitialPose: async () => false,
+      emergencyStopNav: async () => false,
+    },
+  });
+  await screen.settle();
+
+  const miniCard = screen.find('control-hud-mini-map-card');
+  assert.ok(miniCard, 'mini-map floating card must render when LingTu has activeMap and full map is closed');
+  assert.ok(screen.find('control-hud-mini-map-swap-badge'), 'mini-map card must render ⇄ swap badge');
+  assert.ok(screen.copy.includes('3D 地图'), 'mini-map card must show 3D 地图 title');
+  assert.ok(screen.copy.includes('剩 4.5m'), 'mini-map card must show live remaining distance');
+  const previewWrap = screen.find('control-hud-mini-map-preview');
+  assert.ok(previewWrap, 'mini-map card must mount live PointCloudMapView preview once cloud loads');
+  assert.equal(previewWrap.props.children.props.viewportMode, 'mini');
+  assert.equal(previewWrap.props.children.props.paletteMode, 'dark');
+
+  // Switch theme to daylight -> mini-map PointCloudMapView must switch paletteMode to daylight
+  screen.find('control-hud-theme-toggle').props.onPress();
+  screen.render();
+  await screen.settle();
+  assert.equal(screen.find('control-hud-mini-map-preview').props.children.props.paletteMode, 'daylight');
+
+  // Tap mini-map card -> expands full-screen 3D map and hides mini-map card
+  screen.find('control-hud-mini-map-card').props.onPress();
+  screen.render();
+  await screen.settle();
+  assert.deepEqual(pickHistory, [true]);
+  assert.equal(screen.find('control-hud-mini-map-card'), undefined, 'mini-map card must hide while full-screen 3D map is open');
+  assert.ok(screen.mapPickerModal, 'full-screen LingtuMapPickerModal must open after tapping mini-map card');
+  assert.equal(screen.mapPickerModal.visualTheme, 'daylightHighContrast');
+  assert.equal(typeof screen.mapPickerModal.onToggleVisualTheme, 'function');
+  assert.equal(typeof screen.mapPickerModal.onSwapToFpv, 'function');
+
+  // Calling onSwapToFpv from full-screen map returns directly to FPV + re-shows mini-map card
+  screen.mapPickerModal.onSwapToFpv();
+  screen.render();
+  await screen.settle();
+  assert.deepEqual(pickHistory, [true, false]);
+  assert.ok(screen.find('control-hud-mini-map-card'), 'returning to FPV must restore mini-map card');
+  screen.unmount();
+});
+
+test('P1-05 / P2-01: PointCloudMapView supports top-view single-finger pan, Z-slice filtering, daylight palette, mini viewport, liveScanPoints, and glassWalls', () => {
+  const pcSource = readFileSync(new URL('../src/components/PointCloudMapView.tsx', import.meta.url), 'utf8');
+  const lingtuControlSrc = readFileSync(new URL('../src/services/lingtuControl.ts', import.meta.url), 'utf8');
+  const lcMod = { exports: {} };
+  vm.runInNewContext(
+    ts.transpileModule(lingtuControlSrc, {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+    }).outputText,
+    { module: lcMod, exports: lcMod.exports, URL, fetch: () => Promise.reject(new Error('unused')), setTimeout, clearTimeout, AbortController },
+  );
+  const pcCompiled = ts.transpileModule(pcSource, {
+    compilerOptions: { jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  const pcMod = { exports: {} };
+  vm.runInNewContext(pcCompiled, {
+    module: pcMod,
+    exports: pcMod.exports,
+    Int16Array, Int32Array, Uint8Array, Float32Array, Float64Array, Math, JSON, Buffer,
+    require(name) {
+      if (name === 'react') {
+        return {
+          createElement: (type, props) => ({ type, props }),
+          memo: c => c,
+          useEffect: () => {},
+          useMemo: f => f(),
+          useRef: v => ({ current: v }),
+          useState: v => [typeof v === 'function' ? v() : v, () => {}],
+        };
+      }
+      if (name === 'react/jsx-runtime') return { jsx: (t, p) => ({ type: t, props: p }), jsxs: (t, p) => ({ type: t, props: p }), Fragment: 'Fragment' };
+      if (name === 'react-native') return { Platform: { OS: 'android' }, StyleSheet: { create: v => v, absoluteFill: {} }, View: 'View' };
+      if (name === 'react-native-webview') return { WebView: 'MockWebView' };
+      if (name === '../services/lingtuControl') return lcMod.exports;
+      throw new Error(`Unexpected PointCloudMapView dep: ${name}`);
+    },
+  });
+
+  // 1. P1-05 top-view single-finger pan helper
+  assert.equal(pcMod.exports.resolveSinglePointerDragMode('top'), 'pan');
+  assert.equal(pcMod.exports.resolveSinglePointerDragMode('iso'), 'orbit');
+  assert.equal(pcMod.exports.resolveSinglePointerDragMode('iso', { shiftKey: true }), 'pan');
+  assert.equal(pcMod.exports.resolveSinglePointerDragMode('iso', { secondaryButton: true }), 'pan');
+  assert.equal(pcMod.exports.resolveSinglePointerDragMode('top', { interactionMode: 'relocalize' }), 'relocalize');
+
+  // 2. Z-slice helper & daylight palette helpers
+  assert.deepEqual(Array.from(pcMod.exports.normalizeZSliceRange([2.5, 0.2])), [0.2, 2.5]);
+  assert.equal(pcMod.exports.normalizeZSliceRange(null), null);
+  assert.equal(pcMod.exports.isPointInZSlice(1.0, [0.2, 2.0]), true);
+  assert.equal(pcMod.exports.isPointInZSlice(2.4, [0.2, 2.0]), false);
+  assert.equal(pcMod.exports.isPointInZSlice(-5.0, null), true);
+  assert.equal(pcMod.exports.resolvePointCloudBackgroundColor('daylight'), '#EAEEF2');
+  assert.equal(pcMod.exports.resolvePointCloudBackgroundColor('dark'), '#000000');
+  const darkMid = pcMod.exports.sampleElevationRgb(0.36, 'dark');
+  const dayMid = pcMod.exports.sampleElevationRgb(0.36, 'daylight');
+  assert.ok(dayMid[1] < darkMid[1], 'daylight mid elevation green must be darker high-contrast emerald than dark mode');
+
+  // 3. Render with all new shared optional props & verify inline WebGL script compiles and exposes new bridge APIs
+  const pcTree = pcMod.exports.PointCloudMapView({
+    pointCloud: {
+      mapId: 'lab',
+      count: 3,
+      totalPoints: 3,
+      points: [[0, 0, 0], [2, 2, 1.0], [4, 4, 2.8]],
+      bounds: { minX: 0, maxX: 4, minY: 0, maxY: 4, minZ: 0, maxZ: 2.8 },
+      spanXM: 4,
+      spanYM: 4,
+      spanZM: 2.8,
+    },
+    viewportMode: 'mini',
+    paletteMode: 'daylight',
+    zSliceRange: [0.0, 1.5],
+    liveScanPoints: [{ x: 1.0, y: 1.0, z: 0.3 }, { x: 1.5, y: 1.2 }],
+    glassWalls: [{ x1: 0.5, y1: 0.5, x2: 2.5, y2: 0.5 }],
+  });
+  assert.equal(pcTree.props.pointerEvents, 'none', 'mini viewportMode must let parent mini-map Pressable capture taps');
+  assert.equal(pcTree.props.style[1].backgroundColor, '#EAEEF2', 'daylight paletteMode must default background to #EAEEF2');
+  const viewerHtml = pcTree.props.children.props.source.html;
+  assert.ok(viewerHtml.includes('#EAEEF2'), 'daylight viewer HTML must initialize with #EAEEF2 background');
+  const scriptBody = viewerHtml.match(/<script>([\s\S]*?)<\/script>/)?.[1] ?? '';
+  assert.doesNotThrow(() => new Function(scriptBody), 'upgraded PointCloudMapView inline script must compile cleanly');
+  assert.match(scriptBody, /state\.preset === 'top'/, 'P1-05: inline pointermove must pan on single-finger drag in top preset');
+  assert.match(scriptBody, /setViewportMode:\s*function/, 'must expose setViewportMode bridge');
+  assert.match(scriptBody, /setPaletteMode:\s*function/, 'must expose setPaletteMode bridge');
+  assert.match(scriptBody, /setZSliceRange:\s*function/, 'must expose setZSliceRange bridge');
+  assert.match(scriptBody, /uniform float uZMin; uniform float uZMax;/, 'WebGL point shader must filter zSliceRange via uniforms');
+  assert.match(scriptBody, /ov\.glassWalls/, 'nav overlay must render glassWalls');
+  assert.match(scriptBody, /ov\.liveScan/, 'nav overlay must render liveScanPoints');
+  assert.match(scriptBody, /67/, 'mini viewportMode must enforce ~15Hz frame throttle');
 });
