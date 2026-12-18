@@ -491,3 +491,15 @@ test('multi-point inspection routes API matches LingTu web contract (list, creat
   assert.equal(cancelled.ok, true);
   assert.equal(deleted.ok, true);
 });
+
+test('PointCloudMapView and LingtuMapPickerModal ground-clamp picking z and retain nav controls during 2D fallback', () => {
+  const mapViewSrc = readFileSync(resolve(rootDir, 'src/components/PointCloudMapView.tsx'), 'utf8');
+  const modalSrc = readFileSync(resolve(rootDir, 'src/components/LingtuMapPickerModal.tsx'), 'utf8');
+
+  assert.match(mapViewSrc, /if \(state\.interactionMode === 'navigate'\) \{[\s\S]*intersectPlaneZ\(clientX, clientY, 0\)/);
+  assert.match(mapViewSrc, /if \(state\.interactionMode === 'relocalize'[\s\S]*intersectPlaneZ\(e\.clientX, e\.clientY, 0\)/);
+  assert.match(modalSrc, /const navGroundZ =/);
+  assert.match(modalSrc, /z: navGroundZ/);
+  assert.match(modalSrc, /\{navInteractive \? \(/);
+  assert.match(modalSrc, /\{navInteractive && navController \? \(/);
+});

@@ -1437,9 +1437,17 @@ function buildPointCloudViewerHtml(bgHex = '#000000'): string {
 
   function pickAtClientPos(clientX, clientY) {
     if (!state.scene || !state.verts) return;
-    var best = findBestPointHit(clientX, clientY);
-    if (!best && state.interactionMode === 'navigate') {
-      best = intersectPlaneZ(clientX, clientY, 0);
+    var best = null;
+    if (state.interactionMode === 'navigate') {
+      var planeHit = intersectPlaneZ(clientX, clientY, 0);
+      if (planeHit) {
+        best = { x: planeHit.x, y: planeHit.y, z: 0 };
+      } else {
+        var fb = findBestPointHit(clientX, clientY);
+        if (fb) best = { x: fb.x, y: fb.y, z: 0 };
+      }
+    } else {
+      best = findBestPointHit(clientX, clientY);
     }
     state.picked = best;
     if (hasGl) uploadOverlaysGl();
@@ -1749,11 +1757,12 @@ function buildPointCloudViewerHtml(bgHex = '#000000'): string {
     if (pointers.size === 1) {
       tapCandidate = { x: e.clientX, y: e.clientY, moved: false };
       if (state.interactionMode === 'relocalize' && e.button !== 2 && !e.shiftKey) {
-        var hit = findBestPointHit(e.clientX, e.clientY) || intersectPlaneZ(e.clientX, e.clientY, 0);
+        var hit = intersectPlaneZ(e.clientX, e.clientY, 0) || findBestPointHit(e.clientX, e.clientY);
         if (hit) {
+          var groundZ = 0;
           var initYaw = state.relocDraft ? state.relocDraft.yaw : (state.scene && state.scene.robot && state.scene.robot.yaw != null ? state.scene.robot.yaw : 0);
-          relocDrag = { active: true, pointerId: e.pointerId, startClientX: e.clientX, startClientY: e.clientY, x: hit.x, y: hit.y, z: hit.z, yaw: initYaw };
-          state.relocDraft = { x: hit.x, y: hit.y, z: hit.z, yaw: initYaw };
+          relocDrag = { active: true, pointerId: e.pointerId, startClientX: e.clientX, startClientY: e.clientY, x: hit.x, y: hit.y, z: groundZ, yaw: initYaw };
+          state.relocDraft = { x: hit.x, y: hit.y, z: groundZ, yaw: initYaw };
           markDirty();
         }
       }
@@ -2687,9 +2696,17 @@ function WebPointCloudCanvas({
     };
 
     const pickAt = (clientX: number, clientY: number) => {
-      let best = findBestHit(clientX, clientY);
-      if (!best && interactionModeRef.current === 'navigate') {
-        best = intersectPlaneZ(clientX, clientY, 0);
+      let best: { x: number; y: number; z: number } | null = null;
+      if (interactionModeRef.current === 'navigate') {
+        const planeHit = intersectPlaneZ(clientX, clientY, 0);
+        if (planeHit) {
+          best = { x: planeHit.x, y: planeHit.y, z: 0 };
+        } else {
+          const fb = findBestHit(clientX, clientY);
+          if (fb) best = { x: fb.x, y: fb.y, z: 0 };
+        }
+      } else {
+        best = findBestHit(clientX, clientY);
       }
       pickedRef.current = best;
       scheduleDraw();
@@ -2713,11 +2730,11 @@ function WebPointCloudCanvas({
       const isReloc = interactionModeRef.current === 'relocalize' && e.button !== 2 && !e.shiftKey;
       let startedReloc = false;
       if (isReloc) {
-        const hit = findBestHit(e.clientX, e.clientY) ?? intersectPlaneZ(e.clientX, e.clientY, 0);
+        const hit = intersectPlaneZ(e.clientX, e.clientY, 0) ?? findBestHit(e.clientX, e.clientY);
         if (hit) {
           const liveRobot = robotRef.current ?? scene.robot;
           const initYaw = relocDraftRef.current?.yaw ?? liveRobot?.yaw ?? 0;
-          relocDraftRef.current = { x: hit.x, y: hit.y, z: hit.z, yaw: initYaw };
+          relocDraftRef.current = { x: hit.x, y: hit.y, z: 0, yaw: initYaw };
           startedReloc = true;
           scheduleDraw();
         }

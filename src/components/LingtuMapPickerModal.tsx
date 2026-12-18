@@ -572,6 +572,14 @@ export function LingtuMapPickerModal({
 
   const alreadyActiveInNav = Boolean(selectedEntry && selectedEntry.isActive && currentMode === 'nav');
   const navInteractive = Boolean(navController && alreadyActiveInNav);
+  const navGroundZ = (
+    robotPose
+    && typeof robotPose.z === 'number'
+    && Number.isFinite(robotPose.z)
+    && Math.abs(robotPose.z) <= 1.2
+  )
+    ? Number(robotPose.z.toFixed(2))
+    : 0;
 
   useEffect(() => {
     if (navInteractive && !autoPresetAppliedRef.current) {
@@ -588,7 +596,7 @@ export function LingtuMapPickerModal({
     if (navTab === 'navigate') {
       if (picked) {
         setDrawerOpen(false);
-        void navController.pickNavigationPoint({ x: picked.x, y: picked.y, z: picked.z });
+        void navController.pickNavigationPoint({ x: picked.x, y: picked.y, z: navGroundZ });
       } else {
         navController.clearPreview();
       }
@@ -602,12 +610,12 @@ export function LingtuMapPickerModal({
           id: `wp-${Date.now().toString(36)}-${prev.length + 1}`,
           x: picked.x,
           y: picked.y,
-          z: picked.z,
+          z: navGroundZ,
           label: String(prev.length + 1),
         },
       ]);
     }
-  }, [navController, navInteractive, navTab, routeDraftMode]);
+  }, [navController, navGroundZ, navInteractive, navTab, routeDraftMode]);
 
   const mapInteractionMode: PointCloudInteractionMode = navInteractive
     ? (navTab === 'relocalize'
@@ -722,11 +730,11 @@ export function LingtuMapPickerModal({
 
   const handleSubmitManualReloc = useCallback(async () => {
     if (!navController || !manualRelocPose) return;
-    const ack = await navController.submitManualInitialPose(manualRelocPose);
+    const ack = await navController.submitManualInitialPose({ ...manualRelocPose, z: navGroundZ });
     if (ack.ok && mountedRef.current) {
       setManualRelocPose(null);
     }
-  }, [manualRelocPose, navController]);
+  }, [manualRelocPose, navController, navGroundZ]);
   const confirmDisabled = !navAvailable || !selectedEntry || !selectedEntry.canActivate || busy || activating || alreadyActiveInNav;
   const confirmLabel = !navAvailable
     ? '启用此图'
@@ -917,7 +925,7 @@ export function LingtuMapPickerModal({
       ) : null}
 
       {/* Navigation Workspace Mode Switcher (指点导航 | 多点路线 | 重定位 | 常用点位) when active map is in nav mode */}
-      {heroCloud && navInteractive ? (
+      {navInteractive ? (
         <View
           style={[
             styles.navTabCapsule,
@@ -982,7 +990,7 @@ export function LingtuMapPickerModal({
       ) : null}
 
       {/* Navigation Floating Action Bars / POI Drawer */}
-      {heroCloud && navInteractive && navController ? (
+      {navInteractive && navController ? (
         <>
           {navTab === 'navigate' && (navController.previewTarget || navController.taskActive) ? (
             <View

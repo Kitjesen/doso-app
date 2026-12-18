@@ -551,7 +551,8 @@ export function useLingtuControl(options: UseLingtuControlOptions): LingtuContro
         transport,
       );
       if (!isSessionCurrent(currentOrigin, expectedEpoch) || safetyOpSeqRef.current !== mySafetySeq || estopInFlightCountRef.current > 0) return false;
-      if (!res.ok) {
+      const timedOutOnSwitch = !res.ok && res.message === '请求超时';
+      if (!res.ok && !timedOutOnSwitch) {
         onNoticeRef.current?.(res.message);
         return false;
       }
@@ -561,13 +562,13 @@ export function useLingtuControl(options: UseLingtuControlOptions): LingtuContro
         && snap.mode === mode
         && (mode !== 'nav' || !targetMap || snap.activeMap === targetMap),
       );
-      let confirmed = matchesTarget(res.state);
-      if (res.state) {
+      let confirmed = res.ok ? matchesTarget(res.state) : false;
+      if (res.ok && res.state) {
         pollSeqRef.current += 1;
         setState(res.state);
       }
       if (!confirmed) {
-        for (let attempt = 0; attempt < 3; attempt += 1) {
+        for (let attempt = 0; attempt < 12; attempt += 1) {
           const polled = await readLingtuControlState(currentOrigin, transport);
           if (!isSessionCurrent(currentOrigin, expectedEpoch) || safetyOpSeqRef.current !== mySafetySeq || estopInFlightCountRef.current > 0) return false;
           if (polled) {
@@ -578,15 +579,15 @@ export function useLingtuControl(options: UseLingtuControlOptions): LingtuContro
             confirmed = true;
             break;
           }
-          if (attempt < 2) {
-            await new Promise(resolve => setTimeout(resolve, 300));
+          if (attempt < 11) {
+            await new Promise(resolve => setTimeout(resolve, 400));
             if (!isSessionCurrent(currentOrigin, expectedEpoch) || safetyOpSeqRef.current !== mySafetySeq || estopInFlightCountRef.current > 0) return false;
           }
         }
       }
       if (!isSessionCurrent(currentOrigin, expectedEpoch) || safetyOpSeqRef.current !== mySafetySeq || estopInFlightCountRef.current > 0) return false;
       if (!confirmed) {
-        onNoticeRef.current?.('切换未确认');
+        onNoticeRef.current?.(timedOutOnSwitch ? '请求超时' : '切换未确认');
         return false;
       }
       setPickingMap(false);

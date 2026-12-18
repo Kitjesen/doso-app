@@ -38,6 +38,7 @@ const {
   resolveLingtuOrigin,
   readLingtuControlState,
   readLingtuLocalizationState,
+  parseLingtuLocalizationPayload,
   readLingtuMapNames,
   switchLingtuMode,
   stopLingtuMode,
@@ -147,7 +148,7 @@ test('switchLingtuMode posts JSON and maps conflict/lease errors concisely', asy
     {
       method: 'POST',
       url: 'http://192.168.66.13:5050/api/v1/mode/switch',
-      body: { mode: 'nav', map_name: 'hall' },
+      body: { mode: 'nav', client_id: 'doso-app', map_name: 'hall' },
     },
   ]);
 
@@ -194,7 +195,7 @@ test('stopLingtuMode, triggerLingtuEstop, and resetLingtuEstop call exact endpoi
   assert.equal(reset.ok, true);
 
   assert.equal(seen[0].url, 'http://192.168.66.13:5050/api/v1/mode/stop');
-  assert.deepEqual(seen[0].body, { reason: 'operator_takeover' });
+  assert.deepEqual(seen[0].body, { reason: 'operator_takeover', client_id: 'doso-app' });
   assert.equal(seen[1].url, 'http://192.168.66.13:5050/api/v1/safety/modes/estop');
   assert.equal(seen[1].body.enabled, true);
   assert.equal(seen[1].body.client_id, 'doso-app');
@@ -3220,4 +3221,52 @@ test('R4-P0-06: while onEstop() POST is in-flight, stopMode/switchMode/onManualT
   assert.equal(switchCalls, 0);
   assert.equal(resetCalls, 0);
   for (const eff of effects) eff?.cleanup?.();
+});
+
+test('parseLingtuLocalizationPayload applies valid map_odom_tf for odom poses and leaves map-frame or invalid TF unchanged', () => {
+  // Pure 90 deg CCW rotation around Z: qz = sin(pi/4), qw = cos(pi/4), with translation (tx=2, ty=-1, tz=0.2)
+  const qz90 = Math.SQRT1_2;
+  const qw90 = Math.SQRT1_2;
+  const transformed = parseLingtuLocalizationPayload({
+    state: 'TRACKING',
+    ready: true,
+    pose_fresh: true,
+    has_odometry: true,
+    odometry: { frame_id: 'odom', x: 1, y: 0, z: 0.1, yaw: 0.2 },
+    map_odom_tf: { valid: true, frame_id: 'map', child_frame_id: 'odom', tx: 2, ty: -1, tz: 0.2, qx: 0, qy: 0, qz: qz90, qw: qw90 },
+  });
+  assert.ok(transformed);
+  // R_z(90deg) * (1, 0, 0.1) + (2, -1, 0.2) = (2, 0, 0.3), yaw = 0.2 + pi/2
+  assert.ok(Math.abs(transformed.x - 2) < 1e-6);
+  assert.ok(Math.abs(transformed.y - 0) < 1e-6);
+  assert.ok(Math.abs(transformed.z - 0.3) < 1e-6);
+  assert.ok(Math.abs(transformed.yaw - (0.2 + Math.PI / 2)) < 1e-6);
+
+  // Already in map frame -> do not apply TF twice
+  const alreadyMap = parseLingtuLocalizationPayload({
+    state: 'TRACKING',
+    ready: true,
+    pose_fresh: true,
+    has_odometry: true,
+    odometry: { frame_id: 'map', x: 1, y: 2, z: 0, yaw: 0.5 },
+    map_odom_tf: { valid: true, tx: 10, ty: 10, tz: 0, qx: 0, qy: 0, qz: qz90, qw: qw90 },
+  });
+  assert.ok(alreadyMap);
+  assert.equal(alreadyMap.x, 1);
+  assert.equal(alreadyMap.y, 2);
+  assert.equal(alreadyMap.yaw, 0.5);
+
+  // Invalid TF -> fall back to raw coordinates
+  const invalidTf = parseLingtuLocalizationPayload({
+    state: 'TRACKING',
+    ready: true,
+    pose_fresh: true,
+    has_odometry: true,
+    odometry: { frame_id: 'odom', x: 0.5, y: -0.5, z: 0, yaw: -0.3 },
+    map_odom_tf: { valid: false, tx: 5, ty: 5, tz: 0, qx: 0, qy: 0, qz: 0, qw: 1 },
+  });
+  assert.ok(invalidTf);
+  assert.equal(invalidTf.x, 0.5);
+  assert.equal(invalidTf.y, -0.5);
+  assert.equal(invalidTf.yaw, -0.3);
 });

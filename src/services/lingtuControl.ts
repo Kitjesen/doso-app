@@ -1514,16 +1514,17 @@ export async function readLingtuMapPointCloud(
 export async function switchLingtuMode(
   origin: string,
   mode: LingtuRuntimeMode,
-  options: { mapName?: string | null; teleopAvoid?: boolean; reason?: string } = {},
+  options: { mapName?: string | null; teleopAvoid?: boolean; reason?: string; clientId?: string } = {},
   transport: LingtuControlTransport = createFetchTransport(),
 ): Promise<LingtuActionResult> {
-  const body: Record<string, unknown> = { mode };
+  const clientId = options.clientId?.trim() || 'doso-app';
+  const body: Record<string, unknown> = { mode, client_id: clientId };
   if (options.mapName) body.map_name = options.mapName;
   if (typeof options.teleopAvoid === 'boolean') body.teleop_avoid = options.teleopAvoid;
   if (options.reason) body.reason = options.reason;
 
   try {
-    const res = await transport('POST', `${origin}/api/v1/mode/switch`, JSON.stringify(body), 8_000);
+    const res = await transport('POST', `${origin}/api/v1/mode/switch`, JSON.stringify(body), 18_000);
     const data = parseJson(res.body);
     if (res.status >= 200 && res.status < 300 && data && data.ok !== false) {
       const parsedState = isRuntimeMode(data.mode) ? parseLingtuModePayload(data, null) : null;
@@ -1551,7 +1552,7 @@ export async function stopLingtuMode(
     const res = await transport(
       'POST',
       `${origin}/api/v1/mode/stop`,
-      JSON.stringify({ reason }),
+      JSON.stringify({ reason, client_id: 'doso-app' }),
       4_000,
     );
     const data = parseJson(res.body);
@@ -1644,6 +1645,56 @@ export function formatLocalizationStatus(
   return { label: '未知', tone: 'idle' };
 }
 
+function wrapAngleRad(rad: number): number {
+  let a = rad;
+  while (a > Math.PI) a -= Math.PI * 2;
+  while (a < -Math.PI) a += Math.PI * 2;
+  return a;
+}
+
+function applyMapOdomTf(
+  x: number,
+  y: number,
+  z: number | null,
+  yaw: number | null,
+  tfRaw: unknown,
+): { x: number; y: number; z: number | null; yaw: number | null } {
+  const tf = asRecord(tfRaw);
+  if (!tf || tf.valid === false) return { x, y, z, yaw };
+  const tx = finiteNumber(tf.tx);
+  const ty = finiteNumber(tf.ty);
+  if (tx === null || ty === null) return { x, y, z, yaw };
+  const tz = finiteNumber(tf.tz) ?? 0;
+  const qx = finiteNumber(tf.qx) ?? 0;
+  const qy = finiteNumber(tf.qy) ?? 0;
+  const qz = finiteNumber(tf.qz) ?? 0;
+  const qw = finiteNumber(tf.qw) ?? 1;
+  const norm = Math.hypot(qx, qy, qz, qw);
+  if (norm < 1e-6) return { x, y, z, yaw };
+  const nx = qx / norm;
+  const ny = qy / norm;
+  const nz = qz / norm;
+  const nw = qw / norm;
+
+  const r00 = 1 - 2 * (ny * ny + nz * nz);
+  const r01 = 2 * (nx * ny - nw * nz);
+  const r02 = 2 * (nx * nz + nw * ny);
+  const r10 = 2 * (nx * ny + nw * nz);
+  const r11 = 1 - 2 * (nx * nx + nz * nz);
+  const r12 = 2 * (ny * nz - nw * nx);
+  const r20 = 2 * (nx * nz - nw * ny);
+  const r21 = 2 * (ny * nz + nw * nx);
+  const r22 = 1 - 2 * (nx * nx + ny * ny);
+  const pz = z ?? 0;
+
+  const mx = r00 * x + r01 * y + r02 * pz + tx;
+  const my = r10 * x + r11 * y + r12 * pz + ty;
+  const mz = z !== null ? (r20 * x + r21 * y + r22 * pz + tz) : null;
+  const tfYaw = Math.atan2(2 * (nw * nz + nx * ny), 1 - 2 * (ny * ny + nz * nz));
+  const myaw = yaw !== null ? wrapAngleRad(yaw + tfYaw) : null;
+  return { x: mx, y: my, z: mz, yaw: myaw };
+}
+
 export function parseLingtuLocalizationPayload(payload: unknown): LingtuLocalizationSnapshot | null {
   const obj = asRecord(payload);
   if (!obj) return null;
@@ -1654,10 +1705,15 @@ export function parseLingtuLocalizationPayload(payload: unknown): LingtuLocaliza
   if (rawState === null && ready === null && poseFresh === null) return null;
 
   const odometry = asRecord(obj.odometry) ?? asRecord(obj.pose) ?? obj;
-  const x = finiteNumber(odometry.x);
-  const y = finiteNumber(odometry.y);
-  const z = finiteNumber(odometry.z);
-  const yaw = finiteNumber(odometry.yaw);
+  const rawFrame = typeof odometry.frame_id === 'string' ? odometry.frame_id.trim().toLowerCase() : '';
+  const rawX = finiteNumber(odometry.x);
+  const rawY = finiteNumber(odometry.y);
+  const rawZ = finiteNumber(odometry.z);
+  const rawYaw = finiteNumber(odometry.yaw);
+  const mapped = (rawX !== null && rawY !== null && rawFrame !== 'map' && obj.map_odom_tf)
+    ? applyMapOdomTf(rawX, rawY, rawZ, rawYaw, obj.map_odom_tf)
+    : { x: rawX, y: rawY, z: rawZ, yaw: rawYaw };
+  const { x, y, z, yaw } = mapped;
   const { label, tone } = formatLocalizationStatus(rawState, ready, poseFresh);
   return {
     state: rawState,
