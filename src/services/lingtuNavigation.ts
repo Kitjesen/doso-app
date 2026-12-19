@@ -1159,9 +1159,7 @@ export async function saveLingtuInspectionRoute(
         y: pt.y,
         z: finiteNumber(pt.z) ?? 0,
         yaw: typeof pt.yaw === 'number' && Number.isFinite(pt.yaw) ? pt.yaw : null,
-        tolerance: tol,
         position_tolerance_m: tol,
-        dwell,
         dwell_s: dwell,
         action: '',
         enabled: true,
@@ -1234,10 +1232,10 @@ export async function startLingtuInspectionTask(
         route_id: cleanRoute,
         map_id: cleanMap,
         revision: Math.max(1, Math.round(params.revision ?? 1)),
-        client_id: clientId,
         request_id: `inspection_start_${Date.now().toString(36)}`,
       }),
       6_000,
+      { headers: { 'X-Client-Id': clientId } },
     );
     const data = parseJson(res.body);
     if (res.status >= 200 && res.status < 300 && data?.ok !== false && data?.accepted !== false) {
@@ -1288,10 +1286,10 @@ async function postInspectionTaskAction(
       `${origin}/api/v1/inspection/tasks/${encodeURIComponent(cleanId)}/${action}`,
       JSON.stringify({
         reason,
-        client_id: DEFAULT_NAV_CLIENT_ID,
         request_id: `inspection_${action}_${Date.now().toString(36)}`,
       }),
       4_500,
+      { headers: { 'X-Client-Id': DEFAULT_NAV_CLIENT_ID } },
     );
     const data = parseJson(res.body);
     if (res.status >= 200 && res.status < 300 && data?.ok !== false && data?.accepted !== false) {

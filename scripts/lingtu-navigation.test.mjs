@@ -158,8 +158,8 @@ test('previewLingtuGoal falls back to /plan when /goal_candidate lacks path and 
 
 test('task controls (pause, resume, cancel, speed-limit, stopLingtuMotionAndNav) call expected endpoints', async () => {
   const seen = [];
-  const mockTransport = async (method, url, body) => {
-    seen.push({ method, url, body: body ? JSON.parse(body) : null });
+  const mockTransport = async (method, url, body, _timeoutMs, options) => {
+    seen.push({ method, url, body: body ? JSON.parse(body) : null, headers: options?.headers ?? null });
     return { status: 200, body: JSON.stringify({ ok: true }) };
   };
 
@@ -412,8 +412,8 @@ test('multi-point inspection routes API matches LingTu web contract (list, creat
     ],
   };
 
-  const mockTransport = async (method, url, body) => {
-    seen.push({ method, url, body: body ? JSON.parse(body) : null });
+  const mockTransport = async (method, url, body, _timeoutMs, options) => {
+    seen.push({ method, url, body: body ? JSON.parse(body) : null, headers: options?.headers ?? null });
     if (method === 'GET' && url.includes('/api/v1/inspection/routes')) {
       return { status: 200, body: JSON.stringify({ ok: true, routes: [sampleRoutePayload] }) };
     }
@@ -469,6 +469,8 @@ test('multi-point inspection routes API matches LingTu web contract (list, creat
   assert.equal(saveReq.body.points.length, 2);
   assert.equal(saveReq.body.points[0].position_tolerance_m, 0.35);
   assert.equal(saveReq.body.points[0].dwell_s, 0);
+  assert.equal('tolerance' in saveReq.body.points[0], false);
+  assert.equal('dwell' in saveReq.body.points[0], false);
 
   const started = await lingtuNav.startLingtuInspectionTask(
     'http://192.168.1.25:5050',
@@ -478,7 +480,8 @@ test('multi-point inspection routes API matches LingTu web contract (list, creat
   assert.equal(started.ok, true);
   assert.equal(started.taskId, 'insp-task-1');
   const startReq = seen.find(item => item.method === 'POST' && item.url.endsWith('/api/v1/inspection/tasks'));
-  assert.equal(startReq.body.client_id, 'doso-app');
+  assert.equal(startReq.headers?.['X-Client-Id'], 'doso-app');
+  assert.equal('client_id' in startReq.body, false);
 
   const st = await lingtuNav.readLingtuInspectionStatus('http://192.168.1.25:5050', mockTransport);
   assert.ok(st);
@@ -494,6 +497,12 @@ test('multi-point inspection routes API matches LingTu web contract (list, creat
   assert.equal(resumed.ok, true);
   assert.equal(cancelled.ok, true);
   assert.equal(deleted.ok, true);
+  for (const action of ['pause', 'resume', 'cancel']) {
+    const req = seen.find(item => item.method === 'POST' && item.url.endsWith(`/insp-task-1/${action}`));
+    assert.ok(req, `expected ${action} request`);
+    assert.equal(req.headers?.['X-Client-Id'], 'doso-app');
+    assert.equal('client_id' in req.body, false);
+  }
 });
 
 test('PointCloudMapView and LingtuMapPickerModal ground-clamp picking z and retain nav controls during 2D fallback', () => {

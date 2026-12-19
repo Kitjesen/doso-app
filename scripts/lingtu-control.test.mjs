@@ -3295,3 +3295,21 @@ test('parseLingtuMapCatalogPayload extracts nested item.record.content_epoch and
   assert.equal(nested[1].name, 'map_outer_epoch');
   assert.equal(nested[1].contentEpoch, 42);
 });
+
+test('createFetchTransport adds default X-Client-Id header on writes, supports override, and omits it on GET', async () => {
+  const calls = [];
+  const transport = mod.exports.createFetchTransport(async (url, init) => {
+    calls.push({ url, method: init.method, headers: init.headers });
+    return { status: 200, headers: { get: () => null }, text: async () => '{}' };
+  });
+
+  await transport('GET', 'http://127.0.0.1:5050/api/v1/mode', null, 1000);
+  await transport('POST', 'http://127.0.0.1:5050/api/v1/inspection/tasks', '{}', 1000);
+  await transport('POST', 'http://127.0.0.1:5050/api/v1/inspection/tasks', '{}', 1000, {
+    headers: { 'X-Client-Id': 'custom-client' },
+  });
+
+  assert.equal(calls[0].headers['X-Client-Id'], undefined);
+  assert.equal(calls[1].headers['X-Client-Id'], 'doso-app');
+  assert.equal(calls[2].headers['X-Client-Id'], 'custom-client');
+});

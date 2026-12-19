@@ -72,6 +72,7 @@ export type LingtuHttpResponse = Readonly<{
 
 export type LingtuTransportOptions = Readonly<{
   signal?: AbortSignal;
+  headers?: Readonly<Record<string, string>>;
 }>;
 
 export type LingtuHttpMethod = 'GET' | 'POST' | 'PUT' | 'DELETE';
@@ -447,6 +448,15 @@ export function createFetchTransport(
     try {
       const headers: Record<string, string> = { Accept: 'application/json' };
       if (jsonBody !== null) headers['Content-Type'] = 'application/json';
+      if (options?.headers) {
+        for (const [k, v] of Object.entries(options.headers)) {
+          if (typeof v === 'string' && v.length > 0) headers[k] = v;
+        }
+      }
+      const hasClientIdHeader = Object.keys(headers).some(k => k.toLowerCase() === 'x-client-id');
+      if (method !== 'GET' && !hasClientIdHeader) {
+        headers['X-Client-Id'] = 'doso-app';
+      }
       const response = await fetchImpl(url, {
         method,
         headers,

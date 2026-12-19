@@ -238,6 +238,7 @@ export function LingtuMapPickerModal({
   const [routeDraftMode, setRouteDraftMode] = useState(false);
   const [routeDraftPoints, setRouteDraftPoints] = useState<readonly PointCloudRouteWaypoint[]>([]);
   const [routeLoopCount, setRouteLoopCount] = useState<number>(1);
+  const [routeFeedback, setRouteFeedback] = useState<string | null>(null);
   const [selectedRouteId, setSelectedRouteId] = useState<string | null>(null);
   const autoPresetAppliedRef = useRef(false);
   const loadGenRef = useRef(0);
@@ -346,6 +347,7 @@ export function LingtuMapPickerModal({
   useEffect(() => {
     setPickedPoint(null);
     setActivateError(null);
+    setRouteFeedback(null);
     setZoomLevel(1.0);
     setCameraPreset('iso');
     setResetToken(t => t + 1);
@@ -699,6 +701,7 @@ export function LingtuMapPickerModal({
 
   const handleSaveInspectionDraft = useCallback(async (andStart: boolean) => {
     if (!navController || routeDraftPoints.length < 2) return;
+    setRouteFeedback(null);
     const nextIdx = navController.inspectionRoutes.length + 1;
     const name = `路线 ${nextIdx}`;
     const epoch = selectedEntry?.contentEpoch ?? heroCloud?.contentEpoch ?? heroMinimap?.contentEpoch ?? null;
@@ -709,9 +712,14 @@ export function LingtuMapPickerModal({
         loopCount: routeLoopCount,
         mapContentEpoch: epoch,
       });
-      if (ack.ok && mountedRef.current) {
-        setRouteDraftMode(false);
-        setRouteDraftPoints([]);
+      if (mountedRef.current) {
+        if (ack.ok) {
+          setRouteFeedback(null);
+          setRouteDraftMode(false);
+          setRouteDraftPoints([]);
+        } else {
+          setRouteFeedback(ack.message);
+        }
       }
     } else {
       const ack = await navController.saveInspectionRoute({
@@ -720,10 +728,15 @@ export function LingtuMapPickerModal({
         loopCount: routeLoopCount,
         mapContentEpoch: epoch,
       });
-      if (ack.ok && mountedRef.current) {
-        setRouteDraftMode(false);
-        setRouteDraftPoints([]);
-        if (ack.route) setSelectedRouteId(ack.route.id);
+      if (mountedRef.current) {
+        if (ack.ok) {
+          setRouteFeedback(null);
+          setRouteDraftMode(false);
+          setRouteDraftPoints([]);
+          if (ack.route) setSelectedRouteId(ack.route.id);
+        } else {
+          setRouteFeedback(ack.message);
+        }
       }
     }
   }, [heroCloud?.contentEpoch, heroMinimap?.contentEpoch, navController, routeDraftPoints, routeLoopCount, selectedEntry?.contentEpoch]);
@@ -1251,6 +1264,11 @@ export function LingtuMapPickerModal({
                   <Text numberOfLines={1} style={styles.navBarSub}>
                     {routeDraftPoints.length < 2 ? '至少轻点 2 个航点后可出发' : '点击保存后即可反复调用'}
                   </Text>
+                  {routeFeedback ? (
+                    <Text numberOfLines={2} style={styles.activateErrorText} testID="lingtu-nav-route-error">
+                      {routeFeedback}
+                    </Text>
+                  ) : null}
                 </View>
                 <View style={styles.navBarBtns}>
                   <View style={styles.speedPillRow}>
@@ -1348,6 +1366,7 @@ export function LingtuMapPickerModal({
                     setDrawerOpen(false);
                     setRouteDraftPoints([]);
                     setRouteLoopCount(1);
+                    setRouteFeedback(null);
                     setRouteDraftMode(true);
                   }}
                   style={({ pressed }) => [styles.poiSaveBtn, pressed && styles.pressed]}
@@ -1356,6 +1375,11 @@ export function LingtuMapPickerModal({
                   <Text style={styles.poiSaveBtnText}>+ 新建路线</Text>
                 </Pressable>
               </View>
+              {routeFeedback ? (
+                <Text numberOfLines={2} style={styles.activateErrorText} testID="lingtu-nav-route-error">
+                  {routeFeedback}
+                </Text>
+              ) : null}
               {navController.inspectionRoutes.length === 0 ? (
                 <Text style={styles.poiEmptyText}>暂无路线，点击「+ 新建路线」在地图选多个航点</Text>
               ) : (
@@ -1385,7 +1409,10 @@ export function LingtuMapPickerModal({
                           onPress={() => {
                             setSelectedRouteId(route.id);
                             setDrawerOpen(false);
-                            void navController.startInspectionRoute(route);
+                            setRouteFeedback(null);
+                            void navController.startInspectionRoute(route).then(ack => {
+                              if (mountedRef.current) setRouteFeedback(ack.ok ? null : ack.message);
+                            });
                           }}
                           style={({ pressed }) => [styles.routeStartBtn, pressed && styles.pressed]}
                           testID={`lingtu-nav-route-go-${route.id}`}
