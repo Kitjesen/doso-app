@@ -191,6 +191,16 @@ export function useLingtuNavigation({
   const previewSeqRef = useRef(0);
   const previewAbortRef = useRef<AbortController | null>(null);
   const sessionKeyRef = useRef('');
+  const dismissedTaskIdsRef = useRef<Set<string>>(new Set());
+
+  const applyInspectionStatus = useCallback((st: LingtuInspectionStatus | null) => {
+    if (!st) return;
+    if (st.taskId && dismissedTaskIdsRef.current.has(st.taskId)) {
+      setInspectionStatus({ ...st, state: 'cancelled', active: false, paused: false });
+      return;
+    }
+    setInspectionStatus(st);
+  }, []);
 
   const targetMapForAssets = (selectedMapName ?? activeMapName ?? '').trim() || null;
 
@@ -218,6 +228,7 @@ export function useLingtuNavigation({
       setPois([]);
       setInspectionRoutes([]);
       setInspectionStatus(null);
+      dismissedTaskIdsRef.current.clear();
       setNavError(null);
     }
   }, [available, origin]);
@@ -237,7 +248,7 @@ export function useLingtuNavigation({
       if (cancelled || !mountedRef.current) return;
       if (status) setNavStatus(status);
       if (path) setActivePath(path);
-      if (inspStatus) setInspectionStatus(inspStatus);
+      if (inspStatus) applyInspectionStatus(inspStatus);
     };
     void poll();
     const timer = setInterval(() => {
@@ -247,7 +258,7 @@ export function useLingtuNavigation({
       cancelled = true;
       clearInterval(timer);
     };
-  }, [appActive, available, mapOpen, mode, origin, transport]);
+  }, [appActive, applyInspectionStatus, available, mapOpen, mode, origin, transport]);
 
   // Poll teleop_avoid / local avoidance snapshot when avoid or nav is active.
   useEffect(() => {
@@ -561,15 +572,16 @@ export function useLingtuNavigation({
       if (mountedRef.current) {
         onNoticeRef.current?.(ack.message);
         if (ack.ok) {
+          if (ack.taskId) dismissedTaskIdsRef.current.delete(ack.taskId);
           const st = await readLingtuInspectionStatus(origin, transport);
-          if (st && mountedRef.current) setInspectionStatus(st);
+          if (st && mountedRef.current) applyInspectionStatus(st);
         }
       }
       return ack;
     } finally {
       if (mountedRef.current) setBusy(false);
     }
-  }, [available, estopActive, origin, targetMapForAssets, transport]);
+  }, [applyInspectionStatus, available, estopActive, origin, targetMapForAssets, transport]);
 
   const saveAndStartInspectionRoute = useCallback(async (input: {
     name: string;
@@ -602,12 +614,12 @@ export function useLingtuNavigation({
       if (mountedRef.current) {
         onNoticeRef.current?.(ack.message);
         const st = await readLingtuInspectionStatus(origin, transport);
-        if (st && mountedRef.current) setInspectionStatus(st);
+        if (st && mountedRef.current) applyInspectionStatus(st);
       }
     } finally {
       if (mountedRef.current) setBusy(false);
     }
-  }, [available, inspectionStatus?.taskId, origin, transport]);
+  }, [applyInspectionStatus, available, inspectionStatus?.taskId, origin, transport]);
 
   const resumeInspection = useCallback(async () => {
     if (!available || !origin) return;
@@ -617,28 +629,33 @@ export function useLingtuNavigation({
       if (mountedRef.current) {
         onNoticeRef.current?.(ack.message);
         const st = await readLingtuInspectionStatus(origin, transport);
-        if (st && mountedRef.current) setInspectionStatus(st);
+        if (st && mountedRef.current) applyInspectionStatus(st);
       }
     } finally {
       if (mountedRef.current) setBusy(false);
     }
-  }, [available, inspectionStatus?.taskId, origin, transport]);
+  }, [applyInspectionStatus, available, inspectionStatus?.taskId, origin, transport]);
 
   const cancelInspection = useCallback(async (reason = 'operator_cancel') => {
     if (!available || !origin) return;
+    const targetTaskId = inspectionStatus?.taskId ?? null;
     setBusy(true);
     try {
-      const ack = await cancelLingtuInspectionTask(origin, inspectionStatus?.taskId, reason, transport);
+      const ack = await cancelLingtuInspectionTask(origin, targetTaskId, reason, transport);
       await releaseLingtuLease(origin, DEFAULT_NAV_CLIENT_ID, transport);
       if (mountedRef.current) {
+        if (ack.ok) {
+          if (targetTaskId) dismissedTaskIdsRef.current.add(targetTaskId);
+          setInspectionStatus(prev => (prev ? { ...prev, state: 'cancelled', active: false, paused: false } : null));
+        }
         onNoticeRef.current?.(ack.message);
         const st = await readLingtuInspectionStatus(origin, transport);
-        if (st && mountedRef.current) setInspectionStatus(st);
+        if (st && mountedRef.current) applyInspectionStatus(st);
       }
     } finally {
       if (mountedRef.current) setBusy(false);
     }
-  }, [available, inspectionStatus?.taskId, origin, transport]);
+  }, [applyInspectionStatus, available, inspectionStatus?.taskId, origin, transport]);
 
   const emergencyStopNav = useCallback(async (reason = 'operator estop') => {
     if (!origin) return;

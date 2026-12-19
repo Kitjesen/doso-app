@@ -561,3 +561,37 @@ test('inspection wait hints surface settling/driver reasons in Chinese', () => {
   assert.match(modalSrc, /function formatInspectionWaitHint\(/);
   assert.match(modalSrc, /testID="lingtu-nav-route-wait-hint"/);
 });
+
+test('completed stale validating inspection status resolves inactive, cancel unlocks on 409 inspection_not_active, and UI clamps point display', async () => {
+  const modalSrc = readFileSync(resolve(rootDir, 'src/components/LingtuMapPickerModal.tsx'), 'utf8');
+  const hookSrc = readFileSync(resolve(rootDir, 'src/features/control/useLingtuNavigation.ts'), 'utf8');
+
+  const done = lingtuNav.parseLingtuInspectionStatus({
+    status: {
+      state: 'validating',
+      point_index: 5,
+      point_count: 5,
+      loop_index: 1,
+      reason: 'route_complete',
+      task_id: 'insp-task-b460ec9dd768',
+    },
+  });
+  assert.ok(done);
+  assert.equal(done.active, false);
+  assert.equal(done.state, 'succeeded');
+
+  const cancelAck = await lingtuNav.cancelLingtuInspectionTask(
+    'http://127.0.0.1:5050',
+    'insp-task-b460ec9dd768',
+    'operator_cancel',
+    async () => ({
+      status: 409,
+      body: JSON.stringify({ code: 'inspection_task_rejected', detail: 'inspection_not_active' }),
+    }),
+  );
+  assert.equal(cancelAck.ok, true);
+  assert.equal(cancelAck.message, '当前任务已结束');
+
+  assert.match(modalSrc, /Math\.min\(navController\.inspectionStatus\.pointIndex \+ 1,\s*navController\.inspectionStatus\.pointCount\)/);
+  assert.match(hookSrc, /dismissedTaskIdsRef/);
+});

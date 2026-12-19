@@ -1238,7 +1238,7 @@ export function LingtuMapPickerModal({
                   </Text>
                   <Text numberOfLines={1} style={styles.navBarSub}>
                     {navController.inspectionStatus && navController.inspectionStatus.pointCount > 0
-                      ? `第 ${navController.inspectionStatus.pointIndex + 1}/${navController.inspectionStatus.pointCount} 点 · ${previewedRoute && isInfiniteLoopCount(previewedRoute.loopCount) ? `循环第 ${navController.inspectionStatus.loopIndex + 1} 圈` : `第 ${navController.inspectionStatus.loopIndex + 1} 圈`}`
+                      ? `第 ${Math.min(navController.inspectionStatus.pointIndex + 1, navController.inspectionStatus.pointCount)}/${navController.inspectionStatus.pointCount} 点 · ${previewedRoute && isInfiniteLoopCount(previewedRoute.loopCount) ? `循环第 ${navController.inspectionStatus.loopIndex + 1} 圈` : `第 ${navController.inspectionStatus.loopIndex + 1} 圈`}`
                       : '自主导航执行中'}
                   </Text>
                   {(() => {

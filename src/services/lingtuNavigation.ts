@@ -386,6 +386,7 @@ export function formatNavStatusReason(reason: string | null | undefined): string
   if (low.includes('loop_count_zero')) return '循环圈数无效';
   if (low.includes('control_mode_not_autonomy')) return '请先切换到导航模式';
   if (low.includes('leg_failed')) return '该段路径执行失败';
+  if (low.includes('inspection_not_active') || low.includes('inspection_task_not_found')) return '当前任务已结束';
   if (low.includes('operator_joystick')) return '摇杆介入，已切换手动接管';
   return clean;
 }
@@ -1083,7 +1084,27 @@ export function parseLingtuInspectionStatus(payload: unknown): LingtuInspectionS
   const obj = asRecord(payload);
   if (!obj) return null;
   const st = asRecord(obj.status) ?? obj;
-  const state = (nonEmptyString(st.state) ?? 'idle').toLowerCase();
+  const rawState = (nonEmptyString(st.state) ?? 'idle').toLowerCase();
+  const pointIndex = Math.max(0, Math.round(finiteNumber(st.point_index) ?? 0));
+  const pointCount = Math.max(0, Math.round(finiteNumber(st.point_count) ?? 0));
+  const reason = nonEmptyString(st.reason);
+  const reasonLow = (reason ?? '').toLowerCase();
+  const isCompletedReason = reasonLow === 'route_complete';
+  const isTerminatedReason =
+    isCompletedReason
+    || reasonLow === 'operator_cancel'
+    || reasonLow === 'cancelled_after_restart'
+    || reasonLow === 'route_stop_requested'
+    || reasonLow === 'navigation_failed'
+    || reasonLow === 'active_map_changed'
+    || reasonLow === 'route_map_content_epoch_mismatch'
+    || reasonLow === 'settling_timeout';
+  const completedBeyondEnd = rawState === 'validating' && pointCount > 0 && pointIndex >= pointCount;
+  const state = isCompletedReason || completedBeyondEnd
+    ? 'succeeded'
+    : isTerminatedReason && (rawState === 'validating' || rawState === 'navigating' || rawState === 'paused')
+      ? (reasonLow.includes('cancel') || reasonLow.includes('stop') ? 'cancelled' : 'failed')
+      : rawState;
   const active = !['', 'idle', 'completed', 'succeeded', 'cancelled', 'failed', 'error'].includes(state);
   const paused = state === 'paused';
   return {
@@ -1093,10 +1114,10 @@ export function parseLingtuInspectionStatus(payload: unknown): LingtuInspectionS
     taskId: nonEmptyString(st.task_id),
     routeId: nonEmptyString(st.route_id),
     mapId: nonEmptyString(st.map_id),
-    pointIndex: Math.max(0, Math.round(finiteNumber(st.point_index) ?? 0)),
-    pointCount: Math.max(0, Math.round(finiteNumber(st.point_count) ?? 0)),
+    pointIndex,
+    pointCount,
     loopIndex: Math.max(0, Math.round(finiteNumber(st.loop_index) ?? 0)),
-    reason: nonEmptyString(st.reason),
+    reason,
   };
 }
 
@@ -1301,7 +1322,19 @@ async function postInspectionTaskAction(
     if (res.status >= 200 && res.status < 300 && data?.ok !== false && data?.accepted !== false) {
       return { ok: true, message: successMsg, taskId: cleanId };
     }
-    return { ok: false, message: formatNavStatusReason(extractErrorDetail(data)) };
+    const detail = extractErrorDetail(data);
+    const detailLow = (detail ?? '').toLowerCase();
+    if (
+      action === 'cancel'
+      && (
+        res.status === 404
+        || detailLow.includes('inspection_not_active')
+        || detailLow.includes('inspection_task_not_found')
+      )
+    ) {
+      return { ok: true, message: '当前任务已结束', taskId: cleanId };
+    }
+    return { ok: false, message: formatNavStatusReason(detail) };
   } catch (error) {
     return { ok: false, message: error instanceof Error ? error.message : failMsg };
   }
