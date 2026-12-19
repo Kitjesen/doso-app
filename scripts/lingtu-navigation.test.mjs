@@ -467,7 +467,7 @@ test('multi-point inspection routes API matches LingTu web contract (list, creat
   assert.equal(saveReq.body.loop_count, 2);
   assert.equal(saveReq.body.failure_policy, 'stop');
   assert.equal(saveReq.body.points.length, 2);
-  assert.equal(saveReq.body.points[0].position_tolerance_m, 0.35);
+  assert.equal(saveReq.body.points[0].position_tolerance_m, 0.5);
   assert.equal(saveReq.body.points[0].dwell_s, 0);
   assert.equal('tolerance' in saveReq.body.points[0], false);
   assert.equal('dwell' in saveReq.body.points[0], false);
@@ -537,4 +537,27 @@ test('setRobotPose only re-emits PICK in measure mode, routes dedupe nearby poin
     lingtuNav.formatNavStatusReason('route_map_content_epoch_mismatch'),
     '地图已更新，请重新保存路线',
   );
+});
+
+test('LingtuMapPickerModal supports 1/2/infinite loop options and labels infinite loop routes', () => {
+  const modalSrc = readFileSync(resolve(rootDir, 'src/components/LingtuMapPickerModal.tsx'), 'utf8');
+
+  assert.match(modalSrc, /const ROUTE_INFINITE_LOOP_COUNT = 999;/);
+  assert.match(modalSrc, /const ROUTE_LOOP_OPTIONS = \[1, 2, ROUTE_INFINITE_LOOP_COUNT\] as const;/);
+  assert.match(modalSrc, /function isInfiniteLoopCount\(count: number\): boolean[\s\S]*count <= 0 \|\| count >= ROUTE_INFINITE_LOOP_COUNT/);
+  assert.match(modalSrc, /function formatRouteLoopLabel\(count: number\): string[\s\S]*return isInfiniteLoopCount\(count\) \? '循环' : `\$\{count\}圈`;/);
+  assert.match(modalSrc, /formatRouteLoopLabel\(cnt\)/);
+  assert.match(modalSrc, /isInfiniteLoopCount\(route\.loopCount\) \? '循环' : `\$\{route\.loopCount\} 圈`/);
+  assert.match(modalSrc, /isInfiniteLoopCount\(previewedRoute\.loopCount\) \? `循环第 \$\{/);
+});
+
+test('inspection wait hints surface settling/driver reasons in Chinese', () => {
+  const modalSrc = readFileSync(resolve(rootDir, 'src/components/LingtuMapPickerModal.tsx'), 'utf8');
+
+  assert.equal(lingtuNav.formatNavStatusReason('body_still_moving'), '已到点，等待机身停稳');
+  assert.equal(lingtuNav.formatNavStatusReason('driver_not_ready'), '底盘驱动未就绪');
+  assert.equal(lingtuNav.formatNavStatusReason('settling_timeout'), '等待停稳超时');
+  assert.equal(lingtuNav.formatNavStatusReason('loop_count_zero'), '循环圈数无效');
+  assert.match(modalSrc, /function formatInspectionWaitHint\(/);
+  assert.match(modalSrc, /testID="lingtu-nav-route-wait-hint"/);
 });

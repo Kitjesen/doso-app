@@ -380,6 +380,12 @@ export function formatNavStatusReason(reason: string | null | undefined): string
   if (low.includes('localization') || low.includes('relocal')) return '定位未就绪，请先重定位';
   if (low.includes('content_epoch_mismatch')) return '地图已更新，请重新保存路线';
   if (low.includes('lease')) return '控制权被占用或租约已失效';
+  if (low.includes('settling_timeout')) return '等待停稳超时';
+  if (low.includes('body_still_moving') || low.includes('point_reached_settling') || low === 'settling') return '已到点，等待机身停稳';
+  if (low.includes('driver_not_ready')) return '底盘驱动未就绪';
+  if (low.includes('loop_count_zero')) return '循环圈数无效';
+  if (low.includes('control_mode_not_autonomy')) return '请先切换到导航模式';
+  if (low.includes('leg_failed')) return '该段路径执行失败';
   if (low.includes('operator_joystick')) return '摇杆介入，已切换手动接管';
   return clean;
 }
@@ -1151,7 +1157,7 @@ export async function saveLingtuInspectionRoute(
     failure_policy: 'stop',
     max_retries: 0,
     points: input.points.map((pt, idx) => {
-      const tol = finiteNumber(pt.tolerance) ?? 0.35;
+      const tol = finiteNumber(pt.tolerance) ?? 0.5;
       const dwell = finiteNumber(pt.dwell) ?? 0;
       return {
         id: `point-${idx + 1}`,

@@ -102,7 +102,39 @@ export type LingtuMapPickerModalProps = Readonly<{
 
 type NavOverlayTab = 'navigate' | 'routes' | 'relocalize' | 'pois';
 
-const ROUTE_LOOP_OPTIONS = [1, 2, 3] as const;
+const ROUTE_INFINITE_LOOP_COUNT = 999;
+const ROUTE_LOOP_OPTIONS = [1, 2, ROUTE_INFINITE_LOOP_COUNT] as const;
+
+function isInfiniteLoopCount(count: number): boolean {
+  return count <= 0 || count >= ROUTE_INFINITE_LOOP_COUNT;
+}
+
+function formatRouteLoopLabel(count: number): string {
+  return isInfiniteLoopCount(count) ? '循环' : `${count}圈`;
+}
+
+function formatInspectionWaitHint(
+  state: string | null | undefined,
+  reason: string | null | undefined,
+  goalBlockedReason: string | null | undefined,
+): string | null {
+  const st = (state ?? '').trim().toLowerCase();
+  const r = (reason ?? '').trim().toLowerCase();
+  const gb = (goalBlockedReason ?? '').trim().toLowerCase();
+  if (r.includes('settling_timeout')) return '等待停稳超时';
+  if (st === 'settling' || r.includes('body_still_moving') || r.includes('point_reached_settling')) {
+    return '已到点，等待机身停稳';
+  }
+  if (r.includes('driver_not_ready') || gb.includes('driver_not_ready')) {
+    return '底盘驱动未就绪';
+  }
+  if (st === 'recovering') return '路径恢复中';
+  if (st === 'waiting_next_loop') return '准备进入下一圈';
+  if (r.includes('leg_failed') || r.includes('navigation_failed') || r.includes('unreachable') || r.includes('no_path')) {
+    return '该段路径受阻';
+  }
+  return null;
+}
 
 const SPEED_PRESET_ITEMS: readonly Readonly<{ key: LingtuNavSpeedPreset; label: string }>[] = [
   { key: 'slow', label: '慢速' },
@@ -1206,9 +1238,21 @@ export function LingtuMapPickerModal({
                   </Text>
                   <Text numberOfLines={1} style={styles.navBarSub}>
                     {navController.inspectionStatus && navController.inspectionStatus.pointCount > 0
-                      ? `第 ${navController.inspectionStatus.pointIndex + 1}/${navController.inspectionStatus.pointCount} 点 · 第 ${navController.inspectionStatus.loopIndex + 1} 圈`
+                      ? `第 ${navController.inspectionStatus.pointIndex + 1}/${navController.inspectionStatus.pointCount} 点 · ${previewedRoute && isInfiniteLoopCount(previewedRoute.loopCount) ? `循环第 ${navController.inspectionStatus.loopIndex + 1} 圈` : `第 ${navController.inspectionStatus.loopIndex + 1} 圈`}`
                       : '自主导航执行中'}
                   </Text>
+                  {(() => {
+                    const waitHint = formatInspectionWaitHint(
+                      navController.inspectionStatus?.state,
+                      navController.inspectionStatus?.reason,
+                      navController.navStatus?.goalBlockedReason,
+                    );
+                    return waitHint ? (
+                      <Text numberOfLines={1} style={styles.activateErrorText} testID="lingtu-nav-route-wait-hint">
+                        {waitHint}
+                      </Text>
+                    ) : null;
+                  })()}
                 </View>
                 <View style={styles.navBarBtns}>
                   {navController.inspectionStatus?.paused ? (
@@ -1283,7 +1327,7 @@ export function LingtuMapPickerModal({
                           testID={`lingtu-nav-route-loop-${cnt}`}
                         >
                           <Text style={[styles.speedPillText, active && styles.speedPillTextActive]}>
-                            {`${cnt}圈`}
+                            {formatRouteLoopLabel(cnt)}
                           </Text>
                         </Pressable>
                       );
@@ -1400,7 +1444,7 @@ export function LingtuMapPickerModal({
                         >
                           <Text numberOfLines={1} style={styles.poiName}>{route.name}</Text>
                           <Text numberOfLines={1} style={styles.poiCoords}>
-                            {`${route.points.length} 个航点 · ${route.loopCount} 圈`}
+                            {`${route.points.length} 个航点 · ${isInfiniteLoopCount(route.loopCount) ? '循环' : `${route.loopCount} 圈`}`}
                           </Text>
                         </Pressable>
                         <Pressable
