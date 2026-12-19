@@ -467,6 +467,8 @@ test('multi-point inspection routes API matches LingTu web contract (list, creat
   assert.equal(saveReq.body.loop_count, 2);
   assert.equal(saveReq.body.failure_policy, 'stop');
   assert.equal(saveReq.body.points.length, 2);
+  assert.equal(saveReq.body.points[0].position_tolerance_m, 0.35);
+  assert.equal(saveReq.body.points[0].dwell_s, 0);
 
   const started = await lingtuNav.startLingtuInspectionTask(
     'http://192.168.1.25:5050',
@@ -475,6 +477,8 @@ test('multi-point inspection routes API matches LingTu web contract (list, creat
   );
   assert.equal(started.ok, true);
   assert.equal(started.taskId, 'insp-task-1');
+  const startReq = seen.find(item => item.method === 'POST' && item.url.endsWith('/api/v1/inspection/tasks'));
+  assert.equal(startReq.body.client_id, 'doso-app');
 
   const st = await lingtuNav.readLingtuInspectionStatus('http://192.168.1.25:5050', mockTransport);
   assert.ok(st);
@@ -502,4 +506,26 @@ test('PointCloudMapView and LingtuMapPickerModal ground-clamp picking z and reta
   assert.match(modalSrc, /z: navGroundZ/);
   assert.match(modalSrc, /\{navInteractive \? \(/);
   assert.match(modalSrc, /\{navInteractive && navController \? \(/);
+});
+
+test('setRobotPose only re-emits PICK in measure mode, routes dedupe nearby points, and epoch mismatch is localized', () => {
+  const mapViewSrc = readFileSync(resolve(rootDir, 'src/components/PointCloudMapView.tsx'), 'utf8');
+  const modalSrc = readFileSync(resolve(rootDir, 'src/components/LingtuMapPickerModal.tsx'), 'utf8');
+
+  assert.match(
+    mapViewSrc,
+    /setRobotPose:\s*function\(robot\)\s*\{[\s\S]*state\.picked\s*&&\s*state\.interactionMode\s*===\s*'measure'/,
+  );
+  assert.match(
+    modalSrc,
+    /Math\.hypot\(picked\.x\s*-\s*last\.x,\s*picked\.y\s*-\s*last\.y\)\s*<\s*0\.15/,
+  );
+  assert.match(
+    modalSrc,
+    /selectedEntry\?\.contentEpoch\s*\?\?\s*heroCloud\?\.contentEpoch\s*\?\?\s*heroMinimap\?\.contentEpoch\s*\?\?\s*null/,
+  );
+  assert.equal(
+    lingtuNav.formatNavStatusReason('route_map_content_epoch_mismatch'),
+    '地图已更新，请重新保存路线',
+  );
 });

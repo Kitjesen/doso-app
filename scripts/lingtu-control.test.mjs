@@ -3270,3 +3270,28 @@ test('parseLingtuLocalizationPayload applies valid map_odom_tf for odom poses an
   assert.equal(invalidTf.y, -0.5);
   assert.equal(invalidTf.yaw, -0.3);
 });
+
+test('parseLingtuMapCatalogPayload extracts nested item.record.content_epoch and prefers outer content_epoch', () => {
+  const nested = mod.exports.parseLingtuMapCatalogPayload({
+    active: 'map_1219_1432',
+    maps: [
+      {
+        name: 'map_1219_1432',
+        is_active: true,
+        can_activate: true,
+        has_pcd: true,
+        record: { content_epoch: 1797662110721 },
+      },
+      {
+        name: 'map_outer_epoch',
+        content_epoch: 42,
+        record: { content_epoch: 999 },
+      },
+    ],
+  });
+  assert.equal(nested.length, 2);
+  assert.equal(nested[0].name, 'map_1219_1432');
+  assert.equal(nested[0].contentEpoch, 1797662110721);
+  assert.equal(nested[1].name, 'map_outer_epoch');
+  assert.equal(nested[1].contentEpoch, 42);
+});

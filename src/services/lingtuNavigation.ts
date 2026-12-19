@@ -378,6 +378,7 @@ export function formatNavStatusReason(reason: string | null | undefined): string
   if (low === 'no_control_authority') return '尚未获取导航控制租约';
   if (low.includes('unreachable') || low.includes('no_path') || low.includes('blocked')) return '目标点不可达或路径被障碍物阻挡';
   if (low.includes('localization') || low.includes('relocal')) return '定位未就绪，请先重定位';
+  if (low.includes('content_epoch_mismatch')) return '地图已更新，请重新保存路线';
   if (low.includes('lease')) return '控制权被占用或租约已失效';
   if (low.includes('operator_joystick')) return '摇杆介入，已切换手动接管';
   return clean;
@@ -1149,17 +1150,23 @@ export async function saveLingtuInspectionRoute(
     loop_count: Math.max(1, Math.round(input.loopCount ?? 1)),
     failure_policy: 'stop',
     max_retries: 0,
-    points: input.points.map((pt, idx) => ({
-      id: `point-${idx + 1}`,
-      x: pt.x,
-      y: pt.y,
-      z: finiteNumber(pt.z) ?? 0,
-      yaw: typeof pt.yaw === 'number' && Number.isFinite(pt.yaw) ? pt.yaw : null,
-      tolerance: finiteNumber(pt.tolerance) ?? 0.35,
-      dwell: finiteNumber(pt.dwell) ?? 0,
-      action: '',
-      enabled: true,
-    })),
+    points: input.points.map((pt, idx) => {
+      const tol = finiteNumber(pt.tolerance) ?? 0.35;
+      const dwell = finiteNumber(pt.dwell) ?? 0;
+      return {
+        id: `point-${idx + 1}`,
+        x: pt.x,
+        y: pt.y,
+        z: finiteNumber(pt.z) ?? 0,
+        yaw: typeof pt.yaw === 'number' && Number.isFinite(pt.yaw) ? pt.yaw : null,
+        tolerance: tol,
+        position_tolerance_m: tol,
+        dwell,
+        dwell_s: dwell,
+        action: '',
+        enabled: true,
+      };
+    }),
   };
 
   try {
@@ -1227,6 +1234,7 @@ export async function startLingtuInspectionTask(
         route_id: cleanRoute,
         map_id: cleanMap,
         revision: Math.max(1, Math.round(params.revision ?? 1)),
+        client_id: clientId,
         request_id: `inspection_start_${Date.now().toString(36)}`,
       }),
       6_000,
@@ -1280,6 +1288,7 @@ async function postInspectionTaskAction(
       `${origin}/api/v1/inspection/tasks/${encodeURIComponent(cleanId)}/${action}`,
       JSON.stringify({
         reason,
+        client_id: DEFAULT_NAV_CLIENT_ID,
         request_id: `inspection_${action}_${Date.now().toString(36)}`,
       }),
       4_500,

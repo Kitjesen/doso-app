@@ -604,16 +604,22 @@ export function LingtuMapPickerModal({
     }
     if (navTab === 'routes' && routeDraftMode && picked) {
       setDrawerOpen(false);
-      setRouteDraftPoints(prev => [
-        ...prev,
-        {
-          id: `wp-${Date.now().toString(36)}-${prev.length + 1}`,
-          x: picked.x,
-          y: picked.y,
-          z: navGroundZ,
-          label: String(prev.length + 1),
-        },
-      ]);
+      setRouteDraftPoints(prev => {
+        const last = prev[prev.length - 1];
+        if (last && Math.hypot(picked.x - last.x, picked.y - last.y) < 0.15) {
+          return prev;
+        }
+        return [
+          ...prev,
+          {
+            id: `wp-${Date.now().toString(36)}-${prev.length + 1}`,
+            x: picked.x,
+            y: picked.y,
+            z: navGroundZ,
+            label: String(prev.length + 1),
+          },
+        ];
+      });
     }
   }, [navController, navGroundZ, navInteractive, navTab, routeDraftMode]);
 
@@ -695,7 +701,7 @@ export function LingtuMapPickerModal({
     if (!navController || routeDraftPoints.length < 2) return;
     const nextIdx = navController.inspectionRoutes.length + 1;
     const name = `路线 ${nextIdx}`;
-    const epoch = selectedEntry?.contentEpoch ?? null;
+    const epoch = selectedEntry?.contentEpoch ?? heroCloud?.contentEpoch ?? heroMinimap?.contentEpoch ?? null;
     if (andStart) {
       const ack = await navController.saveAndStartInspectionRoute({
         name,
@@ -720,7 +726,7 @@ export function LingtuMapPickerModal({
         if (ack.route) setSelectedRouteId(ack.route.id);
       }
     }
-  }, [navController, routeDraftPoints, routeLoopCount, selectedEntry?.contentEpoch]);
+  }, [heroCloud?.contentEpoch, heroMinimap?.contentEpoch, navController, routeDraftPoints, routeLoopCount, selectedEntry?.contentEpoch]);
 
   const handleSaveCurrentPoi = useCallback(() => {
     if (!navController || !robotPose) return;

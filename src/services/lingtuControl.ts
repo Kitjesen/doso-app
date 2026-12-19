@@ -520,7 +520,8 @@ export function parseLingtuMapCatalogPayload(payload: unknown): readonly LingtuS
     const name = typeof record?.name === 'string' ? record.name.trim() : '';
     if (!name || seen.has(name)) continue;
     seen.add(name);
-    const rawEpoch = finiteNumber(record?.content_epoch);
+    const nestedRecord = asRecord(record?.record);
+    const rawEpoch = finiteNumber(record?.content_epoch) ?? finiteNumber(nestedRecord?.content_epoch);
     const contentEpoch = rawEpoch !== null && Number.isInteger(rawEpoch) && rawEpoch > 0 ? rawEpoch : null;
     const rawSize = finiteNumber(record?.size_mb);
     const rawPatch = finiteNumber(record?.patch_count);

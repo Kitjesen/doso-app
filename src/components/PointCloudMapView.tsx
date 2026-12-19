@@ -1880,7 +1880,7 @@ function buildPointCloudViewerHtml(bgHex = '#000000'): string {
       state.scene.robot = robot || null;
       if (hasGl) uploadOverlaysGl();
       markDirty();
-      if (state.picked && window.ReactNativeWebView && window.ReactNativeWebView.postMessage) {
+      if (state.picked && state.interactionMode === 'measure' && window.ReactNativeWebView && window.ReactNativeWebView.postMessage) {
         window.ReactNativeWebView.postMessage(JSON.stringify({
           type: 'PICK',
           x: Number((state.picked.x + state.scene.cx).toFixed(2)),
