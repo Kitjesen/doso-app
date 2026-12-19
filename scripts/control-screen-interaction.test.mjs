@@ -5876,9 +5876,10 @@ test('HUD hides misleading avoid toggle, shows control_state badge/cue, and maps
   assert.equal(lingtuOverlay.props.children?.props?.controller?.state?.mode, 'teleop_avoid');
   assert.equal(typeof lingtuOverlay.props.children?.props?.controller?.toggleAvoid, 'function');
 
-  // Concise control badge and unlock cue render cleanly.
-  assert.ok(screen.find('control-hud-lingtu-owner'));
-  assert.match(screen.copy, /遥控避障/);
+  // Routine control-owner badges stay hidden; actionable unlock cue remains visible.
+  assert.equal(screen.find('control-hud-lingtu-owner'), undefined);
+  assert.equal(screen.find('control-hud-owner-badge'), undefined);
+  assert.doesNotMatch(screen.copy, /遥控器控权中|遥控直控|手机手控|网页手控|其他设备控权中/);
   assert.ok(screen.find('control-hud-lingtu-cue'));
   assert.match(screen.copy, /摇杆回中解锁/);
 
@@ -9851,4 +9852,10 @@ test('P1-05 / P2-01: PointCloudMapView supports top-view single-finger pan, Z-sl
   assert.match(scriptBody, /ov\.glassWalls/, 'nav overlay must render glassWalls');
   assert.match(scriptBody, /ov\.liveScan/, 'nav overlay must render liveScanPoints');
   assert.match(scriptBody, /67/, 'mini viewportMode must enforce ~15Hz frame throttle');
+});
+
+test('P2-01: ControlScreen blocks empty Clear-All when any device joint carries an active hardware fault bit', () => {
+  const screenSrc = readFileSync(new URL('../src/screens/ControlScreen.tsx', import.meta.url), 'utf8');
+  assert.match(screenSrc, /const hasActiveHardwareJointFault = Boolean\(runtimeState\?\.joints\?\.some/);
+  assert.match(screenSrc, /&& !hasActiveUnencodableJointFault\s*&& !hasActiveHardwareJointFault;/);
 });

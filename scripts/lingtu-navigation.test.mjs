@@ -534,9 +534,9 @@ test('PointCloudMapView and LingtuMapPickerModal ground-clamp picking z and reta
   const mapViewSrc = readFileSync(resolve(rootDir, 'src/components/PointCloudMapView.tsx'), 'utf8');
   const modalSrc = readFileSync(resolve(rootDir, 'src/components/LingtuMapPickerModal.tsx'), 'utf8');
 
-  assert.match(mapViewSrc, /if \(state\.interactionMode === 'navigate'\) \{[\s\S]*intersectPlaneZ\(clientX, clientY, 0\)/);
-  assert.match(mapViewSrc, /if \(state\.interactionMode === 'relocalize'[\s\S]*intersectPlaneZ\(e\.clientX, e\.clientY, 0\)/);
-  assert.match(mapViewSrc, /isElevatedSlice[\s\S]*intersectPlaneZ\(clientX, clientY, planeZ\)/);
+  assert.match(mapViewSrc, /function resolvePickPlaneZ\(\)/);
+  assert.match(mapViewSrc, /if \(state\.interactionMode === 'navigate'\) \{[\s\S]*resolvePickPlaneZ\(\)[\s\S]*intersectPlaneZ\(clientX, clientY, planeZ\)/);
+  assert.match(mapViewSrc, /if \(state\.interactionMode === 'relocalize'[\s\S]*resolvePickPlaneZ\(\)[\s\S]*intersectPlaneZ\(e\.clientX, e\.clientY, groundZ\)/);
   assert.match(modalSrc, /const navGroundZ =/);
   assert.match(modalSrc, /z: navGroundZ/);
   assert.match(modalSrc, /resolveNavPickZ\(picked\.z\)/);
@@ -1741,4 +1741,189 @@ test('P1-03/06: localization diagnostics, liveScanPoints, glassWalls, SSE event 
   assert.equal(bb.message, '已存黑匣子');
 
   for (const eff of effects) eff?.cleanup?.();
+});
+
+test('P1-05(App): PointCloudMapView preserves 3+ polygon draftNoGo vertices and renders closed polygon instead of slicing to 2', () => {
+  const pcSource = readFileSync(resolve(rootDir, 'src/components/PointCloudMapView.tsx'), 'utf8');
+  assert.doesNotMatch(pcSource, /draftNoGoCorners\s*\?\?\s*\[\]\)[\s\S]*?\.slice\(0,\s*2\)/);
+  assert.match(pcSource, /dng\.length === 2/);
+  assert.match(pcSource, /groundZ:/);
+  assert.match(pcSource, /shapePts/);
+});
+
+test('P2-02: useLingtuNavigation guards 1s poll against re-entrancy and reconnects SSE with 1s->2s->5s backoff', async () => {
+  const states = [], refs = [], memos = [], callbacks = [], effects = [], intervals = [], timeouts = [];
+  let sIdx = 0, rIdx = 0, mIdx = 0, cIdx = 0, eIdx = 0;
+  const depsChanged = (a, b) => !a || !b || a.length !== b.length || b.some((x, i) => !Object.is(x, a[i]));
+  const reactStub = {
+    useState(init) { const i = sIdx++; if (!(i in states)) states[i] = typeof init === 'function' ? init() : init; return [states[i], v => { states[i] = typeof v === 'function' ? v(states[i]) : v; }]; },
+    useRef(init) { const i = rIdx++; if (!(i in refs)) refs[i] = { current: init }; return refs[i]; },
+    useMemo(fn, deps) { const i = mIdx++; if (!(i in memos) || depsChanged(memos[i].deps, deps)) memos[i] = { deps, value: fn() }; return memos[i].value; },
+    useCallback(fn, deps) { const i = cIdx++; if (!(i in callbacks) || depsChanged(callbacks[i].deps, deps)) callbacks[i] = { deps, value: fn }; return callbacks[i].value; },
+    useEffect(fn, deps) {
+      const i = eIdx++; const prev = effects[i];
+      if (!prev || depsChanged(prev.deps, deps)) { prev?.cleanup?.(); effects[i] = { deps, cleanup: fn() }; }
+    },
+  };
+  const hookMod = compileModule('src/features/control/useLingtuNavigation.ts', name => {
+    if (name === 'react') return reactStub;
+    if (name === 'expo-modules-core') return { requireOptionalNativeModule: () => null };
+    if (name === '../../services/directFirmwareOtaCore') return { isPrivateLanOrLoopbackHost: () => true };
+    if (name === '../../services/lingtuControl') return lingtuControl;
+    if (name === '../../services/lingtuFollow') return lingtuFollow;
+    if (name === '../../services/lingtuNavigation') return lingtuNav;
+    return undefined;
+  });
+
+  // Re-run inside a VM that captures timers accurately.
+  const hookSource = readFileSync(resolve(rootDir, 'src/features/control/useLingtuNavigation.ts'), 'utf8');
+  const compiledHook = ts.transpileModule(hookSource, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  const timedHookMod = { exports: {} };
+  vm.runInNewContext(compiledHook, {
+    module: timedHookMod, exports: timedHookMod.exports, URL, Date, Set, Map, Math, Number, JSON, Promise, AbortController,
+    setTimeout(fn, ms) { const entry = { id: timeouts.length + 1, fn, ms, cancelled: false }; timeouts.push(entry); return entry.id; },
+    clearTimeout(id) { const hit = timeouts.find(it => it.id === id); if (hit) hit.cancelled = true; },
+    setInterval(fn, ms) { const entry = { id: intervals.length + 1, fn, ms, active: true }; intervals.push(entry); return entry.id; },
+    clearInterval(id) { const hit = intervals.find(it => it.id === id); if (hit) hit.active = false; },
+    require(name) {
+      if (name === 'react') return reactStub;
+      if (name === 'expo-modules-core') return { requireOptionalNativeModule: () => null };
+      if (name === '../../services/directFirmwareOtaCore') return { isPrivateLanOrLoopbackHost: () => true };
+      if (name === '../../services/lingtuControl') return lingtuControl;
+      if (name === '../../services/lingtuFollow') return lingtuFollow;
+      if (name === '../../services/lingtuNavigation') return lingtuNav;
+      throw new Error(`Unexpected hook dep: ${name}`);
+    },
+  });
+  void hookMod;
+
+  const sseInstances = [];
+  const eventSourceFactory = url => {
+    const inst = { url, closed: false, onopen: null, onmessage: null, onerror: null, close() { this.closed = true; } };
+    sseInstances.push(inst);
+    return inst;
+  };
+  let statusCalls = 0;
+  const pendingResolvers = [];
+  const transport = async (_method, url) => {
+    if (url.includes('/api/v1/navigation/status')) {
+      statusCalls += 1;
+      return new Promise(resolve => { pendingResolvers.push(resolve); });
+    }
+    return { status: 200, body: JSON.stringify({ ok: true, pois: [], regions: [], routes: [] }) };
+  };
+
+  sIdx = 0; rIdx = 0; mIdx = 0; cIdx = 0; eIdx = 0;
+  timedHookMod.exports.useLingtuNavigation({
+    available: true,
+    appActive: true,
+    origin: 'http://192.168.1.25:5050',
+    mode: 'nav',
+    activeMapName: 'lab',
+    activeMapContentEpoch: 1,
+    mapOpen: true,
+    estopActive: false,
+    robotPose: null,
+    transport,
+    eventSourceFactory,
+  });
+
+  // 1s poll timer must not stack concurrent calls while previous poll is still in-flight.
+  const pollEntry = intervals.find(it => it.ms === 1_000 && it.active);
+  assert.ok(pollEntry, 'expected 1s poll interval');
+  assert.equal(statusCalls, 1);
+  pollEntry.fn();
+  pollEntry.fn();
+  assert.equal(statusCalls, 1, 'P2-02: overlapping 1s polls must be skipped while in-flight');
+  for (const r of pendingResolvers.splice(0)) r({ status: 200, body: JSON.stringify({ ok: true }) });
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  pollEntry.fn();
+  assert.equal(statusCalls, 2, 'poll resumes cleanly once previous request settles');
+  for (const r of pendingResolvers.splice(0)) r({ status: 200, body: JSON.stringify({ ok: true }) });
+
+  // SSE exponential backoff: 1000 -> 2000 -> 5000.
+  assert.equal(sseInstances.length, 1);
+  sseInstances[0].onerror?.();
+  const t1 = timeouts.filter(t => !t.cancelled && t.ms === 1_000);
+  assert.equal(t1.length, 1, 'first SSE retry must wait 1000ms');
+  t1[0].fn();
+  assert.equal(sseInstances.length, 2);
+
+  sseInstances[1].onerror?.();
+  const t2 = timeouts.filter(t => !t.cancelled && t.ms === 2_000);
+  assert.equal(t2.length, 1, 'second SSE retry must wait 2000ms');
+  t2[0].fn();
+  assert.equal(sseInstances.length, 3);
+
+  sseInstances[2].onerror?.();
+  const t3 = timeouts.filter(t => !t.cancelled && t.ms === 5_000);
+  assert.equal(t3.length, 1, 'third SSE retry must wait 5000ms');
+
+  // Cleanup cancels pending retry timer.
+  for (const eff of effects) eff?.cleanup?.();
+  assert.equal(t3[0].cancelled, true, 'cleanup must cancel pending SSE retry timer');
+});
+
+test('P2-03: lingtuFollow maps thrown English transport errors to short Chinese messages', async () => {
+  const origin = 'http://192.168.1.25:5050';
+  const netErr = async () => { throw new Error('Network request failed'); };
+  const timeoutErr = async () => { const e = new Error('The operation was aborted'); e.name = 'AbortError'; throw e; };
+  const parseErr = async () => { throw new SyntaxError('Unexpected token < in JSON'); };
+
+  assert.equal((await lingtuFollow.startLingtuFollow(origin, {}, netErr)).message, '连接异常');
+  assert.equal((await lingtuFollow.stopLingtuFollow(origin, {}, timeoutErr)).message, '请求超时');
+  assert.equal((await lingtuFollow.deleteLingtuSavedMap(origin, 'lab', {}, parseErr)).message, '删图失败');
+  assert.equal((await lingtuFollow.renameLingtuSavedMap(origin, 'a', 'b', {}, netErr)).message, '连接异常');
+  assert.equal((await lingtuFollow.startLingtuFollow(origin, {}, timeoutErr)).message, '请求超时');
+  assert.equal((await lingtuFollow.stopLingtuFollow(origin, {}, parseErr)).message, '停止跟随失败');
+  assert.equal((await lingtuFollow.renameLingtuSavedMap(origin, 'a', 'b', {}, parseErr)).message, '改名失败');
+});
+
+test('multi-point legacy regression: ASCII-safe waypoint ids, localized errors, and no headerless lanRequest fallback', async () => {
+  // 1. buildWaypointMissionItems sanitizes non-ASCII IDs so strict ASCII validators never reject them.
+  const wpItems = lingtuNav.buildWaypointMissionItems([
+    { id: '机房入口', label: '机房入口', x: 1, y: 2 },
+    { id: 'poi-充电桩-2', label: '充电桩', x: 3, y: 4 },
+    { id: 'gate_a-3', label: 'A门', x: 5, y: 6 },
+  ]);
+  assert.equal(wpItems[0].id, 'point-1');
+  assert.equal(wpItems[1].id, 'point-2');
+  assert.equal(wpItems[2].id, 'gate_a-3');
+
+  // 2. formatNavStatusReason translates legacy multi-point error codes to concise Chinese.
+  assert.equal(lingtuNav.formatNavStatusReason('loop_count_zero'), '不支持无限循环');
+  assert.equal(lingtuNav.formatNavStatusReason('route_map_content_epoch_mismatch'), '地图已更新，请重存路线');
+  assert.equal(lingtuNav.formatNavStatusReason('inspection_store_unconfigured'), '路线存储未配置');
+  assert.equal(lingtuNav.formatNavStatusReason('inspection_route_revision_mismatch'), '路线已更新，请刷新');
+  assert.equal(lingtuNav.formatNavStatusReason('inspection_map_mismatch'), '路线与当前地图不符');
+  assert.equal(lingtuNav.formatNavStatusReason('control_mode_not_autonomy:teleop_avoid'), '请先切至导航模式');
+  assert.equal(lingtuNav.formatNavStatusReason('no_active_map'), '请先启用地图');
+
+  // 3. saveLingtuInspectionRoute translates server loop_count_zero instead of leaking raw code.
+  const ack = await lingtuNav.saveLingtuInspectionRoute(
+    'http://192.168.1.25:5050',
+    {
+      name: '巡逻',
+      mapId: 'office_1f',
+      loopMode: 'loop',
+      loopCount: 0,
+      points: [{ x: 0, y: 0 }, { x: 2, y: 0 }],
+    },
+    async () => ({
+      status: 400,
+      body: JSON.stringify({ ok: false, code: 'inspection_route_invalid', detail: 'loop_count_zero' }),
+    }),
+  );
+  assert.equal(ack.ok, false);
+  assert.equal(ack.message, '不支持无限循环');
+
+  // 4. Platform transports never fall back to headerless lanRequest / lanRequestCancellable.
+  const navHookSrc = readFileSync(resolve(rootDir, 'src/features/control/useLingtuNavigation.ts'), 'utf8');
+  const ctrlHookSrc = readFileSync(resolve(rootDir, 'src/features/control/useLingtuControl.ts'), 'utf8');
+  assert.equal(/return nativeCache\.lanRequest\(/.test(navHookSrc), false);
+  assert.equal(/lanRequestCancellable\(/.test(ctrlHookSrc), false);
+  assert.equal(/return lanRequest\(/.test(ctrlHookSrc), false);
 });

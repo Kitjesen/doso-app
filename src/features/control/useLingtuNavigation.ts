@@ -169,9 +169,8 @@ function createNavPlatformTransport(): LingtuControlTransport {
         if (nativeCache.lanHttp) {
           return nativeCache.lanHttp(method, url, jsonBody, headers, timeoutMs);
         }
-        if (nativeCache.lanRequest && method !== 'PUT') {
-          return nativeCache.lanRequest(method, url, jsonBody, timeoutMs);
-        }
+        // Only use native LAN bridge when custom headers (X-Client-Id) can be sent;
+        // otherwise fall through to fetchTransport so control-lease auth headers stay intact.
       }
     } catch {
       // Fall through to standard fetch.
@@ -287,6 +286,7 @@ export function useLingtuNavigation({
   const schedulesApiSupportedRef = useRef(true);
   const reportsApiSupportedRef = useRef(true);
   const sessionKeyRef = useRef('');
+  const navPollInFlightRef = useRef<object | null>(null);
 
   const targetMapForAssets = (selectedMapName ?? activeMapName ?? '').trim() || null;
 
@@ -349,66 +349,105 @@ export function useLingtuNavigation({
       return;
     }
     const factory = eventSourceFactory ?? openDefaultEventSource;
-    let source: LingtuSseClientLike | null = null;
-    try {
-      source = factory(`${origin}/api/v1/realtime/events`);
-    } catch {
-      source = null;
-    }
-    if (!source) {
-      setSseConnected(false);
-      return;
-    }
-    let closed = false;
-    source.onopen = () => {
-      if (!closed && mountedRef.current) setSseConnected(true);
+    const retryDelaysMs = [1_000, 2_000, 5_000] as const;
+    let disposed = false;
+    let retryAttempt = 0;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    let currentSource: LingtuSseClientLike | null = null;
+
+    const clearRetryTimer = () => {
+      if (retryTimer !== null) {
+        clearTimeout(retryTimer);
+        retryTimer = null;
+      }
     };
-    source.onmessage = event => {
-      if (closed || !mountedRef.current) return;
-      setSseConnected(true);
-      const parsed = parseLingtuSseEvent(event?.data);
-      if (!parsed) return;
-      if (parsed.navStatus) {
-        setNavStatus(parsed.navStatus);
-        if (parsed.navStatus.waypointMission) {
-          setWaypointMission(parsed.navStatus.waypointMission);
+
+    const scheduleReconnect = () => {
+      if (disposed || retryTimer !== null) return;
+      const delayMs = retryDelaysMs[Math.min(retryAttempt, retryDelaysMs.length - 1)];
+      retryAttempt += 1;
+      retryTimer = setTimeout(() => {
+        retryTimer = null;
+        if (!disposed && mountedRef.current) {
+          connect();
         }
-      }
-      if (parsed.localizationDiag) {
-        setLocalizationDiag(parsed.localizationDiag);
-      }
-      if (parsed.explorationStatus) {
-        setExplorationStatus(parsed.explorationStatus);
-      }
-      if (parsed.followPayload) {
-        const parsedFollow = parseLingtuFollowStatus(parsed.followPayload);
-        if (parsedFollow) setFollowStatus(parsedFollow);
-      }
-      if (parsed.mapsChanged) {
-        void onMapEpochMutatedRef.current?.();
-      }
-      if (parsed.shouldRefreshPath) {
-        void readLingtuActivePath(origin, transport).then(nextPath => {
-          if (!closed && mountedRef.current && nextPath) {
-            setActivePath(nextPath);
-          }
-        });
-      }
+      }, delayMs);
     };
-    source.onerror = () => {
-      if (closed) return;
-      closed = true;
+
+    const connect = () => {
+      if (disposed) return;
+      let source: LingtuSseClientLike | null = null;
       try {
-        source?.close();
+        source = factory(`${origin}/api/v1/realtime/events`);
       } catch {
-        // Ignore close errors.
+        source = null;
       }
-      if (mountedRef.current) setSseConnected(false);
+      if (!source) {
+        if (mountedRef.current) setSseConnected(false);
+        return;
+      }
+      currentSource = source;
+      let closed = false;
+      source.onopen = () => {
+        if (closed || disposed || !mountedRef.current) return;
+        retryAttempt = 0;
+        setSseConnected(true);
+      };
+      source.onmessage = event => {
+        if (closed || disposed || !mountedRef.current) return;
+        retryAttempt = 0;
+        setSseConnected(true);
+        const parsed = parseLingtuSseEvent(event?.data);
+        if (!parsed) return;
+        if (parsed.navStatus) {
+          setNavStatus(parsed.navStatus);
+          if (parsed.navStatus.waypointMission) {
+            setWaypointMission(parsed.navStatus.waypointMission);
+          }
+        }
+        if (parsed.localizationDiag) {
+          setLocalizationDiag(parsed.localizationDiag);
+        }
+        if (parsed.explorationStatus) {
+          setExplorationStatus(parsed.explorationStatus);
+        }
+        if (parsed.followPayload) {
+          const parsedFollow = parseLingtuFollowStatus(parsed.followPayload);
+          if (parsedFollow) setFollowStatus(parsedFollow);
+        }
+        if (parsed.mapsChanged) {
+          void onMapEpochMutatedRef.current?.();
+        }
+        if (parsed.shouldRefreshPath) {
+          void readLingtuActivePath(origin, transport).then(nextPath => {
+            if (!closed && !disposed && mountedRef.current && nextPath) {
+              setActivePath(nextPath);
+            }
+          });
+        }
+      };
+      source.onerror = () => {
+        if (closed || disposed) return;
+        closed = true;
+        try {
+          source?.close();
+        } catch {
+          // Ignore close errors.
+        }
+        if (currentSource === source) currentSource = null;
+        if (mountedRef.current) setSseConnected(false);
+        scheduleReconnect();
+      };
     };
+
+    connect();
     return () => {
-      closed = true;
+      disposed = true;
+      clearRetryTimer();
+      const activeSource = currentSource;
+      currentSource = null;
       try {
-        source?.close();
+        activeSource?.close();
       } catch {
         // Ignore close errors.
       }
@@ -421,39 +460,48 @@ export function useLingtuNavigation({
     if (!available || !appActive || !origin) return;
     if (mode !== 'nav' && mode !== 'explore' && !mapOpen) return;
 
+    const runToken = {};
     let cancelled = false;
     const poll = async () => {
-      const [status, path, inspStatus, wpPoll, locDiag, followPoll] = await Promise.all([
-        readLingtuNavigationStatus(origin, transport),
-        readLingtuActivePath(origin, transport),
-        readLingtuInspectionStatus(origin, transport),
-        waypointApiSupportedRef.current
-          ? readLingtuWaypointMission(origin, transport)
-          : Promise.resolve({ supported: false, mission: null }),
-        readLingtuLocalizationDiagnostics(origin, transport),
-        followApiSupportedRef.current
-          ? readLingtuFollowStatus(origin, transport)
-          : Promise.resolve(null),
-      ]);
-      if (cancelled || !mountedRef.current) return;
-      if (status) setNavStatus(status);
-      if (path) setActivePath(path);
-      if (inspStatus) setInspectionStatus(inspStatus);
-      if (locDiag) setLocalizationDiag(locDiag);
-      if (followPoll) {
-        if (!followPoll.supported) {
-          followApiSupportedRef.current = false;
+      if (cancelled || navPollInFlightRef.current === runToken) return;
+      navPollInFlightRef.current = runToken;
+      try {
+        const [status, path, inspStatus, wpPoll, locDiag, followPoll] = await Promise.all([
+          readLingtuNavigationStatus(origin, transport),
+          readLingtuActivePath(origin, transport),
+          readLingtuInspectionStatus(origin, transport),
+          waypointApiSupportedRef.current
+            ? readLingtuWaypointMission(origin, transport)
+            : Promise.resolve({ supported: false, mission: null }),
+          readLingtuLocalizationDiagnostics(origin, transport),
+          followApiSupportedRef.current
+            ? readLingtuFollowStatus(origin, transport)
+            : Promise.resolve(null),
+        ]);
+        if (cancelled || !mountedRef.current) return;
+        if (status) setNavStatus(status);
+        if (path) setActivePath(path);
+        if (inspStatus) setInspectionStatus(inspStatus);
+        if (locDiag) setLocalizationDiag(locDiag);
+        if (followPoll) {
+          if (!followPoll.supported) {
+            followApiSupportedRef.current = false;
+          }
+          setFollowStatus(followPoll);
         }
-        setFollowStatus(followPoll);
-      }
-      if (!wpPoll.supported) {
-        waypointApiSupportedRef.current = false;
-      }
-      const nextMission = wpPoll.mission ?? status?.waypointMission ?? null;
-      if (nextMission) {
-        setWaypointMission(nextMission);
-      } else if (wpPoll.supported) {
-        setWaypointMission(prev => (prev?.active ? null : prev));
+        if (!wpPoll.supported) {
+          waypointApiSupportedRef.current = false;
+        }
+        const nextMission = wpPoll.mission ?? status?.waypointMission ?? null;
+        if (nextMission) {
+          setWaypointMission(nextMission);
+        } else if (wpPoll.supported) {
+          setWaypointMission(prev => (prev?.active ? null : prev));
+        }
+      } finally {
+        if (navPollInFlightRef.current === runToken) {
+          navPollInFlightRef.current = null;
+        }
       }
     };
     void poll();
@@ -462,6 +510,9 @@ export function useLingtuNavigation({
     }, 1_000);
     return () => {
       cancelled = true;
+      if (navPollInFlightRef.current === runToken) {
+        navPollInFlightRef.current = null;
+      }
       clearInterval(timer);
     };
   }, [appActive, available, mapOpen, mode, origin, transport]);
@@ -906,7 +957,9 @@ export function useLingtuNavigation({
   }): Promise<LingtuInspectionRouteAck> => {
     const mapId = (targetMapForAssets ?? '').trim();
     if (!available || !origin || !mapId) {
-      return { ok: false, message: '请先选定地图' };
+      const msg = '请先选定地图';
+      onNoticeRef.current?.(msg);
+      return { ok: false, message: msg };
     }
     setBusy(true);
     try {

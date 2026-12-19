@@ -23,10 +23,18 @@ private fun capability(id: String, profile: String = "", kind: Long = 1, availab
 private class FakeChannel(val expectedPrincipal: String = PRINCIPAL) : ManagedChannel() {
   val requests = ConcurrentLinkedQueue<Pair<String, ByteArray>>()
   val devHeaders = ConcurrentLinkedQueue<String>()
+  val rpcHeaders = ConcurrentLinkedQueue<Pair<String, Metadata>>()
   var stopped = false
   var lease = false
   var enabled = true
   var kind = 2
+  var transition = 0
+  var dampKeepsWalking = false
+  var dampSent = false
+  var dampSmoothSitPolls = 0
+  var dampSmoothSitTransition = 2
+  var dampSmoothSitEndKind = 1
+  var dampSmoothSitEndEnabled = false
   var profileCurrent = "flat"
   var profileAvailable = listOf("flat")
   var profileCapabilities = emptyList<ByteArray>()
@@ -42,6 +50,7 @@ private class FakeChannel(val expectedPrincipal: String = PRINCIPAL) : ManagedCh
   var emitSpeedLimitHeaders = false
   var speedNormalVxMax = 1.0
   var speedHighVxMax = 3.8
+  var emitHighVxReverseMax: Double? = null
   var bodyHeightSupported = false
   var bodyHeightCurrent = 0.0
   var bodyHeightTarget = 0.0
@@ -97,7 +106,11 @@ private class FakeChannel(val expectedPrincipal: String = PRINCIPAL) : ManagedCh
       if (!preserveOwnerOnRelease) owner = 0
     }
   }
-  fun state() = ControlWireTest.join(ControlWireTest.b(1, ControlWireTest.f(1, kind.toLong())),
+  fun state() = ControlWireTest.join(
+    ControlWireTest.b(1, ControlWireTest.join(
+      ControlWireTest.f(1, kind.toLong()),
+      if (transition != 0) ControlWireTest.f(2, transition.toLong()) else byteArrayOf(),
+    )),
     ControlWireTest.f(2, if (enabled) 1 else 0), ControlWireTest.f(3, owner.toLong()),
     ControlWireTest.f(4, if (criticalFault) 1 else 0),
     ControlWireTest.f(5, if (lease) 1 else 0), ControlWireTest.f(7, sequence),
@@ -118,6 +131,7 @@ private class FakeChannel(val expectedPrincipal: String = PRINCIPAL) : ManagedCh
       val done = AtomicBoolean(false)
       override fun start(value: Listener<RespT>, headers: Metadata) { listener = value
         reqHeaders = headers
+        rpcHeaders.add(name to headers)
         devHeaders.add(headers.get(Metadata.Key.of("x-doso-dev-client", Metadata.ASCII_STRING_MARSHALLER)) ?: "") }
       override fun request(count: Int) {}
       override fun sendMessage(value: ReqT) { request = (value as ByteArray).copyOf() }
@@ -210,7 +224,17 @@ private class FakeChannel(val expectedPrincipal: String = PRINCIPAL) : ManagedCh
             recoveryStatusBytes(false)
           }
           "Heartbeat" -> { recoveryHeartbeatCount++; recoveryStatusBytes(false) }
-          "GetControlStatus" -> state()
+          "GetControlStatus" -> {
+            if (dampSent && dampSmoothSitPolls > 0) {
+              dampSmoothSitPolls--
+              if (dampSmoothSitPolls == 0) {
+                kind = dampSmoothSitEndKind
+                transition = 0
+                enabled = dampSmoothSitEndEnabled
+              }
+            }
+            state()
+          }
           "GetProfile", "SwitchProfile" -> {
             if (name == "SwitchProfile") onProfileSwitch?.invoke(request)
             ControlWireTest.join(ControlWireTest.text(1, profileCurrent),
@@ -238,9 +262,18 @@ private class FakeChannel(val expectedPrincipal: String = PRINCIPAL) : ManagedCh
             state()
           }
           "Damp" -> {
-            kind = 5
-            lease = false
-            owner = 0
+            dampSent = true
+            if (!dampKeepsWalking) {
+              if (dampSmoothSitPolls > 0) {
+                kind = 4
+                transition = dampSmoothSitTransition
+              } else {
+                kind = 5
+                transition = 0
+              }
+              lease = false
+              owner = 0
+            }
             byteArrayOf()
           }
           "Enable" -> { enabled = true; byteArrayOf() }
@@ -289,6 +322,9 @@ private class FakeChannel(val expectedPrincipal: String = PRINCIPAL) : ManagedCh
               put(Metadata.Key.of("x-doso-speed-scale", Metadata.ASCII_STRING_MARSHALLER), String.format(java.util.Locale.US, "%.4f", speedScale))
               put(Metadata.Key.of("x-doso-normal-vx-max", Metadata.ASCII_STRING_MARSHALLER), String.format(java.util.Locale.US, "%.4f", speedNormalVxMax))
               put(Metadata.Key.of("x-doso-high-vx-max", Metadata.ASCII_STRING_MARSHALLER), String.format(java.util.Locale.US, "%.4f", speedHighVxMax))
+              emitHighVxReverseMax?.let {
+                put(Metadata.Key.of("x-doso-high-vx-reverse-max", Metadata.ASCII_STRING_MARSHALLER), String.format(java.util.Locale.US, "%.4f", it))
+              }
               put(Metadata.Key.of("x-doso-effective-vx-max", Metadata.ASCII_STRING_MARSHALLER), String.format(java.util.Locale.US, "%.4f", baseVx * speedScale))
               put(Metadata.Key.of("x-doso-effective-vy-max", Metadata.ASCII_STRING_MARSHALLER), String.format(java.util.Locale.US, "%.4f", 1.0 * speedScale))
               put(Metadata.Key.of("x-doso-effective-yaw-max", Metadata.ASCII_STRING_MARSHALLER), String.format(java.util.Locale.US, "%.4f", 1.0 * speedScale))
@@ -1048,15 +1084,92 @@ fun main() {
     }
   } finally { externalSession.close() }
 
+  // P0-01: Brainstem Damp unconditionally preempts YunZhuo (unlike Disable, which ControlArbiter rejects).
   val yzChannel = FakeChannel().apply { kind = 3; enabled = true; owner = 2; lease = false }
   val yzSession = ControlSession(yzChannel, PRINCIPAL) { it() }
   try {
     yzChannel.requests.clear()
     yzSession.emergencyStop()
-    check(yzChannel.requests.any { it.first == "Disable" } && yzChannel.requests.none { it.first == "Damp" }) {
-      "emergencyStop must bypass Damp and use Disable when YunZhuo owns arbiter"
+    check(yzChannel.requests.any { it.first == "Damp" } && yzChannel.requests.none { it.first == "Disable" }) {
+      "P0-01: emergencyStop must always call Damp first even when YunZhuo owns arbiter"
     }
   } finally { yzSession.close() }
+
+  // P0-01: Smooth sit-down after Damp (transitioning + sit_down -> grounded + disabled, owner=none)
+  // must poll GetControlStatus until settled instead of falsely latching stop_unconfirmed.
+  val smoothSitChannel = FakeChannel().apply {
+    kind = 2; enabled = true; owner = 2; lease = false
+    dampSmoothSitPolls = 4 // 3 transitioning/sit_down reads, 4th read is grounded + disabled
+    dampSmoothSitTransition = 2
+    dampSmoothSitEndKind = 1
+    dampSmoothSitEndEnabled = false
+  }
+  val smoothSitSession = ControlSession(smoothSitChannel, PRINCIPAL) { it() }
+  try {
+    smoothSitChannel.requests.clear()
+    val stopRes = smoothSitSession.emergencyStop()
+    @Suppress("UNCHECKED_CAST") val stopSt = stopRes["status"] as Map<String, Any>
+    check(stopSt["fsmKind"] == "grounded" && stopSt["motorOutputEnabled"] == false && stopSt["owner"] == "none") {
+      "P0-01: smooth sit-down must wait until grounded+disabled+owner=none: $stopRes"
+    }
+    check(smoothSitChannel.requests.count { it.first == "GetControlStatus" } == 5) {
+      "P0-01: expected 1 pre-stop + 4 post-Damp GetControlStatus polls: ${smoothSitChannel.requests.map { it.first }}"
+    }
+    check(smoothSitChannel.requests.any { it.first == "Damp" } && smoothSitChannel.requests.none { it.first == "Disable" })
+    // Session must remain usable (not stuck in stopping=true) after confirmed smooth sit-down.
+    smoothSitChannel.kind = 2; smoothSitChannel.enabled = true
+    smoothSitSession.acquire()
+    smoothSitSession.interrupt()
+  } finally { smoothSitSession.close() }
+
+  // P0-02 & P0-03: highVxReverseMax passthrough + x-control-token / x-client-id on held-lease write RPCs (mTLS & LAN).
+  val tokenKey = Metadata.Key.of("x-control-token", Metadata.ASCII_STRING_MARSHALLER)
+  val clientIdKey = Metadata.Key.of("x-client-id", Metadata.ASCII_STRING_MARSHALLER)
+  val devClientKey = Metadata.Key.of("x-doso-dev-client", Metadata.ASCII_STRING_MARSHALLER)
+  for (lanMode in listOf(false, true)) {
+    val hdrChannel = FakeChannel().apply {
+      kind = 3; enabled = true
+      emitSpeedLimitHeaders = true
+      emitHighVxReverseMax = 2.0
+    }
+    val hdrSession = ControlSession(hdrChannel, PRINCIPAL, lanDev = lanMode) { it() }
+    try {
+      val initialMode = hdrSession.getSpeedMode()
+      check(kotlin.math.abs((initialMode["highVxReverseMax"] as Double) - 2.0) < 1e-6) {
+        "P0-02: getSpeedMode must forward x-doso-high-vx-reverse-max"
+      }
+      // Unleased SetSpeedMode must NOT attach x-control-token.
+      hdrChannel.rpcHeaders.clear()
+      hdrSession.setSpeedLimit("high", 0.5)
+      val unleasedHeaders = hdrChannel.rpcHeaders.last { it.first == "SetSpeedMode" }.second
+      check(unleasedHeaders.get(tokenKey) == null) {
+        "P0-03: unleased SetSpeedMode must not attach x-control-token"
+      }
+      // Held-lease same-mode SetSpeedMode MUST attach x-control-token and x-client-id in both mTLS and LAN modes.
+      hdrSession.acquire()
+      hdrChannel.rpcHeaders.clear()
+      val scaled = hdrSession.setSpeedLimit("high", 0.75)
+      check(kotlin.math.abs((scaled["highVxReverseMax"] as Double) - 2.0) < 1e-6) {
+        "P0-02: setSpeedLimit must forward x-doso-high-vx-reverse-max"
+      }
+      val speedHeaders = hdrChannel.rpcHeaders.last { it.first == "SetSpeedMode" }.second
+      check(speedHeaders.get(tokenKey) == "ephemeral-fixture") {
+        "P0-03 (lanDev=$lanMode): held-lease SetSpeedMode must attach x-control-token"
+      }
+      check(speedHeaders.get(clientIdKey) == PRINCIPAL) {
+        "P0-03 (lanDev=$lanMode): held-lease SetSpeedMode must attach x-client-id"
+      }
+      if (lanMode) {
+        check(speedHeaders.get(devClientKey) == PRINCIPAL) {
+          "P0-03 (lanDev=true): held-lease SetSpeedMode must keep x-doso-dev-client"
+        }
+      }
+      val readHeaders = hdrChannel.rpcHeaders.last { it.first == "GetControlStatus" }.second
+      check(readHeaders.get(tokenKey) == null) {
+        "P0-03: read-only GetControlStatus should not attach x-control-token"
+      }
+    } finally { hdrSession.close() }
+  }
 
   // Idle grounded robot with motors disabled should not trigger spurious Disable/Damp RPCs.
   val idleChannel = FakeChannel().apply { kind = 1; enabled = false; owner = 0; lease = false }
@@ -1291,38 +1404,38 @@ fun main() {
     }
   } finally { retryStopSession.close() }
 
-  // 2) Held local lease where ReleaseControl preserves owner=yunzhuo & fsmKind=walking MUST NOT confirm stop;
-  //    emergencyStop() must skip Damp, escalate straight to Disable, and confirm damping + motorOutputEnabled=false!
-  val yzAfterLeaseChannel = FakeChannel().apply { kind = 3; enabled = true; preserveOwnerOnRelease = true }
-  val yzAfterLeaseSession = ControlSession(yzAfterLeaseChannel, PRINCIPAL) { it() }
-  try {
-    yzAfterLeaseSession.acquire()
-    // Simulate YunZhuo taking over while local lease release executes (ReleaseControl preserves owner=2, kind=3, enabled=true)
-    yzAfterLeaseChannel.owner = 2
-    yzAfterLeaseChannel.kind = 3
-    yzAfterLeaseChannel.enabled = true
-    yzAfterLeaseChannel.requests.clear()
-    val stopRes = yzAfterLeaseSession.emergencyStop()
-    check(yzAfterLeaseChannel.requests.map { it.first } == listOf("WalkChecked", "ReleaseControl", "GetControlStatus", "Disable", "GetControlStatus")) {
-      "R7-P2-01 native yunzhuo takeover must execute exact WalkChecked -> ReleaseControl -> GetControlStatus -> Disable -> GetControlStatus: ${yzAfterLeaseChannel.requests.map { it.first }}"
-    }
-    @Suppress("UNCHECKED_CAST") val st = stopRes["status"] as Map<String, Any>
-    check(st["motorOutputEnabled"] == false && st["fsmKind"] == "damping") {
-      "R7-P2-01 native escalated Disable must confirm motorOutputEnabled=false & damping: $stopRes"
-    }
-  } finally { yzAfterLeaseSession.close() }
+    // 2) Held local lease where ReleaseControl preserves owner=yunzhuo & fsmKind=walking MUST NOT confirm stop;
+    //    emergencyStop() must call Damp (which unconditionally preempts YunZhuo) and confirm damping!
+    val yzAfterLeaseChannel = FakeChannel().apply { kind = 3; enabled = true; preserveOwnerOnRelease = true }
+    val yzAfterLeaseSession = ControlSession(yzAfterLeaseChannel, PRINCIPAL) { it() }
+    try {
+      yzAfterLeaseSession.acquire()
+      // Simulate YunZhuo taking over while local lease release executes (ReleaseControl preserves owner=2, kind=3, enabled=true)
+      yzAfterLeaseChannel.owner = 2
+      yzAfterLeaseChannel.kind = 3
+      yzAfterLeaseChannel.enabled = true
+      yzAfterLeaseChannel.requests.clear()
+      val stopRes = yzAfterLeaseSession.emergencyStop()
+      check(yzAfterLeaseChannel.requests.map { it.first } == listOf("WalkChecked", "ReleaseControl", "GetControlStatus", "Damp", "GetControlStatus")) {
+        "P0-01 native yunzhuo takeover must execute WalkChecked -> ReleaseControl -> GetControlStatus -> Damp -> GetControlStatus: ${yzAfterLeaseChannel.requests.map { it.first }}"
+      }
+      @Suppress("UNCHECKED_CAST") val st = stopRes["status"] as Map<String, Any>
+      check(st["fsmKind"] == "damping" && st["owner"] == "none") {
+        "P0-01 native Damp must confirm damping & owner=none: $stopRes"
+      }
+    } finally { yzAfterLeaseSession.close() }
 
-  // 3) Regression R7-P0-05 (Native): contradictory { owner=yunzhuo, fsmKind=walking, motorOutputEnabled=false }
-  //    must NEVER confirm emergencyStop and must throw stop_unconfirmed!
-  val contradictoryChannel = FakeChannel().apply { kind = 3; enabled = true; owner = 2; lease = false; disableKeepsWalking = true }
-  val contradictorySession = ControlSession(contradictoryChannel, PRINCIPAL) { it() }
-  try {
-    contradictoryChannel.requests.clear()
-    expectFailure("stop_unconfirmed") { contradictorySession.emergencyStop() }
-    check(contradictoryChannel.requests.map { it.first } == listOf("GetControlStatus", "Disable", "GetControlStatus")) {
-      "R7-P0-05 contradictory walking+disabled must still attempt Disable + readback and reject: ${contradictoryChannel.requests.map { it.first }}"
-    }
-  } finally { contradictorySession.close() }
+    // 3) Regression R7-P0-05 (Native): contradictory { owner=yunzhuo, fsmKind=walking } after Damp
+    //    must NEVER confirm emergencyStop and must throw stop_unconfirmed!
+    val contradictoryChannel = FakeChannel().apply { kind = 3; enabled = true; owner = 2; lease = false; disableKeepsWalking = true; dampKeepsWalking = true }
+    val contradictorySession = ControlSession(contradictoryChannel, PRINCIPAL) { it() }
+    try {
+      contradictoryChannel.requests.clear()
+      expectFailure("stop_unconfirmed") { contradictorySession.emergencyStop() }
+      check(contradictoryChannel.requests.map { it.first } == listOf("GetControlStatus", "Damp", "GetControlStatus")) {
+        "R7-P0-05 contradictory walking+yunzhuo must attempt Damp + readback and reject: ${contradictoryChannel.requests.map { it.first }}"
+      }
+    } finally { contradictorySession.close() }
 
   // 4) Regression R8-P0-04 (Native): cross-mode setSpeedLimit("normal", 0.7) from "high" while holding own lease
   //    MUST execute WalkChecked -> ReleaseControl BEFORE SetSpeedMode!
@@ -1367,8 +1480,8 @@ fun main() {
     delayPreserveChannel.releaseResume.countDown()
     check(stopDone.await(3, TimeUnit.SECONDS))
     check(stopErr == null && stopOut != null) { "R8-P2-03 delayed preserveOwnerOnRelease stop failed: $stopErr" }
-    check(delayPreserveChannel.requests.map { it.first } == listOf("WalkChecked", "ReleaseControl", "GetControlStatus", "Disable", "GetControlStatus")) {
-      "R8-P2-03 delayed preserveOwnerOnRelease must preserve YunZhuo owner and escalate to Disable: ${delayPreserveChannel.requests.map { it.first }}"
+    check(delayPreserveChannel.requests.map { it.first } == listOf("WalkChecked", "ReleaseControl", "GetControlStatus", "Damp", "GetControlStatus")) {
+      "R8-P2-03 delayed preserveOwnerOnRelease must preserve YunZhuo owner and invoke Damp: ${delayPreserveChannel.requests.map { it.first }}"
     }
   } finally { delayPreserveSession.close() }
 

@@ -17,5 +17,4 @@ export {
   type StackVersionCompatibilityResult,
   type StackVersionRequirement,
   type StackVersionSnapshot,
-// @ts-expect-error Node 24 type stripping requires explicit TypeScript extensions.
-} from './firmwareSafetyInterlock.ts';
+} from './firmwareSafetyInterlock';

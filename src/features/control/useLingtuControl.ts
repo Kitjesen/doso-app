@@ -85,12 +85,6 @@ function createPlatformTransport(): LingtuControlTransport {
   const lanHttpCancellable = typeof nativeCache.lanHttpCancellable === 'function'
     ? nativeCache.lanHttpCancellable.bind(nativeCache)
     : null;
-  const lanRequest = typeof nativeCache.lanRequest === 'function'
-    ? nativeCache.lanRequest.bind(nativeCache)
-    : null;
-  const lanRequestCancellable = typeof nativeCache.lanRequestCancellable === 'function'
-    ? nativeCache.lanRequestCancellable.bind(nativeCache)
-    : null;
   const cancelLanRequest = typeof nativeCache.cancelLanRequest === 'function'
     ? nativeCache.cancelLanRequest.bind(nativeCache)
     : null;
@@ -130,31 +124,8 @@ function createPlatformTransport(): LingtuControlTransport {
         if (lanHttp) {
           return lanHttp(method, url, jsonBody, headers, timeoutMs);
         }
-        if (method === 'GET' || method === 'POST') {
-          if (signal && lanRequestCancellable && cancelLanRequest) {
-            const requestId = `lingtu-${Date.now()}-${++lanReqSeq}`;
-            return new Promise<{ status: number; body: string }>((resolve, reject) => {
-              const onAbort = () => {
-                void cancelLanRequest(requestId).catch(() => undefined);
-                reject(new Error('lan_request_cancelled'));
-              };
-              signal.addEventListener('abort', onAbort, { once: true });
-              lanRequestCancellable(requestId, method, url, jsonBody, timeoutMs).then(
-                value => {
-                  signal.removeEventListener('abort', onAbort);
-                  resolve(value);
-                },
-                error => {
-                  signal.removeEventListener('abort', onAbort);
-                  reject(error);
-                },
-              );
-            });
-          }
-          if (lanRequest) {
-            return lanRequest(method, url, jsonBody, timeoutMs);
-          }
-        }
+        // Only use native LAN bridge when custom headers (X-Client-Id) can be sent;
+        // otherwise fall through to fetchTransport so control-lease auth headers stay intact.
       }
     } catch {
       // Fall through to standard fetch.
@@ -398,6 +369,9 @@ export function useLingtuControl(options: UseLingtuControlOptions): LingtuContro
       if (observedSafetyEstop === true) {
         setEstopUnconfirmed(false);
       }
+    }
+    if (busyRef.current) {
+      return null;
     }
     if (everAvailableOriginRef.current !== currentOrigin) {
       unreachableCountRef.current += 1;
@@ -683,6 +657,11 @@ export function useLingtuControl(options: UseLingtuControlOptions): LingtuContro
       );
       let confirmed = res.ok ? matchesTarget(res.state) : false;
       if (res.ok && res.state) {
+        everAvailableOriginRef.current = currentOrigin;
+        unreachableCountRef.current = 0;
+        pollMissesRef.current = 0;
+        pollOutageStartedAtRef.current = null;
+        setReconnecting(false);
         pollSeqRef.current += 1;
         setState(res.state);
       }
@@ -691,6 +670,11 @@ export function useLingtuControl(options: UseLingtuControlOptions): LingtuContro
           const polled = await readLingtuControlState(currentOrigin, transport);
           if (!isSessionCurrent(currentOrigin, expectedEpoch) || safetyOpSeqRef.current !== mySafetySeq || estopInFlightCountRef.current > 0) return false;
           if (polled) {
+            everAvailableOriginRef.current = currentOrigin;
+            unreachableCountRef.current = 0;
+            pollMissesRef.current = 0;
+            pollOutageStartedAtRef.current = null;
+            setReconnecting(false);
             pollSeqRef.current += 1;
             setState(polled);
           }
@@ -709,7 +693,9 @@ export function useLingtuControl(options: UseLingtuControlOptions): LingtuContro
         onNoticeRef.current?.(timedOutOnSwitch ? '请求超时' : '切换未确认');
         return false;
       }
-      setPickingMap(false);
+      if (mode !== 'nav' && mode !== 'explore') {
+        setPickingMap(false);
+      }
       onNoticeRef.current?.(`已切至${LINGTU_MODE_LABELS[mode]}`);
       void refreshState();
       return true;

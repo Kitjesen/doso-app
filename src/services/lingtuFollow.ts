@@ -216,6 +216,26 @@ export function formatFollowStatusCue(stateRaw: string, active: boolean, targetV
   return { label: '跟随中', tone: 'ok' };
 }
 
+function formatTransportError(error: unknown, fallback: string): string {
+  const raw = error instanceof Error ? `${error.name} ${error.message}` : String(error ?? '');
+  const low = raw.toLowerCase();
+  if (low.includes('timeout') || low.includes('timed out') || low.includes('abort')) {
+    return '请求超时';
+  }
+  if (
+    low.includes('network')
+    || low.includes('fetch')
+    || low.includes('econn')
+    || low.includes('socket')
+    || low.includes('dns')
+    || low.includes('failed to connect')
+    || low.includes('offline')
+  ) {
+    return '连接异常';
+  }
+  return fallback;
+}
+
 function formatFollowError(codeRaw: string | null, status: number): string {
   const low = (codeRaw ?? '').toLowerCase();
   if (low.includes('estop')) return '请先解除急停';
@@ -376,7 +396,7 @@ export async function startLingtuFollow(
     return {
       ok: false,
       supported: true,
-      message: error instanceof Error ? error.message : '开启跟随失败',
+      message: formatTransportError(error, '开启跟随失败'),
     };
   }
 }
@@ -458,7 +478,7 @@ export async function stopLingtuFollow(
     return {
       ok: false,
       supported: true,
-      message: error instanceof Error ? error.message : '停止跟随失败',
+      message: formatTransportError(error, '停止跟随失败'),
     };
   }
 }
@@ -506,7 +526,7 @@ export async function deleteLingtuSavedMap(
     return {
       ok: false,
       supported: true,
-      message: error instanceof Error ? error.message : '删图失败',
+      message: formatTransportError(error, '删图失败'),
     };
   }
 }
@@ -569,7 +589,7 @@ export async function renameLingtuSavedMap(
     return {
       ok: false,
       supported: true,
-      message: error instanceof Error ? error.message : '改名失败',
+      message: formatTransportError(error, '改名失败'),
     };
   }
 }

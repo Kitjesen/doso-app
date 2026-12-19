@@ -1802,7 +1802,7 @@ test('bodyHeight exposes fallback/advertised bounds, switches height mode cleanl
   const idle = fixture();
   assert.deepEqual(idle.session.bodyHeight, {
     available: false, modeId: null, active: false, supported: false,
-    currentHeightM: null, targetHeightM: null, defaultHeightM: 0.375, minHeightM: 0.15, maxHeightM: 0.50, rateMps: null,
+    currentHeightM: null, targetHeightM: null, defaultHeightM: 0.375, minHeightM: 0.15, maxHeightM: 0.44, rateMps: null,
   });
   idle.session.dispose();
 
@@ -2981,10 +2981,151 @@ test('stairs Normal mode hard-caps forward to <=1.0 m/s and reverse to <=0.75 m/
     await f.session.acquire();
     await f.session.drive({ x: 0, y: -1.0 });
     const highInput = f.calls.filter(c => c[0] === 'input').at(-1);
-    assert.ok(Math.abs(highInput[1] - 3.8) < 1e-6, `stairs High forward must still allow 3.8 m/s, got ${highInput[1]}`);
+    assert.ok(Math.abs(highInput[1] - 3.0) < 1e-6, `stairs High forward must clamp to ControlWire 3.0 m/s, got ${highInput[1]}`);
   } finally {
     f.session.dispose();
   }
+});
+
+test('P0-02: High mode clamps forward/lateral to ±3.0 m/s, applies highVxReverseMax, and clears stale reverse cap on policy refresh', async () => {
+  const f = fixture();
+  let snapshot = {
+    speedMode: 'high',
+    speedScale: 1.0,
+    serverScaleSupported: true,
+    normalVxMax: 1.0,
+    highVxMax: 3.8,
+    highVxReverseMax: 2.0,
+    effectiveVxMax: 3.8,
+    effectiveVyMax: 4.0,
+    effectiveYawMax: 1.7,
+  };
+  f.transport.getSpeedMode = async () => snapshot;
+  f.transport.setSpeedMode = async (_id, nextMode, nextScale) => ({
+    ...f.reply({ leaseActive: false, principalVerified: true }),
+    ...snapshot,
+    speedMode: nextMode,
+    ...(typeof nextScale === 'number' ? { speedScale: nextScale } : {}),
+  });
+  try {
+    await f.session.connect(endpoint, 'doso-g20@robot');
+    f.set({ fsmKind: 'standing', motorOutputEnabled: true, owner: 'none', grpcLeaseActive: false });
+    await f.session.refresh();
+    await f.session.refreshSpeedMode();
+    assert.equal(f.session.speedLimit?.highVxReverseMax, 2.0);
+
+    await f.session.acquire();
+    await f.session.drive({ x: 0, y: -1.0 });
+    let lastInput = f.calls.filter(c => c[0] === 'input').at(-1);
+    assert.equal(lastInput[1], 3.0, 'forward > 3.0 must clamp to +3.0 m/s');
+    assert.equal(f.session.state.connected, true);
+    assert.equal(f.session.state.leaseActive, true);
+
+    await f.session.interrupt();
+    await f.session.acquire();
+    await f.session.drive({ x: 0, y: 1.0 });
+    lastInput = f.calls.filter(c => c[0] === 'input').at(-1);
+    assert.equal(lastInput[1], -2.0, 'reverse must honor highVxReverseMax (2.0 m/s)');
+
+    await f.session.interrupt();
+    await f.session.acquire();
+    await f.session.drive({ x: 1.0, y: 0 });
+    lastInput = f.calls.filter(c => c[0] === 'input').at(-1);
+    assert.equal(lastInput[2], -3.0, 'lateral right > 3.0 must clamp to -3.0 m/s');
+
+    await f.session.interrupt();
+    await f.session.acquire();
+    await f.session.drive({ x: -1.0, y: 0 });
+    lastInput = f.calls.filter(c => c[0] === 'input').at(-1);
+    assert.equal(lastInput[2], 3.0, 'lateral left > 3.0 must clamp to +3.0 m/s');
+
+    await f.session.interrupt();
+    snapshot = {
+      speedMode: 'high',
+      speedScale: 1.0,
+      serverScaleSupported: true,
+      normalVxMax: 1.0,
+      highVxMax: 2.5,
+      effectiveVxMax: 2.5,
+      effectiveVyMax: 1.0,
+      effectiveYawMax: 1.0,
+    };
+    await f.session.refreshSpeedMode();
+    assert.equal(f.session.speedLimit?.highVxReverseMax, undefined, 'policy refresh without highVxReverseMax must clear stale value');
+  } finally {
+    f.session.dispose();
+  }
+});
+
+test('P0-02 (transport): brainstemControlTransport getSpeedMode and setSpeedMode forward highVxReverseMax', async () => {
+  const vm = await import('node:vm');
+  const ts = (await import('typescript')).default;
+  const { readFileSync } = await import('node:fs');
+  const src = readFileSync(new URL('../src/services/brainstemControl.ts', import.meta.url), 'utf8');
+  const mod = { exports: {} };
+  let replyReverseMax = 2.0;
+  vm.runInNewContext(ts.transpileModule(src, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText, {
+    module: mod,
+    exports: mod.exports,
+    Date,
+    require(name) {
+      if (name === 'expo') {
+        return {
+          requireOptionalNativeModule: () => ({
+            openControl: async () => ({}),
+            closeControl: async () => undefined,
+            readControlStatus: async () => ({}),
+            controlAction: async () => ({}),
+            acquireControl: async () => ({}),
+            sendControlInput: async () => ({}),
+            interruptControl: async () => null,
+            getSpeedMode: async () => ({
+              speedMode: 'high',
+              speedScale: 1.0,
+              serverScaleSupported: true,
+              normalVxMax: 1.0,
+              highVxMax: 3.8,
+              highVxReverseMax: replyReverseMax,
+              effectiveVxMax: 3.8,
+              effectiveVyMax: 1.0,
+              effectiveYawMax: 1.7,
+            }),
+            setSpeedLimit: async (_id, mode, scale) => ({
+              status: {
+                fsmKind: 'standing', transition: 'none', owner: 'none',
+                motorOutputEnabled: true, criticalMotorFault: false, grpcLeaseActive: false, readyForWalk: false,
+              },
+              leaseActive: false,
+              principalVerified: false,
+              leaseOwnerMatched: false,
+              speedMode: mode,
+              speedScale: scale,
+              serverScaleSupported: true,
+              normalVxMax: 1.0,
+              highVxMax: 3.8,
+              highVxReverseMax: replyReverseMax,
+              effectiveVxMax: 3.8 * scale,
+              effectiveVyMax: 1.0 * scale,
+              effectiveYawMax: 1.7 * scale,
+            }),
+          }),
+        };
+      }
+      if (name === 'react-native') return { Platform: { OS: 'android' } };
+      if (name === './brainstemGrpc') return { validateBrainstemEndpoint: () => ({ host: '127.0.0.1', port: 13145 }), isBrainstemLanAvailable: () => false };
+      if (name === '../features/control/robotRecovery') return { projectRobotRecoveryStatus: () => null };
+      throw new Error(`Unexpected dep ${name}`);
+    },
+  });
+  const snap = await mod.exports.brainstemControlTransport.getSpeedMode('s1');
+  assert.equal(snap.highVxReverseMax, 2.0);
+  const updated = await mod.exports.brainstemControlTransport.setSpeedMode('s1', 'high', 0.5);
+  assert.equal(updated.highVxReverseMax, 2.0);
+  replyReverseMax = 99;
+  const clampedOut = await mod.exports.brainstemControlTransport.getSpeedMode('s1');
+  assert.equal(clampedOut.highVxReverseMax, undefined);
 });
 
 test('failed emergencyStop latches stop_unconfirmed even when no local lease was touched and error is cancelled or background', async () => {

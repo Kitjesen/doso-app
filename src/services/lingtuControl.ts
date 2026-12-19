@@ -213,12 +213,7 @@ export function formatLingtuControlBadge(
   if (estopActive || controlState?.owner === 'estop') {
     return { label: LINGTU_OWNER_LABELS.estop, tone: 'error' };
   }
-  if (!controlState || controlState.owner === 'idle') return null;
-  const owner = controlState.owner;
-  const tone: LingtuBadgeTone = owner === 'yunzhuo_direct' || owner === 'web_teleop'
-    ? 'warn'
-    : 'ok';
-  return { label: LINGTU_OWNER_LABELS[owner], tone };
+  return null;
 }
 
 export function formatLingtuControlCue(
@@ -1682,14 +1677,16 @@ function applyMapOdomTf(
 ): { x: number; y: number; z: number | null; yaw: number | null } {
   const tf = asRecord(tfRaw);
   if (!tf || tf.valid === false) return { x, y, z, yaw };
-  const tx = finiteNumber(tf.tx);
-  const ty = finiteNumber(tf.ty);
+  const translation = asRecord(tf.translation);
+  const rotation = asRecord(tf.rotation);
+  const tx = finiteNumber(tf.tx) ?? finiteNumber(translation?.x);
+  const ty = finiteNumber(tf.ty) ?? finiteNumber(translation?.y);
   if (tx === null || ty === null) return { x, y, z, yaw };
-  const tz = finiteNumber(tf.tz) ?? 0;
-  const qx = finiteNumber(tf.qx) ?? 0;
-  const qy = finiteNumber(tf.qy) ?? 0;
-  const qz = finiteNumber(tf.qz) ?? 0;
-  const qw = finiteNumber(tf.qw) ?? 1;
+  const tz = finiteNumber(tf.tz) ?? finiteNumber(translation?.z) ?? 0;
+  const qx = finiteNumber(tf.qx) ?? finiteNumber(rotation?.x) ?? 0;
+  const qy = finiteNumber(tf.qy) ?? finiteNumber(rotation?.y) ?? 0;
+  const qz = finiteNumber(tf.qz) ?? finiteNumber(rotation?.z) ?? 0;
+  const qw = finiteNumber(tf.qw) ?? finiteNumber(rotation?.w) ?? 1;
   const norm = Math.hypot(qx, qy, qz, qw);
   if (norm < 1e-6) return { x, y, z, yaw };
   const nx = qx / norm;
@@ -1727,11 +1724,13 @@ export function parseLingtuLocalizationPayload(payload: unknown): LingtuLocaliza
 
   const odometry = asRecord(obj.odometry) ?? asRecord(obj.pose) ?? obj;
   const rawFrame = typeof odometry.frame_id === 'string' ? odometry.frame_id.trim().toLowerCase() : '';
+  const frame = rawFrame.replace(/^\/+/, '');
+  const isOdomFrame = frame === 'odom' || frame === 'odom_init' || frame === 'camera_init';
   const rawX = finiteNumber(odometry.x);
   const rawY = finiteNumber(odometry.y);
   const rawZ = finiteNumber(odometry.z);
   const rawYaw = finiteNumber(odometry.yaw);
-  const mapped = (rawX !== null && rawY !== null && rawFrame !== 'map' && obj.map_odom_tf)
+  const mapped = (rawX !== null && rawY !== null && isOdomFrame && obj.map_odom_tf)
     ? applyMapOdomTf(rawX, rawY, rawZ, rawYaw, obj.map_odom_tf)
     : { x: rawX, y: rawY, z: rawZ, yaw: rawYaw };
   const { x, y, z, yaw } = mapped;

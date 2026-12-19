@@ -888,25 +888,33 @@ export function LingtuMapPickerModal({
   );
   const cloudMinZ = renderedCloud && Number.isFinite(renderedCloud.bounds.minZ)
     ? renderedCloud.bounds.minZ
-    : 0;
-  const isElevatedSlice = Boolean(
+    : null;
+  const cloudMaxZ = renderedCloud && Number.isFinite(renderedCloud.bounds.maxZ)
+    ? renderedCloud.bounds.maxZ
+    : null;
+  const hasActiveZSlice = Boolean(
     activeZSliceRange
-    && (zSlicePreset === 'high' || zSlicePreset === 'custom')
-    && activeZSliceRange[0] > cloudMinZ + 0.35,
+    && Number.isFinite(activeZSliceRange[0])
+    && Number.isFinite(activeZSliceRange[1]),
   );
-  const navGroundZ = (isElevatedSlice && activeZSliceRange)
+  const robotZInCloudBounds = Boolean(
+    robotPose
+    && typeof robotPose.z === 'number'
+    && Number.isFinite(robotPose.z)
+    && (
+      cloudMinZ === null
+      || cloudMaxZ === null
+      || (robotPose.z >= cloudMinZ - 0.5 && robotPose.z <= cloudMaxZ + 1.0)
+    ),
+  );
+  const navGroundZ = (hasActiveZSlice && activeZSliceRange)
     ? Number(activeZSliceRange[0].toFixed(2))
-    : (
-      robotPose
-      && typeof robotPose.z === 'number'
-      && Number.isFinite(robotPose.z)
-      && Math.abs(robotPose.z) <= 1.2
-    )
+    : (robotZInCloudBounds && robotPose && typeof robotPose.z === 'number')
       ? Number(robotPose.z.toFixed(2))
       : 0;
   const resolveNavPickZ = useCallback((pickedZ: number | null | undefined): number => {
     if (
-      isElevatedSlice
+      hasActiveZSlice
       && activeZSliceRange
       && typeof pickedZ === 'number'
       && Number.isFinite(pickedZ)
@@ -916,7 +924,7 @@ export function LingtuMapPickerModal({
       return Number(pickedZ.toFixed(2));
     }
     return navGroundZ;
-  }, [activeZSliceRange, isElevatedSlice, navGroundZ]);
+  }, [activeZSliceRange, hasActiveZSlice, navGroundZ]);
   const waypointMissionActive = Boolean(navController?.waypointMissionActive);
   const anyMultiRouteActive = Boolean(waypointMissionActive || navController?.inspectionActive);
   const isReconnecting = Boolean(controller.reconnecting);
@@ -1079,10 +1087,11 @@ export function LingtuMapPickerModal({
     if (navTab === 'nogo' && noGoDraftMode && picked) {
       setDrawerOpen(false);
       setClearPickedToken(t => t + 1);
+      const resolvedCorner: PickedPointCloudTarget = { ...picked, z: resolveNavPickZ(picked.z) };
       if (noGoShapeMode === 'polygon') {
-        setNoGoDraftCorners(prev => (prev.length >= 16 ? prev : [...prev, picked]));
+        setNoGoDraftCorners(prev => (prev.length >= 16 ? prev : [...prev, resolvedCorner]));
       } else {
-        setNoGoDraftCorners(prev => (prev.length >= 2 ? [picked] : [...prev, picked]));
+        setNoGoDraftCorners(prev => (prev.length >= 2 ? [resolvedCorner] : [...prev, resolvedCorner]));
       }
       return;
     }
@@ -1403,6 +1412,26 @@ export function LingtuMapPickerModal({
         clearRouteDraft();
         if (robotPose) setFollowRobot(true);
       }
+    } else if (!ack.supported) {
+      await navController.saveAndStartInspectionRoute({
+        id: editingRouteMeta?.id,
+        revision: editingRouteMeta?.revision,
+        name: routeDraftName.trim() || '路线',
+        points: routeDraftPoints.map((pt, idx) => ({
+          id: pt.id,
+          label: pt.label || String(idx + 1),
+          x: pt.x,
+          y: pt.y,
+          z: pt.z,
+          dwell: pt.dwellS,
+          passThrough: pt.passThrough,
+        })),
+        loopMode: routeLoopMode,
+        loopCount: resolvedLoopCount,
+        defaultSpeedMps: SPEED_MPS_BY_PRESET[navController.speedPreset] ?? 0.8,
+        failurePolicy: routeFailurePolicy,
+        mapContentEpoch: selectedEntry?.contentEpoch ?? null,
+      });
     }
   }, [clearRouteDraft, editingRouteMeta, isReconnecting, navController, robotPose, routeDraftName, routeDraftPoints, routeFailurePolicy, routeLoopCount, routeLoopMode, selectedEntry?.contentEpoch]);
 
@@ -1479,17 +1508,18 @@ export function LingtuMapPickerModal({
     if (!navController || noGoDraftCorners.length < minVertices || isReconnecting) return;
     const count = navController.noGoZones.length + 1;
     const label = noGoNameDraft.trim() || `禁行区 ${count}`;
+    const resolvedCorners = noGoDraftCorners.map(pt => ({ ...pt, z: resolveNavPickZ(pt.z) }));
     const ack = await navController.saveNoGoZone(
       noGoShapeMode === 'polygon'
         ? {
           label,
-          points: noGoDraftCorners,
+          points: resolvedCorners,
           expectedContentEpoch: selectedEntry?.contentEpoch ?? null,
         }
         : {
           label,
-          cornerA: noGoDraftCorners[0],
-          cornerB: noGoDraftCorners[1],
+          cornerA: resolvedCorners[0],
+          cornerB: resolvedCorners[1],
           expectedContentEpoch: selectedEntry?.contentEpoch ?? null,
         },
     );
@@ -1499,7 +1529,7 @@ export function LingtuMapPickerModal({
       setNoGoDraftCorners([]);
       setNoGoNameDraft('');
     }
-  }, [draftScopeKey, isReconnecting, navController, noGoDraftCorners, noGoNameDraft, noGoShapeMode, selectedEntry?.contentEpoch]);
+  }, [draftScopeKey, isReconnecting, navController, noGoDraftCorners, noGoNameDraft, noGoShapeMode, resolveNavPickZ, selectedEntry?.contentEpoch]);
 
   const handleDeleteSavedMap = useCallback(async (mapName: string) => {
     if (!navController?.deleteMap || mapMutating || isReconnecting) return;

@@ -169,7 +169,7 @@ export type PackedCloudScene = Readonly<{
   radius: number;
   gridHalf: number;
   gridStep: number;
-  robot: Readonly<{ x: number; y: number; z: number; yaw: number | null }> | null;
+  robot: Readonly<{ x: number; y: number; z: number; groundZ?: number | null; yaw: number | null }> | null;
 }>;
 
 const QUANT_SCALE = 20; // 0.05m integer step
@@ -341,11 +341,13 @@ export function packPointCloudScene(
 
   let robot: PackedCloudScene['robot'] = null;
   if (robotPose && Number.isFinite(robotPose.x) && Number.isFinite(robotPose.y)) {
-    const rz = (typeof robotPose.z === 'number' && Number.isFinite(robotPose.z) ? robotPose.z : floorZ) - floorZ + 0.18;
+    const hasValidRobotZ = typeof robotPose.z === 'number' && Number.isFinite(robotPose.z);
+    const rz = (hasValidRobotZ ? robotPose.z! : floorZ) - floorZ + 0.18;
     robot = {
       x: (Math.round((robotPose.x - cx) * 1000) * 0.001) || 0,
       y: (Math.round((robotPose.y - cy) * 1000) * 0.001) || 0,
       z: (Math.round(rz * 1000) * 0.001) || 0,
+      groundZ: hasValidRobotZ ? ((Math.round((robotPose.z! - floorZ) * 1000) * 0.001) || 0) : null,
       yaw: typeof robotPose.yaw === 'number' && Number.isFinite(robotPose.yaw) ? robotPose.yaw : null,
     };
   }
@@ -1661,20 +1663,29 @@ function buildPointCloudViewerHtml(
 
   var pickSeq = 0;
 
+  function resolvePickPlaneZ() {
+    if (state.zSlice && isFinite(state.zSlice[0]) && isFinite(state.zSlice[1])) {
+      return state.zSlice[0];
+    }
+    var r = state.scene && state.scene.robot;
+    if (r && typeof r.groundZ === 'number' && isFinite(r.groundZ)) {
+      return r.groundZ;
+    }
+    return 0;
+  }
+
   function pickAtClientPos(clientX, clientY) {
     if (!state.scene || !state.verts) return;
     var best = null;
     if (state.interactionMode === 'navigate') {
-      var isElevatedSlice = Boolean(state.zSlice && state.zSlice[0] > 0.35);
-      var planeZ = isElevatedSlice ? state.zSlice[0] : 0;
-      var planeHit = isElevatedSlice
-        ? intersectPlaneZ(clientX, clientY, planeZ)
-        : intersectPlaneZ(clientX, clientY, 0);
+      var hasActiveSlice = Boolean(state.zSlice && isFinite(state.zSlice[0]) && isFinite(state.zSlice[1]));
+      var planeZ = resolvePickPlaneZ();
+      var planeHit = intersectPlaneZ(clientX, clientY, planeZ);
       if (planeHit) {
         best = { x: planeHit.x, y: planeHit.y, z: planeZ };
       } else {
         var fb = findBestPointHit(clientX, clientY);
-        if (fb) best = { x: fb.x, y: fb.y, z: isElevatedSlice ? Math.max(state.zSlice[0], Math.min(state.zSlice[1], fb.z)) : 0 };
+        if (fb) best = { x: fb.x, y: fb.y, z: hasActiveSlice ? Math.max(state.zSlice[0], Math.min(state.zSlice[1], fb.z)) : planeZ };
       }
     } else {
       best = findBestPointHit(clientX, clientY);
@@ -1889,15 +1900,23 @@ function buildPointCloudViewerHtml(
     if (ov && ov.draftNoGo && ov.draftNoGo.length) {
       var dng = ov.draftNoGo;
       if (dng.length >= 2) {
-        var x0 = Math.min(dng[0].x, dng[1].x), x1 = Math.max(dng[0].x, dng[1].x);
-        var y0 = Math.min(dng[0].y, dng[1].y), y1 = Math.max(dng[0].y, dng[1].y);
-        var box = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+        var shapePts;
+        if (dng.length === 2) {
+          var x0 = Math.min(dng[0].x, dng[1].x), x1 = Math.max(dng[0].x, dng[1].x);
+          var y0 = Math.min(dng[0].y, dng[1].y), y1 = Math.max(dng[0].y, dng[1].y);
+          shapePts = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+        } else {
+          shapePts = [];
+          for (var spIdx = 0; spIdx < dng.length; spIdx++) {
+            shapePts.push([dng[spIdx].x, dng[spIdx].y]);
+          }
+        }
         navCtx.save();
         navCtx.setLineDash([5 * dpr, 4 * dpr]);
         navCtx.beginPath();
         var bs = false;
-        for (var bk = 0; bk < box.length; bk++) {
-          if (projectPtInto(m, box[bk][0], box[bk][1], 0.08, w, h, pOut)) {
+        for (var bk = 0; bk < shapePts.length; bk++) {
+          if (projectPtInto(m, shapePts[bk][0], shapePts[bk][1], 0.08, w, h, pOut)) {
             if (!bs) { navCtx.moveTo(pOut[0], pOut[1]); bs = true; }
             else navCtx.lineTo(pOut[0], pOut[1]);
           }
@@ -2167,11 +2186,8 @@ function buildPointCloudViewerHtml(
     if (pointers.size === 1) {
       tapCandidate = { x: e.clientX, y: e.clientY, moved: false };
       if (state.interactionMode === 'relocalize' && e.button !== 2 && !e.shiftKey) {
-        var isElevatedRelocSlice = Boolean(state.zSlice && state.zSlice[0] > 0.35);
-        var groundZ = isElevatedRelocSlice ? state.zSlice[0] : 0;
-        var hit = (isElevatedRelocSlice
-          ? intersectPlaneZ(e.clientX, e.clientY, groundZ)
-          : intersectPlaneZ(e.clientX, e.clientY, 0)) || findBestPointHit(e.clientX, e.clientY);
+        var groundZ = resolvePickPlaneZ();
+        var hit = intersectPlaneZ(e.clientX, e.clientY, groundZ) || findBestPointHit(e.clientX, e.clientY);
         if (hit) {
           var initYaw = state.relocDraft ? state.relocDraft.yaw : (state.scene && state.scene.robot && state.scene.robot.yaw != null ? state.scene.robot.yaw : 0);
           relocDrag = { active: true, pointerId: e.pointerId, startClientX: e.clientX, startClientY: e.clientY, x: hit.x, y: hit.y, z: groundZ, yaw: initYaw };
@@ -2516,7 +2532,6 @@ function packNavOverlayForScene(
     : null;
   const draftNoGo = (input.draftNoGoCorners ?? [])
     .filter(pt => Number.isFinite(pt.x) && Number.isFinite(pt.y))
-    .slice(0, 2)
     .map(pt => ({
       x: Number((pt.x - scene.cx).toFixed(3)),
       y: Number((pt.y - scene.cy).toFixed(3)),
@@ -2577,13 +2592,14 @@ function packRobotPoseForScene(
   if (!robotPose || !Number.isFinite(robotPose.x) || !Number.isFinite(robotPose.y)) {
     return null;
   }
-  const rz = typeof robotPose.z === 'number' && Number.isFinite(robotPose.z)
-    ? robotPose.z - scene.floorZ + 0.35
-    : 0.45;
+  const hasValidRobotZ = typeof robotPose.z === 'number' && Number.isFinite(robotPose.z);
+  const groundZ = hasValidRobotZ ? (robotPose.z! - scene.floorZ) : null;
+  const rz = groundZ !== null ? groundZ + 0.35 : 0.45;
   return {
     x: Number((robotPose.x - scene.cx).toFixed(2)),
     y: Number((robotPose.y - scene.cy).toFixed(2)),
     z: Number(rz.toFixed(2)),
+    groundZ: groundZ !== null ? Number(groundZ.toFixed(2)) : null,
     yaw: typeof robotPose.yaw === 'number' && Number.isFinite(robotPose.yaw)
       ? Number(robotPose.yaw.toFixed(3))
       : null,
@@ -3173,14 +3189,18 @@ function WebPointCloudCanvas({
         if (ov.draftNoGo.length > 0) {
           const dng = ov.draftNoGo;
           if (dng.length >= 2) {
-            const x0 = Math.min(dng[0].x, dng[1].x), x1 = Math.max(dng[0].x, dng[1].x);
-            const y0 = Math.min(dng[0].y, dng[1].y), y1 = Math.max(dng[0].y, dng[1].y);
-            const box = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+            const shapePts = dng.length === 2
+              ? (() => {
+                const x0 = Math.min(dng[0].x, dng[1].x), x1 = Math.max(dng[0].x, dng[1].x);
+                const y0 = Math.min(dng[0].y, dng[1].y), y1 = Math.max(dng[0].y, dng[1].y);
+                return [[x0, y0], [x1, y0], [x1, y1], [x0, y1]] as const;
+              })()
+              : dng.map(pt => [pt.x, pt.y] as const);
             ctx.save();
             ctx.setLineDash([5 * dpr, 4 * dpr]);
             ctx.beginPath();
             let bs = false;
-            for (const [bx, by] of box) {
+            for (const [bx, by] of shapePts) {
               if (projectInto(mvp, bx, by, 0.08, w, h, ptOut)) {
                 if (!bs) { ctx.moveTo(ptOut[0], ptOut[1]); bs = true; }
                 else ctx.lineTo(ptOut[0], ptOut[1]);
@@ -3455,20 +3475,30 @@ function WebPointCloudCanvas({
       return bestIdx >= 0 ? { x: coords[bestIdx], y: coords[bestIdx + 1], z: coords[bestIdx + 2] } : null;
     };
 
+    const resolvePickPlaneZ = () => {
+      const activeSlice = zSliceRef.current;
+      if (activeSlice && Number.isFinite(activeSlice[0]) && Number.isFinite(activeSlice[1])) {
+        return activeSlice[0];
+      }
+      const liveRobot = robotRef.current ?? scene.robot;
+      if (liveRobot && typeof liveRobot.groundZ === 'number' && Number.isFinite(liveRobot.groundZ)) {
+        return liveRobot.groundZ;
+      }
+      return 0;
+    };
+
     const pickAt = (clientX: number, clientY: number) => {
       let best: { x: number; y: number; z: number } | null = null;
       if (interactionModeRef.current === 'navigate') {
         const activeSlice = zSliceRef.current;
-        const isElevatedSlice = Boolean(activeSlice && activeSlice[0] > 0.35);
-        const planeZ = isElevatedSlice && activeSlice ? activeSlice[0] : 0;
-        const planeHit = isElevatedSlice
-          ? intersectPlaneZ(clientX, clientY, planeZ)
-          : intersectPlaneZ(clientX, clientY, 0);
+        const hasActiveSlice = Boolean(activeSlice && Number.isFinite(activeSlice[0]) && Number.isFinite(activeSlice[1]));
+        const planeZ = resolvePickPlaneZ();
+        const planeHit = intersectPlaneZ(clientX, clientY, planeZ);
         if (planeHit) {
           best = { x: planeHit.x, y: planeHit.y, z: planeZ };
         } else {
           const fb = findBestHit(clientX, clientY);
-          if (fb) best = { x: fb.x, y: fb.y, z: isElevatedSlice && activeSlice ? Math.max(activeSlice[0], Math.min(activeSlice[1], fb.z)) : 0 };
+          if (fb) best = { x: fb.x, y: fb.y, z: hasActiveSlice && activeSlice ? Math.max(activeSlice[0], Math.min(activeSlice[1], fb.z)) : planeZ };
         }
       } else {
         best = findBestHit(clientX, clientY);
@@ -3503,12 +3533,8 @@ function WebPointCloudCanvas({
       const isReloc = dragMode === 'relocalize';
       let startedReloc = false;
       if (isReloc) {
-        const activeSlice = zSliceRef.current;
-        const isElevatedRelocSlice = Boolean(activeSlice && activeSlice[0] > 0.35);
-        const groundZ = isElevatedRelocSlice && activeSlice ? activeSlice[0] : 0;
-        const hit = (isElevatedRelocSlice
-          ? intersectPlaneZ(e.clientX, e.clientY, groundZ)
-          : intersectPlaneZ(e.clientX, e.clientY, 0)) ?? findBestHit(e.clientX, e.clientY);
+        const groundZ = resolvePickPlaneZ();
+        const hit = intersectPlaneZ(e.clientX, e.clientY, groundZ) ?? findBestHit(e.clientX, e.clientY);
         if (hit) {
           const liveRobot = robotRef.current ?? scene.robot;
           const initYaw = relocDraftRef.current?.yaw ?? liveRobot?.yaw ?? 0;

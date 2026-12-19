@@ -55,7 +55,7 @@ internal class ControlSession(
   @Volatile private var lastInputAt = 0L
   private var lastWireAt = 0L
   private var lastWalkAckAt = 0L
-  private var token = ""
+  @Volatile private var token = ""
   private var sequence = 0L
   private var sequenceCertain = true
   private var principalVerified = false
@@ -461,6 +461,26 @@ internal class ControlSession(
     return !status.boolean("motorOutputEnabled") || fsm == "damping" || fsm == "grounded"
   }
 
+  private fun awaitDampStopConfirmation(): Map<String, Any>? {
+    val deadline = SystemClock.elapsedRealtime() + DAMP_CONFIRM_TIMEOUT_MS
+    while (true) {
+      if (channel.isShutdown || closed.get()) return null
+      val polled = runCatching {
+        ControlStatusParser.parse(rpc("GetControlStatus", EMPTY, RELEASE_DEADLINE_MS))
+      }.getOrNull() ?: return null
+      if (isStopConfirmedStatus(polled) && polled["owner"] == "none") return polled
+      val fsm = polled["fsmKind"] as? String
+      val smoothStopping = fsm == "transitioning" && polled["owner"] == "none"
+      if (!smoothStopping || SystemClock.elapsedRealtime() >= deadline) return polled
+      try {
+        Thread.sleep(DAMP_CONFIRM_POLL_MS)
+      } catch (_: InterruptedException) {
+        Thread.currentThread().interrupt()
+        return null
+      }
+    }
+  }
+
   /**
    * Explicit user E-Stop: stops App's own lease cleanly via WalkChecked(0)+ReleaseControl,
    * or halts external motion/motors (LingTu, AskMe, YunZhuo) on Brainstem when App holds no lease.
@@ -487,15 +507,11 @@ internal class ControlSession(
         throw interruptFailure ?: Failure("stop_unconfirmed")
       }
       if (interruptFailure != null) {
-        // Attempt damped soft stop AND require live GetControlStatus readback before clearing
-        // stopUnconfirmed; if unconfirmed, keep stopUnconfirmed latched and surface the failure.
+        // Attempt damped soft stop AND require live GetControlStatus readback (waiting for smooth
+        // sit-down transitions to settle) before clearing stopUnconfirmed; otherwise fail closed.
         val damped = runCatching { rpc("Damp", EMPTY, MOTION_DEADLINE_MS); true }.getOrDefault(false)
-        val verified = if (damped) {
-          runCatching { ControlStatusParser.parse(rpc("GetControlStatus", EMPTY, RELEASE_DEADLINE_MS)) }.getOrNull()
-        } else {
-          null
-        }
-        if (verified != null && isStopConfirmedStatus(verified)) {
+        val verified = if (damped) awaitDampStopConfirmation() else null
+        if (verified != null && isStopConfirmedStatus(verified) && verified["owner"] == "none") {
           stopUnconfirmed = false
           stopping.set(false)
           return mapOf(
@@ -523,14 +539,10 @@ internal class ControlSession(
         }.getOrNull()
         if (current == null) {
           // Pre-stop status could not be read: issue safe soft-stop (Damp, never blind Disable)
-          // and require live post-stop readback before claiming confirmed stop.
+          // and require live post-stop readback (waiting for smooth sit-down) before confirming.
           val damped = runCatching { rpc("Damp", EMPTY, MOTION_DEADLINE_MS); true }.getOrDefault(false)
-          val verified = if (damped) {
-            runCatching { ControlStatusParser.parse(rpc("GetControlStatus", EMPTY, RELEASE_DEADLINE_MS)) }.getOrNull()
-          } else {
-            null
-          }
-          if (verified == null || !isStopConfirmedStatus(verified)) {
+          val verified = if (damped) awaitDampStopConfirmation() else null
+          if (verified == null || !isStopConfirmedStatus(verified) || verified["owner"] != "none") {
             stopUnconfirmed = true
             stopping.set(true)
             throw Failure("stop_unconfirmed")
@@ -546,10 +558,9 @@ internal class ControlSession(
           val active = current.boolean("motorOutputEnabled") || current["owner"] != "none"
             || fsm == "standing" || fsm == "walking" || fsm == "transitioning" || fsm == "damping"
           if (active) {
-            var halted = false
-            if (current["owner"] != "yunzhuo" && fsm != "damping") {
-              halted = runCatching { rpc("Damp", EMPTY, MOTION_DEADLINE_MS); true }.getOrDefault(false)
-            }
+            // Brainstem Damp unconditionally preempts all control owners (including YunZhuo),
+            // whereas Disable is rejected by ControlArbiter when YunZhuo holds control.
+            var halted = runCatching { rpc("Damp", EMPTY, MOTION_DEADLINE_MS); true }.getOrDefault(false)
             if (!halted) {
               halted = runCatching { rpc("Disable", EMPTY, MOTION_DEADLINE_MS); true }.getOrDefault(false)
             }
@@ -558,10 +569,8 @@ internal class ControlSession(
               stopping.set(true)
               throw Failure("stop_unconfirmed")
             }
-            val refreshed = runCatching {
-              ControlStatusParser.parse(rpc("GetControlStatus", EMPTY, RELEASE_DEADLINE_MS))
-            }.getOrNull()
-            if (refreshed == null || !isStopConfirmedStatus(refreshed)) {
+            val refreshed = awaitDampStopConfirmation()
+            if (refreshed == null || !isStopConfirmedStatus(refreshed) || refreshed["owner"] != "none") {
               stopUnconfirmed = true
               stopping.set(true)
               throw Failure("stop_unconfirmed")
@@ -789,6 +798,7 @@ internal class ControlSession(
     }
     readDouble(NORMAL_VX_MAX_HEADER, 0.05, 10.0)?.let { out["normalVxMax"] = it }
     readDouble(HIGH_VX_MAX_HEADER, 0.05, 10.0)?.let { out["highVxMax"] = it }
+    readDouble(HIGH_VX_REVERSE_MAX_HEADER, 0.05, 10.0)?.let { out["highVxReverseMax"] = it }
     readDouble(EFFECTIVE_VX_MAX_HEADER, 0.01, 10.0)?.let { out["effectiveVxMax"] = it }
     readDouble(EFFECTIVE_VY_MAX_HEADER, 0.01, 10.0)?.let { out["effectiveVyMax"] = it }
     readDouble(EFFECTIVE_YAW_MAX_HEADER, 0.01, 20.0)?.let { out["effectiveYawMax"] = it }
@@ -1183,6 +1193,11 @@ internal class ControlSession(
           }
         }, Metadata().apply {
           if (lanDev) put(DEV_CLIENT, principal)
+          val heldToken = token
+          if (heldToken.isNotEmpty() && name !in READ_ONLY_METHODS) {
+            put(CONTROL_TOKEN_HEADER, heldToken)
+            put(CLIENT_ID_HEADER, principal)
+          }
           extraHeaders?.forEach { (k, v) -> put(k, v) }
         })
         next.request(2)
@@ -1242,13 +1257,19 @@ internal class ControlSession(
     private const val STREAM_RETRY_MS = 1_500L
     private const val STAND_RECOVERY_POLL_MS = 100L
     private const val STAND_RECOVERY_TIMEOUT_MS = 4_000L
+    private const val DAMP_CONFIRM_POLL_MS = 100L
+    private const val DAMP_CONFIRM_TIMEOUT_MS = 4_500L
     private val DEV_CLIENT = Metadata.Key.of("x-doso-dev-client", Metadata.ASCII_STRING_MARSHALLER)
+    private val CONTROL_TOKEN_HEADER = Metadata.Key.of("x-control-token", Metadata.ASCII_STRING_MARSHALLER)
+    private val CLIENT_ID_HEADER = Metadata.Key.of("x-client-id", Metadata.ASCII_STRING_MARSHALLER)
     private val SPEED_SCALE_HEADER = Metadata.Key.of("x-doso-speed-scale", Metadata.ASCII_STRING_MARSHALLER)
     private val NORMAL_VX_MAX_HEADER = Metadata.Key.of("x-doso-normal-vx-max", Metadata.ASCII_STRING_MARSHALLER)
     private val HIGH_VX_MAX_HEADER = Metadata.Key.of("x-doso-high-vx-max", Metadata.ASCII_STRING_MARSHALLER)
+    private val HIGH_VX_REVERSE_MAX_HEADER = Metadata.Key.of("x-doso-high-vx-reverse-max", Metadata.ASCII_STRING_MARSHALLER)
     private val EFFECTIVE_VX_MAX_HEADER = Metadata.Key.of("x-doso-effective-vx-max", Metadata.ASCII_STRING_MARSHALLER)
     private val EFFECTIVE_VY_MAX_HEADER = Metadata.Key.of("x-doso-effective-vy-max", Metadata.ASCII_STRING_MARSHALLER)
     private val EFFECTIVE_YAW_MAX_HEADER = Metadata.Key.of("x-doso-effective-yaw-max", Metadata.ASCII_STRING_MARSHALLER)
+    private val READ_ONLY_METHODS = setOf("GetControlStatus", "GetProfile", "ListGestures", "GetSpeedMode", "GetBodyHeightStatus")
     private val EMPTY = byteArrayOf()
     private val RAW_REQUEST_MARSHALLER = object : MethodDescriptor.Marshaller<ByteArray> {
       override fun stream(value: ByteArray): InputStream = ByteArrayInputStream(value)

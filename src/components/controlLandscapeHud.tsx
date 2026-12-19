@@ -2287,36 +2287,22 @@ export function controlLandscapeHud({
               </View>
             </View>
 
-            {!voiceWingCompactTelemetry && (lingtuControlBadge || lingtuControlCue || lingtuAvoidanceCue) ? (
+            {!voiceWingCompactTelemetry && ((lingtuControlBadge?.tone === 'error') || lingtuControlCue || lingtuAvoidanceCue) ? (
               <View style={[styles.microStatusRow, { gap: sp(6), marginTop: sp(4) }]} testID="control-hud-lingtu-state">
-                {lingtuControlBadge ? (
+                {lingtuControlBadge?.tone === 'error' ? (
                   <View
                     style={[
                       styles.microTag,
-                      lingtuControlBadge.tone === 'error' && styles.microTagDanger,
-                      lingtuControlBadge.tone === 'warn' && styles.microTagWarn,
+                      styles.microTagDanger,
                     ]}
                     testID="control-hud-lingtu-owner"
                   >
-                    <View
-                      style={[
-                        styles.microDot,
-                        lingtuControlBadge.tone === 'error'
-                          ? styles.microDotError
-                          : lingtuControlBadge.tone === 'warn'
-                            ? styles.microDotWarn
-                            : lingtuControlBadge.tone === 'ok'
-                              ? styles.microDotArmed
-                              : styles.microDotOff,
-                      ]}
-                    />
+                    <View style={[styles.microDot, styles.microDotError]} />
                     <Text
                       numberOfLines={1}
                       style={[
                         styles.microTagText,
-                        { fontSize: Math.max(9.5, sp(10.5)), lineHeight: sp(13) },
-                        lingtuControlBadge.tone === 'error' && { color: '#FCA5A5' },
-                        lingtuControlBadge.tone === 'warn' && { color: '#FDE68A' },
+                        { color: '#FCA5A5', fontSize: Math.max(9.5, sp(10.5)), lineHeight: sp(13) },
                       ]}
                     >
                       {lingtuControlBadge.label}
@@ -2950,20 +2936,6 @@ export function controlLandscapeHud({
                 <Ionicons color={activeIconTint} name="refresh-outline" size={sp(13)} />
                 <Text numberOfLines={1} style={[styles.bareTextStrong, { color: activeIconTint, fontSize: fMeta, lineHeight: fMetaLine }]}>重连</Text>
               </Pressable>
-            ) : null}
-
-            {connection === 'connected' && (remoteControlled || remoteAvoidControlled || otherDeviceControlled) ? (
-              <View
-                accessible
-                accessibilityLabel={remoteControlled ? '遥控器控权中' : remoteAvoidControlled ? '遥控避障中' : '其他设备控权中'}
-                style={[styles.ownerAlertPill, { borderRadius: sp(10), paddingHorizontal: sp(7), paddingVertical: sp(2) }]}
-                testID="control-hud-owner-badge"
-              >
-                <Ionicons color="#FBBF24" name="radio-outline" size={sp(12)} />
-                <Text numberOfLines={1} style={[styles.ownerAlertText, { fontSize: fMeta, lineHeight: fMetaLine }]}>
-                  {remoteControlled ? '遥控器控权中' : remoteAvoidControlled ? '遥控避障中' : '其他设备控权中'}
-                </Text>
-              </View>
             ) : null}
 
             {connection === 'connected' && dampingActive && onExitDamping ? (

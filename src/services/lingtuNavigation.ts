@@ -332,19 +332,32 @@ function parseJson(raw: string): Record<string, unknown> | null {
   }
 }
 
+const GENERIC_ERROR_WRAPPER_CODES = new Set([
+  'inspection_route_invalid',
+  'inspection_task_rejected',
+  'waypoints_rejected',
+  'append_rejected',
+  'checkpoint_resume_rejected',
+]);
+
 function extractErrorDetail(data: Record<string, unknown> | null): string | null {
   if (!data) return null;
   const nestedDetail = asRecord(data.detail);
-  const msg = nonEmptyString(data.reason_code)
+  const specificCode = nonEmptyString(data.reason_code)
     ?? nonEmptyString(nestedDetail?.reason_code)
     ?? nonEmptyString(data.code)
-    ?? nonEmptyString(nestedDetail?.code)
-    ?? nonEmptyString(data.message)
+    ?? nonEmptyString(nestedDetail?.code);
+  const detailMsg = nonEmptyString(data.message)
     ?? nonEmptyString(nestedDetail?.message)
     ?? nonEmptyString(data.detail)
-    ?? nonEmptyString(data.error)
-    ?? nonEmptyString(nestedDetail?.error)
     ?? nonEmptyString(data.reason);
+  if (specificCode && GENERIC_ERROR_WRAPPER_CODES.has(specificCode.toLowerCase()) && detailMsg) {
+    return detailMsg;
+  }
+  const msg = specificCode
+    ?? detailMsg
+    ?? nonEmptyString(data.error)
+    ?? nonEmptyString(nestedDetail?.error);
   if (msg) return msg;
   if (Array.isArray(data.reasons)) {
     const first = nonEmptyString(data.reasons[0]);
@@ -973,6 +986,7 @@ export function formatNavStatusReason(reason: string | null | undefined): string
   if (low === 'navigation_session_inactive') return '请先启用地图进入导航模式';
   if (low === 'estop_latched') return '急停已触发，请先解除急停';
   if (low === 'no_control_authority') return '尚未获取导航控制租约';
+  if (low.includes('route_map_content_epoch_mismatch')) return '地图已更新，请重存路线';
   if (
     low.includes('source_epoch_mismatch')
     || low.includes('content_epoch_conflict')
@@ -997,6 +1011,18 @@ export function formatNavStatusReason(reason: string | null | undefined): string
   if (low.includes('localization') || low.includes('relocal')) return '定位未就绪，请先重定位';
   if (low.includes('lease')) return '控制权被占用或租约已失效';
   if (low.includes('operator_joystick')) return '摇杆介入，已切换手动接管';
+  if (low.includes('loop_count_zero')) return '不支持无限循环';
+  if (low.includes('inspection_store_unconfigured')) return '路线存储未配置';
+  if (low.includes('route_revision_mismatch') || low.includes('inspection_route_revision_mismatch')) return '路线已更新，请刷新';
+  if (low.includes('route_not_found') || low.includes('inspection_route_not_found')) return '未找到该路线';
+  if (low.includes('inspection_map_mismatch')) return '路线与当前地图不符';
+  if (low.includes('no_active_map')) return '请先启用地图';
+  if (low.includes('control_mode_not_autonomy')) return '请先切至导航模式';
+  if (low.includes('route_has_no_enabled_points')) return '路线无可用航点';
+  if (low.includes('waypoints_empty')) return '至少添加 1 个航点';
+  if (low.includes('waypoint_mission_not_active')) return '无活动多点任务';
+  if (low.includes('inspection_route_invalid')) return '路线参数无效';
+  if (low.includes('inspection_task_rejected') || low.includes('waypoints_rejected')) return '路线任务被拒';
   return clean;
 }
 
@@ -1894,7 +1920,8 @@ export async function saveLingtuPoi(
     if (res.status >= 200 && res.status < 300 && data?.ok !== false) {
       return { ok: true, message: `已保存点位「${cleanName}」` };
     }
-    return { ok: false, message: extractErrorDetail(data) ?? formatLingtuError(res.status, null) };
+    const rawErr = extractErrorDetail(data);
+    return { ok: false, message: rawErr ? formatNavStatusReason(rawErr) : formatLingtuError(res.status, null) };
   } catch (error) {
     return { ok: false, message: error instanceof Error ? error.message : '保存点位失败' };
   }
@@ -1923,7 +1950,8 @@ export async function deleteLingtuPoi(
     if (res.status >= 200 && res.status < 300 && data?.ok !== false) {
       return { ok: true, message: `已删除点位「${poi.name}」` };
     }
-    return { ok: false, message: extractErrorDetail(data) ?? formatLingtuError(res.status, null) };
+    const rawErr = extractErrorDetail(data);
+    return { ok: false, message: rawErr ? formatNavStatusReason(rawErr) : formatLingtuError(res.status, null) };
   } catch (error) {
     return { ok: false, message: error instanceof Error ? error.message : '删除点位失败' };
   }
@@ -2159,7 +2187,8 @@ export async function saveLingtuInspectionRoute(
       const saved = parseLingtuInspectionRoute(data?.route ?? payload);
       return { ok: true, message: `路线「${cleanName}」已保存`, route: saved };
     }
-    return { ok: false, message: extractErrorDetail(data) ?? formatLingtuError(res.status, null) };
+    const rawErr = extractErrorDetail(data);
+    return { ok: false, message: rawErr ? formatNavStatusReason(rawErr) : formatLingtuError(res.status, null) };
   } catch (error) {
     return { ok: false, message: error instanceof Error ? error.message : '保存路线失败' };
   }
@@ -2185,7 +2214,8 @@ export async function deleteLingtuInspectionRoute(
     if (res.status >= 200 && res.status < 300 && data?.ok !== false) {
       return { ok: true, message: '已删除路线' };
     }
-    return { ok: false, message: extractErrorDetail(data) ?? formatLingtuError(res.status, null) };
+    const rawErr = extractErrorDetail(data);
+    return { ok: false, message: rawErr ? formatNavStatusReason(rawErr) : formatLingtuError(res.status, null) };
   } catch (error) {
     return { ok: false, message: error instanceof Error ? error.message : '删除路线失败' };
   }
@@ -2506,7 +2536,7 @@ export function buildWaypointMissionItems(
       : (!isLast && dwell <= 0 && !hasYaw);
     const z = finiteNumber(point.z);
     return {
-      id: nonEmptyString(point.id) ?? `wp-${index + 1}`,
+      id: sanitizeSafePointId(point.id, index),
       label: nonEmptyString(point.label) ?? String(index + 1),
       x: point.x,
       y: point.y,

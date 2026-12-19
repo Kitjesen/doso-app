@@ -11,6 +11,7 @@ export type BrainstemSpeedLimitSnapshot = Readonly<{
   serverScaleSupported?: boolean;
   normalVxMax?: number;
   highVxMax?: number;
+  highVxReverseMax?: number;
   effectiveVxMax?: number;
   effectiveVyMax?: number;
   effectiveYawMax?: number;
@@ -429,10 +430,11 @@ export const brainstemControlTransport: BrainstemControlTransport = {
       const speedScale = num('speedScale', 0.099, 1.001);
       const normalVxMax = num('normalVxMax', 0.05, 10);
       const highVxMax = num('highVxMax', 0.05, 10);
+      const highVxReverseMax = num('highVxReverseMax', 0.05, 10);
       const effectiveVxMax = num('effectiveVxMax', 0.01, 10);
       const effectiveVyMax = num('effectiveVyMax', 0.01, 10);
       const effectiveYawMax = num('effectiveYawMax', 0.01, 20);
-      if (speedScale === undefined && normalVxMax === undefined && highVxMax === undefined) {
+      if (speedScale === undefined && normalVxMax === undefined && highVxMax === undefined && highVxReverseMax === undefined) {
         return mode;
       }
       return Object.freeze({
@@ -440,6 +442,7 @@ export const brainstemControlTransport: BrainstemControlTransport = {
         ...(speedScale !== undefined ? { speedScale: Math.min(1, Math.max(0.1, speedScale)), serverScaleSupported: v?.serverScaleSupported === true || speedScale !== undefined } : {}),
         ...(normalVxMax !== undefined ? { normalVxMax } : {}),
         ...(highVxMax !== undefined ? { highVxMax } : {}),
+        ...(highVxReverseMax !== undefined ? { highVxReverseMax } : {}),
         ...(effectiveVxMax !== undefined ? { effectiveVxMax } : {}),
         ...(effectiveVyMax !== undefined ? { effectiveVyMax } : {}),
         ...(effectiveYawMax !== undefined ? { effectiveYawMax } : {}),
@@ -470,6 +473,7 @@ export const brainstemControlTransport: BrainstemControlTransport = {
       const confirmedScale = num('speedScale', 0.099, 1.001);
       const normalVxMax = num('normalVxMax', 0.05, 10);
       const highVxMax = num('highVxMax', 0.05, 10);
+      const highVxReverseMax = num('highVxReverseMax', 0.05, 10);
       const effectiveVxMax = num('effectiveVxMax', 0.01, 10);
       const effectiveVyMax = num('effectiveVyMax', 0.01, 10);
       const effectiveYawMax = num('effectiveYawMax', 0.01, 20);
@@ -479,6 +483,7 @@ export const brainstemControlTransport: BrainstemControlTransport = {
         ...(confirmedScale !== undefined ? { speedScale: Math.min(1, Math.max(0.1, confirmedScale)), serverScaleSupported: v?.serverScaleSupported === true || confirmedScale !== undefined } : {}),
         ...(normalVxMax !== undefined ? { normalVxMax } : {}),
         ...(highVxMax !== undefined ? { highVxMax } : {}),
+        ...(highVxReverseMax !== undefined ? { highVxReverseMax } : {}),
         ...(effectiveVxMax !== undefined ? { effectiveVxMax } : {}),
         ...(effectiveVyMax !== undefined ? { effectiveVyMax } : {}),
         ...(effectiveYawMax !== undefined ? { effectiveYawMax } : {}),

@@ -34,7 +34,7 @@ export type ControlBodyHeightState = Readonly<{
   rateMps: number | null;
 }>;
 export const DEFAULT_BODY_HEIGHT_MIN_M = 0.15;
-export const DEFAULT_BODY_HEIGHT_MAX_M = 0.50;
+export const DEFAULT_BODY_HEIGHT_MAX_M = 0.44;
 export const DEFAULT_BODY_HEIGHT_M = 0.375;
 export type ControlOperationStatus = 'idle' | 'blocked' | 'submitted' | 'accepted' | 'executing' | 'completed' | 'failed' | 'timeout';
 export type ControlOperationState = Readonly<{ status: ControlOperationStatus; detail?: string; updatedAt?: string }>;

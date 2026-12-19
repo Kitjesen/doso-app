@@ -20,12 +20,16 @@ export type ControlSpeedLimitState = Readonly<{
   serverScaleSupported: boolean;
   normalVxMax: number;
   highVxMax: number;
+  highVxReverseMax?: number;
   effectiveVxMax: number;
   effectiveVyMax: number;
   effectiveYawMax: number;
 }>;
+const CONTROL_WIRE_MAX_LINEAR_MPS = 3.0;
+const clampLinearMps = (value: number): number =>
+  Math.max(-CONTROL_WIRE_MAX_LINEAR_MPS, Math.min(CONTROL_WIRE_MAX_LINEAR_MPS, value));
 const DEFAULT_BODY_HEIGHT_MIN_M = 0.15;
-const DEFAULT_BODY_HEIGHT_MAX_M = 0.50;
+const DEFAULT_BODY_HEIGHT_MAX_M = 0.44;
 const DEFAULT_BODY_HEIGHT_M = 0.375;
 
 export type BrainstemControlState = Readonly<{
@@ -512,6 +516,10 @@ export class BrainstemControlSession {
       const highVxMax = typeof raw.highVxMax === 'number' && raw.highVxMax > 0
         ? raw.highVxMax
         : (prevLimit?.highVxMax ?? 2.5);
+      const hasLimitRefresh = typeof raw.normalVxMax === 'number' || typeof raw.highVxMax === 'number';
+      const highVxReverseMax = typeof raw.highVxReverseMax === 'number' && Number.isFinite(raw.highVxReverseMax) && raw.highVxReverseMax > 0
+        ? raw.highVxReverseMax
+        : (hasLimitRefresh ? undefined : prevLimit?.highVxReverseMax);
       const baseVx = mode === 'high' ? highVxMax : normalVxMax;
       const effectiveVxMax = typeof raw.effectiveVxMax === 'number' && raw.effectiveVxMax > 0
         ? raw.effectiveVxMax
@@ -522,13 +530,14 @@ export class BrainstemControlSession {
       const effectiveYawMax = typeof raw.effectiveYawMax === 'number' && raw.effectiveYawMax > 0
         ? raw.effectiveYawMax
         : scale;
-      if (serverScaleSupported || typeof raw.normalVxMax === 'number' || typeof raw.highVxMax === 'number') {
+      if (serverScaleSupported || hasLimitRefresh) {
         const nextLimit: ControlSpeedLimitState = Object.freeze({
           mode,
           scale,
           serverScaleSupported,
           normalVxMax,
           highVxMax,
+          ...(highVxReverseMax !== undefined ? { highVxReverseMax } : {}),
           effectiveVxMax,
           effectiveVyMax,
           effectiveYawMax,
@@ -540,6 +549,7 @@ export class BrainstemControlSession {
           || Math.abs(prevLimit.scale - nextLimit.scale) > 1e-4
           || Math.abs(prevLimit.normalVxMax - nextLimit.normalVxMax) > 1e-4
           || Math.abs(prevLimit.highVxMax - nextLimit.highVxMax) > 1e-4
+          || Math.abs((prevLimit.highVxReverseMax ?? -1) - (nextLimit.highVxReverseMax ?? -1)) > 1e-4
           || Math.abs(prevLimit.effectiveVxMax - nextLimit.effectiveVxMax) > 1e-4;
       }
     }
@@ -2316,17 +2326,22 @@ export class BrainstemControlSession {
         const linearScale = normalStairsOrHeight
           ? Math.min(rawLinearScale, 1.0)
           : rawLinearScale;
-        const reverseScale = this.currentSpeedMode !== 'high' && activeTerrain === 'stairs'
-          ? Math.min(linearScale, 0.75)
-          : linearScale;
+        const highReverseMax = typeof sl?.highVxReverseMax === 'number' && Number.isFinite(sl.highVxReverseMax) && sl.highVxReverseMax > 0
+          ? sl.highVxReverseMax
+          : null;
+        const reverseScale = this.currentSpeedMode === 'high' && highReverseMax !== null
+          ? Math.min(linearScale, highReverseMax)
+          : (this.currentSpeedMode !== 'high' && activeTerrain === 'stairs'
+            ? Math.min(linearScale, 0.75)
+            : linearScale);
         const lateralScale = serverAware
           ? (sl!.effectiveVyMax / scaleDenom)
           : linearScale;
         const yawScale = activeTerrain === 'spin'
           ? 9.5
           : (serverAware ? (sl!.effectiveYawMax / scaleDenom) : 1);
-        const forward = -input.drive.y * (input.drive.y > 0 ? reverseScale : linearScale);
-        const lateral = -input.drive.x * lateralScale;
+        const forward = clampLinearMps(-input.drive.y * (input.drive.y > 0 ? reverseScale : linearScale));
+        const lateral = clampLinearMps(-input.drive.x * lateralScale);
         const yawRate = -input.turn.x * yawScale;
         this.authorityTouched = true;
         const inputStartedAt = this.now();

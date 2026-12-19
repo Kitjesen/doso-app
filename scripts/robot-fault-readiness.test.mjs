@@ -42,7 +42,8 @@ import {
   formatFirmwareSafePrepError,
   formatFirmwareSafePrepStageLabel,
   prepareRobotForFirmwareUpdate,
-} from '../src/features/firmware/index.ts';
+} from '../src/features/firmware/firmwareSafetyInterlock.ts';
+import { DEFAULT_BODY_HEIGHT_MAX_M } from '../src/features/control/controlOperations.ts';
 
 function standardSettings() {
   return Array.from({ length: 16 }, (_, idx) => ({
@@ -1309,4 +1310,8 @@ test('P1-08: prepareRobotForFirmwareUpdate enforces strict nav-stop -> safe-lock
   assert.equal(failDisable.failedStage, 'disabling');
   assert.equal(failDisable.code, 'motor_output_enabled');
   assert.equal(failDisable.message, '电机未确认失能');
+});
+
+test('P1-13: DEFAULT_BODY_HEIGHT_MAX_M aligns with thunder_height_v1_0_0 ceiling (0.44m)', () => {
+  assert.equal(DEFAULT_BODY_HEIGHT_MAX_M, 0.44);
 });

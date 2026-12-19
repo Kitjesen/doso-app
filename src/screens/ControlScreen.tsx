@@ -3566,13 +3566,18 @@ export function ControlScreen({
       && parseEncodableJointIndex(j.id) === null
       && (j.online === false || j.fault === 'active' || (j.errors?.some(c => Number.isInteger(c) && c > 0) ?? false)),
     ));
+    const hasActiveHardwareJointFault = Boolean(runtimeState?.joints?.some(j =>
+      j.source === 'device'
+      && (j.fault === 'active' || (j.errors?.some(c => Number.isInteger(c) && c > 0) ?? false)),
+    ));
     const fatalActive = baseCaps.hasFatalFault || hasFatalDecodedJointFault;
     const allowGenericClearAll = clearableMask === 0
       && hasGenericClearable
       && !hasCriticalOrFatalNonClearable
       && !fatalActive
       && !hasLatchedNonClearableJointFault
-      && !hasActiveUnencodableJointFault;
+      && !hasActiveUnencodableJointFault
+      && !hasActiveHardwareJointFault;
     const clearableStillExists = safeClearMask > 0 || allowGenericClearAll;
     const baseCapsForSelfClear = operationInFlight === 'clearMotorFault'
       ? deriveRobotControlCapabilities({
