@@ -1,0 +1,14 @@
+[Unit]
+Description=DOSO Thunder UWB Human Following Service
+After=network.target doso-brainstem.service dev-uwb.device
+Wants=doso-brainstem.service
+BindsTo=dev-uwb.device
+ConditionPathExists=/dev/uwb
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/doso-uwb-follow
+ExecStart=/opt/doso/components/voice/venv/bin/python /opt/doso-uwb-follow/uwb_follow_server.py --port /dev/uwb --http-port 5060 --brainstem 127.0.0.1:13145 --data-dir /opt/doso-uwb-follow/data
+Restart=on-failure
+RestartSec=2

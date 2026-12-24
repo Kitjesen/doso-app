@@ -1,0 +1,16 @@
+{
+  "mode": "full",
+  "target_dist_m": 1.1,
+  "stop_dist_m": 0.9,
+  "angle_deadband_deg": 6.0,
+  "align_pause_deg": 45.0,
+  "max_vx": 0.8,
+  "max_vyaw": 1.05,
+  "kp_vx": 0.55,
+  "kp_vyaw": 0.03,
+  "max_accel_vx": 0.4,
+  "max_decel_vx": 0.65,
+  "max_accel_vyaw": 1.8,
+  "invert_yaw": false,
+  "invert_angle": true
+}

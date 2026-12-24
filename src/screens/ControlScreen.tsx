@@ -11,12 +11,14 @@ import { StatusBentoCard } from '../components/StatusBentoCard';
 import { ControlVoiceChatPanel } from '../components/ControlVoiceChatPanel';
 import { LingtuMapPickerModal } from '../components/LingtuMapPickerModal';
 import { LingtuModePanel } from '../components/LingtuModePanel';
+import { UwbFollowPanel } from '../components/UwbFollowPanel';
 import { MediaGalleryModal } from '../components/MediaGalleryModal';
 import { isMediaGalleryAvailable, type MediaGalleryItem } from '../services/controlMediaGallery';
 import { useRobotHardwareStatus } from '../features/control/useRobotHardwareStatus';
 import { BatteryAlertMonitor, playBatteryPureTone } from '../features/control/batteryAlertCue';
 import { useLingtuControl, type LingtuEstopOutcome } from '../features/control/useLingtuControl';
 import { useLingtuNavigation } from '../features/control/useLingtuNavigation';
+import { useUwbFollow } from '../features/control/useUwbFollow';
 import { useRobotVoiceChat } from '../features/control/useRobotVoiceChat';
 import { clampBodyHeightM, clampSpeedLimitPercent, collectHudFaults, DEFAULT_THUNDER_GESTURES, projectHudGestures, scaleControlVector, type HudBodyHeightState, type HudCameraPosition, type HudForwardDirection, type HudGestureCategoryId, type HudGestureInput, type HudHeadlightMode, type HudJointModuleKind, type HudLeftCategory, type HudLegId } from '../components/controlHudModel';
 import { computeObservedDeviceJointMask, extractComponentIndices, FaultDismissTracker, hasFatalRobotFault, JointFaultLatch, parseEncodableJointIndex } from '../features/control/robotFaultDictionary';
@@ -730,6 +732,9 @@ export function ControlScreen({
   const [lingtuStopRevision, setLingtuStopRevision] = useState(0);
   const lingtuEstopRef = useRef<(() => Promise<LingtuEstopOutcome> | void) | null>(null);
   const lingtuTakeoverRef = useRef<(() => Promise<boolean> | void) | null>(null);
+  const uwbPanelOpenRef = useRef(false);
+  const uwbEstopRef = useRef<(() => void) | null>(null);
+  const uwbTakeoverRef = useRef<(() => void) | null>(null);
   const stopStartedHeldLeaseRef = useRef(false);
   const lingtuStopPendingRef = useRef(false);
   const lingtuStopFailedRef = useRef(false);
@@ -878,6 +883,15 @@ export function ControlScreen({
   lingtuPanelOpenRef.current = lingtuControl.panelOpen;
   lingtuAvailableRef.current = lingtuControl.available;
   lingtuHasTargetRef.current = Boolean(lingtuControl.origin);
+  const uwbFollow = useUwbFollow({
+    appActive: appActive && !leaving,
+    connected: lingtuConnected,
+    host: lingtuHost,
+    onNotice: showHudNotice,
+  });
+  uwbPanelOpenRef.current = uwbFollow.panelOpen;
+  uwbEstopRef.current = uwbFollow.onEstop;
+  uwbTakeoverRef.current = uwbFollow.onManualTakeover;
   const lingtuModeExplicitlyAutonomous = lingtuControl.state?.mode === 'nav' || lingtuControl.state?.mode === 'explore';
   if (!lingtuControl.origin) {
     lastAutonomousOriginRef.current = null;
@@ -1830,6 +1844,7 @@ export function ControlScreen({
     (side === 'drive' ? setDriveActive : setTurnActive)(active);
     if (active && touchAllowed.current && !lingtuAutonomousRef.current && !previouslyHeld) {
       productionInputRef.current?.onTouchBegin?.();
+      uwbTakeoverRef.current?.();
     }
     if (!active && previouslyHeld && !held.drive && !held.turn) {
       const input = productionInputRef.current;
@@ -1906,6 +1921,7 @@ export function ControlScreen({
       || statusCardOpenRef.current
       || voiceChatOpenRef.current
       || lingtuPanelOpenRef.current
+      || uwbPanelOpenRef.current
       || leftCategoryRef.current === 'action'
     ) {
       interruptInput();
@@ -2358,6 +2374,7 @@ export function ControlScreen({
     if (action === 'stop') {
       triggerControlHaptic('estop');
       voiceChatEstopRef.current?.();
+      uwbEstopRef.current?.();
       const seq = ++stopAttemptSeqRef.current;
       const lingtuRes = lingtuEstopRef.current?.();
       const lingtuDispatched = Boolean(
@@ -2712,6 +2729,7 @@ export function ControlScreen({
         physicalStickActiveRef.current = false;
         triggerControlHaptic('estop');
         voiceChatEstopRef.current?.();
+        uwbEstopRef.current?.();
         const lingtuRes = lingtuEstopRef.current?.();
         if ((lingtuAvailableRef.current || lingtuHasTargetRef.current) && lingtuRes && typeof (lingtuRes as Promise<unknown>).then === 'function') {
           void (lingtuRes as Promise<LingtuEstopOutcome>)
@@ -2838,6 +2856,7 @@ export function ControlScreen({
           }
         } else {
           physicalStickActiveRef.current = true;
+          uwbTakeoverRef.current?.();
           if (!prod.ready) prod.onTouchBegin?.();
           prod.onSticks(scaledDrive, scaledTurn, sample.requestStartedAtMonotonicMs);
         }
@@ -3535,6 +3554,7 @@ export function ControlScreen({
       else if (mediaGalleryOpen) setMediaGalleryOpen(false);
       else if (lingtuControl.pickingMap) lingtuControl.setPickingMap(false);
       else if (statusCardOpen) setStatusCardOpen(false);
+      else if (uwbFollow.panelOpen) uwbFollow.setPanelOpen(false);
       else if (lingtuControl.panelOpen) lingtuControl.setPanelOpen(false);
       else if (voiceChat.open) voiceChat.setOpen(false);
       else if (bodyHeightPanelOpen) setBodyHeightPanelOpen(false);
@@ -3707,6 +3727,7 @@ export function ControlScreen({
       setBodyHeightPanelOpen(false);
       voiceChat.setOpen(false);
       lingtuControl.setPanelOpen(false);
+      uwbFollow.setPanelOpen(false);
     }
     if (next === 'action' && gestureLinkReady && robotGestures.length === 0 && !gestureListUnimplemented) {
       refreshGestureCatalog();
@@ -3777,6 +3798,7 @@ export function ControlScreen({
       setFaultPanelOpen(false);
       voiceChat.setOpen(false);
       lingtuControl.setPanelOpen(false);
+      uwbFollow.setPanelOpen(false);
       setBodyHeightError(null);
       setBodyHeightPanelOpen(true);
       if (canAutoEnterBodyHeight) {
@@ -3974,13 +3996,15 @@ export function ControlScreen({
     || lingtuAutonomousSticky
     || lingtuControl.estopUnconfirmed,
   );
-  const hudStopDisabled = !stopReadiness.ready && !voiceStopActive && !lingtuStopActive;
+  const uwbStopActive = Boolean(uwbFollow.available && uwbFollow.state?.enabled);
+  const hudStopDisabled = !stopReadiness.ready && !voiceStopActive && !lingtuStopActive && !uwbStopActive;
   const handleEmergencyStop = () => {
     dismissHudSettingsForAction();
     recoveryOperator.clearError();
     setStatusCardOpen(false);
     voiceChat.setOpen(false);
     lingtuControl.setPanelOpen(false);
+    uwbFollow.setPanelOpen(false);
     setFaultPanelOpen(false);
     setSpeedLimitExpanded(false);
     setBodyHeightPanelOpen(false);
@@ -3991,6 +4015,7 @@ export function ControlScreen({
     } else {
       triggerControlHaptic('estop');
       voiceChatEstopRef.current?.();
+      uwbEstopRef.current?.();
       const lingtuRes = lingtuEstopRef.current?.();
       resetControls();
       interruptInput();
@@ -4007,6 +4032,8 @@ export function ControlScreen({
         } else {
           showHudNotice('停止未确认');
         }
+      } else if (uwbStopActive) {
+        showHudNotice('已急停');
       } else if (voiceStopActive) {
         showHudNotice('已停止语音');
       }
@@ -4286,6 +4313,7 @@ export function ControlScreen({
         voiceChat.setOpen(false);
         lingtuControl.setPanelOpen(false);
         lingtuControl.setPickingMap(false);
+        uwbFollow.setPanelOpen(false);
       }
       return next;
     });
@@ -4302,7 +4330,7 @@ export function ControlScreen({
     return () => clearTimeout(timer);
   }, [rawSessionError, isCriticalSessionError]);
   const passiveFeedbackSuppressed = Boolean(
-    settingsMenuOpen || statusCardOpen || lingtuControl.panelOpen || lingtuControl.pickingMap || voiceChat.open
+    settingsMenuOpen || statusCardOpen || lingtuControl.panelOpen || lingtuControl.pickingMap || uwbFollow.panelOpen || voiceChat.open
     || bodyHeightPanelOpen || speedLimitExpanded || faultPanelOpen || joystickSettingsOpen || inputSettingsOpen,
   );
   const visibleSessionError = rawSessionError
@@ -4333,6 +4361,7 @@ export function ControlScreen({
           setStatusCardOpen(false);
           lingtuControl.setPanelOpen(false);
           lingtuControl.setPickingMap(false);
+          uwbFollow.setPanelOpen(false);
           setFaultPanelOpen(false);
           setSpeedLimitExpanded(false);
           setBodyHeightPanelOpen(false);
@@ -4449,6 +4478,7 @@ export function ControlScreen({
           setStatusCardOpen(false);
           setMediaGalleryOpen(false);
           lingtuControl.setPanelOpen(false);
+          uwbFollow.setPanelOpen(false);
           setLeftCategory('policy');
           setBodyHeightPanelOpen(false);
           setHudStanceExpanded(false);
@@ -4531,6 +4561,7 @@ export function ControlScreen({
         setStatusCardOpen(false);
         setMediaGalleryOpen(false);
         lingtuControl.setPanelOpen(false);
+        uwbFollow.setPanelOpen(false);
         voiceChat.setOpen(false);
         setFaultPanelOpen(false);
         setSpeedLimitExpanded(false);
@@ -5088,6 +5119,7 @@ export function ControlScreen({
           setStatusCardOpen(false);
           lingtuControl.setPanelOpen(false);
           lingtuControl.setPickingMap(false);
+          uwbFollow.setPanelOpen(false);
           voiceChat.setOpen(false);
           setLeftCategory('policy');
           setJointTempOpen(false);
@@ -5188,6 +5220,7 @@ export function ControlScreen({
           setStatusCardOpen(false);
           lingtuControl.setPanelOpen(false);
           lingtuControl.setPickingMap(false);
+          uwbFollow.setPanelOpen(false);
           setLeftCategory('policy');
           setJointTempOpen(false);
           setJointParamsOpen(false);
@@ -5344,6 +5377,7 @@ export function ControlScreen({
           setSpeedLimitExpanded(false);
           setBodyHeightPanelOpen(false);
           voiceChat.setOpen(false);
+          uwbFollow.setPanelOpen(false);
         }
         lingtuControl.setPanelOpen(next);
       } : undefined,
@@ -5368,6 +5402,34 @@ export function ControlScreen({
           maxWidth={effectiveSafeWidth}
           onClose={() => lingtuControl.setPickingMap(false)}
           safeInsets={landscapeSafeInsets}
+        />
+      ) : null,
+      uwbFollowLabel: uwbFollow.available ? uwbFollow.label : undefined,
+      uwbFollowTone: uwbFollow.available ? uwbFollow.tone : undefined,
+      uwbFollowPanelOpen: uwbFollow.available && uwbFollow.panelOpen,
+      onToggleUwbFollowPanel: uwbFollow.available ? () => {
+        const next = !uwbFollow.panelOpen;
+        if (next) {
+          setStatusCardOpen(false);
+          setMediaGalleryOpen(false);
+          setLeftCategory('policy');
+          setJointTempOpen(false);
+          setJointParamsOpen(false);
+          setFaultPanelOpen(false);
+          setSpeedLimitExpanded(false);
+          setBodyHeightPanelOpen(false);
+          voiceChat.setOpen(false);
+          lingtuControl.setPanelOpen(false);
+          lingtuControl.setPickingMap(false);
+        }
+        uwbFollow.setPanelOpen(next);
+      } : undefined,
+      uwbFollowPanel: uwbFollow.available && uwbFollow.panelOpen ? (
+        <UwbFollowPanel
+          accentTone={accentTone}
+          controller={uwbFollow}
+          maxHeight={Math.max(180, effectiveSafeHeight - 110)}
+          onClose={() => uwbFollow.setPanelOpen(false)}
         />
       ) : null,
       showVirtualDiscControls,

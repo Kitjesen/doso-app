@@ -1,0 +1,4 @@
+# Match BU04-Kit STM32 USB-CDC (0483:5740) without pinning a single board serial.
+# Triggers doso-uwb-follow.service on plug-in; if another STM32 VCP is added later,
+# narrow with ATTRS{product}=="Hiker_sudio*".
+SUBSYSTEM=="tty", ATTRS{idVendor}=="0483", ATTRS{idProduct}=="5740", SYMLINK+="uwb", MODE="0666", TAG+="systemd", ENV{SYSTEMD_WANTS}="doso-uwb-follow.service"
