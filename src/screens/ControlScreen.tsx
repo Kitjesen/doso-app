@@ -271,6 +271,7 @@ function useRecoveryOperator(
   isLiveFatal?: () => boolean,
 ) {
   const [pending, setPending] = useState(false);
+  const [confirming, setConfirming] = useState(false);
   const [starting, setStarting] = useState(false);
   const [cancelPending, setCancelPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -288,6 +289,7 @@ function useRecoveryOperator(
       startSeqRef.current += 1;
       autoExitedRef.current = false;
       setError(null);
+      setConfirming(false);
       setStarting(false);
       setPending(false);
       setCancelPending(false);
@@ -301,6 +303,11 @@ function useRecoveryOperator(
   const view = presentRobotRecovery({ status: recovery?.status ?? null, profile: recovery?.profile, runtimeState });
   const effectiveBlockedReason = fatalBlocked ? '存在致命故障' : blockedReason;
   const beginEnabled = Boolean(recovery) && view.actions.begin.enabled && !effectiveBlockedReason && !pending && !cancelPending;
+  useEffect(() => {
+    if (!beginEnabled || fatalBlocked || view.sessionActive) {
+      setConfirming(false);
+    }
+  }, [beginEnabled, fatalBlocked, view.sessionActive]);
   const displayReason = !recovery ? null
     : fatalBlocked ? '存在致命故障'
       : view.sessionActive ? view.reason
@@ -379,10 +386,22 @@ function useRecoveryOperator(
     autoExitedRef.current = true;
     followUp('exit');
   }, [fatalBlocked, view.sessionActive, view.actions.exit.enabled, pending, cancelPending, followUp]);
+  const requestBegin = () => {
+    if (!recovery || pending || cancelPending || !view.actions.begin.enabled || effectiveBlockedReason || fatalBlockedRef.current || isLiveFatalRef.current?.()) return;
+    triggerControlHaptic('confirm');
+    setConfirming(true);
+  };
+  const dismiss = useCallback(() => {
+    setConfirming(false);
+  }, []);
+  const confirm = () => {
+    setConfirming(false);
+    startRecovery();
+  };
   return {
     view,
     fatalBlocked,
-    confirming: false,
+    confirming,
     pending,
     starting,
     cancelPending,
@@ -390,9 +409,9 @@ function useRecoveryOperator(
     clearError,
     beginEnabled,
     displayReason,
-    requestBegin: startRecovery,
-    dismiss: () => { },
-    confirm: startRecovery,
+    requestBegin,
+    dismiss,
+    confirm,
     followUp,
   };
 }
@@ -1038,6 +1057,7 @@ export function ControlScreen({
   const [confirmation, setConfirmation] = useState<OperationConfirmation | null>(null);
   const confirmationRef = useRef<OperationConfirmation | null>(null);
   const operationGeneration = useRef(0);
+  const recoveryDismissRef = useRef<(() => void) | null>(null);
   const stopRepeatBaseGenRef = useRef<number | null>(null);
   const stopRepeatHeadGenRef = useRef<number | null>(null);
   const [policySelection, setPolicySelection] = useState<number | null>(null);
@@ -1247,6 +1267,7 @@ export function ControlScreen({
   const cancelPendingOperations = useCallback(() => {
     setPostureMenuOpen(false);
     setConfirmingHighSpeed(false);
+    recoveryDismissRef.current?.();
     operationGeneration.current++;
     stopRepeatBaseGenRef.current = null;
     stopRepeatHeadGenRef.current = null;
@@ -1725,6 +1746,7 @@ export function ControlScreen({
     prevFatalFaultRef.current = hasFatalDecodedJointFault;
     if (!wasFatal && hasFatalDecodedJointFault) {
       setConfirmingHighSpeed(false);
+      recoveryDismissRef.current?.();
       g20MotionGate.current.reset();
       physicalStickActiveRef.current = false;
       interruptInput();
@@ -3185,6 +3207,31 @@ export function ControlScreen({
   const recoveryLabel = runtimeState?.recoveryMode?.selected ? '当前模式'
     : runtimeState?.recoveryMode?.status === 'available' ? '已配置'
       : runtimeState?.recoveryMode?.status === 'unavailable' ? '未就绪' : '未同步';
+  const renderRecoveryConfirmDialog = () => <View pointerEvents="box-none" style={styles.immersiveIntentOverlay} testID="control-recovery-confirm-overlay">
+    <Pressable accessibilityRole="button" accessibilityLabel="关闭摔倒恢复确认" onPress={recoveryOperator.dismiss} style={styles.immersiveIntentBackdrop} />
+    <View
+      style={[styles.immersiveIntent, { width: intentDialogWidth, maxHeight: Math.max(160, effectiveSafeHeight - 56) }]}
+      testID="control-recovery-confirm-dialog"
+    >
+      <Text style={styles.immersiveIntentTitle}>确认摔倒恢复</Text>
+      <Text style={styles.immersiveIntentSubtitle}>{recoveryOperator.view.confirmation}</Text>
+      <View style={styles.immersiveIntentActions}>
+        <Pressable accessibilityRole="button" onPress={recoveryOperator.dismiss} style={({ pressed }) => [styles.immersiveIntentBtn, styles.immersiveIntentCancelBtn, pressed && styles.pressed]} testID="control-recovery-confirm-cancel">
+          <Text style={styles.immersiveIntentCancelText}>取消</Text>
+        </Pressable>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="确认摔倒恢复"
+          disabled={!recoveryOperator.beginEnabled || recoveryOperator.pending || hasFatalDecodedJointFault}
+          onPress={recoveryOperator.confirm}
+          style={({ pressed }) => [styles.immersiveIntentBtn, styles.immersiveIntentConfirmBtn, pressed && styles.pressed]}
+          testID="control-recovery-confirm"
+        >
+          <Text style={styles.immersiveIntentConfirmText}>确认恢复</Text>
+        </Pressable>
+      </View>
+    </View>
+  </View>;
   const renderImmersiveIntent = () => selectingPolicy ? <>
     <Pressable testID="control-mode-dismiss" accessibilityRole="button" accessibilityLabel="关闭模式菜单"
       onPress={revokeOperationIntent} style={styles.modeMenuDismiss} />
@@ -3246,7 +3293,7 @@ export function ControlScreen({
         </Pressable>
       </View>
     </View>
-  </View> : !visibleConfirmation ? null : <View pointerEvents="box-none" style={styles.immersiveIntentOverlay} testID="control-immersive-confirm-overlay">
+  </View> : recoveryOperator.confirming ? renderRecoveryConfirmDialog() : !visibleConfirmation ? null : <View pointerEvents="box-none" style={styles.immersiveIntentOverlay} testID="control-immersive-confirm-overlay">
     <Pressable accessibilityRole="button" accessibilityLabel="关闭确认弹窗" onPress={revokeOperationIntent} style={styles.immersiveIntentBackdrop} />
     <View
       style={[styles.immersiveIntent, { width: intentDialogWidth, maxHeight: Math.max(160, effectiveSafeHeight - 56) }]}>
@@ -3375,6 +3422,12 @@ export function ControlScreen({
     hasFatalDecodedJointFault,
     () => hasFatalDecodedJointFaultRef.current || activeJointFaultLatchRef.current.snapshot().hasFatal,
   );
+  recoveryDismissRef.current = recoveryOperator.dismiss;
+  const openRecoveryConfirm = () => {
+    setConfirmingHighSpeed(false);
+    cancelPendingOperations();
+    recoveryOperator.requestBegin();
+  };
   const hudAlertsEnabled = workspaceSettings?.alertsEnabled !== false;
   const faultDismissTrackerRef = useRef(new FaultDismissTracker());
   const prevFaultDismissIdentityRef = useRef<{ baseKey: string; deviceKey: string; wasAliasOrEmpty: boolean }>({
@@ -3937,7 +3990,7 @@ export function ControlScreen({
       return {
         id, label: recoveryOperator.view.actions.begin.label, disabled: !recoveryOperator.beginEnabled, selected: false,
         hint: recoveryOperator.displayReason ?? recoveryOperator.view.actions.begin.reason ?? undefined,
-        onPress: recoveryOperator.requestBegin,
+        onPress: openRecoveryConfirm,
       };
     }
     if (!action) {
@@ -3978,6 +4031,7 @@ export function ControlScreen({
   const handleEmergencyStop = () => {
     dismissHudSettingsForAction();
     recoveryOperator.clearError();
+    recoveryOperator.dismiss();
     setStatusCardOpen(false);
     voiceChat.setOpen(false);
     lingtuControl.setPanelOpen(false);
@@ -6005,7 +6059,7 @@ export function ControlScreen({
                           disabled={disabled}
                           onPress={() => {
                             if (portraitFollowUp) recoveryOperator.followUp(portraitFollowUp);
-                            else recoveryOperator.requestBegin();
+                            else openRecoveryConfirm();
                           }}
                           accessibilityState={{ disabled, selected: active }}
                           style={[
@@ -6087,6 +6141,7 @@ export function ControlScreen({
             </View>
           </View>
         </ScrollView>}
+        {!landscapeImmersiveStage && recoveryOperator.confirming ? renderRecoveryConfirmDialog() : null}
       </View>
     </SafeAreaView>
   );
