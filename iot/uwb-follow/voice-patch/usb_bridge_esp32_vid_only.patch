@@ -1,0 +1,27 @@
+--- /opt/doso/components/voice/current/askme/audio/usb_bridge.py.bak.uwb	2026-12-19 20:59:05.137518687 +0800
++++ /opt/doso/components/voice/current/askme/audio/usb_bridge.py	2026-12-19 20:59:05.173513309 +0800
+@@ -40,8 +40,23 @@
+             if "Espressif" in name and "USB_JTAG" in name and name.endswith("-if00"):
+                 return os.path.join(by_id, name)
+     for cand in ("/dev/ttyACM0", "/dev/ttyACM1"):
+-        if os.path.exists(cand):
++        if not os.path.exists(cand):
++            continue
++        tty_name = os.path.basename(cand)
++        sys_dir = os.path.realpath(f"/sys/class/tty/{tty_name}/device")
++        vid_path = ""
++        for depth in range(4):
++            probe = os.path.join(sys_dir, *([".."] * depth), "idVendor")
++            if os.path.isfile(probe):
++                vid_path = probe
++                break
++        if vid_path:
++            try:
++                vid = open(vid_path, "r", encoding="utf-8").read().strip().lower()
++                if vid == "303a":
+             return cand
++            except Exception:
++                pass
+     return ""
+ 
+ 

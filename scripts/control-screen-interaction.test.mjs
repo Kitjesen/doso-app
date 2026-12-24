@@ -642,6 +642,28 @@ function mount({ dev = true, initialAppState = 'active', skipInitialLayout = fal
   dependencies['../components/LingtuModePanel'] = {
     LingtuModePanel: 'LingtuModePanel',
   };
+  dependencies['../features/control/useUwbFollow'] = {
+    useUwbFollow: () => overrides.uwbFollow ?? {
+      available: false,
+      origin: null,
+      state: null,
+      label: 'UWB 跟随',
+      tone: 'normal',
+      panelOpen: false,
+      setPanelOpen() { },
+      busy: false,
+      selectedMode: 'full',
+      setSelectedMode() { },
+      startFollow: async () => { },
+      stopFollow: async () => { },
+      calibrate: async () => { },
+      onEstop() { },
+      onManualTakeover() { },
+    },
+  };
+  dependencies['../components/UwbFollowPanel'] = {
+    UwbFollowPanel: 'UwbFollowPanel',
+  };
   dependencies['../components/LingtuMapPickerModal'] = {
     LingtuMapPickerModal: 'LingtuMapPickerModal',
   };

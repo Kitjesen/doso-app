@@ -278,6 +278,11 @@ export type ControlLandscapeHudProps = Readonly<{
   lingtuMapPickerOpen?: boolean;
   onCloseLingtuMapPicker?: () => void;
   lingtuMapPickerOverlay?: ReactNode;
+  uwbFollowLabel?: string;
+  uwbFollowTone?: 'normal' | 'active' | 'warn';
+  uwbFollowPanelOpen?: boolean;
+  onToggleUwbFollowPanel?: () => void;
+  uwbFollowPanel?: ReactNode;
   showVirtualDiscControls?: boolean;
   onToggleVirtualDiscControls?: () => void;
   bodyHeightPanelOpen?: boolean;
@@ -785,6 +790,11 @@ export function controlLandscapeHud({
   lingtuMapPickerOpen = false,
   onCloseLingtuMapPicker,
   lingtuMapPickerOverlay,
+  uwbFollowLabel,
+  uwbFollowTone = 'normal',
+  uwbFollowPanelOpen = false,
+  onToggleUwbFollowPanel,
+  uwbFollowPanel,
   bodyHeightPanelOpen = false,
   onToggleBodyHeightPanel,
   bodyHeight = null,
@@ -967,10 +977,11 @@ export function controlLandscapeHud({
   const hasLingtuOverlay = Boolean(lingtuPanelOpen && lingtuPanel);
   const hasLingtuLeftRail = Boolean(lingtuPanel);
   const hasLingtuMapPickerOverlay = Boolean(lingtuMapPickerOpen && lingtuMapPickerOverlay);
+  const hasUwbOverlay = Boolean(uwbFollowPanelOpen && uwbFollowPanel);
   const hasMediaGalleryOverlay = Boolean(mediaGalleryOpen && mediaGalleryOverlay);
   const anyCenterFloatingPanel = (faultPanelOpen && faults.length > 0) || Boolean(recovery);
   const anyFloatingPanel = anyCenterFloatingPanel || bodyHeightPanelOpen;
-  const centerModalOpen = Boolean(settingsMenu || statusCardOpen || hasMediaGalleryOverlay || hasLingtuMapPickerOverlay || leftCategory === 'action' || anyFloatingPanel);
+  const centerModalOpen = Boolean(settingsMenu || statusCardOpen || hasMediaGalleryOverlay || hasLingtuMapPickerOverlay || hasUwbOverlay || leftCategory === 'action' || anyFloatingPanel);
   const leftTelemetryVisible = showTelemetry && !settingsMenu && !statusCardOpen && !hasMediaGalleryOverlay && !hasLingtuMapPickerOverlay && leftCategory !== 'action' && !(narrowStage && anyCenterFloatingPanel);
   const pipVisible = dualCameraEnabled && !settingsMenu && !statusCardOpen && !hasMediaGalleryOverlay && !hasLingtuMapPickerOverlay && leftCategory !== 'action' && !(narrowStage && anyCenterFloatingPanel);
   const hideSticksForOverlay = Boolean(
@@ -978,6 +989,7 @@ export function controlLandscapeHud({
     || statusCardOpen
     || hasMediaGalleryOverlay
     || hasLingtuMapPickerOverlay
+    || hasUwbOverlay
     || leftCategory === 'action'
     || anyCenterFloatingPanel
     || (bodyHeightPanelOpen && effectiveStageH < 560)
@@ -997,7 +1009,7 @@ export function controlLandscapeHud({
     shortStage ? 148 : 196,
     Math.min(shortStage ? 196 : 264, heightRailAvailH),
   );
-  const suppressEmptyVideo = anyFloatingPanel || hasVoiceOverlay || hasMediaGalleryOverlay || hasLingtuMapPickerOverlay || leftCategory !== 'policy' || Boolean(settingsMenu) || statusCardOpen;
+  const suppressEmptyVideo = anyFloatingPanel || hasVoiceOverlay || hasMediaGalleryOverlay || hasLingtuMapPickerOverlay || hasUwbOverlay || leftCategory !== 'policy' || Boolean(settingsMenu) || statusCardOpen;
   const showAlertBanner = Boolean(alertsEnabled && alertBanner && !centerModalOpen && !confirmation && leftCategory === 'policy');
   const duplicateFaultFeedback = Boolean(
     showAlertBanner
@@ -2332,7 +2344,7 @@ export function controlLandscapeHud({
         ) : null}
 
         {/* Flush-Left Airy Liquid-Glass Voice Wing (Stationary Background, Strictly Below Top Telemetry & Above Bottom Dock) */}
-        {hasVoiceOverlay && !settingsMenu && !statusCardOpen && !hasMediaGalleryOverlay && !hasLingtuMapPickerOverlay ? (
+        {hasVoiceOverlay && !settingsMenu && !statusCardOpen && !hasMediaGalleryOverlay && !hasLingtuMapPickerOverlay && !hasUwbOverlay ? (
           <View
             pointerEvents="box-none"
             style={[
@@ -2458,6 +2470,27 @@ export function controlLandscapeHud({
               testID="control-media-gallery-overlay"
             >
               {mediaGalleryOverlay}
+            </View>
+          </>
+        ) : null}
+
+        {hasUwbOverlay && !settingsMenu && !statusCardOpen && !hasMediaGalleryOverlay && !hasLingtuMapPickerOverlay ? (
+          <>
+            <Pressable
+              accessibilityLabel="关闭UWB跟随背景"
+              accessibilityRole="button"
+              onPress={event => {
+                if (!event || event.target === event.currentTarget) onToggleUwbFollowPanel?.();
+              }}
+              style={styles.statusBackdrop}
+              testID="control-uwb-backdrop"
+            />
+            <View
+              pointerEvents="box-none"
+              style={[styles.uwbPanelOverlay, { right: edgeX, top: topBarClearance + sp(4) }]}
+              testID="control-uwb-overlay"
+            >
+              {uwbFollowPanel}
             </View>
           </>
         ) : null}
@@ -2801,6 +2834,55 @@ export function controlLandscapeHud({
                 <View style={[styles.recordingDot, { borderRadius: sp(3), height: sp(6), width: sp(6) }]} />
                 <Text numberOfLines={1} style={[styles.bareFaultText, { fontSize: fMeta, lineHeight: fMetaLine }]}>{recordingDurationLabel ? `REC ${recordingDurationLabel}` : 'REC'}</Text>
               </View>
+            ) : null}
+
+            {onToggleUwbFollowPanel ? (
+              <Pressable
+                accessibilityLabel={`UWB跟随 ${uwbFollowLabel ?? 'UWB 跟随'}`}
+                accessibilityRole="button"
+                accessibilityState={{ expanded: uwbFollowPanelOpen }}
+                onPress={onToggleUwbFollowPanel}
+                style={({ pressed }) => [
+                  styles.statusEntryPill,
+                  {
+                    borderRadius: sp(14),
+                    gap: sp(4),
+                    minHeight: sp(28),
+                    paddingHorizontal: ultraNarrowStage ? sp(7) : sp(9),
+                    paddingVertical: sp(3),
+                  },
+                  (uwbFollowPanelOpen || uwbFollowTone === 'active') && {
+                    backgroundColor: activeItemBg,
+                    borderColor: activeBadgeBorder,
+                  },
+                  pressed && styles.pressed,
+                ]}
+                testID="control-hud-uwb-follow"
+              >
+                <View
+                  style={[
+                    styles.statusEntryDot,
+                    {
+                      backgroundColor: uwbFollowTone === 'warn'
+                        ? '#F59E0B'
+                        : uwbFollowTone === 'active'
+                          ? (isBlueAccent ? FSD_BLUE : EMERALD_DOT)
+                          : EMERALD_DOT,
+                    },
+                  ]}
+                />
+                <Text
+                  numberOfLines={1}
+                  style={[
+                    styles.statusEntryLabel,
+                    { fontSize: fMeta, lineHeight: fMetaLine },
+                    uwbFollowPanelOpen && { color: activeIconTint },
+                  ]}
+                >
+                  {uwbFollowLabel ?? 'UWB 跟随'}
+                </Text>
+                <Ionicons color={uwbFollowPanelOpen ? activeIconTint : MUTED} name={uwbFollowPanelOpen ? 'chevron-up' : 'chevron-down'} size={sp(12)} />
+              </Pressable>
             ) : null}
 
             {/* Bare Floating Status Trigger (状态 · 55.4V · 36°C ▾) — toggles floating Status Bento Card */}
@@ -3156,6 +3238,7 @@ const styles = StyleSheet.create({
   transparentBackdrop: { backgroundColor: 'transparent', bottom: 0, elevation: 12, left: 0, position: 'absolute', right: 0, top: 0, zIndex: 12 },
   statusCardOverlay: { alignItems: 'center', elevation: 13, justifyContent: 'center', left: 0, overflow: 'hidden', paddingHorizontal: 12, position: 'absolute', right: 0, zIndex: 13 },
   mapPickerFullScreenOverlay: { ...StyleSheet.absoluteFill, backgroundColor: '#000000', elevation: 14, zIndex: 14 },
+  uwbPanelOverlay: { elevation: 14, position: 'absolute', zIndex: 14 },
   settingsLayer: { ...StyleSheet.absoluteFill, elevation: 15, zIndex: 15 },
   settingsBackdrop: { backgroundColor: 'rgba(12, 12, 12, 0.44)', bottom: 0, elevation: 1, left: 0, position: 'absolute', right: 0, top: 0, zIndex: 1 },
 
