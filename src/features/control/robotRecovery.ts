@@ -60,7 +60,7 @@ const REASON_TEXT: Record<Exclude<RobotRecoveryReason, 'none'>, string> = {
   precondition: '机器人拒绝了这次摔倒恢复操作',
 };
 
-export const ROBOT_RECOVERY_CONFIRMATION = '摔倒恢复会让机器狗从倒地姿态起身。请确认周围安全，急停可用。';
+export const ROBOT_RECOVERY_CONFIRMATION = '摔倒恢复会让机器狗从倒地姿态起身（操作将自动上电使能）。请确认周围安全，急停可用。';
 
 export function emptyRecoveryStatus(service: RobotRecoveryStatus['service'] = 'unread'): RobotRecoveryStatus {
   return {

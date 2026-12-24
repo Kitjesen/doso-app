@@ -3013,7 +3013,7 @@ function recoveryStatus(patch = {}) {
   };
 }
 
-test('one tap starts recovery directly without separate modal/panel and auto-exits on stable stand', async () => {
+test('recovery requires confirmation dialog before starting and auto-exits on stable stand', async () => {
   const commands = [];
   const policies = [];
   const standing = { controlLink: 'connected', controlAuthority: 'held', posture: 'standing', motorState: 'enabled', speed: { linearMps: 0, lateralMps: 0, yawRps: 0, source: 'device' } };
@@ -3039,10 +3039,23 @@ test('one tap starts recovery directly without separate modal/panel and auto-exi
   assert.equal(dock().props.accessibilityLabel, '摔倒恢复');
   assert.equal(screen.find('control-recovery-panel'), undefined, 'no separate floating recovery panel');
   assert.doesNotMatch(screen.copy, /进入恢复|使能恢复|摔倒起立|退出并回到运动/);
-  // Single tap immediately triggers enter -> enable -> start with zero confirmation dialog!
+  // First tap opens confirmation dialog and sends NO commands; cancelling leaves robot idle.
   dock().props.onPress();
+  screen.render();
+  assert.ok(screen.find('control-recovery-confirm-dialog'), 'must show confirmation dialog');
+  assert.match(screen.copy, /自动上电使能/);
+  assert.deepEqual(commands, [], 'tapping recover must not send commands before confirmation');
+  screen.find('control-recovery-confirm-cancel').props.onPress();
+  screen.render();
+  assert.equal(screen.find('control-recovery-confirm-dialog'), undefined, 'cancel closes dialog');
+  assert.deepEqual(commands, [], 'cancel must not send commands');
+  // Second tap + explicit confirm runs enter -> enable -> start.
+  dock().props.onPress();
+  screen.render();
+  assert.ok(screen.find('control-recovery-confirm-dialog'));
+  screen.find('control-recovery-confirm').props.onPress();
   await screen.settle();
-  assert.equal(screen.find('control-recovery-confirm-submit'), undefined, 'no separate confirmation modal');
+  assert.equal(screen.find('control-recovery-confirm-dialog'), undefined, 'confirm closes dialog');
   assert.equal(screen.find('control-recovery-panel'), undefined, 'no separate recovery overlay');
   assert.deepEqual(commands, ['enter', 'enable', 'start']);
   assert.deepEqual(policies, []);
@@ -3094,8 +3107,13 @@ test('portrait recovery triggers inline without opening a separate page or card'
   assert.equal(inlineBtn.props.disabled, false);
   assert.equal(inlineBtn.props.accessibilityLabel, '摔倒恢复');
   inlineBtn.props.onPress();
-  await screen.settle();
+  screen.render();
   assert.equal(screen.find('control-gesture-library'), undefined, 'tapping must not open a separate recovery page');
+  assert.ok(screen.find('control-recovery-confirm-dialog'), 'portrait must require confirmation dialog');
+  assert.deepEqual(calls, [], 'portrait tap must not dispatch commands before confirmation');
+  screen.find('control-recovery-confirm').props.onPress();
+  await screen.settle();
+  assert.equal(screen.find('control-recovery-confirm-dialog'), undefined);
   assert.deepEqual(calls, ['enter', 'enable', 'start']);
   screen.unmount();
   const closed = mount({ landscapeDocksExpanded: true, dev: false, dimensions: { width: 844, height: 390, fontScale: 1 }, connected: true, runtimeState: standing });
@@ -6488,7 +6506,7 @@ test('recovery cancel stays reachable and dispatches immediately while recovery 
     return idleStatus;
   };
 
-  // Landscape HUD path — single tap starts immediately!
+  // Landscape HUD path — opens confirmation dialog before starting!
   const screen = mount({
     dev: false,
     landscapeDocksExpanded: true,
@@ -6499,6 +6517,9 @@ test('recovery cancel stays reachable and dispatches immediately while recovery 
   });
   await screen.settle();
   screen.find('control-hud-posture-recover').props.onPress();
+  screen.render();
+  assert.deepEqual(sent, [], 'must wait for confirmation before dispatching enter/enable/start');
+  screen.find('control-recovery-confirm').props.onPress();
   await screen.settle();
   assert.deepEqual(sent, ['enter', 'enable', 'start']);
 
@@ -6514,7 +6535,7 @@ test('recovery cancel stays reachable and dispatches immediately while recovery 
   await screen.settle();
   screen.unmount();
 
-  // Portrait path — inline button starts immediately and flips to Cancel in place!
+  // Portrait path — inline button opens confirmation, then flips to Cancel in place!
   sent.length = 0;
   const portrait = mount({
     dev: false,
@@ -6525,6 +6546,9 @@ test('recovery cancel stays reachable and dispatches immediately while recovery 
   });
   await portrait.settle();
   portrait.find('control-terrain-mode-recovery').props.onPress();
+  portrait.render();
+  assert.deepEqual(sent, [], 'portrait must wait for confirmation before dispatching recovery');
+  portrait.find('control-recovery-confirm').props.onPress();
   await portrait.settle();
   const portraitCancel = portrait.find('control-terrain-mode-recovery');
   assert.ok(portraitCancel);
@@ -7283,8 +7307,11 @@ test('Astra Round-3 regressions: hook-fresh->screen-superseded STOP, press/relea
     faultDeviceKey: 'robot-a-confirmed',
   });
   assert.equal(screen.find('control-hud-posture-recover')?.props?.disabled, false);
-  // Start recovery while healthy -> mid-sequence fatal arrives before `enter` finishes -> MUST abort before `enable`!
+  // Start recovery while healthy (after confirming) -> mid-sequence fatal arrives before `enter` finishes -> MUST abort before `enable`!
   screen.find('control-hud-posture-recover').props.onPress();
+  screen.render();
+  assert.ok(screen.find('control-recovery-confirm-dialog'));
+  screen.find('control-recovery-confirm').props.onPress();
   screen.render();
   screen.render({ runtimeState: fallenRuntime, faultDeviceKey: 'robot-a-confirmed' });
   resolveEnterRecovery?.();
