@@ -6,6 +6,7 @@ import {
   cancelLingtuMapSaveOperation,
   compressLingtuPointCloud,
   createFetchTransport,
+  deleteLingtuMap,
   formatLingtuControlBadge,
   formatLingtuControlCue,
   formatLingtuModeLabel,
@@ -27,7 +28,9 @@ import {
   type LingtuControlBadge,
   type LingtuControlState,
   type LingtuControlTransport,
+  type LingtuHttpMethod,
   type LingtuLocalizationSnapshot,
+  type LingtuMapDeleteResult,
   type LingtuMapMinimap,
   type LingtuMapPointCloud,
   type LingtuModeSnapshot,
@@ -36,15 +39,30 @@ import {
 } from '../../services/lingtuControl';
 
 type NativeLanRequestModule = {
+  lanHttp?: (
+    method: string,
+    url: string,
+    bodyText: string | null,
+    rawHeaders: Record<string, string> | null,
+    timeoutMs: number | null,
+  ) => Promise<{ status: number; body: string }>;
+  lanHttpCancellable?: (
+    requestId: string,
+    method: string,
+    url: string,
+    bodyText: string | null,
+    rawHeaders: Record<string, string> | null,
+    timeoutMs: number | null,
+  ) => Promise<{ status: number; body: string }>;
   lanRequest?: (
-    method: 'GET' | 'POST',
+    method: 'GET' | 'POST' | 'DELETE',
     url: string,
     jsonBody: string | null,
     timeoutMs: number | null,
   ) => Promise<{ status: number; body: string }>;
   lanRequestCancellable?: (
     requestId: string,
-    method: 'GET' | 'POST',
+    method: 'GET' | 'POST' | 'DELETE',
     url: string,
     jsonBody: string | null,
     timeoutMs: number | null,
@@ -59,43 +77,87 @@ let lanReqSeq = 0;
 
 function createPlatformTransport(): LingtuControlTransport {
   const fetchTransport = createFetchTransport();
-  if (!nativeCache?.lanRequest) return fetchTransport;
-  const lanRequest = nativeCache.lanRequest.bind(nativeCache);
+  if (!nativeCache?.lanHttp && !nativeCache?.lanRequest) return fetchTransport;
+  const lanHttp = typeof nativeCache.lanHttp === 'function'
+    ? nativeCache.lanHttp.bind(nativeCache)
+    : null;
+  const lanHttpCancellable = typeof nativeCache.lanHttpCancellable === 'function'
+    ? nativeCache.lanHttpCancellable.bind(nativeCache)
+    : null;
+  const lanRequest = typeof nativeCache.lanRequest === 'function'
+    ? nativeCache.lanRequest.bind(nativeCache)
+    : null;
   const lanRequestCancellable = typeof nativeCache.lanRequestCancellable === 'function'
     ? nativeCache.lanRequestCancellable.bind(nativeCache)
     : null;
   const cancelLanRequest = typeof nativeCache.cancelLanRequest === 'function'
     ? nativeCache.cancelLanRequest.bind(nativeCache)
     : null;
-  return (method, url, jsonBody, timeoutMs, options) => {
+  return (method: LingtuHttpMethod, url, jsonBody, timeoutMs, options) => {
     try {
       const host = new URL(url).hostname;
-      if (isPrivateLanOrLoopbackHost(host) && (method === 'GET' || method === 'POST')) {
+      if (isPrivateLanOrLoopbackHost(host)) {
         const signal = options?.signal;
         if (signal?.aborted) {
           return Promise.reject(new Error('lan_request_cancelled'));
         }
-        if (signal && lanRequestCancellable && cancelLanRequest) {
-          const requestId = `lingtu-${Date.now()}-${++lanReqSeq}`;
-          return new Promise<{ status: number; body: string }>((resolve, reject) => {
-            const onAbort = () => {
-              void cancelLanRequest(requestId).catch(() => undefined);
-              reject(new Error('lan_request_cancelled'));
-            };
-            signal.addEventListener('abort', onAbort, { once: true });
-            lanRequestCancellable(requestId, method, url, jsonBody, timeoutMs).then(
-              value => {
-                signal.removeEventListener('abort', onAbort);
-                resolve(value);
-              },
-              error => {
-                signal.removeEventListener('abort', onAbort);
-                reject(error);
-              },
-            );
-          });
+        const headers: Record<string, string> = { Accept: 'application/json' };
+        if (jsonBody !== null) headers['Content-Type'] = 'application/json';
+        if (options?.headers) {
+          for (const [k, v] of Object.entries(options.headers)) {
+            if (typeof v === 'string' && v.length > 0) headers[k] = v;
+          }
         }
-        return lanRequest(method, url, jsonBody, timeoutMs);
+        const hasClientIdHeader = Object.keys(headers).some(k => k.toLowerCase() === 'x-client-id');
+        if (method !== 'GET' && !hasClientIdHeader) {
+          headers['X-Client-Id'] = 'doso-app';
+        }
+        if (lanHttp) {
+          if (signal && lanHttpCancellable && cancelLanRequest) {
+            const requestId = `lingtu-${Date.now()}-${++lanReqSeq}`;
+            return new Promise<{ status: number; body: string }>((resolve, reject) => {
+              const onAbort = () => {
+                void cancelLanRequest(requestId).catch(() => undefined);
+                reject(new Error('lan_request_cancelled'));
+              };
+              signal.addEventListener('abort', onAbort, { once: true });
+              lanHttpCancellable(requestId, method, url, jsonBody, headers, timeoutMs).then(
+                value => {
+                  signal.removeEventListener('abort', onAbort);
+                  resolve(value);
+                },
+                error => {
+                  signal.removeEventListener('abort', onAbort);
+                  reject(error);
+                },
+              );
+            });
+          }
+          return lanHttp(method, url, jsonBody, headers, timeoutMs);
+        }
+        if (lanRequest && method !== 'PUT') {
+          if (signal && lanRequestCancellable && cancelLanRequest) {
+            const requestId = `lingtu-${Date.now()}-${++lanReqSeq}`;
+            return new Promise<{ status: number; body: string }>((resolve, reject) => {
+              const onAbort = () => {
+                void cancelLanRequest(requestId).catch(() => undefined);
+                reject(new Error('lan_request_cancelled'));
+              };
+              signal.addEventListener('abort', onAbort, { once: true });
+              lanRequestCancellable(requestId, method, url, jsonBody, timeoutMs).then(
+                value => {
+                  signal.removeEventListener('abort', onAbort);
+                  resolve(value);
+                },
+                error => {
+                  signal.removeEventListener('abort', onAbort);
+                  reject(error);
+                },
+              );
+            });
+          }
+          return lanRequest(method, url, jsonBody, timeoutMs);
+        }
       }
     } catch {
       // Fall through to standard fetch.
@@ -163,6 +225,7 @@ export type LingtuControlController = Readonly<{
   toggleAvoid: () => Promise<void>;
   stopMode: () => Promise<boolean | void>;
   saveMap: (name?: string) => Promise<boolean>;
+  deleteMap?: (name: string) => Promise<LingtuMapDeleteResult>;
   cancelMapSave: () => Promise<void>;
   clearMapSave: () => void;
   onEstop: () => Promise<LingtuEstopOutcome> | void;
@@ -975,6 +1038,46 @@ export function useLingtuControl(options: UseLingtuControlOptions): LingtuContro
     return true;
   }, [deleteTrackedSaveIfRun, isSessionCurrent, refreshMaps, transport]);
 
+  const deleteMap = useCallback(async (name: string): Promise<LingtuMapDeleteResult> => {
+    const cleanName = name.trim();
+    const currentOrigin = originRef.current;
+    const expectedEpoch = sessionEpochRef.current;
+    if (!cleanName || !currentOrigin || !connectedRef.current || !appActiveRef.current || busyRef.current || estopInFlightCountRef.current > 0) {
+      return { ok: false, message: '当前不可删除' };
+    }
+    if (mapSaveRef.current.phase === 'saving') {
+      return { ok: false, message: '地图保存中，稍后再删' };
+    }
+    const mySafetySeq = safetyOpSeqRef.current;
+    busyRef.current = true;
+    setBusy(true);
+    try {
+      const res = await deleteLingtuMap(currentOrigin, cleanName, transport);
+      if (!isSessionCurrent(currentOrigin, expectedEpoch) || safetyOpSeqRef.current !== mySafetySeq || estopInFlightCountRef.current > 0) {
+        return { ok: false, message: '操作已中断' };
+      }
+      if (res.ok) {
+        const prefix = `${currentOrigin}|${cleanName}|`;
+        for (const key of Array.from(minimapCacheRef.current.keys())) {
+          if (key.startsWith(prefix)) minimapCacheRef.current.delete(key);
+        }
+        for (const key of Array.from(pointCloudCacheRef.current.keys())) {
+          if (key.startsWith(prefix)) pointCloudCacheRef.current.delete(key);
+        }
+        setMapCatalog(prev => prev.filter(item => item.name !== cleanName));
+        setMaps(prev => prev.filter(item => item !== cleanName));
+        onNoticeRef.current?.(`已删除「${cleanName}」`);
+        void refreshMaps();
+        return res;
+      }
+      onNoticeRef.current?.(res.message);
+      return res;
+    } finally {
+      busyRef.current = false;
+      if (mountedRef.current) setBusy(false);
+    }
+  }, [isSessionCurrent, refreshMaps, transport]);
+
   const cancelMapSave = useCallback(async () => {
     const currentOrigin = originRef.current;
     const expectedEpoch = sessionEpochRef.current;
@@ -1264,6 +1367,7 @@ export function useLingtuControl(options: UseLingtuControlOptions): LingtuContro
     toggleAvoid,
     stopMode,
     saveMap,
+    deleteMap,
     cancelMapSave,
     clearMapSave,
     onEstop,
@@ -1277,6 +1381,7 @@ export function useLingtuControl(options: UseLingtuControlOptions): LingtuContro
     controlBadge,
     controlCue,
     controlState,
+    deleteMap,
     estopActive,
     estopUnconfirmed,
     loadMapMinimap,
