@@ -57,6 +57,10 @@ const GREEN = '#10B981';
 const GREEN_SOFT = '#34D399';
 const GOLD = '#F5B838';
 const AMBER = '#F59E0B';
+const DANGER_BG = 'rgba(239, 68, 68, 0.16)';
+const DANGER_BORDER = 'rgba(239, 68, 68, 0.38)';
+const DANGER_SOLID = '#DC2626';
+const DANGER_INK = '#FCA5A5';
 
 const MAX_PRELOAD_THUMBNAILS = 8;
 const MAX_THUMB_CACHE = 24;
@@ -227,6 +231,7 @@ export function LingtuMapPickerModal({
     loadMapMinimap,
     refreshMaps,
     switchMode,
+    deleteMap,
     mapsLoading,
     busy,
   } = controller;
@@ -263,6 +268,8 @@ export function LingtuMapPickerModal({
   const [resetToken, setResetToken] = useState(0);
   const [retryCounter, setRetryCounter] = useState(0);
   const [activating, setActivating] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [confirmDeleteName, setConfirmDeleteName] = useState<string | null>(null);
   const [activateError, setActivateError] = useState<string | null>(null);
   const [pickedPoint, setPickedPoint] = useState<PickedPointCloudTarget | null>(null);
   const [navTab, setNavTab] = useState<NavOverlayTab>('navigate');
@@ -375,9 +382,10 @@ export function LingtuMapPickerModal({
     }).catch(() => undefined);
   }, [loadMapMinimap]);
 
-  // Reset camera, picked measurement & error when switching maps or versions
+  // Reset camera, picked measurement, delete confirmation & error when switching maps or versions
   useEffect(() => {
     setPickedPoint(null);
+    setConfirmDeleteName(null);
     setActivateError(null);
     setRouteFeedback(null);
     setZoomLevel(1.0);
@@ -514,6 +522,7 @@ export function LingtuMapPickerModal({
     setFatalWebViewFailed(false);
     setMinimapFailedByKey({});
     setPickedPoint(null);
+    setConfirmDeleteName(null);
     setActivateError(null);
     const epoch = refreshEpochRef.current;
     void Promise.resolve(refreshMaps()).finally(() => {
@@ -562,8 +571,9 @@ export function LingtuMapPickerModal({
   }, [loadFallbackMinimap, selectedEntryEpoch, selectedEntryName, selectedKey]);
 
   const handleConfirm = useCallback(async () => {
-    if (!navAvailable || !selectedEntry || !selectedEntry.canActivate || busy || activating) return;
+    if (!navAvailable || !selectedEntry || !selectedEntry.canActivate || busy || activating || deleting) return;
     setActivating(true);
+    setConfirmDeleteName(null);
     setActivateError(null);
     try {
       const result = await switchMode('nav', selectedEntry.name);
@@ -580,7 +590,7 @@ export function LingtuMapPickerModal({
     } finally {
       if (mountedRef.current) setActivating(false);
     }
-  }, [activating, busy, navAvailable, onClose, selectedEntry, switchMode]);
+  }, [activating, busy, deleting, navAvailable, onClose, selectedEntry, switchMode]);
 
   const handleZoomOut = useCallback(() => {
     setZoomLevel(prev => Number(Math.min(3.2, prev * 1.24).toFixed(3)));
@@ -786,7 +796,7 @@ export function LingtuMapPickerModal({
       setManualRelocPose(null);
     }
   }, [manualRelocPose, navController, navGroundZ]);
-  const confirmDisabled = !navAvailable || !selectedEntry || !selectedEntry.canActivate || busy || activating || alreadyActiveInNav;
+  const confirmDisabled = !navAvailable || !selectedEntry || !selectedEntry.canActivate || busy || activating || deleting || alreadyActiveInNav;
   const confirmLabel = !navAvailable
     ? '启用此图'
     : !selectedEntry
@@ -798,6 +808,81 @@ export function LingtuMapPickerModal({
           : activating || busy
             ? '启用中…'
             : '启用此图';
+  const mapSaveActive = controller.mapSave.phase === 'saving';
+  const deleteDisabled = !selectedEntry || !deleteMap || busy || activating || deleting || alreadyActiveInNav || mapSaveActive;
+  const isConfirmingDelete = Boolean(selectedEntry && confirmDeleteName === selectedEntry.name && !deleteDisabled);
+
+  useEffect(() => {
+    if (
+      confirmDeleteName
+      && (
+        !drawerOpen
+        || !selectedEntry
+        || alreadyActiveInNav
+        || mapSaveActive
+        || confirmDeleteName !== selectedEntry.name
+      )
+    ) {
+      setConfirmDeleteName(null);
+    }
+  }, [alreadyActiveInNav, confirmDeleteName, drawerOpen, mapSaveActive, selectedEntry]);
+
+  const handleRequestDelete = useCallback(() => {
+    if (!selectedEntry || deleteDisabled) return;
+    setActivateError(null);
+    setConfirmDeleteName(selectedEntry.name);
+  }, [deleteDisabled, selectedEntry]);
+
+  const handleConfirmDelete = useCallback(async () => {
+    if (!deleteMap || !selectedEntry || !confirmDeleteName || confirmDeleteName !== selectedEntry.name || deleteDisabled) {
+      return;
+    }
+    const targetName = selectedEntry.name;
+    const targetPrefix = `${origin ?? ''}|${targetName}|`;
+    setDeleting(true);
+    setActivateError(null);
+    try {
+      const res = await deleteMap(targetName);
+      if (!mountedRef.current) return;
+      if (res.ok) {
+        setConfirmDeleteName(null);
+        setPickedPoint(null);
+        if (lastRenderedCloudRef.current?.mapId === targetName) {
+          lastRenderedCloudRef.current = null;
+        }
+        for (const key of Array.from(moduleMapMetaCache.keys())) {
+          if (key.startsWith(targetPrefix)) moduleMapMetaCache.delete(key);
+        }
+        const pruneByPrefix = <T,>(prev: Record<string, T>): Record<string, T> => {
+          let changed = false;
+          const next: Record<string, T> = {};
+          for (const [k, v] of Object.entries(prev)) {
+            if (k.startsWith(targetPrefix)) {
+              changed = true;
+            } else {
+              next[k] = v;
+            }
+          }
+          return changed ? next : prev;
+        };
+        setCloudsByKey(pruneByPrefix);
+        setRowMetaByKey(pruneByPrefix);
+        setMinimapsByKey(pruneByPrefix);
+        setRender3dFailedByKey(pruneByPrefix);
+        setMinimapFailedByKey(pruneByPrefix);
+      } else {
+        setConfirmDeleteName(null);
+        setActivateError(res.message);
+      }
+    } catch {
+      if (mountedRef.current) {
+        setConfirmDeleteName(null);
+        setActivateError('删除失败，请重试');
+      }
+    } finally {
+      if (mountedRef.current) setDeleting(false);
+    }
+  }, [confirmDeleteName, deleteDisabled, deleteMap, origin, selectedEntry]);
 
   const padTop = fullScreen ? Math.max(10, (safeInsets?.top ?? 0) + 5) : 10;
   const padBottom = fullScreen ? Math.max(10, (safeInsets?.bottom ?? 0) + 4) : 10;
@@ -1789,36 +1874,112 @@ export function LingtuMapPickerModal({
               </Text>
             ) : null}
 
-            <Pressable
-              accessibilityRole="button"
-              accessibilityState={{ disabled: confirmDisabled }}
-              disabled={confirmDisabled}
-              onPress={() => { void handleConfirm(); }}
-              style={({ pressed }) => [
-                styles.confirmBtn,
-                confirmDisabled ? styles.confirmBtnMuted : styles.confirmBtnPrimary,
-                pressed && !confirmDisabled && styles.pressed,
-              ]}
-              testID="lingtu-map-picker-confirm"
-            >
-              {!confirmDisabled && Ionicons ? (
-                <Ionicons color={PAGE_BG} name="navigate" size={13} />
-              ) : alreadyActiveInNav ? (
-                <View style={styles.activeCtaDot} />
-              ) : null}
-              <Text
-                style={[
-                  styles.confirmText,
-                  confirmDisabled
-                    ? alreadyActiveInNav
-                      ? styles.confirmTextActive
-                      : styles.confirmTextMuted
-                    : styles.confirmTextPrimary,
-                ]}
-              >
-                {confirmLabel}
-              </Text>
-            </Pressable>
+            {isConfirmingDelete && selectedEntry ? (
+              <View style={styles.deleteConfirmWrap} testID="lingtu-map-delete-confirm">
+                <Text numberOfLines={1} style={styles.deleteConfirmText}>
+                  {`确认删除「${selectedEntry.name}」？不可恢复`}
+                </Text>
+                <View style={styles.footerActionsRow}>
+                  <Pressable
+                    accessibilityLabel="取消删除"
+                    accessibilityRole="button"
+                    accessibilityState={{ disabled: deleting }}
+                    disabled={deleting}
+                    onPress={() => setConfirmDeleteName(null)}
+                    style={({ pressed }) => [
+                      styles.footerActionBtn,
+                      styles.deleteCancelBtn,
+                      pressed && !deleting && styles.pressed,
+                    ]}
+                    testID="lingtu-map-delete-cancel"
+                  >
+                    <Text numberOfLines={1} style={styles.deleteCancelText}>取消</Text>
+                  </Pressable>
+                  <Pressable
+                    accessibilityLabel="确认删除"
+                    accessibilityRole="button"
+                    accessibilityState={{ disabled: deleting }}
+                    disabled={deleting}
+                    onPress={() => { void handleConfirmDelete(); }}
+                    style={({ pressed }) => [
+                      styles.footerActionBtn,
+                      styles.deleteConfirmOkBtn,
+                      deleting && styles.deleteConfirmOkBtnBusy,
+                      pressed && !deleting && styles.pressed,
+                    ]}
+                    testID="lingtu-map-delete-confirm-ok"
+                  >
+                    <Text numberOfLines={1} style={styles.deleteConfirmOkText}>
+                      {deleting ? '删除中…' : '确认删除'}
+                    </Text>
+                  </Pressable>
+                </View>
+              </View>
+            ) : (
+              <View style={styles.footerActionsRow}>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityState={{ disabled: confirmDisabled }}
+                  disabled={confirmDisabled}
+                  onPress={() => { void handleConfirm(); }}
+                  style={({ pressed }) => [
+                    styles.footerActionBtn,
+                    confirmDisabled ? styles.confirmBtnMuted : styles.confirmBtnPrimary,
+                    pressed && !confirmDisabled && styles.pressed,
+                  ]}
+                  testID="lingtu-map-picker-confirm"
+                >
+                  {!confirmDisabled && Ionicons ? (
+                    <Ionicons color={PAGE_BG} name="navigate" size={12} />
+                  ) : alreadyActiveInNav ? (
+                    <View style={styles.activeCtaDot} />
+                  ) : null}
+                  <Text
+                    numberOfLines={1}
+                    style={[
+                      styles.confirmText,
+                      confirmDisabled
+                        ? alreadyActiveInNav
+                          ? styles.confirmTextActive
+                          : styles.confirmTextMuted
+                        : styles.confirmTextPrimary,
+                    ]}
+                  >
+                    {confirmLabel}
+                  </Text>
+                </Pressable>
+                <Pressable
+                  accessibilityLabel="删除此图"
+                  accessibilityRole="button"
+                  accessibilityState={{ disabled: deleteDisabled }}
+                  disabled={deleteDisabled}
+                  onPress={handleRequestDelete}
+                  style={({ pressed }) => [
+                    styles.footerActionBtn,
+                    deleteDisabled ? styles.deleteBtnMuted : styles.deleteBtnDanger,
+                    pressed && !deleteDisabled && styles.pressed,
+                  ]}
+                  testID="lingtu-map-picker-delete"
+                >
+                  {Ionicons ? (
+                    <Ionicons
+                      color={deleteDisabled ? MUTED : DANGER_INK}
+                      name="trash-outline"
+                      size={12}
+                    />
+                  ) : null}
+                  <Text
+                    numberOfLines={1}
+                    style={[
+                      styles.deleteBtnText,
+                      deleteDisabled ? styles.confirmTextMuted : styles.deleteBtnTextDanger,
+                    ]}
+                  >
+                    {deleting ? '删除中…' : '删除此图'}
+                  </Text>
+                </Pressable>
+              </View>
+            )}
           </View>
         </View>
       ) : (
@@ -2189,6 +2350,22 @@ const styles = StyleSheet.create({
     fontWeight: '600',
     fontVariant: ['tabular-nums'],
   },
+  footerActionsRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  footerActionBtn: {
+    flex: 1,
+    minWidth: 0,
+    height: 35,
+    borderRadius: 10,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 5,
+    paddingHorizontal: 6,
+  },
   confirmBtn: {
     height: 35,
     borderRadius: 10,
@@ -2210,7 +2387,7 @@ const styles = StyleSheet.create({
     backgroundColor: GREEN_SOFT,
   },
   confirmText: {
-    fontSize: 12,
+    fontSize: 11.5,
     fontWeight: '700',
   },
   confirmTextPrimary: {
@@ -2221,6 +2398,51 @@ const styles = StyleSheet.create({
   },
   confirmTextMuted: {
     color: MUTED,
+  },
+  deleteBtnDanger: {
+    backgroundColor: DANGER_BG,
+    borderWidth: 1,
+    borderColor: DANGER_BORDER,
+  },
+  deleteBtnMuted: {
+    backgroundColor: '#1E1E1E',
+    borderWidth: 1,
+    borderColor: 'transparent',
+  },
+  deleteBtnText: {
+    fontSize: 11.5,
+    fontWeight: '700',
+  },
+  deleteBtnTextDanger: {
+    color: DANGER_INK,
+  },
+  deleteConfirmWrap: {
+    gap: 7,
+  },
+  deleteConfirmText: {
+    color: DANGER_INK,
+    fontSize: 10.5,
+    fontWeight: '600',
+    textAlign: 'center',
+  },
+  deleteCancelBtn: {
+    backgroundColor: '#242424',
+  },
+  deleteCancelText: {
+    color: INK_BODY,
+    fontSize: 11.5,
+    fontWeight: '600',
+  },
+  deleteConfirmOkBtn: {
+    backgroundColor: DANGER_SOLID,
+  },
+  deleteConfirmOkBtnBusy: {
+    opacity: 0.65,
+  },
+  deleteConfirmOkText: {
+    color: INK,
+    fontSize: 11.5,
+    fontWeight: '700',
   },
   collapsedTopCapsule: {
     position: 'absolute',

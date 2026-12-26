@@ -126,6 +126,10 @@ export type LingtuMapSaveStartResult =
   | Readonly<{ ok: true; operation: LingtuMapSaveOperation | null; name: string; completedImmediately: boolean }>
   | Readonly<{ ok: false; message: string }>;
 
+export type LingtuMapDeleteResult =
+  | Readonly<{ ok: true; name: string }>
+  | Readonly<{ ok: false; message: string }>;
+
 export type LingtuSavedMapSummary = Readonly<{
   name: string;
   contentEpoch: number | null;
@@ -1958,5 +1962,63 @@ export async function cancelLingtuMapSaveOperation(
     return res.status >= 200 && res.status < 300;
   } catch {
     return false;
+  }
+}
+
+export function formatMapDeleteError(status: number, detail?: string | null): string {
+  const text = (detail ?? '').toLowerCase();
+  if (text.includes('estop')) return '请先解除急停';
+  if (text.includes('active_map_conflict') || text.includes('map_active') || text.includes('active map')) {
+    return '当前为激活地图，请先切换其他地图';
+  }
+  if (
+    text.includes('save_map')
+    || text.includes('map_save')
+    || text.includes('savemap')
+    || text.includes('saving')
+    || text.includes('build_in_progress')
+    || text.includes('write_in_progress')
+  ) {
+    return '地图保存中，稍后再删';
+  }
+  if (status === 404 || text.includes('map_not_found') || text.includes('not found')) {
+    return '地图不存在';
+  }
+  if (status === 403 || text.includes('lease') || text.includes('authority')) {
+    return '控权被占用，无法删除';
+  }
+  if (text.includes('invalid_map_name') || text.includes('invalid map')) {
+    return '地图名称无效';
+  }
+  if (status === 503 || text.includes('unavailable')) {
+    return '地图服务未就绪';
+  }
+  return '删除失败，请重试';
+}
+
+export async function deleteLingtuMap(
+  origin: string,
+  name: string,
+  transport: LingtuControlTransport = createFetchTransport(),
+): Promise<LingtuMapDeleteResult> {
+  const cleanName = name.trim();
+  if (!cleanName) return { ok: false, message: '未选中地图' };
+  try {
+    const res = await transport(
+      'DELETE',
+      `${origin}/api/v1/maps/${encodeURIComponent(cleanName)}`,
+      null,
+      8_000,
+    );
+    if (res.status === 204) {
+      return { ok: true, name: cleanName };
+    }
+    const data = parseJson(res.body);
+    if (res.status >= 200 && res.status < 300 && data?.ok !== false && data?.success !== false) {
+      return { ok: true, name: cleanName };
+    }
+    return { ok: false, message: formatMapDeleteError(res.status, extractErrorDetail(data)) };
+  } catch {
+    return { ok: false, message: '请求超时' };
   }
 }

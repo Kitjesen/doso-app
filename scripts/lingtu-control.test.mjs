@@ -3313,3 +3313,396 @@ test('createFetchTransport adds default X-Client-Id header on writes, supports o
   assert.equal(calls[1].headers['X-Client-Id'], 'doso-app');
   assert.equal(calls[2].headers['X-Client-Id'], 'custom-client');
 });
+
+test('deleteLingtuMap calls DELETE /api/v1/maps/:name and maps active/saving/missing/lease errors clearly', async () => {
+  const { deleteLingtuMap, formatMapDeleteError } = mod.exports;
+  const seen = [];
+  const ok200 = await deleteLingtuMap('http://192.168.0.28:5050', ' 二楼 走廊 ', async (method, url, body, timeoutMs) => {
+    seen.push({ method, url, body, timeoutMs });
+    return { status: 200, body: JSON.stringify({ ok: true, deleted: '二楼 走廊' }) };
+  });
+  assert.deepEqual({ ...ok200 }, { ok: true, name: '二楼 走廊' });
+  assert.equal(seen[0].method, 'DELETE');
+  assert.equal(seen[0].url, `http://192.168.0.28:5050/api/v1/maps/${encodeURIComponent('二楼 走廊')}`);
+  assert.equal(seen[0].body, null);
+  assert.equal(seen[0].timeoutMs, 8_000);
+
+  const okSuccess = await deleteLingtuMap('http://192.168.0.28:5050', 'map_a', async () => ({
+    status: 200,
+    body: JSON.stringify({ success: true }),
+  }));
+  assert.deepEqual({ ...okSuccess }, { ok: true, name: 'map_a' });
+
+  const ok204 = await deleteLingtuMap('http://192.168.0.28:5050', 'map_b', async () => ({
+    status: 204,
+    body: '',
+  }));
+  assert.deepEqual({ ...ok204 }, { ok: true, name: 'map_b' });
+
+  const active200 = await deleteLingtuMap('http://192.168.0.28:5050', 'map_active', async () => ({
+    status: 200,
+    body: JSON.stringify({ ok: false, reason_code: 'active_map_conflict' }),
+  }));
+  assert.deepEqual({ ...active200 }, { ok: false, message: '当前为激活地图，请先切换其他地图' });
+
+  const active409 = await deleteLingtuMap('http://192.168.0.28:5050', 'map_active', async () => ({
+    status: 409,
+    body: JSON.stringify({ error: 'map_active', message: 'Cannot delete active map' }),
+  }));
+  assert.deepEqual({ ...active409 }, { ok: false, message: '当前为激活地图，请先切换其他地图' });
+
+  const saving409 = await deleteLingtuMap('http://192.168.0.28:5050', 'map_s', async () => ({
+    status: 409,
+    body: JSON.stringify({ error: 'map_save_in_progress' }),
+  }));
+  assert.deepEqual({ ...saving409 }, { ok: false, message: '地图保存中，稍后再删' });
+
+  const missing404 = await deleteLingtuMap('http://192.168.0.28:5050', 'map_404', async () => ({
+    status: 404,
+    body: JSON.stringify({ reason_code: 'map_not_found' }),
+  }));
+  assert.deepEqual({ ...missing404 }, { ok: false, message: '地图不存在' });
+
+  const lease403 = await deleteLingtuMap('http://192.168.0.28:5050', 'map_l', async () => ({
+    status: 403,
+    body: JSON.stringify({ detail: 'control_lease denied' }),
+  }));
+  assert.deepEqual({ ...lease403 }, { ok: false, message: '控权被占用，无法删除' });
+
+  const unavail503 = await deleteLingtuMap('http://192.168.0.28:5050', 'map_503', async () => ({
+    status: 503,
+    body: JSON.stringify({ error: 'map_service_unavailable' }),
+  }));
+  assert.deepEqual({ ...unavail503 }, { ok: false, message: '地图服务未就绪' });
+
+  const timedOut = await deleteLingtuMap('http://192.168.0.28:5050', 'map_t', async () => {
+    throw new Error('timeout');
+  });
+  assert.deepEqual({ ...timedOut }, { ok: false, message: '请求超时' });
+
+  const emptyName = await deleteLingtuMap('http://192.168.0.28:5050', '   ', async () => {
+    throw new Error('should not call');
+  });
+  assert.deepEqual({ ...emptyName }, { ok: false, message: '未选中地图' });
+  assert.equal(formatMapDeleteError(400, 'invalid_map_name'), '地图名称无效');
+  assert.equal(formatMapDeleteError(409, 'estop_latched'), '请先解除急停');
+});
+
+test('useLingtuControl deleteMap clears map caches, removes deleted map, refreshes catalog, and forwards DELETE with X-Client-Id via native lanHttp', async () => {
+  const hookSrc = readFileSync(new URL('../src/features/control/useLingtuControl.ts', import.meta.url), 'utf8');
+  const hookCompiled = ts.transpileModule(hookSrc, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+
+  const makeHookHarness = (nativeModule) => {
+    const states = [];
+    const refs = [];
+    const memos = [];
+    const callbacks = [];
+    const effects = [];
+    let sIdx = 0; let rIdx = 0; let mIdx = 0; let cIdx = 0; let eIdx = 0;
+    const reactStub = {
+      useState(init) {
+        const i = sIdx++;
+        if (!(i in states)) states[i] = typeof init === 'function' ? init() : init;
+        return [states[i], next => { states[i] = typeof next === 'function' ? next(states[i]) : next; }];
+      },
+      useRef(init) { const i = rIdx++; if (!(i in refs)) refs[i] = { current: init }; return refs[i]; },
+      useMemo(factory, deps) {
+        const i = mIdx++; const prev = memos[i];
+        if (!prev || !deps || deps.some((d, idx) => !Object.is(d, prev.deps[idx]))) memos[i] = { deps, value: factory() };
+        return memos[i].value;
+      },
+      useCallback(fn, deps) {
+        const i = cIdx++; const prev = callbacks[i];
+        if (!prev || !deps || deps.some((d, idx) => !Object.is(d, prev.deps[idx]))) callbacks[i] = { deps, value: fn };
+        return callbacks[i].value;
+      },
+      useEffect(fn, deps) {
+        const i = eIdx++; const prev = effects[i];
+        if (!prev || !deps || deps.some((d, idx) => !Object.is(d, prev.deps[idx]))) {
+          prev?.cleanup?.();
+          const cleanup = fn();
+          effects[i] = { deps, cleanup: typeof cleanup === 'function' ? cleanup : null };
+        }
+      },
+    };
+    const hookMod = { exports: {} };
+    vm.runInNewContext(hookCompiled, {
+      module: hookMod,
+      exports: hookMod.exports,
+      setTimeout,
+      clearTimeout,
+      setInterval: () => 0,
+      clearInterval: () => {},
+      AbortController,
+      URL,
+      Date,
+      Set,
+      Map,
+      Promise,
+      require(name) {
+        if (name === 'react') return reactStub;
+        if (name === 'expo-modules-core') return { requireOptionalNativeModule: () => nativeModule };
+        if (name === '../../services/directFirmwareOtaCore') return { isPrivateLanOrLoopbackHost: () => true };
+        if (name === '../../services/lingtuControl') {
+          return { ...mod.exports, createFetchTransport: () => async () => { throw new Error('unexpected fetch fallback'); } };
+        }
+        throw new Error(`Unexpected dep: ${name}`);
+      },
+    });
+    const notices = [];
+    const render = (opts = {}) => {
+      sIdx = 0; rIdx = 0; mIdx = 0; cIdx = 0; eIdx = 0;
+      return hookMod.exports.useLingtuControl({
+        appActive: true,
+        connected: true,
+        host: '192.168.0.28',
+        onNotice: msg => notices.push(msg),
+        ...opts,
+      });
+    };
+    const cleanup = () => { for (const eff of effects) eff?.cleanup?.(); };
+    return { render, notices, cleanup };
+  };
+
+  // Case 1: Native lanHttp receives DELETE with X-Client-Id header, caches are cleared, catalog updated & refreshed.
+  const lanHttpCalls = [];
+  let serverMaps = [
+    { name: 'map_keep', is_active: true, can_activate: true, has_pcd: true, size_mb: 4.1, record: { content_epoch: 1 } },
+    { name: 'map_del', is_active: false, can_activate: true, has_pcd: true, size_mb: 3.3, record: { content_epoch: 2 } },
+  ];
+  let cloudFetchCount = 0;
+  let mapsGetCount = 0;
+  const h1 = makeHookHarness({
+    async lanHttp(method, url, bodyText, rawHeaders, timeoutMs) {
+      lanHttpCalls.push({ method, url, bodyText, rawHeaders, timeoutMs });
+      if (url.endsWith('/api/v1/mode')) {
+        return { status: 200, body: JSON.stringify({ available: true, mode: 'teleop_avoid', active_map: 'map_keep', available_modes: ['teleop', 'nav'] }) };
+      }
+      if (url.endsWith('/api/v1/safety/modes/estop')) {
+        return { status: 200, body: JSON.stringify({ active: false }) };
+      }
+      if (url.endsWith('/api/v1/localization/status')) {
+        return { status: 200, body: JSON.stringify({ state: 'ready', ready: true, has_odometry: false }) };
+      }
+      if (url.includes('/api/v1/maps/map_del/preview')) {
+        cloudFetchCount += 1;
+        return { status: 200, body: JSON.stringify({ name: 'map_del', points: [[0, 0, 0], [1, 1, 0]] }) };
+      }
+      if (method === 'DELETE' && url.endsWith('/api/v1/maps/map_del')) {
+        serverMaps = serverMaps.filter(m => m.name !== 'map_del');
+        return { status: 200, body: JSON.stringify({ ok: true, deleted: 'map_del' }) };
+      }
+      if (method === 'GET' && (url.endsWith('/api/v1/slam/maps') || url.endsWith('/api/v1/maps'))) {
+        mapsGetCount += 1;
+        return { status: 200, body: JSON.stringify({ active: 'map_keep', maps: serverMaps }) };
+      }
+      return { status: 404, body: '{}' };
+    },
+  });
+  let ctrl = h1.render();
+  await Promise.resolve(); await Promise.resolve();
+  ctrl = h1.render();
+  await ctrl.refreshMaps();
+  ctrl = h1.render();
+  assert.deepEqual([...ctrl.maps], ['map_keep', 'map_del']);
+
+  await ctrl.loadMapPointCloud('map_del', 2);
+  await ctrl.loadMapPointCloud('map_del', 2);
+  assert.equal(cloudFetchCount, 1, 'second read should hit pointCloud cache');
+
+  const delRes = await ctrl.deleteMap('map_del');
+  await Promise.resolve(); await Promise.resolve();
+  ctrl = h1.render();
+  assert.deepEqual({ ...delRes }, { ok: true, name: 'map_del' });
+  const delCall = lanHttpCalls.find(c => c.method === 'DELETE');
+  assert.ok(delCall, 'DELETE should go through native lanHttp');
+  assert.equal(delCall.url, 'http://192.168.0.28:5050/api/v1/maps/map_del');
+  assert.equal(delCall.rawHeaders['X-Client-Id'], 'doso-app');
+  assert.equal(delCall.rawHeaders.Accept, 'application/json');
+  assert.deepEqual([...ctrl.maps], ['map_keep']);
+  assert.ok(mapsGetCount >= 2, 'deleteMap should trigger refreshMaps');
+  assert.ok(h1.notices.includes('已删除「map_del」'));
+
+  await ctrl.loadMapPointCloud('map_del', 2);
+  assert.equal(cloudFetchCount, 2, 'pointCloud cache for deleted map must be cleared');
+  h1.cleanup();
+
+  // Case 2: Fallback to legacy native lanRequest when lanHttp is absent.
+  const legacyCalls = [];
+  const h2 = makeHookHarness({
+    async lanRequest(method, url) {
+      legacyCalls.push({ method, url });
+      if (method === 'DELETE' && url.endsWith('/api/v1/maps/map_old')) {
+        return { status: 200, body: JSON.stringify({ ok: true }) };
+      }
+      if (method === 'GET' && (url.endsWith('/api/v1/slam/maps') || url.endsWith('/api/v1/maps'))) {
+        return { status: 200, body: JSON.stringify({ active: null, maps: [] }) };
+      }
+      return { status: 200, body: JSON.stringify({ available: true, mode: 'teleop', available_modes: ['teleop', 'nav'] }) };
+    },
+  });
+  let ctrl2 = h2.render();
+  await Promise.resolve();
+  const res2 = await ctrl2.deleteMap('map_old');
+  assert.deepEqual({ ...res2 }, { ok: true, name: 'map_old' });
+  assert.ok(legacyCalls.some(c => c.method === 'DELETE' && c.url.endsWith('/api/v1/maps/map_old')));
+  h2.cleanup();
+});
+
+test('LingtuMapPickerModal splits footer into 启用此图 and 删除此图 with inline confirmation, safe reset on map switch, and nav-active guard', async () => {
+  const modalSource = readFileSync(new URL('../src/components/LingtuMapPickerModal.tsx', import.meta.url), 'utf8');
+  const modalCompiled = ts.transpileModule(modalSource, {
+    compilerOptions: { jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+
+  const states = []; const refs = []; const memos = []; const callbacks = []; const effects = [];
+  let sIdx = 0; let rIdx = 0; let mIdx = 0; let cIdx = 0; let eIdx = 0;
+  const reactStub = {
+    useState(init) {
+      const i = sIdx++;
+      if (!(i in states)) states[i] = typeof init === 'function' ? init() : init;
+      return [states[i], next => { states[i] = typeof next === 'function' ? next(states[i]) : next; }];
+    },
+    useRef(init) { const i = rIdx++; if (!(i in refs)) refs[i] = { current: init }; return refs[i]; },
+    useMemo(factory, deps) {
+      const i = mIdx++; const prev = memos[i];
+      if (!prev || !deps || deps.some((d, idx) => !Object.is(d, prev.deps[idx]))) memos[i] = { deps, value: factory() };
+      return memos[i].value;
+    },
+    useCallback(fn, deps) {
+      const i = cIdx++; const prev = callbacks[i];
+      if (!prev || !deps || deps.some((d, idx) => !Object.is(d, prev.deps[idx]))) callbacks[i] = { deps, value: fn };
+      return callbacks[i].value;
+    },
+    useEffect(fn, deps) {
+      const i = eIdx++; const prev = effects[i];
+      if (!prev || !deps || deps.some((d, idx) => !Object.is(d, prev.deps[idx]))) {
+        prev?.cleanup?.();
+        const cleanup = fn();
+        effects[i] = { deps, cleanup: typeof cleanup === 'function' ? cleanup : null };
+      }
+    },
+  };
+  const modalMod = { exports: {} };
+  vm.runInNewContext(modalCompiled, {
+    module: modalMod,
+    exports: modalMod.exports,
+    Set,
+    Map,
+    Promise,
+    Object,
+    Array,
+    require(name) {
+      if (name === 'react') return reactStub;
+      if (name === 'react/jsx-runtime') return { jsx: (t, p) => ({ type: t, props: p }), jsxs: (t, p) => ({ type: t, props: p }), Fragment: 'Fragment' };
+      if (name === 'react-native') return { Image: 'Image', Pressable: 'Pressable', ScrollView: 'ScrollView', StyleSheet: { create: v => v }, View: 'View' };
+      if (name === './AppText') return { Text: 'Text' };
+      if (name === './PointCloudMapView') return { PointCloudMapView: 'PointCloudMapView', renderPointCloudThumbnailDataUri: () => 'data:image/png;base64,ok' };
+      if (name === '../services/lingtuControl') return mod.exports;
+      throw new Error(`Unexpected dep: ${name}`);
+    },
+  });
+
+  const deletedNames = [];
+  let nextDeleteResult = { ok: true, name: 'campus_corridor' };
+  const deleteMap = async (name) => {
+    deletedNames.push(name);
+    return nextDeleteResult;
+  };
+  const catalog = [
+    { name: 'lab_floor_1', contentEpoch: 1, isActive: true, canActivate: true, activationBlockers: [], hasPcd: true, hasOccupancy: true, hasOctomap: true, sizeMb: 12, patchCount: 10, state: 'READY' },
+    { name: 'campus_corridor', contentEpoch: 2, isActive: false, canActivate: true, activationBlockers: [], hasPcd: true, hasOccupancy: true, hasOctomap: true, sizeMb: 8, patchCount: 6, state: 'READY' },
+  ];
+  let currentMode = 'nav';
+
+  const renderTree = () => {
+    sIdx = 0; rIdx = 0; mIdx = 0; cIdx = 0; eIdx = 0;
+    const nodes = [];
+    const walk = n => {
+      if (n == null || typeof n !== 'object') return;
+      if (Array.isArray(n)) { n.forEach(walk); return; }
+      nodes.push(n);
+      walk(n.props?.children);
+    };
+    const controller = {
+      available: true,
+      origin: 'http://192.168.0.28:5050',
+      state: { mode: currentMode, activeMap: 'lab_floor_1', teleopAvoid: false, mapSaveAllowed: false, switching: false, estopActive: false, availableModes: ['teleop', 'nav'], controlState: null },
+      controlState: null, controlBadge: null, controlCue: null,
+      localization: { state: 'ready', ready: true, poseFresh: true, hasOdometry: true, x: 0, y: 0, z: 0, yaw: 0, label: '已定位', tone: 'ok' },
+      mapSave: { phase: 'idle', operationId: null, mapName: null, stageLabel: null, progress: null, error: null },
+      modeLabel: '导航', modeTone: 'active', panelOpen: false, setPanelOpen() {}, busy: false,
+      maps: catalog.map(c => c.name), mapCatalog: catalog, mapsLoading: false, pickingMap: true, setPickingMap() {},
+      refreshMaps: async () => catalog.map(c => c.name),
+      loadMapPointCloud: async (name) => ({ mapId: name, contentEpoch: 1, frameId: 'map', count: 2, totalPoints: 2, points: [[0, 0, 0], [1, 1, 0]], bounds: { minX: 0, maxX: 1, minY: 0, maxY: 1, minZ: 0, maxZ: 0 }, spanXM: 1, spanYM: 1, spanZM: 0 }),
+      switchMode: async () => true,
+      deleteMap,
+      toggleAvoid: async () => {}, stopMode: async () => {},
+      saveMap: async () => false, cancelMapSave: async () => {}, clearMapSave() {}, onEstop() {}, resetEstop: async () => {}, onManualTakeover() {},
+    };
+    walk(modalMod.exports.LingtuMapPickerModal({ controller, maxWidth: 700, maxHeight: 360, onClose() {} }));
+    return nodes;
+  };
+  const textsOf = (nodes) => nodes.filter(n => n.type === 'Text' && typeof n.props?.children === 'string').map(n => n.props.children).join(' ');
+
+  // 1. Nav-active map disables both 当前地图 and 删除此图.
+  let nodes = renderTree();
+  assert.equal(nodes.find(n => n.props?.testID === 'lingtu-map-picker-confirm')?.props?.disabled, true);
+  assert.equal(nodes.find(n => n.props?.testID === 'lingtu-map-picker-delete')?.props?.disabled, true);
+  assert.ok(textsOf(nodes).includes('当前地图') && textsOf(nodes).includes('删除此图'));
+
+  // 2. Selecting non-active map enables both 启用此图 and 删除此图.
+  nodes.find(n => n.props?.testID === 'lingtu-map-item-campus_corridor').props.onPress();
+  nodes = renderTree();
+  assert.equal(nodes.find(n => n.props?.testID === 'lingtu-map-picker-confirm')?.props?.disabled, false);
+  assert.equal(nodes.find(n => n.props?.testID === 'lingtu-map-picker-delete')?.props?.disabled, false);
+  assert.ok(textsOf(nodes).includes('启用此图') && textsOf(nodes).includes('删除此图'));
+
+  // 3. Clicking 删除此图 enters inline confirmation; 取消 returns without deleting.
+  nodes.find(n => n.props?.testID === 'lingtu-map-picker-delete').props.onPress();
+  nodes = renderTree();
+  assert.ok(nodes.find(n => n.props?.testID === 'lingtu-map-delete-confirm'));
+  assert.ok(textsOf(nodes).includes('确认删除') && textsOf(nodes).includes('取消'));
+  nodes.find(n => n.props?.testID === 'lingtu-map-delete-cancel').props.onPress();
+  nodes = renderTree();
+  assert.equal(nodes.find(n => n.props?.testID === 'lingtu-map-delete-confirm'), undefined);
+  assert.deepEqual(deletedNames, []);
+
+  // 4. Switching maps while confirming automatically exits confirmation (anti-misclick).
+  nodes.find(n => n.props?.testID === 'lingtu-map-picker-delete').props.onPress();
+  nodes = renderTree();
+  assert.ok(nodes.find(n => n.props?.testID === 'lingtu-map-delete-confirm'));
+  nodes.find(n => n.props?.testID === 'lingtu-map-item-lab_floor_1').props.onPress();
+  nodes = renderTree();
+  assert.equal(nodes.find(n => n.props?.testID === 'lingtu-map-delete-confirm'), undefined);
+
+  // 5. Failed delete exits confirmation and shows server error message.
+  nodes.find(n => n.props?.testID === 'lingtu-map-item-campus_corridor').props.onPress();
+  nodes = renderTree();
+  nextDeleteResult = { ok: false, message: '当前为激活地图，请先切换其他地图' };
+  nodes.find(n => n.props?.testID === 'lingtu-map-picker-delete').props.onPress();
+  nodes = renderTree();
+  await nodes.find(n => n.props?.testID === 'lingtu-map-delete-confirm-ok').props.onPress();
+  await Promise.resolve(); await Promise.resolve();
+  nodes = renderTree();
+  assert.equal(nodes.find(n => n.props?.testID === 'lingtu-map-delete-confirm'), undefined);
+  assert.equal(nodes.find(n => n.props?.testID === 'lingtu-map-activate-error')?.props?.children, '当前为激活地图，请先切换其他地图');
+  assert.deepEqual(deletedNames, ['campus_corridor']);
+
+  // 6. Confirmed delete succeeds cleanly and only calls deleteMap once.
+  nextDeleteResult = { ok: true, name: 'campus_corridor' };
+  currentMode = 'teleop_avoid';
+  nodes = renderTree();
+  nodes.find(n => n.props?.testID === 'lingtu-map-picker-delete').props.onPress();
+  nodes = renderTree();
+  await nodes.find(n => n.props?.testID === 'lingtu-map-delete-confirm-ok').props.onPress();
+  await Promise.resolve(); await Promise.resolve();
+  nodes = renderTree();
+  assert.equal(nodes.find(n => n.props?.testID === 'lingtu-map-delete-confirm'), undefined);
+  assert.equal(nodes.find(n => n.props?.testID === 'lingtu-map-activate-error'), undefined);
+  assert.deepEqual(deletedNames, ['campus_corridor', 'campus_corridor']);
+
+  for (const eff of effects) eff?.cleanup?.();
+});
